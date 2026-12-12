@@ -110,6 +110,7 @@ void goc_prof_stop_trace(GocString* out);
 GocError goc_err_new_basic_at(const GocString* msg, const goc_caller_loc* loc);
 GocError goc_err_new_wrapped_at(const GocString* msg, GocError wrapped, const goc_caller_loc* loc);
 void goc_err_set_loc(GocError e, const goc_caller_loc* loc);
+void goc_err_set_wrapped(GocError e, GocError w);
 // The chain's locations, one line each, innermost first: "  created at …".
 void goc_err_locations(GocError e, GocString* out);
 __attribute__((noreturn)) void goc_panic_err(GocError e);

@@ -1129,6 +1129,19 @@ GocError goc_err_new_wrapped_at(const GocString* msg, GocError wrapped, const go
   return e;
 }
 
+// goc_err_set_wrapped: e (just made from a Box[E]) wraps w, what E's
+// Unwrap() returned: errors.Is / As follow it (Spec5 1.3). e takes w's
+// reference. Errors are immutable, so asking once at creation is enough.
+void goc_err_set_wrapped(GocError e, GocError w) {
+  if (e == 0 || (e & 1) != 0) {
+    goc_err_release(w);
+    return;
+  }
+  auto* h = reinterpret_cast<GocHeapError*>(e);
+  goc_err_release(h->wrapped);
+  h->wrapped = w;
+}
+
 void goc_err_set_loc(GocError e, const goc_caller_loc* loc) {
   if (e == 0 || (e & 1) != 0) return;
   reinterpret_cast<GocHeapError*>(e)->loc = loc;

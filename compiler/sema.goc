@@ -72,6 +72,9 @@ type LocalInfo struct {
 	Closure   int  // 1 + the ClosureID of the literal `f := func…` binds (19 2.4); 0: none
 	// Referenced: an identifier (or a closure's capture) names it.
 	Referenced bool
+	// ReadOnlyBind: the payload v of `switch v := e.(type)` on an enum
+	// value (not a pointer, not consumed): a read-only place (08 2.9).
+	ReadOnlyBind bool
 }
 
 type FuncInfo struct {
@@ -314,6 +317,13 @@ type Checker struct {
 	// CaseBindWhole: a type switch case (default, several types, or nil)
 	// whose variable is the switched interface itself -> that interface.
 	CaseBindWhole map[int]int
+	// addrOnly: markWritten is for `&x` or a mutable view of x, not a
+	// write: a read-only switch payload may still have its address taken
+	// for reading (the borrow checker keeps the rest honest).
+	addrOnly bool
+	// propVisiting: the types whose Sendable (2t) or Shareable (2t+1) is
+	// being worked out (sendableDepth).
+	propVisiting map[int]bool
 	curPkg        int
 	curFile      int
 	curFunc      int
@@ -1144,6 +1154,7 @@ func CheckProgram(prog *Program) Checker {
 		DeclLocal:     map[int]int{},
 		CaseBindLocal: map[int]int{},
 		CaseBindWhole: map[int]int{},
+		propVisiting:  map[int]bool{},
 		visSeen:       map[int]bool{},
 		anonStructs:   map[string]int{},
 		anyReported:   map[int]bool{},
@@ -1927,13 +1938,27 @@ func (c *Checker) assumedArgsHold(tid int, shareable bool, depth int) bool {
 	return true
 }
 
+// sendableDepth: whether tid is Sendable. A type met again while its own
+// fields are being checked is assumed to be (the property is coinductive:
+// `type Node struct { Next Vec[Node] }` is Sendable when its other fields
+// are; it was once cut off by the depth limit and taken as not).
 func (c *Checker) sendableDepth(tid int, depth int) bool {
 	if tid <= TInvalid || tid >= len(c.TP.Types) {
 		return true
 	}
-	if depth > 24 {
+	if c.propVisiting[2*tid] {
+		return true
+	}
+	if depth > 200 {
 		return false
 	}
+	c.propVisiting[2*tid] = true
+	r := c.sendableInner(tid, depth)
+	delete(c.propVisiting, 2*tid)
+	return r
+}
+
+func (c *Checker) sendableInner(tid int, depth int) bool {
 	if c.TP.Types[tid].SendBound {
 		return true // `future.Task[R] & Sendable` (27 3.8)
 	}
@@ -2103,13 +2128,24 @@ func (c *const Checker) cppPlainData(u int) bool {
 	return strings.Contains(fl, "t") && !strings.Contains(fl, "P") && !strings.Contains(fl, "M")
 }
 
+// shareableDepth: whether tid is Shareable, coinductively (sendableDepth).
 func (c *Checker) shareableDepth(tid int, depth int) bool {
 	if tid <= TInvalid || tid >= len(c.TP.Types) {
 		return true
 	}
-	if depth > 24 {
+	if c.propVisiting[2*tid+1] {
+		return true
+	}
+	if depth > 200 {
 		return false
 	}
+	c.propVisiting[2*tid+1] = true
+	r := c.shareableInner(tid, depth)
+	delete(c.propVisiting, 2*tid+1)
+	return r
+}
+
+func (c *Checker) shareableInner(tid int, depth int) bool {
 	if c.TP.Types[tid].AssumeShareable {
 		return c.assumedArgsHold(tid, true, depth)
 	}
@@ -4177,6 +4213,7 @@ func (c *const Checker) isConstPlace(eid int) bool {
 // A non-`var` parameter of an owning type only borrows its argument, so
 // changing it is an error; other parameters become the callee's copy.
 func (c *Checker) markWritten(eid int) {
+	viaBox := false // the write goes into what a Box holds, not the Box
 	for eid != NoNode {
 		switch c.Prog.Tree.Exprs[eid].Kind {
 		case ExParen:
@@ -4202,6 +4239,7 @@ func (c *Checker) markWritten(eid int) {
 					}
 					if c.TP.Types[pu].Kind == TKBox {
 						eid = c.Prog.Tree.Exprs[eid].X // a Box's value belongs to the Box's place
+						viaBox = true
 						continue
 					}
 				}
@@ -4240,6 +4278,7 @@ func (c *Checker) markWritten(eid int) {
 					}
 					if c.TP.Types[pu].Kind == TKBox {
 						eid = c.Prog.Tree.Exprs[eid].X // `p.b.x = v` with b a Box: changes p.b
+						viaBox = true
 						continue
 					}
 				}
@@ -4284,6 +4323,11 @@ func (c *Checker) markWritten(eid int) {
 			c.Funcs[c.curFunc].Locals[r.TargetID].Written = true
 			if !c.syncRecvWrite {
 				c.Funcs[c.curFunc].Locals[r.TargetID].RaceWritten = true
+			}
+			if li.ReadOnlyBind && !c.addrOnly && !viaBox && c.TP.Types[c.TP.Underlying(li.Type)].Kind != TKBox {
+				// Changing it would change a copy, silently (08 2.9).
+				c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot change `"+li.Name+"`: the payload bound by a type switch on an enum value is read-only (08 2.9); switch on a pointer to change it in place, switch v := (&x).(type), or consume it, switch v := (move x).(type)")
+				return
 			}
 			if li.IsParam && strings.Contains(li.Name, "#") {
 				// `args#i`, written through a `const for` element or a forward.
@@ -4646,8 +4690,15 @@ func (c *Checker) checkStmt(sid int) {
 				c.checkExpr(rx, expT)
 				c.blankOK = false
 			}
-			if omitted && nE == nR && !c.errKnownNonNil(c.Prog.Tree.Stmts[sid].Exprs[nE-1]) {
-				c.OmitCheck[sid] = true
+			if omitted && nE == nR {
+				// A named error result may still be set by a deferred call (07 1.10).
+				namedErr := len(c.Funcs[c.curFunc].ResultNames) == nR && c.Funcs[c.curFunc].ResultNames[nR-1] != "" && c.Funcs[c.curFunc].ResultNames[nR-1] != "_"
+				if last := c.unparenExpr(c.Prog.Tree.Stmts[sid].Exprs[nE-1]); !namedErr && c.Prog.Tree.Exprs[last].Kind == ExIdent && c.Prog.Tree.Exprs[last].Text == "nil" && c.lookupLocal("nil") < 0 {
+					// Certain to panic ("result omitted but error is nil").
+					c.errorAt(c.Prog.Tree.Exprs[last].Span, "return _ with a nil error: a result without a zero value may be omitted only when the error is not nil (07 1.10); return a value, or make the result optional")
+				} else if !c.errKnownNonNil(c.Prog.Tree.Stmts[sid].Exprs[nE-1]) {
+					c.OmitCheck[sid] = true
+				}
 			}
 		}
 		c.checkReturnCount(sid)
@@ -5779,6 +5830,9 @@ func (c *Checker) checkSwitchStmt(sid int) {
 							}
 							lid := c.addLocal(bindName, bt, false, false, false, c.Prog.Tree.Stmts[sid].Cases[ci].Span)
 							c.CaseBindLocal[c.subKey(c.curFunc, sid, ci)] = lid
+							if !enumTagViaPtr && !c.ConsumingEnumSwitch(c.curFunc, sid) {
+								c.Funcs[c.curFunc].Locals[lid].ReadOnlyBind = true
+							}
 						}
 					} else {
 						// Interface type switch: `case *Email:`
@@ -7913,7 +7967,9 @@ func (c *Checker) checkUnaryExpr(eid int, expected int) int {
 					constAddr = true
 				}
 				if !constAddr {
+					c.addrOnly = true
 					c.markWritten(baseID)
+					c.addrOnly = false
 				}
 				ptrT := c.TP.Ptr(vt, constAddr)
 				resT := c.TP.OptOf(ptrT)
@@ -7934,7 +7990,9 @@ func (c *Checker) checkUnaryExpr(eid int, expected int) int {
 		resT := c.TP.Ptr(xt, isConst)
 		c.setRes(eid, ExprResolution{Kind: ResNone, Type: resT})
 		if !isConst {
+			c.addrOnly = true
 			c.markWritten(xid)
+			c.addrOnly = false
 			// A writable borrow may change what it points at (08 L4 rule 2):
 			// a borrow of the ?T itself ends its narrowing, one of the value
 			// inside (&π of a narrowed π) only the narrowings under it.
@@ -8914,7 +8972,9 @@ func (c *Checker) checkCallExpr(eid int, expected int) int {
 				au := c.TP.Underlying(at)
 				if c.TP.Types[fu].Kind == TKSlice && !c.TP.Types[fu].IsConst &&
 					(c.TP.Types[au].Kind == TKVec || c.TP.Types[au].Kind == TKArray || c.TP.Types[au].Kind == TKSlice) {
+					c.addrOnly = true
 					c.markWritten(ax)
+					c.addrOnly = false
 				}
 			}
 		}
@@ -9938,6 +9998,14 @@ func (c *Checker) checkBuiltinCall(eid int, name string, extra int, expected int
 			elemT := TInvalid
 			if vu := c.TP.Underlying(vt); c.TP.Types[vu].Kind == TKVec {
 				elemT = c.TP.Types[vu].Elem // also a named Vec type (`type Value Vec[byte]`)
+			} else if k := c.TP.Types[vu].Kind; vt > TInvalid && (k == TKPtr || k == TKSlice || k == TKArray || k == TKMap || vu == TString) {
+				hint := ""
+				if c.TP.Types[vu].Kind == TKPtr && c.TP.Types[c.TP.Underlying(c.TP.Types[vu].Elem)].Kind == TKVec {
+					hint = ": append to the Vec it points to, *p = append(*p, x)"
+				} else if c.TP.Types[vu].Kind == TKSlice {
+					hint = ": a view cannot grow; append to a Vec"
+				}
+				c.errorAt(c.Prog.Tree.Exprs[c.Prog.Tree.Exprs[eid].Args[0]].Span, "first argument to append must be a Vec, not "+c.TP.TypeName(vt)+hint)
 			}
 			if c.Prog.Tree.Exprs[eid].IsEllipsis {
 				// append(v, s...): s is a Vec, a slice or, for Vec[byte], a
@@ -11483,6 +11551,12 @@ func (c *const Checker) unifyTypeArg(patNode int, actual int, out *map[string]in
 			}
 		}
 		return
+	}
+	if pk != TyGeneric && actual > TInvalid && c.TP.Types[actual].Kind == TKNamed {
+		// A defined type matches a type literal pattern by its underlying
+		// type, as in Go (`count(p)` with `type Params map[string]string`
+		// and `func count[K, V](m map[K]V)`).
+		actual = c.TP.Underlying(actual)
 	}
 	if pk == TySlice || pk == TyConstSlice || pk == TyEllipsis {
 		ak := c.TP.Types[actual].Kind
