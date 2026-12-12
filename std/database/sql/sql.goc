@@ -1,0 +1,2292 @@
+// Package sql provides a generic interface around SQL (or SQL-like)
+// databases.
+//
+// The sql package must be used in conjunction with a database driver: a
+// connection type meeting [driver.Conn], such as package mysql's. The
+// driver package returns a DB of its connection type:
+//
+//	db, err := mysql.Open(ex, "user:pass@tcp(127.0.0.1:3306)/shop")
+//	rows, err := await db.Query("SELECT id, name FROM product WHERE price < ?", 100)
+//	for await rows.Next() {
+//		var id int64
+//		var name string
+//		err = rows.Scan(&id, &name)
+//	}
+//
+// Ported from Go's database/sql (BSD license), adapted to goc:
+//
+//   - The operations that talk to the database are async (Spec27):
+//     DB, Tx, Stmt and Conn's Exec, Query, QueryRow, Prepare, Begin,
+//     Commit, Rollback, Ping and Rows.Next are awaited. They run on the
+//     executor of the thread that owns the DB (std/exec): a DB is confined
+//     to one thread (it is not Shareable), and a server opens one per core.
+//     Close, Stats, the Set... methods, Scan, Rows.Close and Stmt.Close are
+//     not async. A program that is not async runs the operations with
+//     exec.Rt.Block.
+//   - DB, Tx, Stmt, Conn, Rows and Row are generic over the driver's
+//     connection type (sql.DB[mysql.Conn]): an async method cannot be
+//     called through a dynamic interface (34 AO12). So there is no driver
+//     registry: Register, Drivers and Open(driverName, dsn) are gone, and a
+//     driver package offers its own Open, built on OpenDB.
+//   - Query arguments are a type pack, as in Go (`args ...any`, 01 B):
+//     db.Query("SELECT name FROM people WHERE age = ?", 27). Each is
+//     converted with Arg (a QueryArg, also a NamedArg, passes through).
+//     Scan destinations are a type pack of pointers too (`dest ...any`):
+//     rows.Scan(&name, &age). Each is made into a ScanDest with Dest; a
+//     number of destinations known only at run time goes to ScanDests as a
+//     slice of ScanDest (Go: rows.Scan(dests...) with a []any). Both
+//     dispatch on the static type at compile time (no reflection); Dest
+//     accepts pointers to strings, Vec[byte], RawBytes, bool, the integer
+//     and float types, time.Time, driver.Value, and Scanners (NullString,
+//     Null[T], user types).
+//   - DB, Tx, Stmt and Conn methods take a read-only receiver and keep
+//     their state in Cell and RefCell, so Rows, Stmts and Txs borrowing the
+//     same DB can be used together, as in Go. While a driver operation is
+//     awaited, its connection is out of the pool, so no RefCell is borrowed
+//     across a suspension point (34 AO6), and tasks of the same thread can
+//     use the DB at the same time: a task that needs a connection when
+//     SetMaxOpenConns's limit is reached waits for one to come back.
+//   - QueryRow reads the first row before it returns, so Row.Scan is not
+//     async: `row := await db.QueryRow(q, id)`, then `err := row.Scan(&x)`.
+//   - Query, Prepare, Begin and Conn return values (Rows, Stmt, Tx, Conn),
+//     closed ones on error. Exec returns a Result value.
+//   - RawBytes is an owned copy (Go: memory owned by the Rows).
+//   - DB, Rows, Tx and Conn have drop declarations (spec 22), so Go's
+//     `defer rows.Close()`, `defer conn.Close()` and `defer tx.Rollback()`
+//     are not needed: dropped Rows are closed and dropped Conns give their
+//     connection back; a Tx dropped without Commit or Rollback is rolled
+//     back (the driver sends ROLLBACK before the connection's next command,
+//     driver.Conn.AbortTx: a drop cannot wait). A dropped DB closes all its
+//     connections. Rollback is async and cannot be deferred; call it to see
+//     its error.
+//   - A task cancelled while a driver operation is in progress (34 AO7)
+//     closes that connection (its state is unknown). One cancelled while it
+//     holds Rows, a Tx or a Conn gives the connection back by those drops.
+//   - Only the methods of driver.Conn are used, so NextResultSet reports
+//     false, and ColumnType knows only the column name (ScanType is
+//     "interface {}"). Contexts are checked when an operation starts; a
+//     context canceled later does not interrupt it (cancel the task, or
+//     race it against a timer with future.Race).
+package sql
+
+import (
+	"cell"
+	"context"
+	"database/sql/driver"
+	"errors"
+	"future"
+	"strconv"
+	"time"
+)
+
+var errNothing = errors.New("sql: no driver connection")
+
+// ---- arguments, options, null types -----------------------------------------
+
+// A NamedArg is a named argument. NamedArg values may be used as
+// arguments to [DB.Query] or [DB.Exec] (through [Arg]) and bind to the
+// corresponding named parameter in the SQL statement.
+type NamedArg struct {
+	// Name is the name of the parameter placeholder.
+	Name string
+
+	// Value is the value of the parameter.
+	Value driver.Value
+
+	err error
+}
+
+// Named provides a more concise way to create [NamedArg] values; the value
+// is converted as [Arg] does.
+func Named[T any](name string, value T) NamedArg {
+	a := Arg(value)
+	return NamedArg{Name: name, Value: a.v, err: a.err}
+}
+
+// IsolationLevel is the transaction isolation level used in [TxOptions].
+type IsolationLevel int
+
+// Various isolation levels that drivers may support in [DB.BeginTx].
+// If a driver does not support a given isolation level an error may be returned.
+const (
+	LevelDefault IsolationLevel = iota
+	LevelReadUncommitted
+	LevelReadCommitted
+	LevelWriteCommitted
+	LevelRepeatableRead
+	LevelSnapshot
+	LevelSerializable
+	LevelLinearizable
+)
+
+// String returns the name of the transaction isolation level.
+func (i IsolationLevel) String() string {
+	switch i {
+	case LevelDefault:
+		return "Default"
+	case LevelReadUncommitted:
+		return "Read Uncommitted"
+	case LevelReadCommitted:
+		return "Read Committed"
+	case LevelWriteCommitted:
+		return "Write Committed"
+	case LevelRepeatableRead:
+		return "Repeatable Read"
+	case LevelSnapshot:
+		return "Snapshot"
+	case LevelSerializable:
+		return "Serializable"
+	case LevelLinearizable:
+		return "Linearizable"
+	}
+	return "IsolationLevel(" + strconv.Itoa(int(i)) + ")"
+}
+
+// TxOptions holds the transaction options to be used in [DB.BeginTx].
+type TxOptions struct {
+	// Isolation is the transaction isolation level.
+	// If zero, the driver or database's default level is used.
+	Isolation IsolationLevel
+	ReadOnly  bool
+}
+
+// RawBytes is a byte slice that holds a column value for [Rows.Scan].
+// (goc: an owned copy; Go's aliases memory owned by the Rows.)
+type RawBytes Vec[byte]
+
+// Scanner is an interface used by [Rows.Scan].
+type Scanner interface {
+	// Scan assigns a value from a database driver.
+	//
+	// The src value will be NullV or of one of the driver.Value types:
+	// int64, float64, bool, []byte, string, time.Time.
+	//
+	// An error should be returned if the value cannot be stored
+	// without loss of information.
+	*Scan(src driver.Value) error
+}
+
+// Out may be used to retrieve OUTPUT value parameters from stored procedures.
+// Not all drivers and databases support OUTPUT value parameters (and none
+// can be detected here: an Out argument is reported as unsupported).
+type Out struct {
+	// Dest is a pointer to the value that will be set to the result of the
+	// stored procedure's OUTPUT parameter.
+	Dest ScanDest
+
+	// In is whether the parameter is an INOUT parameter.
+	In bool
+}
+
+// NullString represents a string that may be null.
+type NullString struct {
+	String string
+	Valid  bool // Valid is true if String is not NULL
+}
+
+// Scan implements the [Scanner] interface.
+func (ns *NullString) Scan(value driver.Value) error {
+	if isNullValue(value) {
+		ns.String, ns.Valid = "", false
+		return nil
+	}
+	err := convertAssign(Dest(&ns.String), value)
+	ns.Valid = err == nil
+	return err
+}
+
+// Value implements the [driver.Valuer] interface.
+func (ns NullString) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return driver.Value.NullV, nil
+	}
+	return driver.Value.StringV(ns.String), nil
+}
+
+// NullInt64 represents an int64 that may be null.
+type NullInt64 struct {
+	Int64 int64
+	Valid bool // Valid is true if Int64 is not NULL
+}
+
+// Scan implements the [Scanner] interface.
+func (n *NullInt64) Scan(value driver.Value) error {
+	if isNullValue(value) {
+		n.Int64, n.Valid = 0, false
+		return nil
+	}
+	err := convertAssign(Dest(&n.Int64), value)
+	n.Valid = err == nil
+	return err
+}
+
+// Value implements the [driver.Valuer] interface.
+func (n NullInt64) Value() (driver.Value, error) {
+	if !n.Valid {
+		return driver.Value.NullV, nil
+	}
+	return driver.Value.Int64V(n.Int64), nil
+}
+
+// NullInt32 represents an int32 that may be null.
+type NullInt32 struct {
+	Int32 int32
+	Valid bool // Valid is true if Int32 is not NULL
+}
+
+// Scan implements the [Scanner] interface.
+func (n *NullInt32) Scan(value driver.Value) error {
+	if isNullValue(value) {
+		n.Int32, n.Valid = 0, false
+		return nil
+	}
+	err := convertAssign(Dest(&n.Int32), value)
+	n.Valid = err == nil
+	return err
+}
+
+// Value implements the [driver.Valuer] interface.
+func (n NullInt32) Value() (driver.Value, error) {
+	if !n.Valid {
+		return driver.Value.NullV, nil
+	}
+	return driver.Value.Int64V(int64(n.Int32)), nil
+}
+
+// NullInt16 represents an int16 that may be null.
+type NullInt16 struct {
+	Int16 int16
+	Valid bool // Valid is true if Int16 is not NULL
+}
+
+// Scan implements the [Scanner] interface.
+func (n *NullInt16) Scan(value driver.Value) error {
+	if isNullValue(value) {
+		n.Int16, n.Valid = 0, false
+		return nil
+	}
+	err := convertAssign(Dest(&n.Int16), value)
+	n.Valid = err == nil
+	return err
+}
+
+// Value implements the [driver.Valuer] interface.
+func (n NullInt16) Value() (driver.Value, error) {
+	if !n.Valid {
+		return driver.Value.NullV, nil
+	}
+	return driver.Value.Int64V(int64(n.Int16)), nil
+}
+
+// NullByte represents a byte that may be null.
+type NullByte struct {
+	Byte  byte
+	Valid bool // Valid is true if Byte is not NULL
+}
+
+// Scan implements the [Scanner] interface.
+func (n *NullByte) Scan(value driver.Value) error {
+	if isNullValue(value) {
+		n.Byte, n.Valid = 0, false
+		return nil
+	}
+	err := convertAssign(Dest(&n.Byte), value)
+	n.Valid = err == nil
+	return err
+}
+
+// Value implements the [driver.Valuer] interface.
+func (n NullByte) Value() (driver.Value, error) {
+	if !n.Valid {
+		return driver.Value.NullV, nil
+	}
+	return driver.Value.Int64V(int64(n.Byte)), nil
+}
+
+// NullFloat64 represents a float64 that may be null.
+type NullFloat64 struct {
+	Float64 float64
+	Valid   bool // Valid is true if Float64 is not NULL
+}
+
+// Scan implements the [Scanner] interface.
+func (n *NullFloat64) Scan(value driver.Value) error {
+	if isNullValue(value) {
+		n.Float64, n.Valid = 0, false
+		return nil
+	}
+	err := convertAssign(Dest(&n.Float64), value)
+	n.Valid = err == nil
+	return err
+}
+
+// Value implements the [driver.Valuer] interface.
+func (n NullFloat64) Value() (driver.Value, error) {
+	if !n.Valid {
+		return driver.Value.NullV, nil
+	}
+	return driver.Value.Float64V(n.Float64), nil
+}
+
+// NullBool represents a bool that may be null.
+type NullBool struct {
+	Bool  bool
+	Valid bool // Valid is true if Bool is not NULL
+}
+
+// Scan implements the [Scanner] interface.
+func (n *NullBool) Scan(value driver.Value) error {
+	if isNullValue(value) {
+		n.Bool, n.Valid = false, false
+		return nil
+	}
+	err := convertAssign(Dest(&n.Bool), value)
+	n.Valid = err == nil
+	return err
+}
+
+// Value implements the [driver.Valuer] interface.
+func (n NullBool) Value() (driver.Value, error) {
+	if !n.Valid {
+		return driver.Value.NullV, nil
+	}
+	return driver.Value.BoolV(n.Bool), nil
+}
+
+// NullTime represents a [time.Time] that may be null.
+type NullTime struct {
+	Time  time.Time
+	Valid bool // Valid is true if Time is not NULL
+}
+
+// Scan implements the [Scanner] interface.
+func (n *NullTime) Scan(value driver.Value) error {
+	if isNullValue(value) {
+		n.Time, n.Valid = time.Time{}, false
+		return nil
+	}
+	err := convertAssign(Dest(&n.Time), value)
+	n.Valid = err == nil
+	return err
+}
+
+// Value implements the [driver.Valuer] interface.
+func (n NullTime) Value() (driver.Value, error) {
+	if !n.Valid {
+		return driver.Value.NullV, nil
+	}
+	return driver.Value.TimeV(n.Time), nil
+}
+
+// Null represents a value that may be null.
+// Null implements the [Scanner] interface so
+// it can be used as a scan destination:
+//
+//	var s Null[string]
+//	err := db.QueryRow("SELECT name FROM foo WHERE id=?", sql.Arg(id)).Scan(&s)
+type Null[T Zero] struct {
+	V     T
+	Valid bool
+}
+
+// Scan implements the [Scanner] interface.
+func (n *Null[T]) Scan(value driver.Value) error {
+	if isNullValue(value) {
+		var zero T
+		n.V, n.Valid = move zero, false
+		return nil
+	}
+	err := convertAssign(Dest(&n.V), value)
+	n.Valid = err == nil
+	return err
+}
+
+// Value implements the [driver.Valuer] interface.
+func (n Null[T]) Value() (driver.Value, error) {
+	if !n.Valid {
+		return driver.Value.NullV, nil
+	}
+	return driver.ValueOf(n.V)
+}
+
+// ErrNoRows is returned by [Row.Scan] when [DB.QueryRow] doesn't return a
+// row.
+var ErrNoRows = errors.New("sql: no rows in result set")
+
+var errDBClosed = errors.New("sql: database is closed")
+
+// ErrConnDone is returned by any operation that is performed on a connection
+// that has already been returned to the connection pool.
+var ErrConnDone = errors.New("sql: connection is already closed")
+
+// ErrTxDone is returned by any operation that is performed on a transaction
+// that has already been committed or rolled back.
+var ErrTxDone = errors.New("sql: transaction has already been committed or rolled back")
+
+var errRowsClosed = errors.New("sql: Rows are closed")
+
+var errNoRowsAvail = errors.New("sql: no Rows available")
+
+var errStmtClosed = errors.New("sql: statement is closed")
+
+var errConnBusy = errors.New("sql: connection is busy: its Rows are open, or another operation is using it")
+
+// ---- DB and the connection pool ---------------------------------------------
+
+const defaultMaxIdleConns = 2
+
+const maxBadConnRetries = 2
+
+// driverConn is one open driver connection. ci is nil while a driver
+// operation has the connection out of the pool (takeConn).
+type driverConn[C driver.Conn] struct {
+	ci         ?C
+	createdAt  time.Time
+	returnedAt time.Time
+	// Statements closed while the connection was out of the pool, closed
+	// when it comes back (giveConn).
+	stmtsToClose Vec[driver.Stmt]
+	// A Tx was dropped while the connection was out of the pool: abort
+	// its transaction when it comes back.
+	abortTx bool
+}
+
+type connPool[C driver.Conn] struct {
+	conns             map[int64]driverConn[C]
+	closing           Vec[C]     // forgotten, to be closed (drainClosing)
+	free              Vec[int64] // idle connections, most recently returned last
+	numOpen           int        // open connections plus those being opened
+	nextID            int64
+	maxIdleCount      int // zero means defaultMaxIdleConns; negative means 0
+	maxOpen           int // <= 0 means unlimited
+	maxLifetime       time.Duration
+	maxIdleTime       time.Duration
+	waitCount         int64
+	waitDuration      time.Duration
+	maxIdleClosed     int64
+	maxIdleTimeClosed int64
+	maxLifetimeClosed int64
+	waiters           Vec[future.Waker] // tasks waiting for a connection
+}
+
+func (p connPool[C]) maxIdleConns() int {
+	n := p.maxIdleCount
+	if n == 0 {
+		return defaultMaxIdleConns
+	}
+	if n < 0 {
+		return 0
+	}
+	if p.maxOpen > 0 && p.maxOpen < n {
+		return p.maxOpen
+	}
+	return n
+}
+
+// closeConn forgets connection id and queues it in closing; the caller
+// closes it with drainClosing once the pool borrow has ended. A connection
+// a driver operation has out of the pool is closed when it comes back.
+func (p *connPool[C]) closeConn(id int64) {
+	if c := &p.conns[id]; c != nil {
+		var x ?C
+		x, c.ci = c.ci, x
+		if v := move x; v != nil {
+			p.closing.push(move v)
+		}
+		delete(p.conns, id)
+		p.numOpen--
+	}
+}
+
+// DB is a database handle representing a pool of zero or more
+// underlying connections of driver type C. It belongs to one thread (it is
+// not Shareable); its tasks can use it at the same time.
+//
+// (goc: a server with an executor per core (exec.PerCore) opens a DB
+// per executor, so the connections to the database number up to the
+// executors times SetMaxOpenConns: size that against what the database
+// allows.)
+//
+// The sql package creates and frees connections automatically; it
+// also maintains a free pool of idle connections.
+type DB[C driver.Conn] struct {
+	connect Box[async func() (C, error) & Owned]
+	pool    cell.RefCell[connPool[C]]
+	closed  cell.Cell[bool]
+}
+
+// Dropping a DB closes it and every connection it still has (22 AD4).
+// Nothing borrows it then: every Rows, Tx, Conn and Stmt has ended.
+drop (db *DB[C]) {
+	db.Close()
+	{
+		g := db.pool.BorrowMut()
+		p := g.Ptr()
+		ids := Vec[int64]{}
+		for id := range p.conns {
+			ids.push(id)
+		}
+		for _, id := range ids {
+			p.closeConn(id)
+		}
+	}
+	db.drainClosing()
+}
+
+// DBStats contains database statistics.
+type DBStats struct {
+	MaxOpenConnections int // Maximum number of open connections to the database.
+
+	// Pool Status
+	OpenConnections int // The number of established connections both in use and idle.
+	InUse           int // The number of connections currently in use.
+	Idle            int // The number of idle connections.
+
+	// Counters
+	WaitCount         int64         // The total number of connections waited for.
+	WaitDuration      time.Duration // The total time blocked waiting for a new connection.
+	MaxIdleClosed     int64         // The total number of connections closed due to SetMaxIdleConns.
+	MaxIdleTimeClosed int64         // The total number of connections closed due to SetConnMaxIdleTime.
+	MaxLifetimeClosed int64         // The total number of connections closed due to SetConnMaxLifetime.
+}
+
+// OpenDB opens a database whose connections connect makes (Go: OpenDB
+// with a driver.Connector). It does not connect: the first operation does.
+func OpenDB[C driver.Conn](move connect Box[async func() (C, error) & Owned]) DB[C] {
+	var db DB[C] = DB[C]{connect: move connect}
+	return db
+}
+
+// drainClosing closes the connections closeConn queued, without the pool
+// borrowed, and returns the first error.
+func (db *const DB[C]) drainClosing() error {
+	var list Vec[C]
+	{
+		g := db.pool.BorrowMut()
+		p := g.Ptr()
+		if len(p.closing) == 0 {
+			return nil
+		}
+		list, p.closing = p.closing, list
+	}
+	var err error
+	for i := 0; i < len(list); i++ {
+		if e := list[i].Close(); e != nil && err == nil {
+			err = e
+		}
+	}
+	return err
+}
+
+// wakeWaiters wakes the tasks waiting for a connection (one may now be
+// free, or may now be opened).
+func (db *const DB[C]) wakeWaiters() {
+	var ws Vec[future.Waker]
+	{
+		g := db.pool.BorrowMut()
+		p := g.Ptr()
+		if len(p.waiters) == 0 {
+			return
+		}
+		ws, p.waiters = p.waiters, ws
+	}
+	for i := 0; i < len(ws); i++ {
+		ws[i].Wake()
+	}
+}
+
+// takeConn takes the driver connection id, checked out by the caller, out
+// of the pool for a driver operation; giveConn puts it back. Nil if the
+// pool has no connection id.
+func (db *const DB[C]) takeConn(id int64) ?C {
+	g := db.pool.BorrowMut()
+	p := g.Ptr()
+	if c := &p.conns[id]; c != nil {
+		var x ?C
+		x, c.ci = c.ci, x
+		return move x
+	}
+	return nil
+}
+
+func (db *const DB[C]) giveConn(id int64, move ci C) {
+	var pending Vec[driver.Stmt]
+	var gone ?C
+	{
+		g := db.pool.BorrowMut()
+		p := g.Ptr()
+		if c := &p.conns[id]; c != nil {
+			pending, c.stmtsToClose = c.stmtsToClose, pending
+			for i := 0; i < len(pending); i++ {
+				ci.CloseStmt(pending[i])
+			}
+			if c.abortTx {
+				c.abortTx = false
+				ci.AbortTx()
+			}
+			c.ci = move ci
+		} else {
+			// The pool forgot id meanwhile: close it here.
+			gone = move ci
+		}
+	}
+	if v := move gone; v != nil {
+		var c C = move v
+		c.Close()
+	}
+}
+
+// finish ends a driver operation on connection id: it puts the connection
+// back if the operation completed (ok), and otherwise (the task was
+// cancelled half way, 34 AO7) closes it, as its state is unknown.
+func (db *const DB[C]) finish(id int64, c *?C, ok bool) {
+	var x ?C
+	x, *c = *c, x
+	if v := move x; v != nil {
+		if ok {
+			db.giveConn(id, move v)
+			return
+		}
+		var dead C = move v
+		dead.Close()
+		{
+			g := db.pool.BorrowMut()
+			g.Ptr().closeConn(id)
+		}
+		db.drainClosing()
+		db.wakeWaiters()
+	}
+}
+
+// noConn is the error of an operation on connection id when the pool does
+// not have it: ErrBadConn if it is gone, errConnBusy if open Rows or
+// another operation have it.
+func (db *const DB[C]) noConn(id int64) error {
+	if db.connAlive(id) {
+		return errConnBusy
+	}
+	return driver.ErrBadConn
+}
+
+// connAlive reports whether connection id is still in the pool.
+func (db *const DB[C]) connAlive(id int64) bool {
+	g := db.pool.Borrow()
+	p := g.Ptr()
+	if c := &p.conns[id]; c != nil {
+		return true
+	}
+	return false
+}
+
+// connWait is the leaf a task awaits when the pool is at its limit: Ready
+// once the task has been woken (it then looks at the pool again).
+type connWait[C driver.Conn] struct {
+	db    *const DB[C]
+	armed bool
+}
+
+func waitConn[C driver.Conn](db *const DB[C]) connWait[C] {
+	return connWait[C]{db: db}
+}
+
+func (w *connWait[C]) Poll(cx *future.Context) future.Poll[bool] {
+	if w.armed {
+		return future.Ready[bool](true)
+	}
+	w.armed = true
+	g := w.db.pool.BorrowMut()
+	g.Ptr().waiters.push(cx.Waker())
+	return future.Pending[bool]()
+}
+
+// conn returns a connection id, newly opened or from the free list.
+async func (db *const DB[C]) conn(ctx context.Context, alwaysNew bool) (int64, error) {
+	if db.closed.Get() {
+		return 0, errDBClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	waited := false
+	var waitStart time.Time
+	for {
+		id := int64(-1)
+		open := false
+		expired := false
+		{
+			g := db.pool.BorrowMut()
+			p := g.Ptr()
+			now := time.Now()
+			// Drop connections idle for too long.
+			if p.maxIdleTime > 0 {
+				keep := Vec[int64]{}
+				// By index: closeConn changes p, not p.free (13 V4).
+				for fi, nFree := 0, len(p.free); fi < nFree; fi++ {
+					fid := p.free[fi]
+					old := false
+					if c := &p.conns[fid]; c != nil {
+						old = c.returnedAt.Add(p.maxIdleTime).Before(now)
+					}
+					if old {
+						p.maxIdleTimeClosed++
+						p.closeConn(fid)
+					} else {
+						keep = append(keep, fid)
+					}
+				}
+				p.free = move keep
+			}
+			last := len(p.free) - 1
+			if !alwaysNew && last >= 0 {
+				id = p.free[last]
+				p.free.Truncate(last)
+				if c := &p.conns[id]; c != nil {
+					if p.maxLifetime > 0 && c.createdAt.Add(p.maxLifetime).Before(now) {
+						expired = true
+					}
+				}
+				if expired {
+					p.maxLifetimeClosed++
+					p.closeConn(id)
+				}
+			} else if p.maxOpen <= 0 || p.numOpen < p.maxOpen {
+				open = true
+				p.numOpen++
+			}
+		}
+		db.drainClosing()
+		if expired {
+			return 0, driver.ErrBadConn
+		}
+		if id >= 0 {
+			if waited {
+				g := db.pool.BorrowMut()
+				g.Ptr().waitDuration += time.Since(waitStart)
+			}
+			return id, nil
+		}
+		if open {
+			return await db.openConn(waited, waitStart)
+		}
+		// The pool is at its limit: wait for a connection to come back.
+		if !waited {
+			waited = true
+			waitStart = time.Now()
+			g := db.pool.BorrowMut()
+			g.Ptr().waitCount++
+		}
+		if err := ctx.Err(); err != nil {
+			g := db.pool.BorrowMut()
+			g.Ptr().waitDuration += time.Since(waitStart)
+			return 0, err
+		}
+		if db.closed.Get() {
+			return 0, errDBClosed
+		}
+		_ = await waitConn(db)
+	}
+}
+
+// openConn opens a connection for a slot conn reserved (numOpen).
+async func (db *const DB[C]) openConn(waited bool, waitStart time.Time) (int64, error) {
+	opened := false
+	defer func() {
+		if !opened {
+			// Connect failed or was cancelled: give the slot back.
+			{
+				g := db.pool.BorrowMut()
+				g.Ptr().numOpen--
+			}
+			db.wakeWaiters()
+		}
+	}()
+	ci, err := await (*db.connect)()
+	if err != nil {
+		return 0, err
+	}
+	opened = true
+	nid := int64(0)
+	var late ?C
+	{
+		g := db.pool.BorrowMut()
+		p := g.Ptr()
+		if db.closed.Get() {
+			// Close ran while connecting: don't hand out (or leak) a
+			// connection of a closed DB.
+			p.numOpen--
+			late = move ci
+		} else {
+			p.nextID++
+			nid = p.nextID
+			now := time.Now()
+			p.conns[nid] = driverConn[C]{ci: move ci, createdAt: now, returnedAt: now}
+			if waited {
+				p.waitDuration += time.Since(waitStart)
+			}
+		}
+	}
+	if v := move late; v != nil {
+		var c C = move v
+		c.Close()
+		return 0, errDBClosed
+	}
+	return nid, nil
+}
+
+// putConn returns connection id to the pool, or closes it.
+func (db *const DB[C]) putConn(id int64, err error) {
+	db.putConnLocked(id, err)
+	db.drainClosing()
+	db.wakeWaiters()
+}
+
+func (db *const DB[C]) putConnLocked(id int64, err error) {
+	g := db.pool.BorrowMut()
+	p := g.Ptr()
+	if err == driver.ErrBadConn || db.closed.Get() {
+		p.closeConn(id)
+		return
+	}
+	if p.maxOpen > 0 && p.numOpen > p.maxOpen {
+		p.closeConn(id)
+		return
+	}
+	if p.maxIdleConns() > len(p.free) {
+		if c := &p.conns[id]; c != nil {
+			c.returnedAt = time.Now()
+		}
+		p.free.push(id)
+		return
+	}
+	p.maxIdleClosed++
+	p.closeConn(id)
+}
+
+// ---- driver operations on a checked-out connection --------------------------
+//
+// Each takes the connection out of the pool for the operation (so no
+// RefCell borrow is held across the await) and puts it back with finish,
+// deferred so that a cancelled operation closes the connection.
+
+async func (db *const DB[C]) prepareOn(id int64, query string) (driver.Stmt, error) {
+	var c ?C = db.takeConn(id)
+	ok := false
+	defer func() { db.finish(id, &c, ok) }()
+	if c == nil {
+		return _, db.noConn(id)
+	}
+	st, err := await c.Prepare(query)
+	ok = true
+	return st, err
+}
+
+async func (db *const DB[C]) execStmtOn(id int64, st driver.Stmt, args []const driver.Value) (driver.Result, error) {
+	var c ?C = db.takeConn(id)
+	ok := false
+	defer func() { db.finish(id, &c, ok) }()
+	if c == nil {
+		return _, db.noConn(id)
+	}
+	r, err := await c.Exec(st, args)
+	ok = true
+	return r, err
+}
+
+async func (db *const DB[C]) queryStmtOn(id int64, st driver.Stmt, args []const driver.Value) (Vec[string], error) {
+	var c ?C = db.takeConn(id)
+	ok := false
+	defer func() { db.finish(id, &c, ok) }()
+	if c == nil {
+		return _, db.noConn(id)
+	}
+	cols, err := await c.Query(st, args)
+	ok = true
+	return cols, err
+}
+
+async func (db *const DB[C]) beginOn(id int64, opts driver.TxOptions) error {
+	var c ?C = db.takeConn(id)
+	ok := false
+	defer func() { db.finish(id, &c, ok) }()
+	if c == nil {
+		return db.noConn(id)
+	}
+	err := await c.Begin(opts)
+	ok = true
+	return err
+}
+
+async func (db *const DB[C]) endOn(id int64, commit bool) error {
+	var c ?C = db.takeConn(id)
+	ok := false
+	defer func() { db.finish(id, &c, ok) }()
+	if c == nil {
+		return db.noConn(id)
+	}
+	var err error
+	if commit {
+		err = await c.Commit()
+	} else {
+		err = await c.Rollback()
+	}
+	ok = true
+	return err
+}
+
+// closeStmtOn closes statement st of connection id: now if the connection
+// is in the pool, when it comes back if a driver operation has it.
+func (db *const DB[C]) closeStmtOn(id int64, st driver.Stmt) {
+	g := db.pool.BorrowMut()
+	p := g.Ptr()
+	if c := &p.conns[id]; c != nil {
+		if c.ci == nil {
+			c.stmtsToClose.push(st)
+			return
+		}
+		c.ci.CloseStmt(st)
+	}
+}
+
+// abortTxOn gives up connection id's transaction (a Tx was dropped): the
+// driver rolls it back before the connection's next command.
+func (db *const DB[C]) abortTxOn(id int64) {
+	g := db.pool.BorrowMut()
+	p := g.Ptr()
+	if c := &p.conns[id]; c != nil {
+		if c.ci == nil {
+			c.abortTx = true
+			return
+		}
+		c.ci.AbortTx()
+	}
+}
+
+// execOn prepares and executes query on connection id.
+async func (db *const DB[C]) execOn(id int64, query string, args []const QueryArg) (Result, error) {
+	st, err := await db.prepareOn(id, query)
+	if err != nil {
+		return _, err
+	}
+	vals, aerr := driverValues(st.NumInput, args)
+	if aerr != nil {
+		db.closeStmtOn(id, st)
+		return _, aerr
+	}
+	r, xerr := await db.execStmtOn(id, st, vals[:])
+	db.closeStmtOn(id, st)
+	if xerr != nil {
+		return _, xerr
+	}
+	return Result{r: r}, nil
+}
+
+// queryOn prepares and runs query on connection id; the Rows close the
+// statement and, if release, return the connection.
+async func (db *const DB[C]) queryOn(id int64, release bool, query string, args []const QueryArg) (Rows[C], error) from db {
+	st, err := await db.prepareOn(id, query)
+	if err != nil {
+		return closedRows(db, err), err
+	}
+	r, qerr := await db.queryPrepared(id, release, st, args)
+	if qerr != nil {
+		db.closeStmtOn(id, st)
+		return closedRows(db, qerr), qerr
+	}
+	r.stmt = st
+	return r, nil
+}
+
+// queryPrepared runs prepared statement st on connection id.
+async func (db *const DB[C]) queryPrepared(id int64, release bool, st driver.Stmt, args []const QueryArg) (Rows[C], error) from db {
+	vals, aerr := driverValues(st.NumInput, args)
+	if aerr != nil {
+		return closedRows(db, aerr), aerr
+	}
+	cols, qerr := await db.queryStmtOn(id, st, vals[:])
+	if qerr != nil {
+		return closedRows(db, qerr), qerr
+	}
+	return newRows(db, id, release, move cols), nil
+}
+
+// ---- DB methods -------------------------------------------------------------
+
+// PingContext verifies a connection to the database is still alive,
+// establishing a connection if necessary.
+async func (db *const DB[C]) PingContext(ctx context.Context) error {
+	var err error
+	for i := 0; i <= maxBadConnRetries; i++ {
+		id, e := await db.conn(ctx, i == maxBadConnRetries)
+		err = e
+		if e == nil {
+			db.putConn(id, nil)
+			return nil
+		}
+		if e != driver.ErrBadConn {
+			return e
+		}
+	}
+	return err
+}
+
+// Ping verifies a connection to the database is still alive,
+// establishing a connection if necessary.
+async func (db *const DB[C]) Ping() error {
+	return await db.PingContext(context.Background())
+}
+
+// Close closes the database and prevents new queries from starting.
+// Connections in use are closed when they are returned.
+func (db *const DB[C]) Close() error {
+	if db.closed.Get() {
+		return nil
+	}
+	db.closed.Set(true)
+	{
+		g := db.pool.BorrowMut()
+		p := g.Ptr()
+		for fi, nFree := 0, len(p.free); fi < nFree; fi++ {
+			p.closeConn(p.free[fi])
+		}
+		p.free = Vec[int64]{}
+	}
+	err := db.drainClosing()
+	db.wakeWaiters()
+	return err
+}
+
+// SetMaxIdleConns sets the maximum number of connections in the idle
+// connection pool. If n <= 0, no idle connections are retained.
+// The default max idle connections is currently 2.
+func (db *const DB[C]) SetMaxIdleConns(n int) {
+	db.setMaxIdleConns(n)
+	db.drainClosing()
+}
+
+func (db *const DB[C]) setMaxIdleConns(n int) {
+	g := db.pool.BorrowMut()
+	p := g.Ptr()
+	if n > 0 {
+		p.maxIdleCount = n
+	} else {
+		p.maxIdleCount = -1
+	}
+	if p.maxOpen > 0 && p.maxIdleConns() > p.maxOpen {
+		p.maxIdleCount = p.maxOpen
+	}
+	maxIdle := p.maxIdleConns()
+	if len(p.free) > maxIdle {
+		keep := Vec[int64]{}
+		for k := 0; k < len(p.free); k++ {
+			if k < maxIdle {
+				keep = append(keep, p.free[k])
+			} else {
+				p.maxIdleClosed++
+				p.closeConn(p.free[k])
+			}
+		}
+		p.free = move keep
+	}
+}
+
+// SetMaxOpenConns sets the maximum number of open connections to the database.
+// If n <= 0, then there is no limit on the number of open connections.
+// The default is 0 (unlimited).
+func (db *const DB[C]) SetMaxOpenConns(n int) {
+	sync := false
+	{
+		g := db.pool.BorrowMut()
+		p := g.Ptr()
+		p.maxOpen = n
+		if n < 0 {
+			p.maxOpen = 0
+		}
+		sync = p.maxOpen > 0 && p.maxIdleConns() > p.maxOpen
+	}
+	if sync {
+		db.SetMaxIdleConns(n)
+	}
+	db.wakeWaiters()
+}
+
+// SetConnMaxLifetime sets the maximum amount of time a connection may be reused.
+// If d <= 0, connections are not closed due to a connection's age.
+func (db *const DB[C]) SetConnMaxLifetime(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	g := db.pool.BorrowMut()
+	g.Ptr().maxLifetime = d
+}
+
+// SetConnMaxIdleTime sets the maximum amount of time a connection may be idle.
+// If d <= 0, connections are not closed due to a connection's idle time.
+func (db *const DB[C]) SetConnMaxIdleTime(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	g := db.pool.BorrowMut()
+	g.Ptr().maxIdleTime = d
+}
+
+// Stats returns database statistics.
+func (db *const DB[C]) Stats() DBStats {
+	g := db.pool.Borrow()
+	p := g.Ptr()
+	return DBStats{
+		MaxOpenConnections: p.maxOpen,
+		Idle:               len(p.free),
+		OpenConnections:    p.numOpen,
+		InUse:              p.numOpen - len(p.free),
+		WaitCount:          p.waitCount,
+		WaitDuration:       p.waitDuration,
+		MaxIdleClosed:      p.maxIdleClosed,
+		MaxIdleTimeClosed:  p.maxIdleTimeClosed,
+		MaxLifetimeClosed:  p.maxLifetimeClosed,
+	}
+}
+
+// PrepareContext creates a prepared statement for later queries or executions.
+// The caller must call the statement's [Stmt.Close] method
+// when the statement is no longer needed.
+async func (db *const DB[C]) PrepareContext(ctx context.Context, query string) (Stmt[C], error) from db {
+	var err error
+	for i := 0; i <= maxBadConnRetries; i++ {
+		id, e := await db.conn(ctx, i == maxBadConnRetries)
+		if e == nil {
+			st, perr := await db.prepareOn(id, query)
+			db.putConn(id, perr)
+			if perr == nil {
+				s := newStmt(db, query, -1, nil, nil)
+				{
+					g := s.css.BorrowMut()
+					g.Ptr().m[id] = st
+				}
+				return s, nil
+			}
+			e = perr
+		}
+		err = e
+		if e != driver.ErrBadConn {
+			break
+		}
+	}
+	return newStmt(db, query, -1, nil, err), err
+}
+
+// Prepare creates a prepared statement for later queries or executions.
+async func (db *const DB[C]) Prepare(query string) (Stmt[C], error) from db {
+	return await db.PrepareContext(context.Background(), query)
+}
+
+// ExecContext executes a query without returning any rows.
+// The args are for any placeholder parameters in the query.
+async func (db *const DB[C]) ExecContext(ctx context.Context, query string, args ...any) (Result, error) {
+	qa := queryArgs(args...)
+	return await db.execContextQA(ctx, query, qa[:])
+}
+
+async func (db *const DB[C]) execContextQA(ctx context.Context, query string, args []const QueryArg) (Result, error) {
+	var err error
+	for i := 0; i <= maxBadConnRetries; i++ {
+		id, e := await db.conn(ctx, i == maxBadConnRetries)
+		if e == nil {
+			res, xerr := await db.execOn(id, query, args)
+			db.putConn(id, xerr)
+			if xerr == nil {
+				return res, nil
+			}
+			if xerr != driver.ErrBadConn {
+				return _, xerr
+			}
+			e = xerr
+		}
+		err = e
+		if e != driver.ErrBadConn {
+			break
+		}
+	}
+	return _, err
+}
+
+// Exec executes a query without returning any rows.
+// The args are for any placeholder parameters in the query.
+async func (db *const DB[C]) Exec(query string, args ...any) (Result, error) {
+	qa := queryArgs(args...)
+	return await db.execContextQA(context.Background(), query, qa[:])
+}
+
+// QueryContext executes a query that returns rows, typically a SELECT.
+// The args are for any placeholder parameters in the query.
+async func (db *const DB[C]) QueryContext(ctx context.Context, query string, args ...any) (Rows[C], error) from db {
+	qa := queryArgs(args...)
+	return await db.queryContextQA(ctx, query, qa[:])
+}
+
+async func (db *const DB[C]) queryContextQA(ctx context.Context, query string, args []const QueryArg) (Rows[C], error) from db {
+	var err error
+	for i := 0; i <= maxBadConnRetries; i++ {
+		id, e := await db.conn(ctx, i == maxBadConnRetries)
+		if e == nil {
+			r, qerr := await db.queryOn(id, true, query, args)
+			if qerr == nil {
+				return r, nil
+			}
+			db.putConn(id, qerr)
+			e = qerr
+		}
+		err = e
+		if e != driver.ErrBadConn {
+			break
+		}
+	}
+	return closedRows(db, err), err
+}
+
+// Query executes a query that returns rows, typically a SELECT.
+// The args are for any placeholder parameters in the query.
+async func (db *const DB[C]) Query(query string, args ...any) (Rows[C], error) from db {
+	qa := queryArgs(args...)
+	return await db.queryContextQA(context.Background(), query, qa[:])
+}
+
+// QueryRowContext executes a query that is expected to return at most one
+// row. It always returns a Row; errors are deferred until [Row]'s Scan
+// method is called.
+async func (db *const DB[C]) QueryRowContext(ctx context.Context, query string, args ...any) Row {
+	qa := queryArgs(args...)
+	rows, err := await db.queryContextQA(ctx, query, qa[:])
+	if err != nil {
+		return Row{err: err}
+	}
+	return await rowOf(&rows)
+}
+
+// QueryRow executes a query that is expected to return at most one row.
+async func (db *const DB[C]) QueryRow(query string, args ...any) Row {
+	qa := queryArgs(args...)
+	rows, err := await db.queryContextQA(context.Background(), query, qa[:])
+	if err != nil {
+		return Row{err: err}
+	}
+	return await rowOf(&rows)
+}
+
+// BeginTx starts a transaction.
+//
+// The provided context is checked when the transaction's Commit and
+// Rollback start.
+async func (db *const DB[C]) BeginTx(ctx context.Context, opts ?TxOptions) (Tx[C], error) from db {
+	var err error
+	for i := 0; i <= maxBadConnRetries; i++ {
+		id, e := await db.conn(ctx, i == maxBadConnRetries)
+		if e == nil {
+			berr := await db.beginOn(id, txOptions(opts))
+			if berr == nil {
+				return newTx(db, ctx, id, true, nil), nil
+			}
+			db.putConn(id, berr)
+			e = berr
+		}
+		err = e
+		if e != driver.ErrBadConn {
+			break
+		}
+	}
+	return newTx(db, ctx, -1, true, err), err
+}
+
+// Begin starts a transaction. The default isolation level is dependent on
+// the driver.
+async func (db *const DB[C]) Begin() (Tx[C], error) from db {
+	return await db.BeginTx(context.Background(), nil)
+}
+
+func txOptions(opts ?TxOptions) driver.TxOptions {
+	if o := opts; o != nil {
+		return driver.TxOptions{Isolation: driver.IsolationLevel(o.Isolation), ReadOnly: o.ReadOnly}
+	}
+	return driver.TxOptions{}
+}
+
+// Conn returns a single connection by either opening a new connection
+// or returning an existing connection from the connection pool. Conn
+// waits until either a connection is returned or ctx is canceled.
+//
+// Every Conn must be returned to the database pool after use by
+// calling [Conn.Close].
+async func (db *const DB[C]) Conn(ctx context.Context) (Conn[C], error) from db {
+	var err error
+	for i := 0; i <= maxBadConnRetries; i++ {
+		id, e := await db.conn(ctx, i == maxBadConnRetries)
+		if e == nil {
+			return Conn[C]{db: db, id: id}, nil
+		}
+		err = e
+		if e != driver.ErrBadConn {
+			break
+		}
+	}
+	c := Conn[C]{db: db, id: -1}
+	c.done.Set(true)
+	return c, err
+}
+
+// ---- statements and results ---------------------------------------------------
+
+// Result summarizes an executed SQL command.
+type Result struct {
+	r driver.Result
+}
+
+// LastInsertId returns the integer generated by the database
+// in response to a command.
+func (r Result) LastInsertId() (int64, error) {
+	return r.r.LastInsertId, r.r.LastInsertIdErr
+}
+
+// RowsAffected returns the number of rows affected by an
+// update, insert, or delete.
+func (r Result) RowsAffected() (int64, error) {
+	return r.r.RowsAffected, r.r.RowsAffectedErr
+}
+
+// Stmt is a prepared statement.
+// A Stmt belongs to its DB's thread.
+//
+// A Stmt prepared on a [DB] is re-prepared on each connection it runs on.
+// A Stmt prepared within a [Tx] or [Conn] uses that connection only.
+type Stmt[C driver.Conn] struct {
+	db        *const DB[C]
+	query     string
+	cg        int64                   // the Tx or Conn connection, or -1
+	owner     ?*const cell.Cell[bool] // the Tx's or Conn's done flag
+	ownerErr  error
+	css       cell.RefCell[stmtSet]
+	closed    cell.Cell[bool]
+	stickyErr error
+}
+
+// stmtSet holds the driver statements of a Stmt by connection (a struct:
+// map lookups through a *map crash, bugs/database_sql-1.md).
+type stmtSet struct {
+	m map[int64]driver.Stmt
+}
+
+func newStmt[C driver.Conn](db *const DB[C], query string, cg int64, owner ?*const cell.Cell[bool], sticky error) Stmt[C] from db, owner {
+	return Stmt[C]{db: db, query: query, cg: cg, owner: owner, ownerErr: nil, closed: cell.Cell[bool]{}, stickyErr: sticky}
+}
+
+// connStmt returns a connection for s and its driver statement there,
+// preparing it if needed.
+async func (s *const Stmt[C]) connStmt(ctx context.Context, alwaysNew bool) (int64, driver.Stmt, error) {
+	if s.stickyErr != nil {
+		return 0, _, s.stickyErr
+	}
+	if s.closed.Get() {
+		return 0, _, errStmtClosed
+	}
+	if o := s.owner; o != nil {
+		if (*o).Get() { // not o.Get(): bugs/database_sql-2.md
+			return 0, _, s.ownerErr
+		}
+	}
+	id := s.cg
+	if s.cg < 0 {
+		nid, err := await s.db.conn(ctx, alwaysNew)
+		if err != nil {
+			return 0, _, err
+		}
+		id = nid
+	} else if err := ctx.Err(); err != nil {
+		return 0, _, err
+	}
+	var have ?driver.Stmt
+	{
+		g := s.css.Borrow()
+		if p := &g.Ptr().m[id]; p != nil {
+			have = *p
+		}
+	}
+	if st := have; st != nil {
+		return id, st, nil
+	}
+	s.removeClosedStmts()
+	st, err := await s.db.prepareOn(id, s.query)
+	if err != nil {
+		s.release(id, err)
+		return 0, _, err
+	}
+	{
+		g := s.css.BorrowMut()
+		g.Ptr().m[id] = st
+	}
+	return id, st, nil
+}
+
+// removeClosedStmts forgets the driver statements of connections the pool
+// has closed (Go: removeClosedStmtLocked); without it a long-lived Stmt
+// kept one for every connection it ever ran on.
+func (s *const Stmt[C]) removeClosedStmts() {
+	if s.cg >= 0 {
+		return
+	}
+	ids := Vec[int64]{}
+	{
+		g := s.css.Borrow()
+		for id := range g.Ptr().m {
+			ids = append(ids, id)
+		}
+	}
+	for _, id := range ids {
+		if !s.db.connAlive(id) {
+			g := s.css.BorrowMut()
+			delete(g.Ptr().m, id)
+		}
+	}
+}
+
+func (s *const Stmt[C]) release(id int64, err error) {
+	if s.cg < 0 {
+		s.db.putConn(id, err)
+	}
+}
+
+// ExecContext executes a prepared statement with the given arguments and
+// returns a [Result] summarizing the effect of the statement.
+async func (s *const Stmt[C]) ExecContext(ctx context.Context, args ...any) (Result, error) {
+	qa := queryArgs(args...)
+	return await s.execContextQA(ctx, qa[:])
+}
+
+async func (s *const Stmt[C]) execContextQA(ctx context.Context, args []const QueryArg) (Result, error) {
+	var err error
+	for i := 0; i <= maxBadConnRetries; i++ {
+		id, st, e := await s.connStmt(ctx, i == maxBadConnRetries)
+		if e == nil {
+			var xerr error
+			var res driver.Result
+			vals, aerr := driverValues(st.NumInput, args)
+			if aerr != nil {
+				xerr = aerr
+			} else {
+				r, x := await s.db.execStmtOn(id, st, vals[:])
+				if x == nil {
+					res = r
+				}
+				xerr = x
+			}
+			s.release(id, xerr)
+			if xerr == nil {
+				return Result{r: res}, nil
+			}
+			if xerr != driver.ErrBadConn {
+				return _, xerr
+			}
+			e = xerr
+		}
+		err = e
+		if e != driver.ErrBadConn || s.cg >= 0 {
+			break
+		}
+	}
+	return _, err
+}
+
+// Exec executes a prepared statement with the given arguments and
+// returns a [Result] summarizing the effect of the statement.
+async func (s *const Stmt[C]) Exec(args ...any) (Result, error) {
+	qa := queryArgs(args...)
+	return await s.execContextQA(context.Background(), qa[:])
+}
+
+// QueryContext executes a prepared query statement with the given arguments
+// and returns the query results as a [Rows].
+async func (s *const Stmt[C]) QueryContext(ctx context.Context, args ...any) (Rows[C], error) from s {
+	qa := queryArgs(args...)
+	return await s.queryContextQA(ctx, qa[:])
+}
+
+async func (s *const Stmt[C]) queryContextQA(ctx context.Context, args []const QueryArg) (Rows[C], error) from s {
+	var err error
+	for i := 0; i <= maxBadConnRetries; i++ {
+		id, st, e := await s.connStmt(ctx, i == maxBadConnRetries)
+		if e == nil {
+			r, qerr := await s.db.queryPrepared(id, s.cg < 0, st, args)
+			if qerr == nil {
+				return r, nil
+			}
+			s.release(id, qerr)
+			e = qerr
+		}
+		err = e
+		if e != driver.ErrBadConn || s.cg >= 0 {
+			break
+		}
+	}
+	return closedRows(s.db, err), err
+}
+
+// Query executes a prepared query statement with the given arguments
+// and returns the query results as a [Rows].
+async func (s *const Stmt[C]) Query(args ...any) (Rows[C], error) from s {
+	qa := queryArgs(args...)
+	return await s.queryContextQA(context.Background(), qa[:])
+}
+
+// QueryRowContext executes a prepared query statement with the given arguments.
+// Errors are deferred until [Row]'s Scan method is called.
+async func (s *const Stmt[C]) QueryRowContext(ctx context.Context, args ...any) Row {
+	qa := queryArgs(args...)
+	rows, err := await s.queryContextQA(ctx, qa[:])
+	if err != nil {
+		return Row{err: err}
+	}
+	return await rowOf(&rows)
+}
+
+// QueryRow executes a prepared query statement with the given arguments.
+async func (s *const Stmt[C]) QueryRow(args ...any) Row {
+	qa := queryArgs(args...)
+	rows, err := await s.queryContextQA(context.Background(), qa[:])
+	if err != nil {
+		return Row{err: err}
+	}
+	return await rowOf(&rows)
+}
+
+// Close closes the statement.
+func (s *const Stmt[C]) Close() error {
+	if s.stickyErr != nil {
+		return s.stickyErr
+	}
+	if s.closed.Get() {
+		return nil
+	}
+	s.closed.Set(true)
+	var m map[int64]driver.Stmt
+	{
+		g := s.css.BorrowMut()
+		p := g.Ptr()
+		m, p.m = p.m, m
+	}
+	for id, st := range m {
+		s.db.closeStmtOn(id, st)
+	}
+	return nil
+}
+
+// ---- transactions -------------------------------------------------------------
+
+// Tx is an in-progress database transaction.
+//
+// A transaction ends with a call to [Tx.Commit] or [Tx.Rollback]; one
+// dropped without either is rolled back (22 AD4): an early return or a
+// cancelled task cannot leave it open.
+//
+// After a call to [Tx.Commit] or [Tx.Rollback], all operations on the
+// transaction fail with [ErrTxDone].
+type Tx[C driver.Conn] struct {
+	db      *const DB[C]
+	ctx     context.Context
+	id      int64
+	release bool // return the connection to the pool when done (not for a Conn's Tx)
+	done    cell.Cell[bool]
+}
+
+// drop cannot wait for the server: the driver rolls back before the
+// connection's next command (driver.Conn.AbortTx).
+drop (tx *Tx[C]) {
+	if tx.done.Get() {
+		return
+	}
+	tx.done.Set(true)
+	tx.db.abortTxOn(tx.id)
+	if tx.release {
+		tx.db.putConn(tx.id, nil)
+	}
+}
+
+func newTx[C driver.Conn](db *const DB[C], ctx context.Context, id int64, release bool, err error) Tx[C] {
+	tx := Tx[C]{db: db, ctx: ctx, id: id, release: release, done: cell.Cell[bool]{}}
+	if err != nil {
+		tx.done.Set(true)
+	}
+	return tx
+}
+
+func (tx *const Tx[C]) grabConn(ctx context.Context) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if tx.done.Get() {
+		return 0, ErrTxDone
+	}
+	return tx.id, nil
+}
+
+async func (tx *const Tx[C]) end(commit bool) error {
+	if tx.done.Get() {
+		return ErrTxDone
+	}
+	var ctxErr error
+	if commit {
+		// A canceled context rolls back instead (Go's Tx.Commit).
+		if err := tx.ctx.Err(); err != nil {
+			ctxErr = err
+			commit = false
+		}
+	}
+	tx.done.Set(true)
+	err := await tx.db.endOn(tx.id, commit)
+	if ctxErr != nil {
+		if tx.release {
+			tx.db.putConn(tx.id, err)
+		}
+		return ctxErr
+	}
+	if tx.release {
+		tx.db.putConn(tx.id, err)
+	}
+	return err
+}
+
+// Commit commits the transaction.
+async func (tx *const Tx[C]) Commit() error {
+	return await tx.end(true)
+}
+
+// Rollback aborts the transaction.
+async func (tx *const Tx[C]) Rollback() error {
+	return await tx.end(false)
+}
+
+// PrepareContext creates a prepared statement for use within a transaction.
+//
+// The returned statement operates within the transaction and will be closed
+// when the transaction has been committed or rolled back.
+async func (tx *const Tx[C]) PrepareContext(ctx context.Context, query string) (Stmt[C], error) from tx {
+	id, err := tx.grabConn(ctx)
+	if err != nil {
+		return newStmt(tx.db, query, -1, nil, err), err
+	}
+	st, perr := await tx.db.prepareOn(id, query)
+	if perr != nil {
+		return newStmt(tx.db, query, -1, nil, perr), perr
+	}
+	s := newStmt(tx.db, query, id, &tx.done, nil)
+	s.ownerErr = errStmtClosed // Go closes a Tx's statements when it ends
+	{
+		g := s.css.BorrowMut()
+		g.Ptr().m[id] = st
+	}
+	return s, nil
+}
+
+// Prepare creates a prepared statement for use within a transaction.
+async func (tx *const Tx[C]) Prepare(query string) (Stmt[C], error) from tx {
+	return await tx.PrepareContext(context.Background(), query)
+}
+
+// StmtContext returns a transaction-specific prepared statement from
+// an existing statement.
+async func (tx *const Tx[C]) StmtContext(ctx context.Context, stmt *const Stmt[C]) Stmt[C] from tx {
+	if stmt.db != tx.db {
+		return newStmt(tx.db, stmt.query, -1, nil, errors.New("sql: Tx.Stmt: statement from different database used"))
+	}
+	if stmt.stickyErr != nil {
+		return newStmt(tx.db, stmt.query, -1, nil, stmt.stickyErr)
+	}
+	s, err := await tx.PrepareContext(ctx, stmt.query)
+	if err != nil {
+		return newStmt(tx.db, stmt.query, -1, nil, err)
+	}
+	return s
+}
+
+// Stmt returns a transaction-specific prepared statement from
+// an existing statement.
+async func (tx *const Tx[C]) Stmt(stmt *const Stmt[C]) Stmt[C] from tx {
+	return await tx.StmtContext(context.Background(), stmt)
+}
+
+// ExecContext executes a query that doesn't return rows.
+async func (tx *const Tx[C]) ExecContext(ctx context.Context, query string, args ...any) (Result, error) {
+	qa := queryArgs(args...)
+	return await tx.execContextQA(ctx, query, qa[:])
+}
+
+async func (tx *const Tx[C]) execContextQA(ctx context.Context, query string, args []const QueryArg) (Result, error) {
+	id, err := tx.grabConn(ctx)
+	if err != nil {
+		return _, err
+	}
+	return await tx.db.execOn(id, query, args)
+}
+
+// Exec executes a query that doesn't return rows.
+async func (tx *const Tx[C]) Exec(query string, args ...any) (Result, error) {
+	qa := queryArgs(args...)
+	return await tx.execContextQA(context.Background(), query, qa[:])
+}
+
+// QueryContext executes a query that returns rows, typically a SELECT.
+async func (tx *const Tx[C]) QueryContext(ctx context.Context, query string, args ...any) (Rows[C], error) from tx {
+	qa := queryArgs(args...)
+	return await tx.queryContextQA(ctx, query, qa[:])
+}
+
+async func (tx *const Tx[C]) queryContextQA(ctx context.Context, query string, args []const QueryArg) (Rows[C], error) from tx {
+	id, err := tx.grabConn(ctx)
+	if err != nil {
+		return closedRows(tx.db, err), err
+	}
+	return await tx.db.queryOn(id, false, query, args)
+}
+
+// Query executes a query that returns rows, typically a SELECT.
+async func (tx *const Tx[C]) Query(query string, args ...any) (Rows[C], error) from tx {
+	qa := queryArgs(args...)
+	return await tx.queryContextQA(context.Background(), query, qa[:])
+}
+
+// QueryRowContext executes a query that is expected to return at most one row.
+async func (tx *const Tx[C]) QueryRowContext(ctx context.Context, query string, args ...any) Row {
+	qa := queryArgs(args...)
+	rows, err := await tx.queryContextQA(ctx, query, qa[:])
+	if err != nil {
+		return Row{err: err}
+	}
+	return await rowOf(&rows)
+}
+
+// QueryRow executes a query that is expected to return at most one row.
+async func (tx *const Tx[C]) QueryRow(query string, args ...any) Row {
+	qa := queryArgs(args...)
+	rows, err := await tx.queryContextQA(context.Background(), query, qa[:])
+	if err != nil {
+		return Row{err: err}
+	}
+	return await rowOf(&rows)
+}
+
+// ---- dedicated connections ------------------------------------------------------
+
+// Conn represents a single database connection rather than a pool of database
+// connections. Prefer running queries from [DB] unless there is a specific
+// need for a continuous single database connection.
+//
+// [Conn.Close], or dropping the Conn (22 AD4), returns the connection to
+// the database pool.
+type Conn[C driver.Conn] struct {
+	db   *const DB[C]
+	id   int64
+	done cell.Cell[bool]
+}
+
+drop (c *Conn[C]) {
+	if !c.done.Get() {
+		c.Close()
+	}
+}
+
+func (c *const Conn[C]) grabConn(ctx context.Context) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if c.done.Get() {
+		return 0, ErrConnDone
+	}
+	return c.id, nil
+}
+
+// PingContext verifies the connection to the database is still alive.
+async func (c *const Conn[C]) PingContext(ctx context.Context) error {
+	_, err := c.grabConn(ctx)
+	return err
+}
+
+// ExecContext executes a query without returning any rows.
+async func (c *const Conn[C]) ExecContext(ctx context.Context, query string, args ...any) (Result, error) {
+	qa := queryArgs(args...)
+	id, err := c.grabConn(ctx)
+	if err != nil {
+		return _, err
+	}
+	return await c.db.execOn(id, query, qa[:])
+}
+
+// QueryContext executes a query that returns rows, typically a SELECT.
+async func (c *const Conn[C]) QueryContext(ctx context.Context, query string, args ...any) (Rows[C], error) from c {
+	qa := queryArgs(args...)
+	return await c.queryContextQA(ctx, query, qa[:])
+}
+
+async func (c *const Conn[C]) queryContextQA(ctx context.Context, query string, args []const QueryArg) (Rows[C], error) from c {
+	id, err := c.grabConn(ctx)
+	if err != nil {
+		return closedRows(c.db, err), err
+	}
+	return await c.db.queryOn(id, false, query, args)
+}
+
+// QueryRowContext executes a query that is expected to return at most one row.
+async func (c *const Conn[C]) QueryRowContext(ctx context.Context, query string, args ...any) Row {
+	qa := queryArgs(args...)
+	rows, err := await c.queryContextQA(ctx, query, qa[:])
+	if err != nil {
+		return Row{err: err}
+	}
+	return await rowOf(&rows)
+}
+
+// PrepareContext creates a prepared statement for later queries or executions
+// on this connection.
+async func (c *const Conn[C]) PrepareContext(ctx context.Context, query string) (Stmt[C], error) from c {
+	id, err := c.grabConn(ctx)
+	if err != nil {
+		return newStmt(c.db, query, -1, nil, err), err
+	}
+	st, perr := await c.db.prepareOn(id, query)
+	if perr != nil {
+		return newStmt(c.db, query, -1, nil, perr), perr
+	}
+	s := newStmt(c.db, query, id, &c.done, nil)
+	s.ownerErr = ErrConnDone
+	{
+		g := s.css.BorrowMut()
+		g.Ptr().m[id] = st
+	}
+	return s, nil
+}
+
+// Raw executes f exposing the underlying driver connection for the
+// duration of f. The connection must not be used outside of f.
+async func (c *const Conn[C]) Raw(f async func(driverConn *C) error) error {
+	if c.done.Get() {
+		return ErrConnDone
+	}
+	var ci ?C = c.db.takeConn(c.id)
+	ok := false
+	defer func() { c.db.finish(c.id, &ci, ok) }()
+	if ci == nil {
+		return driver.ErrBadConn
+	}
+	err := await f(&ci)
+	ok = true
+	return err
+}
+
+// BeginTx starts a transaction on this connection.
+async func (c *const Conn[C]) BeginTx(ctx context.Context, opts ?TxOptions) (Tx[C], error) from c {
+	id, err := c.grabConn(ctx)
+	if err != nil {
+		return newTx(c.db, ctx, -1, false, err), err
+	}
+	berr := await c.db.beginOn(id, txOptions(opts))
+	if berr != nil {
+		return newTx(c.db, ctx, -1, false, berr), berr
+	}
+	return newTx(c.db, ctx, id, false, nil), nil
+}
+
+// Close returns the connection to the connection pool.
+// All operations after a Close will return with [ErrConnDone].
+func (c *const Conn[C]) Close() error {
+	if c.done.Get() {
+		return ErrConnDone
+	}
+	c.done.Set(true)
+	c.db.putConn(c.id, nil)
+	return nil
+}
+
+// ---- rows ---------------------------------------------------------------------
+
+// Rows is the result of a query. Its cursor starts before the first row
+// of the result set. Use [Rows.Next] to advance from row to row.
+type Rows[C driver.Conn] struct {
+	db         *const DB[C]
+	id         int64
+	// The connection, out of the pool while the rows are open: Next calls
+	// the driver without going through the pool. busy: a Next is waiting
+	// for the driver.
+	ci         ?C
+	busy       bool
+	release    bool // return the connection when closed
+	open       bool // a result set is open on the connection
+	stmt       ?driver.Stmt // closed with the rows
+	cols       Vec[string]
+	closed     bool
+	lasterr    error // non-nil only if closed is true (or EOF)
+	nextCalled bool
+	lastcols   Vec[driver.Value]
+}
+
+// Dropping Rows closes them (22 AD4): the rest of the result set is
+// discarded and the connection goes back to the pool. Dropped while a Next
+// waits for the driver (the task was cancelled, 34 AO7), they close the
+// connection instead: its state is unknown.
+drop (rs *Rows[C]) {
+	if rs.busy {
+		rs.db.finish(rs.id, &rs.ci, false)
+		rs.open = false
+		rs.release = false
+	}
+	rs.Close()
+}
+
+func newRows[C driver.Conn](db *const DB[C], id int64, release bool, move cols Vec[string]) Rows[C] {
+	return Rows[C]{db: db, id: id, ci: db.takeConn(id), release: release, open: true, stmt: nil, cols: move cols, closed: false, lasterr: nil}
+}
+
+func closedRows[C driver.Conn](db *const DB[C], err error) Rows[C] {
+	return Rows[C]{db: db, id: -1, ci: nil, release: false, open: false, stmt: nil, closed: true, lasterr: err}
+}
+
+func (rs *Rows[C]) lasterrOrErr(err error) error {
+	if rs.lasterr != nil && rs.lasterr != errEOF {
+		return rs.lasterr
+	}
+	return err
+}
+
+// Next prepares the next result row for reading with the [Rows.Scan] method. It
+// returns true on success, or false if there is no next result row or an error
+// happened while preparing it. [Rows.Err] should be consulted to distinguish between
+// the two cases.
+//
+// Every call to [Rows.Scan], even the first one, must be preceded by a call to [Rows.Next].
+async func (rs *Rows[C]) Next() bool {
+	if rs.closed || !rs.open {
+		return false
+	}
+	rs.nextCalled = true
+	if len(rs.lastcols) != len(rs.cols) {
+		rs.lastcols = make(Vec[driver.Value], len(rs.cols))
+	}
+	if rs.ci == nil {
+		rs.lasterr = driver.ErrBadConn
+	} else {
+		rs.busy = true
+		rs.lasterr = await rs.ci.Next(rs.lastcols[:])
+		rs.busy = false
+	}
+	if rs.lasterr != nil {
+		// At the end (or on an error) the result set is over.
+		rs.open = rs.lasterr != errEOF && rs.lasterr != driver.ErrBadConn
+		rs.Close()
+		return false
+	}
+	return true
+}
+
+// NextResultSet prepares the next result set for reading. It reports whether
+// there is further result sets, or false if there is no further result set
+// or if there is an error advancing to it. (driver.Conn has one result set
+// per query: this closes the rows and reports false.)
+func (rs *Rows[C]) NextResultSet() bool {
+	if rs.closed {
+		return false
+	}
+	rs.nextCalled = false
+	rs.lastcols = Vec[driver.Value]{}
+	rs.Close()
+	return false
+}
+
+// Err returns the error, if any, that was encountered during iteration.
+// Err may be called after an explicit or implicit [Rows.Close].
+func (rs *Rows[C]) Err() error {
+	return rs.lasterrOrErr(nil)
+}
+
+// Columns returns the column names.
+// Columns returns an error if the rows are closed.
+func (rs *Rows[C]) Columns() (Vec[string], error) {
+	if rs.closed {
+		return Vec[string]{}, rs.lasterrOrErr(errRowsClosed)
+	}
+	if !rs.open {
+		return Vec[string]{}, rs.lasterrOrErr(errNoRowsAvail)
+	}
+	out := Vec[string]{}
+	for _, c := range rs.cols {
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+// ColumnTypes returns column information such as column type, length,
+// and nullable. Some information may not be available from some drivers.
+func (rs *Rows[C]) ColumnTypes() (Vec[ColumnType], error) {
+	if rs.closed {
+		return Vec[ColumnType]{}, rs.lasterrOrErr(errRowsClosed)
+	}
+	if !rs.open {
+		return Vec[ColumnType]{}, rs.lasterrOrErr(errNoRowsAvail)
+	}
+	out := Vec[ColumnType]{}
+	for _, n := range rs.cols {
+		out = append(out, ColumnType{name: n, scanType: "interface {}"})
+	}
+	return out, nil
+}
+
+// ColumnType contains the name and type of a column.
+type ColumnType struct {
+	name string
+
+	hasNullable       bool
+	hasLength         bool
+	hasPrecisionScale bool
+
+	nullable     bool
+	length       int64
+	databaseType string
+	precision    int64
+	scale        int64
+	scanType     string
+}
+
+// Name returns the name or alias of the column.
+func (ci *const ColumnType) Name() string {
+	return ci.name
+}
+
+// Length returns the column type length for variable length column types such
+// as text and binary field types. If the type length is unbounded the value will
+// be [math.MaxInt64] (any database limits will still apply).
+// If the column type is not variable length, such as an int, or if not supported
+// by the driver ok is false.
+func (ci *const ColumnType) Length() (length int64, ok bool) {
+	return ci.length, ci.hasLength
+}
+
+// DecimalSize returns the scale and precision of a decimal type.
+// If not applicable or if not supported ok is false.
+func (ci *const ColumnType) DecimalSize() (precision int64, scale int64, ok bool) {
+	return ci.precision, ci.scale, ci.hasPrecisionScale
+}
+
+// ScanType returns the Go spelling of a type suitable for scanning into
+// (Go: a reflect.Type). If a driver does not support this property
+// ScanType will return the type of an empty interface.
+func (ci *const ColumnType) ScanType() string {
+	return ci.scanType
+}
+
+// Nullable reports whether the column may be null.
+// If a driver does not support this property ok will be false.
+func (ci *const ColumnType) Nullable() (nullable bool, ok bool) {
+	return ci.nullable, ci.hasNullable
+}
+
+// DatabaseTypeName returns the database system name of the column type. If an empty
+// string is returned, then the driver type name is not supported.
+func (ci *const ColumnType) DatabaseTypeName() string {
+	return ci.databaseType
+}
+
+// Scan copies the columns in the current row into the values pointed
+// at by dest. The number of values in dest must be the same as the
+// number of columns in [Rows].
+//
+// Scan converts columns read from the database into the following
+// common Go types and special types provided by the sql package:
+// *string, *[]byte, *int, *int8, *int16, *int32, *int64, *uint, *uint8,
+// *uint16, *uint32, *uint64, *bool, *float32, *float64, *driver.Value,
+// *RawBytes, *time.Time, and any type implementing Scanner, each made into
+// a ScanDest with [Dest].
+//
+// (goc: when the number of columns is known only at run time, use
+// [Rows.ScanDests] with a list of [Dest] values. Go's rows.Scan(dests...)
+// with a []any does not work here: a type pack cannot take a spread slice,
+// 01 B9.)
+func (rs *Rows[C]) Scan(dest ...any) error {
+	if err := rs.scanCheck(len(dest)); err != nil {
+		return err
+	}
+	i := 0
+	const for _, d := range dest {
+		if err := convertAssign(Dest(d), rs.lastcols[i]); err != nil {
+			return scanError(rs.cols[:], i, err)
+		}
+		i++
+	}
+	return nil
+}
+
+// scanCheck is ScanDests's checks before the conversions.
+func (rs *Rows[C]) scanCheck(n int) error {
+	if rs.lasterr != nil && rs.lasterr != errEOF {
+		return rs.lasterr
+	}
+	if rs.closed {
+		return rs.lasterrOrErr(errRowsClosed)
+	}
+	if !rs.nextCalled {
+		return errors.New("sql: Scan called without calling Next")
+	}
+	if n != len(rs.cols) {
+		return errors.New("sql: expected " + strconv.Itoa(len(rs.cols)) + " destination arguments in Scan, not " + strconv.Itoa(n))
+	}
+	return nil
+}
+
+func scanError(cols []const string, i int, err error) error {
+	return errors.New("sql: Scan error on column index " + strconv.Itoa(i) + ", name " + strconv.Quote(cols[i]) + ": " + err.Error())
+}
+
+// ScanDests is [Rows.Scan] with the destinations made by [Dest] in a slice,
+// for a number of columns known only at run time.
+func (rs *Rows[C]) ScanDests(dest []const ScanDest) error {
+	if rs.lasterr != nil && rs.lasterr != errEOF {
+		return rs.lasterr
+	}
+	if rs.closed {
+		return rs.lasterrOrErr(errRowsClosed)
+	}
+	if !rs.nextCalled {
+		return errors.New("sql: Scan called without calling Next")
+	}
+	return scanValues(rs.cols[:], rs.lastcols[:], dest)
+}
+
+func scanValues(cols []const string, vals []const driver.Value, dest []const ScanDest) error {
+	if len(dest) != len(cols) {
+		return errors.New("sql: expected " + strconv.Itoa(len(cols)) + " destination arguments in Scan, not " + strconv.Itoa(len(dest)))
+	}
+	for i := 0; i < len(vals); i++ {
+		if err := convertAssign(dest[i], vals[i]); err != nil {
+			return scanError(cols, i, err)
+		}
+	}
+	return nil
+}
+
+// Close closes the [Rows], preventing further enumeration. If [Rows.Next] is called
+// and returns false and there are no further result sets,
+// the [Rows] are closed automatically and it will suffice to check the
+// result of [Rows.Err]. Close is idempotent and does not affect the result of [Rows.Err].
+// It is not async: the rows the driver has not sent yet are skipped
+// before the connection's next operation.
+func (rs *Rows[C]) Close() error {
+	if rs.closed {
+		return nil
+	}
+	rs.closed = true
+	var err error
+	var ci ?C
+	ci, rs.ci = rs.ci, ci
+	if v := move ci; v != nil {
+		var c C = move v
+		if rs.open {
+			err = c.CloseRows()
+		}
+		if st := rs.stmt; st != nil {
+			c.CloseStmt(st)
+		}
+		rs.db.giveConn(rs.id, move c)
+	} else if st := rs.stmt; st != nil {
+		rs.db.closeStmtOn(rs.id, st)
+	}
+	rs.open = false
+	rs.stmt = nil
+	if rs.release {
+		perr := err
+		if rs.lasterr == driver.ErrBadConn {
+			perr = driver.ErrBadConn
+		}
+		rs.db.putConn(rs.id, perr)
+		rs.release = false
+	}
+	rs.lasterr = rs.lasterrOrErr(err)
+	return err
+}
+
+// Row is the result of calling [DB.QueryRow] to select a single row. The
+// row has been read when QueryRow returns.
+type Row struct {
+	err   error // deferred error for easy chaining
+	cols  Vec[string]
+	vals  Vec[driver.Value]
+	empty bool // the query returned no row
+}
+
+// rowOf reads the first row of rows (Go's Row.Scan does it lazily) and
+// closes them.
+async func rowOf[C driver.Conn](rows *Rows[C]) Row {
+	if !await rows.Next() {
+		rerr := rows.Err()
+		rows.Close()
+		if rerr != nil {
+			return Row{err: rerr}
+		}
+		return Row{empty: true}
+	}
+	r := Row{}
+	r.cols, rows.cols = rows.cols, r.cols
+	r.vals, rows.lastcols = rows.lastcols, r.vals
+	if cerr := rows.Close(); cerr != nil {
+		r.err = cerr
+	}
+	return r
+}
+
+// Scan copies the columns from the matched row into the values
+// pointed at by dest. See the documentation on [Rows.Scan] for details.
+// If more than one row matches the query,
+// Scan uses the first row and discards the rest. If no row matches
+// the query, Scan returns [ErrNoRows].
+//
+// (goc: each destination is converted inside the `const for`; a
+// ScanDest borrows the caller's variable and is not kept past it, 25 2.2.)
+func (r *Row) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	const for _, d := range dest {
+		if isRawBytes(Dest(d)) {
+			return errors.New("sql: RawBytes isn't allowed on Row.Scan")
+		}
+	}
+	if r.empty {
+		return ErrNoRows
+	}
+	if len(dest) != len(r.cols) {
+		return errors.New("sql: expected " + strconv.Itoa(len(r.cols)) + " destination arguments in Scan, not " + strconv.Itoa(len(dest)))
+	}
+	i := 0
+	const for _, d := range dest {
+		if err := convertAssign(Dest(d), r.vals[i]); err != nil {
+			return scanError(r.cols[:], i, err)
+		}
+		i++
+	}
+	return nil
+}
+
+// ScanDests is [Row.Scan] with the destinations made by [Dest] in a slice.
+func (r *Row) ScanDests(dest []const ScanDest) error {
+	if r.err != nil {
+		return r.err
+	}
+	for i := 0; i < len(dest); i++ {
+		if isRawBytes(dest[i]) {
+			return errors.New("sql: RawBytes isn't allowed on Row.Scan")
+		}
+	}
+	if r.empty {
+		return ErrNoRows
+	}
+	return scanValues(r.cols[:], r.vals[:], dest)
+}
+
+// Err provides a way for wrapping packages to check for
+// query errors without calling [Row.Scan].
+// Err returns the error, if any, that was encountered while running the query.
+// If this error is not nil, this error will also be returned from [Row.Scan].
+func (r *Row) Err() error {
+	return r.err
+}

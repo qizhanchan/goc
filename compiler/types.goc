@@ -1,0 +1,1421 @@
+// Interned type system and ABI layout engine for self-hosted goc.
+package main
+
+import (
+	"strconv"
+)
+
+// Pre-interned built-in TypeIDs.
+const (
+	TInvalid       = 0
+	TVoid          = 1
+	TBool          = 2
+	TInt           = 3
+	TInt8          = 4
+	TInt16         = 5
+	TInt32         = 6
+	TInt64         = 7
+	TUint          = 8
+	TUint8         = 9 // byte
+	TUint16        = 10
+	TUint32        = 11
+	TUint64        = 12
+	TUintptr       = 13
+	TFloat32       = 14
+	TFloat64       = 15
+	TString        = 16
+	TError         = 17
+	TUntypedInt    = 18
+	TUntypedFloat  = 19
+	TUntypedBool   = 20
+	TUntypedString = 21
+	TUntypedNil    = 22
+	TAny           = 23
+)
+
+// TypeInfo kinds.
+const (
+	TKBuiltin  = 0
+	TKPtr      = 1
+	TKSlice    = 2
+	TKArray    = 3
+	TKVec      = 4
+	TKMap      = 5
+	TKOpt      = 6
+	TKBox      = 7
+	TKCell     = 8
+	TKRefCell  = 9
+	TKMutex    = 12
+	TKRc       = 13
+	TKWeak     = 14
+	TKArena    = 15
+	TKHandle   = 16
+	TKList     = 17
+	TKUnsafePtr = 18
+	TKStruct   = 19
+	TKEnum     = 20
+	TKIface    = 21
+	TKFunc     = 22
+	TKTuple    = 23
+	TKTypeParam = 24
+	TKOpaque      = 25 // C++ classes held by value; unresolved qualified names
+	TKNamed       = 26 // named defined type over another type (e.g. `type Duration int64`)
+	TKRefGuard    = 27 // RefCell[T].Borrow() guard
+	TKRefMutGuard = 28 // RefCell[T].BorrowMut() guard
+)
+
+type StructFieldInfo struct {
+	Name     string
+	Type     int
+	Tag      string
+	Offset   int
+	Embedded bool // an embedded field (07)
+	AlignOverride int // `@align(n)` on the field (03 1.2), zero when unset
+}
+
+type EnumVariantInfo struct {
+	Name      string
+	Payload   int // TypeID or TInvalid if no payload
+	Tag       string
+	IsDefault bool // the zero value (06 J2); always variant 0 (tag 0)
+}
+
+type IfaceMethodInfo struct {
+	Name    string
+	IsMut   bool
+	Params  Vec[int]
+	Results Vec[int]
+	VarParams Vec[int] // 1 for each `var` (owned) parameter
+	Variadic  bool
+	IsAsync   bool // `async M(…)`: the interface is a constraint only (34 AO12)
+}
+
+type TypeInfo struct {
+	Kind        int
+	// UnsafeCell: a TKCell that is unsafe.Cell[T] (14 W4), the root of
+	// interior mutability: no Get/Set, only Ptr().
+	UnsafeCell  bool
+	// RawClosure: a TKFunc that is unsafe.Closure[F] (21 AC5): the same
+	// two words, plain data, not dropped, not borrow-checked.
+	RawClosure  bool
+	Name        string
+	PkgID       int
+	DeclID      int
+	IsConst     bool
+	Elem        int
+	Key         int
+	ArrayLen    int
+	Underlying  int // for TKNamed
+	Fields         Vec[StructFieldInfo]
+	Variants       Vec[EnumVariantInfo]
+	Methods        Vec[IfaceMethodInfo]
+	EmbeddedIfaces Vec[int] // embedded sub-interfaces (for vtable sub-pointers)
+	UnionElems     Vec[int] // for constraint interfaces like Number
+	UnionTilde     Vec[bool] // true when the corresponding UnionElem used `~`
+	Params      Vec[int]
+	ParamIsVar  Vec[int] // 1 = var param, 0 = read-only
+	Results     Vec[int]
+	IsVariadic  bool
+	TypeArgs    Vec[int]
+	// Computed layout (cached)
+	LayoutDone  bool
+	Size        int
+	Align       int
+	PayloadOff  int // for enum payload
+	PayloadSize int
+	NeedsDrop   bool
+	NeedsCopy   bool
+	// UserDrop: a struct with a drop declaration (22 AD4). Its layout ends
+	// in a live byte at DropFlagOff, set by a composite literal; a moved-out
+	// (zeroed) value is not live, so its drop does not run.
+	UserDrop    bool
+	DropFlagOff int
+	HasIntMut   bool // contains Cell / RefCell / atomic / Mutex -> no LLVM noalias!
+	IsNicheOpt  bool // ?*T or ?Box[T] represented as nullable ptr
+	AssumeSendable bool // `unsafe @assume(Sendable)`
+	// SendBound: `future.Task[R] & Sendable` (27 3.8), a TKNamed type whose
+	// Underlying is the Task instance: the same value, with its methods,
+	// known Sendable.
+	SendBound bool
+	AssumeShareable bool // `unsafe @assume(Shareable)` (15 X2a)
+	// TKIface only: the interface embeds Owned / Sendable / Shareable /
+	// comparable / Copy / Zero (24.2.9, 24.2.11).
+	IfaceOwned      bool
+	IfaceSendable   bool
+	IfaceShareable  bool
+	IfaceComparable bool
+	IfaceCopy       bool
+	IfaceZero       bool
+	// TKTypeParam only: capabilities granted by the type parameter's
+	// constraint for definition-site checking (24.2.3, 24.2.5).
+	TPComparable bool
+	TPCopy       bool
+	TPZero       bool
+	TPOwned      bool
+	TPSendable   bool
+	TPShareable  bool
+	// TKFunc only: `func() & Sendable` / `& Owned` / `& Shareable`.
+	FuncSendable  bool
+	FuncOwned     bool
+	FuncShareable bool
+	// TKFunc only: `async func(…) R` (34 AO4), a different type from func.
+	IsAsync bool
+	Packed      bool   // `@packed` LLVM struct
+	AlignOverride int  // `@align(N)`, zero when unset
+	// A struct with a field under `@align(n)` (03 1.2): its LLVM type puts
+	// an `[k x i8]` before each field, so field i is element 2i+1.
+	HasFieldAlign bool
+	// TKArray only: `[len(args)]T` checked at the definition of a function
+	// with a type pack (18 3.7): its length is known per instance only.
+	DepLen bool
+	// A C++ class held by value (TKOpaque): its size and alignment, its
+	// destructor wrapper, and its index + 1 in Checker.CppClasses.
+	CppSize  int
+	CppAlign int
+	CppDtor  string
+	CppClass int
+	// Trivially copyable (32 2.6, 2.7): copied bit by bit, no destructor,
+	// no live byte after it (its layout is C's, 2.10).
+	CppTrivial bool
+}
+
+type TypePool struct {
+	Types      Vec[TypeInfo]
+	PtrCache   map[string]int
+	SliceCache map[string]int
+	VecCache   map[string]int
+	MapCache   map[string]int
+	OptCache   map[string]int
+	BoxCache   map[string]int
+	ArrayCache map[string]int
+	GenCache   map[string]int
+	TupleCache map[string]int
+	FuncCache  map[string]int
+	PtrSize    int // 8 on 64-bit, 4 on 32-bit
+	// ComputeLayout nesting, and the elements of Vec/Map/Box types met on
+	// the way: laid out once the outermost call is done, so no element is
+	// laid out while a type it contains is still in progress.
+	layoutDepth   int
+	pendingLayout Vec[int]
+	UintptrSize int // target `uintptr` size (4 on Cortex-M)
+	// IntSize is the size of int and uint: the pointer's, except on
+	// wasm32, where int is 64 bits (as in Go's wasm port; 04 1.1, docs/spec
+	// 33 1.1). Lengths and error handles are int-wide.
+	IntSize int
+}
+
+func NewTypePool(ptrSize int) TypePool {
+	tp := TypePool{
+		PtrCache:   map[string]int{},
+		SliceCache: map[string]int{},
+		VecCache:   map[string]int{},
+		MapCache:   map[string]int{},
+		OptCache:   map[string]int{},
+		BoxCache:   map[string]int{},
+		ArrayCache: map[string]int{},
+		GenCache:   map[string]int{},
+		TupleCache: map[string]int{},
+		FuncCache:  map[string]int{},
+		PtrSize:    ptrSize,
+		UintptrSize: ptrSize,
+		IntSize:     ptrSize,
+	}
+	names := []string{
+		"<invalid>", "void", "bool",
+		"int", "int8", "int16", "int32", "int64",
+		"uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+		"float32", "float64", "string", "error",
+		"untyped int", "untyped float", "untyped bool", "untyped string", "untyped nil",
+		"any",
+	}
+	for _, n := range names {
+		tp.Types = append(tp.Types, TypeInfo{Kind: TKBuiltin, Name: n, PkgID: -1, DeclID: -1})
+	}
+	return tp
+}
+
+func (tp *TypePool) Add(move ti TypeInfo) int {
+	id := len(tp.Types)
+	tp.Types = append(tp.Types, move ti)
+	return id
+}
+
+func (tp *TypePool) Ptr(elem int, isConst bool) int {
+	key := strconv.Itoa(elem)
+	if isConst {
+		key = "c:" + key
+	}
+	if id, ok := tp.PtrCache[key]; ok {
+		return id
+	}
+	id := tp.Add(TypeInfo{Kind: TKPtr, Elem: elem, IsConst: isConst, PkgID: -1, DeclID: -1})
+	tp.PtrCache[key] = id
+	return id
+}
+
+func (tp *TypePool) Slice(elem int, isConst bool) int {
+	key := strconv.Itoa(elem)
+	if isConst {
+		key = "c:" + key
+	}
+	if id, ok := tp.SliceCache[key]; ok {
+		return id
+	}
+	id := tp.Add(TypeInfo{Kind: TKSlice, Elem: elem, IsConst: isConst, PkgID: -1, DeclID: -1})
+	tp.SliceCache[key] = id
+	return id
+}
+
+func (tp *TypePool) VecOf(elem int) int {
+	key := strconv.Itoa(elem)
+	if id, ok := tp.VecCache[key]; ok {
+		return id
+	}
+	id := tp.Add(TypeInfo{Kind: TKVec, Elem: elem, PkgID: -1, DeclID: -1})
+	tp.VecCache[key] = id
+	return id
+}
+
+func (tp *TypePool) MapOf(k int, v int) int {
+	key := strconv.Itoa(k) + ":" + strconv.Itoa(v)
+	if id, ok := tp.MapCache[key]; ok {
+		return id
+	}
+	id := tp.Add(TypeInfo{Kind: TKMap, Key: k, Elem: v, PkgID: -1, DeclID: -1})
+	tp.MapCache[key] = id
+	return id
+}
+
+func (tp *TypePool) OptOf(elem int) int {
+	key := strconv.Itoa(elem)
+	if id, ok := tp.OptCache[key]; ok {
+		return id
+	}
+	id := tp.Add(TypeInfo{Kind: TKOpt, Elem: elem, PkgID: -1, DeclID: -1})
+	tp.OptCache[key] = id
+	return id
+}
+
+func (tp *TypePool) BoxOf(elem int) int {
+	key := strconv.Itoa(elem)
+	if id, ok := tp.BoxCache[key]; ok {
+		return id
+	}
+	id := tp.Add(TypeInfo{Kind: TKBox, Elem: elem, PkgID: -1, DeclID: -1})
+	tp.BoxCache[key] = id
+	return id
+}
+
+func (tp *TypePool) ArrayOf(elem int, n int) int {
+	key := strconv.Itoa(n) + ":" + strconv.Itoa(elem)
+	if id, ok := tp.ArrayCache[key]; ok {
+		return id
+	}
+	id := tp.Add(TypeInfo{Kind: TKArray, Elem: elem, ArrayLen: n, PkgID: -1, DeclID: -1})
+	tp.ArrayCache[key] = id
+	return id
+}
+
+// LookupArrayOf is ArrayOf for a type already made (TInvalid if not):
+// for the passes that read the pool without adding to it.
+func (tp *const TypePool) LookupArrayOf(elem int, n int) int {
+	key := strconv.Itoa(n) + ":" + strconv.Itoa(elem)
+	if id, ok := tp.ArrayCache[key]; ok {
+		return id
+	}
+	return TInvalid
+}
+
+// UnsafeCellOf is unsafe.Cell[elem] (14 W4): laid out, dropped and
+// classified like cell.Cell[elem], with its own identity.
+func (tp *TypePool) UnsafeCellOf(elem int) int {
+	key := "ucell:" + strconv.Itoa(elem)
+	if id, ok := tp.GenCache[key]; ok {
+		return id
+	}
+	id := tp.Add(TypeInfo{Kind: TKCell, UnsafeCell: true, Name: "unsafe.Cell", Elem: elem, PkgID: -1, DeclID: -1})
+	tp.GenCache[key] = id
+	return id
+}
+
+func (tp *TypePool) GenUnary(kind int, name string, elem int) int {
+	key := strconv.Itoa(kind) + ":" + strconv.Itoa(elem)
+	if id, ok := tp.GenCache[key]; ok {
+		return id
+	}
+	id := tp.Add(TypeInfo{Kind: kind, Name: name, Elem: elem, PkgID: -1, DeclID: -1})
+	tp.GenCache[key] = id
+	return id
+}
+
+// NestDepth is how deeply type t nests other types (`**int` is 2, `Vec[*T]`
+// 2): it bounds instantiations that would nest without end (`f[*T]` from f).
+func (tp *const TypePool) NestDepth(t int, budget int) int {
+	if t <= TInvalid || t >= len(tp.Types) || budget <= 0 {
+		return 0
+	}
+	switch tp.Types[t].Kind {
+	case TKPtr, TKSlice, TKVec, TKArray, TKOpt, TKBox, TKRc, TKWeak, TKCell, TKRefCell, TKMutex, TKList, TKArena:
+		return 1 + tp.NestDepth(tp.Types[t].Elem, budget-1)
+	case TKMap:
+		k := tp.NestDepth(tp.Types[t].Key, budget-1)
+		e := tp.NestDepth(tp.Types[t].Elem, budget-1)
+		if k > e {
+			return 1 + k
+		}
+		return 1 + e
+	}
+	best := 0
+	for i := 0; i < len(tp.Types[t].TypeArgs); i++ {
+		if d := tp.NestDepth(tp.Types[t].TypeArgs[i], budget-1); d > best {
+			best = d
+		}
+	}
+	if len(tp.Types[t].TypeArgs) > 0 {
+		return 1 + best
+	}
+	return 0
+}
+
+func (tp *TypePool) TupleOf(elems []const int) int {
+	if len(elems) == 0 {
+		return TVoid
+	}
+	if len(elems) == 1 {
+		return elems[0]
+	}
+	key := ""
+	for i, e := range elems {
+		if i > 0 {
+			key += ","
+		}
+		key += strconv.Itoa(e)
+	}
+	if id, ok := tp.TupleCache[key]; ok {
+		return id
+	}
+	res := Vec[int]{}
+	for _, e := range elems {
+		res = append(res, e)
+	}
+	id := tp.Add(TypeInfo{Kind: TKTuple, Results: move res, PkgID: -1, DeclID: -1})
+	tp.TupleCache[key] = id
+	return id
+}
+
+func (tp *TypePool) FuncOf(params []const int, isVars []const int, results []const int, isVariadic bool) int {
+	key := "f("
+	for i, p := range params {
+		if i > 0 {
+			key += ","
+		}
+		if i < len(isVars) && isVars[i] != 0 {
+			key += "v"
+		}
+		key += strconv.Itoa(p)
+	}
+	if isVariadic {
+		key += "..."
+	}
+	key += ")->"
+	for i, r := range results {
+		if i > 0 {
+			key += ","
+		}
+		key += strconv.Itoa(r)
+	}
+	if id, ok := tp.FuncCache[key]; ok {
+		return id
+	}
+	pv := Vec[int]{}
+	for _, p := range params {
+		pv = append(pv, p)
+	}
+	iv := Vec[int]{}
+	for _, v := range isVars {
+		iv = append(iv, v)
+	}
+	rv := Vec[int]{}
+	for _, r := range results {
+		rv = append(rv, r)
+	}
+	id := tp.Add(TypeInfo{
+		Kind: TKFunc, Params: move pv, ParamIsVar: move iv, Results: move rv, IsVariadic: isVariadic,
+		PkgID: -1, DeclID: -1,
+	})
+	tp.FuncCache[key] = id
+	return id
+}
+
+// RawClosureOf is unsafe.Closure[base] (21 AC5).
+func (tp *TypePool) RawClosureOf(base int) int {
+	key := "rawclo:" + strconv.Itoa(base)
+	if id, ok := tp.GenCache[key]; ok {
+		return id
+	}
+	var b *const TypeInfo = &tp.Types[base]
+	pv := Vec[int]{}
+	for _, x := range b.Params {
+		pv = append(pv, x)
+	}
+	iv := Vec[int]{}
+	for _, x := range b.ParamIsVar {
+		iv = append(iv, x)
+	}
+	rv := Vec[int]{}
+	for _, x := range b.Results {
+		rv = append(rv, x)
+	}
+	id := tp.Add(TypeInfo{
+		Kind: TKFunc, Params: move pv, ParamIsVar: move iv, Results: move rv, IsVariadic: b.IsVariadic,
+		PkgID: -1, DeclID: -1, RawClosure: true, Name: "unsafe.Closure", IsAsync: b.IsAsync,
+	})
+	tp.GenCache[key] = id
+	return id
+}
+
+// FuncBounded is function type `base` with bounds: the same signature
+// and representation, but its values are known to meet the bounds.
+func (tp *TypePool) FuncBounded(base int, sendable bool, owned bool, shareable bool) int {
+	if !sendable && !owned && !shareable {
+		return base
+	}
+	bits := 0
+	if sendable {
+		bits += 1
+	}
+	if owned {
+		bits += 2
+	}
+	if shareable {
+		bits += 4
+	}
+	key := "fb:" + strconv.Itoa(base) + ":" + strconv.Itoa(bits)
+	if id, ok := tp.GenCache[key]; ok {
+		return id
+	}
+	var b *const TypeInfo = &tp.Types[base]
+	pv := Vec[int]{}
+	for _, x := range b.Params {
+		pv = append(pv, x)
+	}
+	iv := Vec[int]{}
+	for _, x := range b.ParamIsVar {
+		iv = append(iv, x)
+	}
+	rv := Vec[int]{}
+	for _, x := range b.Results {
+		rv = append(rv, x)
+	}
+	id := tp.Add(TypeInfo{
+		Kind: TKFunc, Params: move pv, ParamIsVar: move iv, Results: move rv, IsVariadic: b.IsVariadic,
+		PkgID: -1, DeclID: -1, FuncSendable: sendable, FuncOwned: owned, FuncShareable: shareable, IsAsync: b.IsAsync,
+	})
+	tp.GenCache[key] = id
+	return id
+}
+
+// SendBoundOf is `t & Sendable` for t a future.Task instance (27 3.8).
+func (tp *TypePool) SendBoundOf(t int) int {
+	key := "sb:" + strconv.Itoa(t)
+	if id, ok := tp.GenCache[key]; ok {
+		return id
+	}
+	var b *const TypeInfo = &tp.Types[t]
+	id := tp.Add(TypeInfo{Kind: TKNamed, Name: b.Name + " & Sendable", PkgID: b.PkgID, DeclID: -1, Underlying: t, TypeArgs: copyIntVecTP(b.TypeArgs), SendBound: true})
+	tp.GenCache[key] = id
+	return id
+}
+
+func copyIntVecTP(v Vec[int]) Vec[int] {
+	out := Vec[int]{}
+	for _, x := range v {
+		out.push(x)
+	}
+	return out
+}
+
+// AsyncOf is `async` function type base (34 AO4): the same signature, a
+// different type.
+func (tp *TypePool) AsyncOf(base int) int {
+	if tp.Types[base].IsAsync {
+		return base
+	}
+	key := "async:" + strconv.Itoa(base)
+	if id, ok := tp.GenCache[key]; ok {
+		return id
+	}
+	var b *const TypeInfo = &tp.Types[base]
+	pv := Vec[int]{}
+	for _, x := range b.Params {
+		pv = append(pv, x)
+	}
+	iv := Vec[int]{}
+	for _, x := range b.ParamIsVar {
+		iv = append(iv, x)
+	}
+	rv := Vec[int]{}
+	for _, x := range b.Results {
+		rv = append(rv, x)
+	}
+	id := tp.Add(TypeInfo{
+		Kind: TKFunc, Params: move pv, ParamIsVar: move iv, Results: move rv, IsVariadic: b.IsVariadic,
+		PkgID: -1, DeclID: -1, FuncSendable: b.FuncSendable, FuncOwned: b.FuncOwned, FuncShareable: b.FuncShareable, IsAsync: true,
+	})
+	tp.GenCache[key] = id
+	return id
+}
+
+func (tp *TypePool) Opaque(pkgID int, name string) int {
+	key := "op:" + strconv.Itoa(pkgID) + ":" + name
+	if id, ok := tp.GenCache[key]; ok {
+		return id
+	}
+	id := tp.Add(TypeInfo{Kind: TKOpaque, PkgID: pkgID, Name: name, DeclID: -1})
+	tp.GenCache[key] = id
+	return id
+}
+
+func (tp *const TypePool) Underlying(tid int) int {
+	for steps := 0; steps < 64 && tid >= 0 && tid < len(tp.Types) && tp.Types[tid].Kind == TKNamed; steps++ {
+		next := tp.Types[tid].Underlying
+		if next == tid {
+			break
+		}
+		tid = next
+	}
+	return tid
+}
+
+func (tp *const TypePool) IsInt(tid int) bool {
+	u := tp.Underlying(tid)
+	return (u >= TInt && u <= TUintptr) || u == TUntypedInt
+}
+
+func (tp *const TypePool) IsSignedInt(tid int) bool {
+	u := tp.Underlying(tid)
+	return (u >= TInt && u <= TInt64) || u == TUntypedInt
+}
+
+func (tp *const TypePool) IsUnsignedInt(tid int) bool {
+	u := tp.Underlying(tid)
+	return u >= TUint && u <= TUintptr
+}
+
+func (tp *const TypePool) IsFloat(tid int) bool {
+	u := tp.Underlying(tid)
+	return u == TFloat32 || u == TFloat64 || u == TUntypedFloat
+}
+
+func (tp *const TypePool) IsNumeric(tid int) bool {
+	return tp.IsInt(tid) || tp.IsFloat(tid)
+}
+
+func (tp *const TypePool) IsUntyped(tid int) bool {
+	return tid >= TUntypedInt && tid <= TUntypedNil
+}
+
+func (tp *const TypePool) DefaultType(tid int) int {
+	switch tid {
+	case TUntypedInt:
+		return TInt
+	case TUntypedFloat:
+		return TFloat64
+	case TUntypedBool:
+		return TBool
+	case TUntypedString:
+		return TString
+	}
+	return tid
+}
+
+func alignTo(off int, align int) int {
+	if align <= 1 {
+		return off
+	}
+	rem := off % align
+	if rem == 0 {
+		return off
+	}
+	return off + (align - rem)
+}
+
+// OwnsResource reports whether copying a value of type `tid` would duplicate
+// ownership (a Vec, map, Box, channel, ...) rather than just retain or copy
+// plain data. Parameters of such types only borrow their argument.
+// HasZero reports whether type tid has a zero value (17 Z2): `var x T`
+// can be used without an initializer. Types with `drop` have none (22 AD5).
+func (tp *const TypePool) HasZero(tid int) bool {
+	return tp.hasZeroDepth(tid, 0)
+}
+
+func (tp *const TypePool) hasZeroDepth(tid int, depth int) bool {
+	if tid <= TInvalid || tid >= len(tp.Types) || depth > 32 {
+		return true
+	}
+	if tp.Types[tid].UserDrop {
+		return false // 22 AD5
+	}
+	switch tp.Types[tid].Kind {
+	case TKNamed:
+		return tp.hasZeroDepth(tp.Types[tid].Underlying, depth+1)
+	case TKPtr, TKBox, TKFunc, TKMutex, TKRc, TKWeak, TKRefGuard, TKRefMutGuard, TKHandle:
+		return false
+	case TKArray, TKCell, TKRefCell:
+		return tp.hasZeroDepth(tp.Types[tid].Elem, depth+1)
+	case TKStruct:
+		for i := 0; i < len(tp.Types[tid].Fields); i++ {
+			if !tp.hasZeroDepth(tp.Types[tid].Fields[i].Type, depth+1) {
+				return false
+			}
+		}
+	case TKTuple:
+		for i := 0; i < len(tp.Types[tid].Results); i++ {
+			if !tp.hasZeroDepth(tp.Types[tid].Results[i], depth+1) {
+				return false
+			}
+		}
+	case TKEnum:
+		// The variant marked `default`, which is variant 0 (06 J2).
+		if len(tp.Types[tid].Variants) == 0 || !tp.Types[tid].Variants[0].IsDefault {
+			return false
+		}
+		if pl := tp.Types[tid].Variants[0].Payload; pl > TInvalid {
+			return tp.hasZeroDepth(pl, depth+1)
+		}
+	case TKIface:
+		return false // a bare interface value (02 C1)
+	case TKTypeParam:
+		return tp.Types[tid].TPZero
+	}
+	return true
+}
+
+// NoCopy reports a type with interior mutability held by value (Cell,
+// RefCell, a sync/atomic type, or an aggregate holding one): it is
+// move-only (04 G1). Shared handles (Mutex, chan, Rc) stay copyable.
+func (tp *const TypePool) NoCopy(tid int) bool {
+	return tp.noCopyDepth(tid, 0)
+}
+
+func (tp *const TypePool) noCopyDepth(tid int, depth int) bool {
+	if tid <= TInvalid || tid >= len(tp.Types) || depth > 32 {
+		return false
+	}
+	switch tp.Types[tid].Kind {
+	case TKCell, TKRefCell:
+		return true
+	case TKNamed:
+		return tp.noCopyDepth(tp.Types[tid].Underlying, depth+1)
+	case TKArray, TKOpt:
+		return tp.noCopyDepth(tp.Types[tid].Elem, depth+1)
+	case TKOpaque:
+		n := tp.Types[tid].Name
+		return n == "atomic.Int32" || n == "atomic.Int64" || n == "atomic.Uint32" || n == "atomic.Uint64" || n == "atomic.Bool"
+	case TKStruct:
+		fieldIntMut := false
+		for i := 0; i < len(tp.Types[tid].Fields); i++ {
+			ft := tp.Types[tid].Fields[i].Type
+			if tp.noCopyDepth(ft, depth+1) {
+				return true
+			}
+			if ft > TInvalid && ft < len(tp.Types) && tp.Types[ft].HasIntMut {
+				fieldIntMut = true
+			}
+		}
+		// A sync/atomic type is marked when declared; its fields are
+		// plain integers.
+		return tp.Types[tid].HasIntMut && !fieldIntMut
+	case TKEnum:
+		for i := 0; i < len(tp.Types[tid].Variants); i++ {
+			if tp.noCopyDepth(tp.Types[tid].Variants[i].Payload, depth+1) {
+				return true
+			}
+		}
+	case TKTuple:
+		for i := 0; i < len(tp.Types[tid].Results); i++ {
+			if tp.noCopyDepth(tp.Types[tid].Results[i], depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Comparable reports whether == is defined on type tid (24 AE1, AE3):
+// numbers, strings, error, pointers (not to an interface), channels, raw
+// pointers, and arrays, ?T, structs and enums of comparable parts.
+func (tp *const TypePool) Comparable(tid int) bool {
+	return tp.comparableDepth(tid, 0)
+}
+
+func (tp *const TypePool) comparableDepth(tid int, depth int) bool {
+	if tid <= TInvalid || tid >= len(tp.Types) || depth > 32 {
+		return true
+	}
+	switch tp.Types[tid].Kind {
+	case TKBuiltin, TKUnsafePtr, TKHandle:
+		return true
+	case TKTypeParam:
+		return tp.Types[tid].TPComparable
+	case TKNamed:
+		return tp.comparableDepth(tp.Types[tid].Underlying, depth+1)
+	case TKPtr:
+		// `*I`, `*const I` compare nothing useful: not comparable (AE1).
+		e := tp.Types[tid].Elem
+		return e <= TInvalid || e >= len(tp.Types) || tp.Types[tp.Underlying(e)].Kind != TKIface
+	case TKArray, TKOpt:
+		return tp.comparableDepth(tp.Types[tid].Elem, depth+1)
+	case TKStruct:
+		for i := 0; i < len(tp.Types[tid].Fields); i++ {
+			if !tp.comparableDepth(tp.Types[tid].Fields[i].Type, depth+1) {
+				return false
+			}
+		}
+		return true
+	case TKEnum:
+		for i := 0; i < len(tp.Types[tid].Variants); i++ {
+			if pl := tp.Types[tid].Variants[i].Payload; pl > TVoid && !tp.comparableDepth(pl, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// Copyable reports whether `b := a` leaves `a` usable (24 AE1 copy
+// category bitwise or with code), decided from the type's structure alone
+// (no layout needed): map keys require it (17 Z3).
+func (tp *const TypePool) Copyable(tid int) bool {
+	return tp.copyableDepth(tid, 0)
+}
+
+func (tp *const TypePool) copyableDepth(tid int, depth int) bool {
+	if tid <= TInvalid || tid >= len(tp.Types) || depth > 32 {
+		return true
+	}
+	switch tp.Types[tid].Kind {
+	case TKBuiltin, TKUnsafePtr, TKHandle, TKMutex, TKRc, TKWeak:
+		return true
+	case TKTypeParam:
+		return tp.Types[tid].TPCopy
+	case TKFunc:
+		// Function values are still copied (their environment is shared);
+		// closures become move-only with item 20 (24 AE1, D-l5-reborrow).
+		return true
+	case TKNamed:
+		return tp.copyableDepth(tp.Types[tid].Underlying, depth+1)
+	case TKPtr, TKSlice:
+		return tp.Types[tid].IsConst // *T, []T are exclusive borrows
+	case TKArray, TKOpt:
+		return tp.copyableDepth(tp.Types[tid].Elem, depth+1)
+	case TKStruct:
+		if tp.Types[tid].UserDrop {
+			return false // 22 AD5
+		}
+		if tp.Types[tid].HasIntMut && tp.NoCopy(tid) {
+			return false
+		}
+		for i := 0; i < len(tp.Types[tid].Fields); i++ {
+			if !tp.copyableDepth(tp.Types[tid].Fields[i].Type, depth+1) {
+				return false
+			}
+		}
+		return true
+	case TKEnum:
+		if tp.Types[tid].UserDrop {
+			return false // 22 AD5
+		}
+		for i := 0; i < len(tp.Types[tid].Variants); i++ {
+			if pl := tp.Types[tid].Variants[i].Payload; pl > TVoid && !tp.copyableDepth(pl, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (tp *const TypePool) OwnsResource(tid int) bool {
+	return tp.ownsResourceDepth(tid, 0)
+}
+
+func (tp *const TypePool) ownsResourceDepth(tid int, depth int) bool {
+	if tid <= TInvalid || tid >= len(tp.Types) || depth > 32 {
+		return false
+	}
+	switch tp.Types[tid].Kind {
+	case TKNamed:
+		return tp.ownsResourceDepth(tp.Types[tid].Underlying, depth+1)
+	case TKOpaque:
+		return !tp.Types[tid].CppTrivial // a trivially copyable C++ class copies (32 2.7)
+	case TKVec, TKMap, TKBox, TKMutex, TKRc, TKWeak, TKArena, TKList,
+		TKRefGuard, TKRefMutGuard:
+		return true
+	case TKTypeParam:
+		return !tp.Types[tid].TPCopy
+	case TKArray, TKOpt, TKCell, TKRefCell:
+		return tp.ownsResourceDepth(tp.Types[tid].Elem, depth+1)
+	case TKStruct:
+		for i := 0; i < len(tp.Types[tid].Fields); i++ {
+			if tp.ownsResourceDepth(tp.Types[tid].Fields[i].Type, depth+1) {
+				return true
+			}
+		}
+	case TKEnum:
+		for i := 0; i < len(tp.Types[tid].Variants); i++ {
+			if tp.ownsResourceDepth(tp.Types[tid].Variants[i].Payload, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (tp *TypePool) ComputeLayout(tid int) {
+	if tid < 0 || tid >= len(tp.Types) || tp.Types[tid].LayoutDone {
+		return
+	}
+	tp.layoutDepth++
+	tp.computeLayout1(tid)
+	tp.layoutDepth--
+	if tp.layoutDepth == 0 && len(tp.pendingLayout) > 0 {
+		// Elements met while laying these out are appended and reached by
+		// the same loop.
+		tp.layoutDepth++
+		for i := 0; i < len(tp.pendingLayout); i++ {
+			tp.computeLayoutIfNeeded(tp.pendingLayout[i])
+		}
+		tp.pendingLayout = Vec[int]{}
+		tp.layoutDepth--
+	}
+}
+
+// layoutLater lays out e after the outermost ComputeLayout returns (or now,
+// outside any).
+func (tp *TypePool) layoutLater(e int) {
+	if e < 0 || e >= len(tp.Types) || tp.Types[e].LayoutDone {
+		return
+	}
+	tp.pendingLayout = append(tp.pendingLayout, e)
+}
+
+func (tp *TypePool) computeLayoutIfNeeded(tid int) {
+	if tid >= 0 && tid < len(tp.Types) && !tp.Types[tid].LayoutDone {
+		tp.computeLayout1(tid)
+	}
+}
+
+func (tp *TypePool) computeLayout1(tid int) {
+	tp.Types[tid].LayoutDone = true
+	ps := tp.PtrSize
+	is := tp.IntSize
+	// The runtime's string, slice and Vec headers hold an int length (and
+	// capacity) after the pointers: { ptr, ptr, int }, { ptr, int },
+	// { ptr, int, int }, laid out as C lays them out. On wasm32 a pointer is
+	// 4 bytes and an int 8 (docs/spec 33 1.1): 16, 16 and 24 bytes.
+	hdrA := ps
+	if is > hdrA {
+		hdrA = is
+	}
+	strSize := alignTo(alignTo(2*ps, is)+is, hdrA)
+	sliceSize := alignTo(alignTo(ps, is)+is, hdrA)
+	vecSize := alignTo(alignTo(ps, is)+2*is, hdrA)
+	kind := tp.Types[tid].Kind
+	switch kind {
+	case TKBuiltin:
+		switch tid {
+		case TVoid, TInvalid:
+			tp.Types[tid].Size, tp.Types[tid].Align = 0, 1
+		case TBool, TInt8, TUint8:
+			tp.Types[tid].Size, tp.Types[tid].Align = 1, 1
+		case TInt16, TUint16:
+			tp.Types[tid].Size, tp.Types[tid].Align = 2, 2
+		case TInt32, TUint32, TFloat32:
+			tp.Types[tid].Size, tp.Types[tid].Align = 4, 4
+		case TInt64, TUint64, TFloat64:
+			tp.Types[tid].Size, tp.Types[tid].Align = 8, 8
+		case TInt, TUint, TUntypedInt:
+			// int, uint (and an untyped integer constant, which defaults
+			// to int): IntSize (04 1.1).
+			tp.Types[tid].Size, tp.Types[tid].Align = is, is
+		case TUntypedFloat:
+			tp.Types[tid].Size, tp.Types[tid].Align = 8, 8
+		case TUntypedBool:
+			tp.Types[tid].Size, tp.Types[tid].Align = 1, 1
+		case TUntypedString:
+			tp.Types[tid].Size, tp.Types[tid].Align = strSize, hdrA
+		case TUintptr:
+			tp.Types[tid].Size, tp.Types[tid].Align = tp.UintptrSize, tp.UintptrSize
+		case TString:
+			tp.Types[tid].Size, tp.Types[tid].Align = strSize, hdrA
+			tp.Types[tid].NeedsDrop = true
+			tp.Types[tid].NeedsCopy = true
+		case TError:
+			// An int-wide handle (the runtime's GocError).
+			tp.Types[tid].Size, tp.Types[tid].Align = is, is
+			tp.Types[tid].NeedsDrop = true
+			tp.Types[tid].NeedsCopy = true
+		default:
+			tp.Types[tid].Size, tp.Types[tid].Align = ps, ps
+		}
+	case TKNamed:
+		u := tp.Types[tid].Underlying
+		tp.ComputeLayout(u)
+		tp.Types[tid].Size = tp.Types[u].Size
+		tp.Types[tid].Align = tp.Types[u].Align
+		tp.Types[tid].NeedsDrop = tp.Types[u].NeedsDrop
+		tp.Types[tid].NeedsCopy = tp.Types[u].NeedsCopy
+		tp.Types[tid].HasIntMut = tp.Types[u].HasIntMut
+	case TKPtr, TKUnsafePtr:
+		tp.Types[tid].Size, tp.Types[tid].Align = ps, ps
+		if tp.Types[tid].Kind == TKPtr && tp.isFatPtrElem(tp.Types[tid].Elem) {
+			// `*I` / `*func`: the fat {data, vtable} pair (%GocIface).
+			tp.Types[tid].Size = 2 * ps
+		}
+	case TKSlice:
+		tp.Types[tid].Size, tp.Types[tid].Align = sliceSize, hdrA
+	case TKVec:
+		// The size is fixed: set it before the element's layout, which may
+		// be in progress and contain this Vec (`Sub Vec[Node]` in Node).
+		tp.Types[tid].Size, tp.Types[tid].Align = vecSize, hdrA
+		tp.Types[tid].NeedsDrop = true
+		tp.layoutLater(tp.Types[tid].Elem)
+	case TKMap:
+		tp.Types[tid].Size, tp.Types[tid].Align = ps, ps
+		tp.Types[tid].NeedsDrop = true
+		tp.layoutLater(tp.Types[tid].Key)
+		tp.layoutLater(tp.Types[tid].Elem)
+	case TKArray:
+		e := tp.Types[tid].Elem
+		tp.ComputeLayout(e)
+		tp.Types[tid].Align = tp.Types[e].Align
+		tp.Types[tid].Size = tp.Types[e].Size * tp.Types[tid].ArrayLen
+		tp.Types[tid].NeedsDrop = tp.Types[e].NeedsDrop
+		tp.Types[tid].NeedsCopy = tp.Types[e].NeedsCopy
+		tp.Types[tid].HasIntMut = tp.Types[e].HasIntMut
+	case TKOpt:
+		e := tp.Types[tid].Elem
+		tp.ComputeLayout(e)
+		ek := tp.Types[e].Kind
+		if (ek == TKPtr && !tp.isFatPtrElem(tp.Types[e].Elem)) || ek == TKRc || ek == TKWeak || (ek == TKBox && tp.Types[tp.Underlying(tp.Types[e].Elem)].Kind != TKIface && tp.Types[tp.Underlying(tp.Types[e].Elem)].Kind != TKFunc) {
+			tp.Types[tid].IsNicheOpt = true
+			tp.Types[tid].Size = ps
+			tp.Types[tid].Align = ps
+		} else {
+			ea := tp.Types[e].Align
+			if ea < 1 {
+				ea = 1
+			}
+			off := alignTo(1, ea)
+			tp.Types[tid].Align = ea
+			tp.Types[tid].Size = alignTo(off+tp.Types[e].Size, ea)
+		}
+		tp.Types[tid].NeedsDrop = tp.Types[e].NeedsDrop
+		tp.Types[tid].NeedsCopy = tp.Types[e].NeedsCopy
+		tp.Types[tid].HasIntMut = tp.Types[e].HasIntMut
+	case TKBox:
+		e := tp.Types[tid].Elem
+		// A thin owned pointer until the element says otherwise: a struct
+		// may hold a Box of itself while its layout is in progress.
+		tp.Types[tid].Size, tp.Types[tid].Align = ps, ps
+		tp.layoutLater(e)
+		ek := tp.Types[tp.Underlying(e)].Kind
+		if ek == TKIface || ek == TKFunc {
+			// Owned fat pointer: { data/env ptr, vtable ptr }
+			tp.Types[tid].Size, tp.Types[tid].Align = 2*ps, ps
+		} else {
+			tp.Types[tid].Size, tp.Types[tid].Align = ps, ps
+		}
+		tp.Types[tid].NeedsDrop = true
+	case TKIface:
+		tp.Types[tid].Size, tp.Types[tid].Align = 2*ps, ps
+	case TKFunc:
+		// { env, fn }: a closure's env is reference counted (goc_closure_*).
+		// Copies share the env, so a Sendable function value that is not
+		// also Shareable (its env may be changed) moves instead: two
+		// threads never run one env.
+		tp.Types[tid].Size, tp.Types[tid].Align = 2*ps, ps
+		if tp.Types[tid].RawClosure {
+			break // plain data: copied bitwise, never released (21 AC5)
+		}
+		tp.Types[tid].NeedsDrop = true
+		tp.Types[tid].NeedsCopy = !tp.Types[tid].FuncSendable || tp.Types[tid].FuncShareable
+	case TKCell:
+		e := tp.Types[tid].Elem
+		tp.ComputeLayout(e)
+		tp.Types[tid].Size = tp.Types[e].Size
+		tp.Types[tid].Align = tp.Types[e].Align
+		tp.Types[tid].HasIntMut = true
+		// It owns its value: dropped and copied like it (02 P0-11).
+		tp.Types[tid].NeedsDrop = tp.Types[e].NeedsDrop
+		tp.Types[tid].NeedsCopy = tp.Types[e].NeedsCopy
+	case TKRefCell:
+		e := tp.Types[tid].Elem
+		tp.ComputeLayout(e)
+		ea := tp.Types[e].Align
+		if ea < 8 {
+			ea = 8
+		}
+		// { i64 state, ptr holder, T value } (Spec34.4.6)
+		off := alignTo(8+ps, tp.Types[e].Align)
+		tp.Types[tid].Align = ea
+		tp.Types[tid].Size = alignTo(off+tp.Types[e].Size, ea)
+		tp.Types[tid].NeedsDrop = tp.Types[e].NeedsDrop
+		tp.Types[tid].HasIntMut = true
+	case TKRefGuard, TKRefMutGuard:
+		tp.Types[tid].Size, tp.Types[tid].Align = ps, ps
+		tp.Types[tid].NeedsDrop = true
+	case TKMutex, TKRc, TKWeak:
+		tp.Types[tid].Size, tp.Types[tid].Align = ps, ps
+		tp.Types[tid].NeedsDrop = true
+		tp.Types[tid].NeedsCopy = true
+		tp.Types[tid].HasIntMut = true
+	case TKArena, TKList:
+		tp.Types[tid].Size, tp.Types[tid].Align = ps, ps
+		tp.Types[tid].NeedsDrop = true
+	case TKHandle:
+		tp.Types[tid].Size, tp.Types[tid].Align = 16, 8
+	case TKOpaque:
+		name := tp.Types[tid].Name
+		if tp.Types[tid].CppSize > 0 && tp.Types[tid].CppTrivial {
+			a := tp.Types[tid].CppAlign
+			if a < 1 {
+				a = 1
+			}
+			tp.Types[tid].Size = (tp.Types[tid].CppSize + a - 1) / a * a
+			tp.Types[tid].Align = a
+			tp.Types[tid].NeedsDrop = false
+		} else if tp.Types[tid].CppSize > 0 {
+			// A C++ object, then a byte that is 1 while it is constructed:
+			// a moved-from (zeroed) value is not destroyed.
+			a := tp.Types[tid].CppAlign
+			if a < 1 {
+				a = 1
+			}
+			tp.Types[tid].Size = (tp.Types[tid].CppSize + 1 + a - 1) / a * a
+			tp.Types[tid].Align = a
+			tp.Types[tid].NeedsDrop = tp.Types[tid].CppDtor != ""
+		} else if name == "Cpp.goc.CStrs" {
+			tp.Types[tid].Size, tp.Types[tid].Align = ps, ps
+			tp.Types[tid].NeedsDrop = true
+		} else if name == "strings.Builder" {
+			// { ptr data, i64 len, i64 cap } (same as Vec[byte])
+			tp.Types[tid].Size, tp.Types[tid].Align = vecSize, hdrA
+			tp.Types[tid].NeedsDrop = true
+		} else if name == "net.Conn" || name == "net.Listener" || name == "os.File" || name == "prof.CPUProfile" {
+			tp.Types[tid].Size, tp.Types[tid].Align = ps, ps
+			tp.Types[tid].NeedsDrop = true
+		} else {
+			tp.Types[tid].Size, tp.Types[tid].Align = ps, ps
+			if name == "atomic.Int32" || name == "atomic.Int64" || name == "atomic.Uint32" || name == "atomic.Uint64" || name == "atomic.Bool" {
+				tp.Types[tid].HasIntMut = true
+			}
+		}
+	case TKStruct:
+		off := 0
+		maxAlign := 1
+		needsDrop := false
+		needsCopy := false
+		hasMoveOnly := false
+		hasIntMut := false
+		nFields := len(tp.Types[tid].Fields)
+		for i := 0; i < nFields; i++ {
+			ft := tp.Types[tid].Fields[i].Type
+			tp.ComputeLayout(ft)
+			fa := tp.Types[ft].Align
+			if fa < 1 {
+				fa = 1
+			}
+			if tp.Types[tid].Packed {
+				fa = 1
+			}
+			if fo := tp.Types[tid].Fields[i].AlignOverride; fo > fa {
+				fa = fo
+			}
+			if fa > maxAlign {
+				maxAlign = fa
+			}
+			off = alignTo(off, fa)
+			tp.Types[tid].Fields[i].Offset = off
+			off += tp.Types[ft].Size
+			if tp.Types[ft].NeedsDrop {
+				needsDrop = true
+				if !tp.Types[ft].NeedsCopy {
+					hasMoveOnly = true
+				}
+			}
+			if tp.Types[ft].NeedsCopy {
+				needsCopy = true
+			}
+			if tp.Types[ft].HasIntMut {
+				hasIntMut = true
+			}
+		}
+		if tp.Types[tid].NeedsDrop {
+			needsDrop = true
+			if !tp.Types[tid].NeedsCopy {
+				hasMoveOnly = true
+			}
+		}
+		if hasMoveOnly {
+			needsCopy = false
+		}
+		if tp.Types[tid].UserDrop {
+			tp.Types[tid].DropFlagOff = off
+			off++
+		}
+		outAlign := maxAlign
+		if tp.Types[tid].AlignOverride > outAlign {
+			outAlign = tp.Types[tid].AlignOverride
+		}
+		tp.Types[tid].Align = outAlign
+		tp.Types[tid].Size = alignTo(off, outAlign)
+		tp.Types[tid].NeedsDrop = needsDrop
+		tp.Types[tid].NeedsCopy = needsCopy
+		// A sync/atomic type is marked when declared (its fields are plain
+		// integers changed atomically): keep that.
+		tp.Types[tid].HasIntMut = hasIntMut || tp.Types[tid].HasIntMut
+	case TKEnum:
+		maxSize := 0
+		maxAlign := 1
+		needsDrop := false
+		needsCopy := false
+		hasMoveOnly := false
+		hasIntMut := false
+		nVars := len(tp.Types[tid].Variants)
+		for i := 0; i < nVars; i++ {
+			pt := tp.Types[tid].Variants[i].Payload
+			if pt == TInvalid || pt == TVoid {
+				continue
+			}
+			tp.ComputeLayout(pt)
+			if tp.Types[pt].Size > maxSize {
+				maxSize = tp.Types[pt].Size
+			}
+			if tp.Types[pt].Align > maxAlign {
+				maxAlign = tp.Types[pt].Align
+			}
+			if tp.Types[pt].NeedsDrop {
+				needsDrop = true
+				if !tp.Types[pt].NeedsCopy {
+					hasMoveOnly = true
+				}
+			}
+			if tp.Types[pt].NeedsCopy {
+				needsCopy = true
+			}
+			if tp.Types[pt].HasIntMut {
+				hasIntMut = true
+			}
+		}
+		if hasMoveOnly {
+			needsCopy = false
+		}
+		if maxSize == 0 {
+			// A payload of size zero (`Ready struct{}`) still makes the
+			// enum the { tag, payload } shape its constructors and type
+			// switches use: give the payload a byte. So does a drop: its
+			// live byte goes after the payload.
+			for i := 0; i < nVars; i++ {
+				if pt := tp.Types[tid].Variants[i].Payload; pt != TInvalid && pt != TVoid {
+					maxSize = 1
+					break
+				}
+			}
+			if tp.Types[tid].UserDrop {
+				maxSize = 1
+			}
+		}
+		tp.Types[tid].Align = maxAlign
+		tp.Types[tid].PayloadSize = maxSize
+		if maxSize == 0 {
+			tp.Types[tid].PayloadOff = 0
+			tp.Types[tid].Size = 1
+		} else {
+			pOff := alignTo(1, maxAlign)
+			tp.Types[tid].PayloadOff = pOff
+			tp.Types[tid].Size = alignTo(pOff+maxSize, maxAlign)
+			if tp.Types[tid].UserDrop {
+				// The live byte (22 AD4), as for a struct: set by a
+				// constructor, zeroed with a moved-out value.
+				tp.Types[tid].DropFlagOff = pOff + maxSize
+				tp.Types[tid].Size = alignTo(pOff+maxSize+1, maxAlign)
+				needsDrop = true
+				needsCopy = false
+			}
+		}
+		tp.Types[tid].NeedsDrop = needsDrop
+		tp.Types[tid].NeedsCopy = needsCopy
+		tp.Types[tid].HasIntMut = hasIntMut
+	case TKTuple:
+		off := 0
+		maxAlign := 1
+		nRes := len(tp.Types[tid].Results)
+		for i := 0; i < nRes; i++ {
+			rt := tp.Types[tid].Results[i]
+			tp.ComputeLayout(rt)
+			ra := tp.Types[rt].Align
+			if ra < 1 {
+				ra = 1
+			}
+			if ra > maxAlign {
+				maxAlign = ra
+			}
+			off = alignTo(off, ra)
+			off += tp.Types[rt].Size
+		}
+		tp.Types[tid].Align = maxAlign
+		tp.Types[tid].Size = alignTo(off, maxAlign)
+	case TKTypeParam:
+		tp.Types[tid].Size, tp.Types[tid].Align = ps, ps
+		tp.Types[tid].NeedsDrop = true
+		tp.Types[tid].NeedsCopy = tp.Types[tid].TPCopy
+	default:
+		tp.Types[tid].Size, tp.Types[tid].Align = ps, ps
+	}
+}
+
+// SigTypeName is TypeName with a function type's signature spelled out
+// (`func(*const int)` rather than `func`), for diagnostics that compare two
+// function types.
+func (tp *const TypePool) SigTypeName(t int) string {
+	if t <= TInvalid || t >= len(tp.Types) || tp.Types[t].Kind != TKFunc || tp.Types[t].RawClosure {
+		return tp.TypeName(t)
+	}
+	var ti *const TypeInfo = &tp.Types[t]
+	s := "func("
+	if ti.IsAsync {
+		s = "async func("
+	}
+	for i, pt := range ti.Params {
+		if i > 0 {
+			s += ", "
+		}
+		if i < len(ti.ParamIsVar) && ti.ParamIsVar[i] != 0 {
+			s += "move "
+		}
+		if ti.IsVariadic && i == len(ti.Params)-1 && tp.Types[pt].Kind == TKSlice {
+			s += "..." + tp.SigTypeName(tp.Types[pt].Elem)
+		} else {
+			s += tp.SigTypeName(pt)
+		}
+	}
+	s += ")"
+	if len(ti.Results) == 1 {
+		s += " " + tp.SigTypeName(ti.Results[0])
+	} else if len(ti.Results) > 1 {
+		s += " ("
+		for i, rt := range ti.Results {
+			if i > 0 {
+				s += ", "
+			}
+			s += tp.SigTypeName(rt)
+		}
+		s += ")"
+	}
+	if ti.FuncOwned {
+		s += " & Owned"
+	}
+	if ti.FuncSendable {
+		s += " & Sendable"
+	}
+	if ti.FuncShareable {
+		s += " & Shareable"
+	}
+	return s
+}
+
+func (tp *const TypePool) TypeName(tid int) string {
+	if tid < 0 || tid >= len(tp.Types) {
+		return "<invalid>"
+	}
+	var ti *const TypeInfo = &tp.Types[tid]
+	switch ti.Kind {
+	case TKBuiltin, TKOpaque, TKNamed, TKTypeParam:
+		return ti.Name
+	case TKPtr:
+		if ti.IsConst {
+			return "*const " + tp.TypeName(ti.Elem)
+		}
+		return "*" + tp.TypeName(ti.Elem)
+	case TKSlice:
+		if ti.IsConst {
+			return "[]const " + tp.TypeName(ti.Elem)
+		}
+		return "[]" + tp.TypeName(ti.Elem)
+	case TKArray:
+		return "[" + strconv.Itoa(ti.ArrayLen) + "]" + tp.TypeName(ti.Elem)
+	case TKVec:
+		return "Vec[" + tp.TypeName(ti.Elem) + "]"
+	case TKMap:
+		return "map[" + tp.TypeName(ti.Key) + "]" + tp.TypeName(ti.Elem)
+	case TKOpt:
+		return "?" + tp.TypeName(ti.Elem)
+	case TKBox:
+		return "Box[" + tp.TypeName(ti.Elem) + "]"
+	case TKCell:
+		if ti.UnsafeCell {
+			return "unsafe.Cell[" + tp.TypeName(ti.Elem) + "]"
+		}
+		return "cell.Cell[" + tp.TypeName(ti.Elem) + "]"
+	case TKRefCell:
+		return "cell.RefCell[" + tp.TypeName(ti.Elem) + "]"
+	case TKMutex:
+		return "sync.Mutex[" + tp.TypeName(ti.Elem) + "]"
+	case TKRc:
+		return "rc.Rc[" + tp.TypeName(ti.Elem) + "]"
+	case TKWeak:
+		return "rc.Weak[" + tp.TypeName(ti.Elem) + "]"
+	case TKUnsafePtr:
+		return "unsafe.Ptr[" + tp.TypeName(ti.Elem) + "]"
+	case TKStruct, TKEnum, TKIface:
+		return ti.Name
+	case TKFunc:
+		s := "func"
+		if ti.IsAsync {
+			s = "async func"
+		}
+		if ti.FuncOwned {
+			s += " & Owned"
+		}
+		if ti.FuncSendable {
+			s += " & Sendable"
+		}
+		if ti.FuncShareable {
+			s += " & Shareable"
+		}
+		return s
+	case TKTuple:
+		s := "("
+		for i, r := range ti.Results {
+			if i > 0 {
+				s += ", "
+			}
+			s += tp.TypeName(r)
+		}
+		return s + ")"
+	}
+	return "<type>"
+}
+
+// isFatPtrElem reports whether a borrowed pointer to elem is the fat
+// {data, vtable} pair: elem is an interface or a func type.
+func (tp *const TypePool) isFatPtrElem(elem int) bool {
+	// Only an interface: `*I` is a borrowed view of the object. A pointer to
+	// a function value is an ordinary pointer to its { env, fn } slot (what
+	// a generic container such as Mutex[func()].With hands out).
+	return tp.Types[tp.Underlying(elem)].Kind == TKIface
+}
+
+// DepArrayOf: an array of elem whose length depends on a type pack (18 3.7).
+func (tp *TypePool) DepArrayOf(elem int) int {
+	key := "dep:" + strconv.Itoa(elem)
+	if id, ok := tp.ArrayCache[key]; ok {
+		return id
+	}
+	id := tp.Add(TypeInfo{Kind: TKArray, Elem: elem, ArrayLen: 0, PkgID: -1, DeclID: -1, DepLen: true})
+	tp.ArrayCache[key] = id
+	return id
+}

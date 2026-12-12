@@ -1,0 +1,639 @@
+package http_test
+
+// Regression tests: request smuggling,
+// unbounded memory, races, redirect
+// credential leaks, timeouts and file serving.
+
+import (
+	"bufio"
+	"bytes"
+	"cell"
+	"compress/gzip"
+	"context"
+	"exec"
+	"future"
+	"io"
+	"io/fs"
+	"mem"
+	"net"
+	"net/http"
+	"net/netip"
+	"rc"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func handler(move f async func(w *http.ResponseWriter, r *http.Request) & Owned) ?Box[http.HandlerFunc] {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", move f)
+	return http.HandlerOf(move mux)
+}
+
+func readReq(raw string) (http.Request, error) {
+	sr := strings.NewReader(raw)
+	br := bufio.NewReader(&sr)
+	return http.ReadRequest(&br)
+}
+
+func bodyOf(req *http.Request) (string, error) {
+	if req.Body == nil {
+		return "", nil
+	}
+	b, err := io.ReadAll(&req.Body)
+	return string(b[:]), err
+}
+
+// A chunk length with the top bit set must not turn negative and skip the
+// chunk (request smuggling).
+func TestChunkLengthOverflow(t *testing.T) {
+	for _, size := range []string{"8000000000000000", "ffffffffffffffff"} {
+		req, err := readReq("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n" +
+			size + "\r\n\r\n0\r\n\r\n")
+		if err == nil {
+			_, err = bodyOf(&req)
+		}
+		if err == nil {
+			t.Errorf("chunk length %s accepted", size)
+		}
+	}
+}
+
+// An HTTP/1.0 request with Transfer-Encoding has faulty framing (RFC 9112
+// section 6.1): it is rejected, not read by its Content-Length.
+func TestHTTP10TransferEncoding(t *testing.T) {
+	_, err := readReq("POST / HTTP/1.0\r\nHost: h\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n" +
+		"0\r\n\r\nGET /smuggled HTTP/1.0\r\n\r\n")
+	if err == nil {
+		t.Errorf("HTTP/1.0 request with Transfer-Encoding accepted")
+	}
+}
+
+// Transfer-Encoding with Content-Length: chunked wins and the connection
+// is not reused.
+func TestTransferEncodingAndContentLength(t *testing.T) {
+	req, err := readReq("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n" +
+		"3\r\nabc\r\n0\r\n\r\n")
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	b, berr := bodyOf(&req)
+	if b != "abc" || berr != nil || !req.Close {
+		t.Errorf("body %q, %v, Close %v; want abc, nil, true", b, berr, req.Close)
+	}
+}
+
+// A trailer is bounded.
+func TestLongTrailer(t *testing.T) {
+	req, err := readReq("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n" +
+		"3\r\nabc\r\n0\r\nX-Long: " + strings.Repeat("a", 64<<10) + "\r\n\r\n")
+	if err == nil {
+		_, err = bodyOf(&req)
+	}
+	if err == nil {
+		t.Errorf("64kB trailer accepted")
+	}
+}
+
+// withServer serves mk(rt)'s Server on a local listener of a new
+// executor while f runs on the same executor; f gets the listener's
+// address. The server is closed when f returns.
+func withServer(t *testing.T, mk func(rt exec.Rt) http.Server, f async func(rt exec.Rt, addr string)) {
+	rt, err := exec.New()
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	defer rt.Close()
+	ln, lerr := rt.ListenTCP(netip.MustParseAddrPort("127.0.0.1:0"))
+	if lerr != nil {
+		t.Fatal(lerr)
+		return
+	}
+	addr := ln.Addr().String()
+	srv := mk(rt)
+	var hold ?exec.Listener = move ln
+	_ = rt.Block(async func() {
+		_, _ = await future.Join[struct{}, struct{}](async func() struct{} {
+			if l := mem.Take(&hold); l != nil {
+				_ = await srv.ServeOn(rt, move l)
+			}
+			return struct{}{}
+		}, async func() struct{} {
+			await f(rt, addr)
+			srv.Close()
+			return struct{}{}
+		})
+	})
+}
+
+// dial connects to addr on rt.
+async func dial(rt exec.Rt, addr string) (exec.Conn, error) {
+	return await rt.Dial(netip.MustParseAddrPort(addr))
+}
+
+// readAll reads c to its end, or until the timeout.
+async func readAll(rt exec.Rt, c *const exec.Conn, out *Vec[byte], timeout time.Duration) {
+	_ = await future.Race[bool](async func() bool {
+		buf := make(Vec[byte], 4096)
+		for {
+			n, rerr := await c.Read(buf[:])
+			*out = append(*out, buf[:n]...)
+			if rerr != nil || n == 0 {
+				return true
+			}
+		}
+	}, async func() bool {
+		await rt.Sleep(timeout)
+		return false
+	})
+}
+
+// rawExchange sends raw on a new connection and returns what the server
+// answers within the timeout.
+async func rawExchange(rt exec.Rt, addr string, raw string, timeout time.Duration) string {
+	c, err := await dial(rt, addr)
+	if err != nil {
+		return "dial: " + err.Error()
+	}
+	if werr := await c.WriteAll([]const byte(raw)); werr != nil {
+		return "write: " + werr.Error()
+	}
+	var out Vec[byte]
+	await readAll(rt, &c, &out, timeout)
+	return string(out[:])
+}
+
+// rawExchangeSync is rawExchange with blocking sockets, for other threads.
+func rawExchangeSync(addr string, raw string, timeout time.Duration) string {
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		return "dial: " + err.Error()
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(timeout))
+	c.Write([]const byte(raw))
+	var out Vec[byte]
+	buf := make(Vec[byte], 4096)
+	for {
+		n, rerr := c.Read(buf[:])
+		out = append(out, buf[:n]...)
+		if rerr != nil {
+			break
+		}
+	}
+	return string(out[:])
+}
+
+func TestMaxHeaderBytes(t *testing.T) {
+	withServer(t, func(rt exec.Rt) http.Server {
+		return http.Server{
+			MaxHeaderBytes: 1024,
+			Handler: handler(async func(w *http.ResponseWriter, r *http.Request) {
+				w.Write([]const byte("ok"))
+			}),
+		}
+	}, async func(rt exec.Rt, addr string) {
+		got := await rawExchange(rt, addr, "GET / HTTP/1.1\r\nHost: h\r\nX-Big: "+strings.Repeat("a", 64<<10)+"\r\n\r\n", 5*time.Second)
+		if !strings.HasPrefix(got, "HTTP/1.1 431") {
+			t.Errorf("oversized header: got %q, want 431", got[:min(len(got), 40)])
+		}
+		got = await rawExchange(rt, addr, "GET /"+strings.Repeat("a", 64<<10)+" HTTP/1.1\r\nHost: h\r\n\r\n", 5*time.Second)
+		if !strings.HasPrefix(got, "HTTP/1.1 431") {
+			t.Errorf("oversized request line: got %q, want 431", got[:min(len(got), 40)])
+		}
+		got = await rawExchange(rt, addr, "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n", 5*time.Second)
+		if !strings.HasPrefix(got, "HTTP/1.1 200") {
+			t.Errorf("small request: got %q", got[:min(len(got), 40)])
+		}
+	})
+}
+
+// The server reads a request body whole before the handler runs, up to
+// MaxBodyBytes: a larger one is refused at once (before it arrives), and
+// MaxBytesReader still limits what the handler reads.
+func TestServerBodyLimits(t *testing.T) {
+	withServer(t, func(rt exec.Rt) http.Server {
+		return http.Server{
+			MaxBodyBytes: 1000,
+			Handler: handler(async func(w *http.ResponseWriter, r *http.Request) {
+				r.Body = http.MaxBytesReader(w, r.Body, 10)
+				_, err := bodyOf(r)
+				if err != nil {
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+					w.Write([]const byte("too big"))
+					return
+				}
+				w.Write([]const byte("ok"))
+			}),
+		}
+	}, async func(rt exec.Rt, addr string) {
+		// Claims 100 MB, sends 100 bytes: the server must not wait for
+		// (or buffer) the rest.
+		got := await rawExchange(rt, addr, "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 104857600\r\n\r\n"+strings.Repeat("x", 100), 3*time.Second)
+		if !strings.HasPrefix(got, "HTTP/1.1 413") || !strings.Contains(got, "Connection: close") {
+			t.Errorf("got %q, want 413 and Connection: close before the body arrives", got[:min(len(got), 80)])
+		}
+		// A chunked body over the limit.
+		got = await rawExchange(rt, addr, "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"+
+			"800\r\n"+strings.Repeat("x", 2048)+"\r\n0\r\n\r\n", 3*time.Second)
+		if !strings.HasPrefix(got, "HTTP/1.1 413") {
+			t.Errorf("chunked: got %q, want 413", got[:min(len(got), 80)])
+		}
+		// Within MaxBodyBytes, over the handler's MaxBytesReader.
+		got = await rawExchange(rt, addr, "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"+strings.Repeat("x", 100), 3*time.Second)
+		if !strings.HasPrefix(got, "HTTP/1.1 413") || !strings.Contains(got, "too big") {
+			t.Errorf("MaxBytesReader: got %q", got[:min(len(got), 80)])
+		}
+	})
+}
+
+func TestServerStreamedBodies(t *testing.T) {
+	withServer(t, func(rt exec.Rt) http.Server {
+		return http.Server{
+			Handler: handler(async func(w *http.ResponseWriter, r *http.Request) {
+				b, err := bodyOf(r)
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					w.Write([]const byte(err.Error()))
+					return
+				}
+				w.Write([]const byte("got " + b))
+			}),
+		}
+	}, async func(rt exec.Rt, addr string) {
+		// Two requests on one connection: a chunked body, then a
+		// Content-Length one; the second must not see bytes of the first.
+		big := strings.Repeat("y", 10000)
+		got := await rawExchange(rt, addr, "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"+
+			"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-T: 1\r\n\r\n"+
+			"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n"+big, 5*time.Second)
+		if !strings.Contains(got, "got hello world") || !strings.Contains(got, "got "+big) {
+			t.Errorf("pipelined bodies: got %q", got[:min(len(got), 200)])
+		}
+		// An overflowing chunk length is refused: the request after it
+		// (smuggled in the body) is not served.
+		got = await rawExchange(rt, addr, "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"+
+			"8000000000000000\r\n\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: h\r\n\r\n", 5*time.Second)
+		if strings.Contains(got, "200 OK") {
+			t.Errorf("overflowing chunk length: got %q", got)
+		}
+	})
+}
+
+// Pipelined requests, and a chunked body that arrives in pieces: the
+// server's read buffer keeps its offsets across reads.
+func TestServerPipelinedAndSplit(t *testing.T) {
+	withServer(t, func(rt exec.Rt) http.Server {
+		return http.Server{
+			Handler: handler(async func(w *http.ResponseWriter, r *http.Request) {
+				b, _ := bodyOf(r)
+				w.Write([]const byte("got " + r.URL.Path + " " + b + ";"))
+			}),
+		}
+	}, async func(rt exec.Rt, addr string) {
+		raw := ""
+		for i := 0; i < 20; i++ {
+			raw += "POST /p" + strconv.Itoa(i) + " HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc"
+		}
+		raw += "GET /last HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+		got := await rawExchange(rt, addr, raw, 5*time.Second)
+		if n := strings.Count(got, "HTTP/1.1 200"); n != 21 || !strings.Contains(got, "got /p19 abc;") || !strings.Contains(got, "got /last ;") {
+			t.Errorf("pipelined: %d responses: %q", n, got[:min(len(got), 200)])
+		}
+		c, err := await dial(rt, addr)
+		if err != nil {
+			t.Fatal(err)
+			return
+		}
+		big := strings.Repeat("z", 40000)
+		body := "9c40\r\n" + big + "\r\n0\r\n\r\n"
+		msg := "POST /split HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" + body
+		for k := 0; k < len(msg); k += 7000 {
+			_ = await c.WriteAll([]const byte(msg[k:min(k+7000, len(msg))]))
+			await rt.Sleep(2 * time.Millisecond)
+		}
+		var out Vec[byte]
+		await readAll(rt, &c, &out, 5*time.Second)
+		if !strings.Contains(string(out[:]), "got /split "+big+";") {
+			t.Errorf("split chunked body: %q", string(out[:min(len(out), 200)]))
+		}
+	})
+}
+
+// "Expect: 100-continue": the server asks for the body before it reads
+// it.
+func TestServerExpectContinue(t *testing.T) {
+	withServer(t, func(rt exec.Rt) http.Server {
+		return http.Server{
+			Handler: handler(async func(w *http.ResponseWriter, r *http.Request) {
+				b, _ := bodyOf(r)
+				w.Write([]const byte("got " + b))
+			}),
+		}
+	}, async func(rt exec.Rt, addr string) {
+		c, err := await dial(rt, addr)
+		if err != nil {
+			t.Fatal(err)
+			return
+		}
+		_ = await c.WriteAll([]const byte("POST / HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"))
+		buf := make(Vec[byte], 4096)
+		n, _ := await c.Read(buf[:])
+		if !strings.HasPrefix(string(buf[:n]), "HTTP/1.1 100 Continue") {
+			t.Fatalf("got %q, want 100 Continue", buf[:n])
+			return
+		}
+		_ = await c.WriteAll([]const byte("hello"))
+		var out Vec[byte]
+		out = append(out, buf[:n]...)
+		await readAll(rt, &c, &out, 3*time.Second)
+		if !strings.Contains(string(out[:]), "got hello") {
+			t.Errorf("got %q", out)
+		}
+	})
+}
+
+// A gzip response is decompressed as it is read: a small compressed body
+// that expands to 1 GB does not fill memory before Get returns.
+func TestClientLazyGzip(t *testing.T) {
+	var member bytes.Buffer
+	{
+		zw := gzip.NewWriter(&member)
+		zeros := make(Vec[byte], 1<<20)
+		zw.Write(zeros[:])
+		zw.Close()
+	}
+	var mv Vec[byte]
+	mv = append(mv, member.Bytes()...)
+	mb := rc.New[Vec[byte]](move mv)
+	withServer(t, func(rt exec.Rt) http.Server {
+		m := mb
+		return http.Server{
+			Handler: handler(move async func(w *http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Encoding", "gzip")
+				for i := 0; i < 1024; i++ {
+					w.Write((*m)[:])
+				}
+			}),
+		}
+	}, async func(rt exec.Rt, addr string) {
+		client := http.NewClient(rt)
+		start := time.Now()
+		resp, err := await client.Get("http://" + addr + "/")
+		if err != nil {
+			t.Fatal(err)
+			return
+		}
+		if d := time.Since(start); d > 5*time.Second {
+			t.Errorf("Get took %v: the body was decompressed eagerly", d)
+		}
+		buf := make(Vec[byte], 4096)
+		if resp.Body != nil {
+			n, rerr := io.ReadFull(&resp.Body, buf[:])
+			if n != len(buf) || rerr != nil || buf[0] != 0 || !resp.Uncompressed {
+				t.Errorf("read %d, %v, uncompressed %v", n, rerr, resp.Uncompressed)
+			}
+			resp.Body.Close()
+		}
+	})
+}
+
+type skipRT struct {
+	calls cell.Cell[int]
+}
+
+async func (s *const skipRT) RoundTrip(req *http.Request) (http.Response, error) {
+	s.calls.Set(s.calls.Get() + 1)
+	return http.Response{}, http.ErrSkipAltProtocol
+}
+
+func TestErrSkipAltProtocol(t *testing.T) {
+	withServer(t, func(rt exec.Rt) http.Server {
+		return http.Server{
+			Handler: handler(async func(w *http.ResponseWriter, r *http.Request) {
+				w.Write([]const byte("served"))
+			}),
+		}
+	}, async func(rt exec.Rt, addr string) {
+		tr := http.Transport{}
+		tr.RegisterProtocol("http", http.RoundTripperOf(skipRT{}))
+		client := http.NewClient(rt)
+		client.Transport = http.RoundTripperOf(move tr)
+		resp, err := await client.Get("http://" + addr + "/")
+		if err != nil {
+			t.Fatalf("ErrSkipAltProtocol not honored: %v", err)
+			return
+		}
+		b := ""
+		if resp.Body != nil {
+			bb, _ := io.ReadAll(&resp.Body)
+			b = string(bb[:])
+		}
+		if b != "served" {
+			t.Errorf("body %q", b)
+		}
+	})
+}
+
+// redirectRT answers the first request with a redirect to target and
+// records the headers of the second.
+type redirectRT struct {
+	target string
+	hops   cell.Cell[int]
+}
+
+var redirectBodiesClosed atomic.Int64
+
+type closeCounter struct {
+	r strings.Reader
+}
+
+func (c *closeCounter) Read(p []byte) (int, error) { return c.r.Read(p) }
+func (c *closeCounter) Close() error {
+	redirectBodiesClosed.Add(1)
+	return nil
+}
+
+async func (rt *const redirectRT) RoundTrip(req *http.Request) (http.Response, error) {
+	rt.hops.Set(rt.hops.Get() + 1)
+	if rt.hops.Get() == 1 {
+		h := http.Header{}
+		h.Set("Location", rt.target)
+		return http.Response{StatusCode: 302, Header: h, Body: new(closeCounter{r: strings.NewReader("moved")}), Request: new(req.WithContext(context.Background()))}, nil
+	}
+	return http.Response{StatusCode: 200, Header: http.Header{}, Body: new(closeCounter{r: strings.NewReader("done")}), Request: new(req.WithContext(context.Background()))}, nil
+}
+
+func TestRedirectStripsCredentials(t *testing.T) {
+	cases := []struct {
+		from, to string
+		keep     bool
+	}{
+		{"https://example.com/a", "http://example.com/b", false},     // downgrade
+		{"http://example.com/a", "http://example.com:8080/b", false}, // other port
+		{"http://example.com:81/a", "http://example.com:82/b", false},
+		{"http://example.com/a", "http://other.com/b", false},
+		{"http://example.com/a", "http://example.com/b", true},
+		{"http://example.com/a", "http://sub.example.com/b", true},
+		{"http://example.com/a", "https://example.com/b", true}, // upgrade, default ports
+	}
+	for _, c := range cases {
+		rt := redirectRT{target: c.to}
+		client := http.Client{Transport: http.RoundTripperOf(move rt)}
+		req, _ := http.NewRequest("GET", c.from, nil)
+		req.Header.Set("Authorization", "Bearer secret")
+		req.Header.Set("Cookie", "sid=secret")
+		before := redirectBodiesClosed.Load()
+		var resp http.Response
+		var err error
+		block(async func() { resp, err = await client.Do(&req) })
+		if err != nil {
+			t.Errorf("%s -> %s: %v", c.from, c.to, err)
+			continue
+		}
+		if resp.Body != nil {
+			resp.Body.Close()
+		}
+		// rt was moved into the client; read the result from the request
+		// the transport saw via the response's Request.
+		got := ""
+		if resp.Request != nil {
+			got = resp.Request.Header.Get("Authorization")
+		}
+		if c.keep && got == "" || !c.keep && got != "" {
+			t.Errorf("%s -> %s: Authorization %q, keep %v", c.from, c.to, got, c.keep)
+		}
+		gotCookie := ""
+		if resp.Request != nil {
+			gotCookie = resp.Request.Header.Get("Cookie")
+		}
+		if !c.keep && gotCookie != "" {
+			t.Errorf("%s -> %s: Cookie %q forwarded", c.from, c.to, gotCookie)
+		}
+		// The redirect response's body was closed (plus the final one).
+		if n := redirectBodiesClosed.Load() - before; n != 2 {
+			t.Errorf("%s -> %s: %d bodies closed, want 2", c.from, c.to, n)
+		}
+	}
+}
+
+// countFS is a file system whose one file, big.txt, counts the bytes read
+// from it.
+var countFSRead atomic.Int64
+
+const countFSSize = 1 << 20
+
+type countFS struct {
+	unused int
+}
+
+type countInfo struct {
+	unused int
+}
+
+func (countInfo) Name() string       { return "big.txt" }
+func (countInfo) Size() int64        { return countFSSize }
+func (countInfo) Mode() fs.FileMode  { return 0444 }
+func (countInfo) ModTime() time.Time { return time.Unix(1e9, 0) }
+func (countInfo) IsDir() bool        { return false }
+
+type countFile struct {
+	off int64
+}
+
+func (f *countFile) Stat() (?Box[fs.FileInfo], error) { return new(countInfo{}), nil }
+func (f *countFile) Read(p []byte) (int, error) {
+	if f.off >= countFSSize {
+		return 0, io.EOF
+	}
+	n := min(int64(len(p)), countFSSize-f.off)
+	for i := 0; i < int(n); i++ {
+		p[i] = 'a' + byte((f.off+int64(i))%26)
+	}
+	f.off += n
+	countFSRead.Add(n)
+	return int(n), nil
+}
+func (f *countFile) Close() error { return nil }
+
+func (c countFS) Open(name string) (?Box[fs.File], error) {
+	if name != "big.txt" {
+		return nil, new(fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist})
+	}
+	return new(countFile{}), nil
+}
+
+func (c countFS) ReadDir(name string) (Vec[Box[fs.DirEntry]], error) {
+	return Vec[Box[fs.DirEntry]]{}, new(fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist})
+}
+
+// FileServerFS reads only what it sends: nothing for HEAD or 304, a
+// range's bytes for a Range request.
+func TestFileServerFSStreams(t *testing.T) {
+	withServer(t, func(rt exec.Rt) http.Server {
+		return http.Server{Handler: http.FileServerFS(new(countFS{}))}
+	}, async func(rt exec.Rt, addr string) {
+		check := async func(what string, raw string, maxRead int64, want string) {
+			before := countFSRead.Load()
+			got := await rawExchange(rt, addr, raw, 5*time.Second)
+			read := countFSRead.Load() - before
+			if read > maxRead {
+				t.Errorf("%s: read %d bytes of the file, want <= %d", what, read, maxRead)
+			}
+			if !strings.Contains(got, want) {
+				t.Errorf("%s: response %q lacks %q", what, got[:min(len(got), 300)], want)
+			}
+		}
+		await check("HEAD", "HEAD /big.txt HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n", 0, "Content-Length: 1048576")
+		await check("304", "GET /big.txt HTTP/1.1\r\nHost: h\r\nIf-Modified-Since: "+time.Unix(2e9, 0).UTC().Format(http.TimeFormat)+"\r\nConnection: close\r\n\r\n", 0, "304 Not Modified")
+		await check("Range", "GET /big.txt HTTP/1.1\r\nHost: h\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n", 32<<10, "abcdefghij")
+		await check("multi-range", "GET /big.txt HTTP/1.1\r\nHost: h\r\nRange: bytes=0-1,26-27\r\nConnection: close\r\n\r\n", 64<<10, "multipart/byteranges")
+	})
+}
+
+func TestShutdownHooksOnceAndCloseStopsListening(t *testing.T) {
+	hooks := rc.New[cell.Cell[int]](cell.NewCell[int](0))
+	rt, err := exec.New()
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	defer rt.Close()
+	ln, lerr := rt.ListenTCP(netip.MustParseAddrPort("127.0.0.1:0"))
+	if lerr != nil {
+		t.Fatal(lerr)
+		return
+	}
+	addr := ln.Addr().String()
+	srv := http.Server{Handler: handler(async func(w *http.ResponseWriter, r *http.Request) {})}
+	h := hooks
+	srv.RegisterOnShutdown(move func() { (*h).Set((*h).Get() + 1) })
+	var hold ?exec.Listener = move ln
+	_ = rt.Block(async func() {
+		_, _ = await future.Join[struct{}, struct{}](async func() struct{} {
+			if l := mem.Take(&hold); l != nil {
+				_ = await srv.ServeOn(rt, move l)
+			}
+			return struct{}{}
+		}, async func() struct{} {
+			await rt.Sleep(20 * time.Millisecond)
+			srv.Close()
+			await rt.Sleep(20 * time.Millisecond) // the listener closes on the executor's next turn
+			if c, derr := await dial(rt, addr); derr == nil {
+				_ = move c
+				t.Errorf("listener still accepting after Close")
+			}
+			_ = await srv.Shutdown(context.Background())
+			_ = await srv.Shutdown(context.Background())
+			return struct{}{}
+		})
+	})
+	if n := (*hooks).Get(); n != 1 {
+		t.Errorf("RegisterOnShutdown hook ran %d times, want 1", n)
+	}
+}
+

@@ -1,0 +1,749 @@
+// Native linking for goc: system linker invocation, `//goc:` link directives,
+// sanitizer builds and bare-metal images.
+package main
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// llvmTool finds an LLVM tool: in $GOC_LLVM_DIR/bin, then Homebrew's
+// llvm@22, then on PATH.
+func llvmTool(name string) string {
+	dirs := Vec[string]{}
+	if d := os.Getenv("GOC_LLVM_DIR"); d != "" {
+		dirs = append(dirs, d)
+	}
+	dirs = append(dirs, "/opt/homebrew/opt/llvm@22")
+	dirs = append(dirs, "/opt/homebrew/opt/lld")
+	dirs = append(dirs, "/usr/local/opt/lld")
+	for _, d := range dirs {
+		p := filepath.Join(d, "bin", name)
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return name
+}
+
+func directiveValue(prog *const Program, key string) string {
+	if prog.MainPkg < 0 || prog.MainPkg >= len(prog.Packages) {
+		return ""
+	}
+	var fids *const Vec[int] = &prog.Packages[prog.MainPkg].FileIDs
+	for i := 0; i < len(fids); i++ {
+		fi := fids[i]
+		for di := 0; di < len(prog.Tree.Files[fi].Directives); di++ {
+			d := prog.Tree.Files[fi].Directives[di]
+			if strings.HasPrefix(d, key+" ") {
+				return strings.TrimSpace(d[len(key)+1:])
+			}
+		}
+	}
+	return ""
+}
+
+// linkArgsFromDirectives collects the linker inputs of every package's
+// `//goc:ldflags`, `//goc:pkg-config` and (from C imports) `libpath` lines.
+// The main package and the standard library may pass any flag. Any other
+// package (a dependency) only names libraries: `-lname`, `-Ldir`, `-Fdir`,
+// `-framework Name`, `-Wl,-rpath,dir` and library or object files; anything
+// else (`-fplugin=`, `-B`, `-fuse-ld=`, `@file`, ...) could run code on the
+// build host, so it is an error.
+func linkArgsFromDirectives(prog *Program) (Vec[string], error) {
+	args := Vec[string]{}
+	bridgeDir := findRepoAsset("bridge/llvm")
+	// `//goc:ldflags OS ...` lines are for the target's system (03 2.2).
+	osName := ""
+	for _, o := range []string{"darwin", "linux", "windows", "none", "wasip1", "wasip2"} {
+		if prog.BuildTags[o] {
+			osName = o
+		}
+	}
+	for pi := 0; pi < len(prog.Packages); pi++ {
+		trusted := pi == prog.MainPkg || prog.Packages[pi].IsStd
+		pkgDir := prog.Packages[pi].Dir
+		if ad, aerr := filepath.Abs(pkgDir); aerr == nil {
+			pkgDir = ad
+		}
+		// Relative files resolve up to the module root (the main module's
+		// directory for its packages; the package itself for others).
+		stopDir := pkgDir
+		if prog.Mod.Dir != "" && (pkgDir == prog.Mod.Dir || strings.HasPrefix(pkgDir, prog.Mod.Dir+"/")) {
+			stopDir = prog.Mod.Dir
+		}
+		if pi == prog.MainPkg && prog.Mod.Dir == "" {
+			stopDir = ""
+		}
+		var fids *const Vec[int] = &prog.Packages[pi].FileIDs
+		for k := 0; k < len(fids); k++ {
+			fi := fids[k]
+			src := prog.Tree.Files[fi].Path
+			for di := 0; di < len(prog.Tree.Files[fi].Directives); di++ {
+				d := prog.Tree.Files[fi].Directives[di]
+				pkgArgs := Vec[string]{}
+				if strings.HasPrefix(d, "libpath ") {
+					p := strings.TrimSpace(d[8:])
+					if p != "" {
+						if !trusted && !(strings.HasPrefix(p, "/") && isLinkFile(p)) {
+							return args, errors.New(src + ": //goc:libpath " + p + ": a dependency may only name an absolute library file")
+						}
+						args = append(args, p)
+					}
+					continue
+				} else if strings.HasPrefix(d, "ldflags ") {
+					fs := strings.Fields(strings.TrimSpace(d[8:]))
+					start := 0
+					if len(fs) > 0 && ldflagsOSList(fs[0]) {
+						if !ldflagsOSMatch(fs[0], osName) {
+							continue
+						}
+						start = 1
+					}
+					for ai := start; ai < len(fs); ai++ {
+						pkgArgs = append(pkgArgs, resolveLinkPath(fs[ai], src, stopDir))
+					}
+				} else if strings.HasPrefix(d, "pkg-config ") {
+					name := strings.TrimSpace(d[11:])
+					if !validPkgConfigName(name) {
+						return args, errors.New(src + ": //goc:pkg-config " + strconv.Quote(name) + ": not a package name")
+					}
+					pc := exec.Command("pkg-config", "--libs", "--", name)
+					if bridgeDir != "" {
+						pcPath := bridgeDir
+						if existing := os.Getenv("PKG_CONFIG_PATH"); existing != "" {
+							pcPath = bridgeDir + ":" + existing
+						}
+						pc.SetEnv("PKG_CONFIG_PATH", pcPath)
+					}
+					out, err := pc.OutputString()
+					if err != nil {
+						return args, errors.New(src + ": pkg-config --libs " + name + ": " + err.Error() + "\n" + out)
+					}
+					for _, f := range strings.Fields(strings.TrimSpace(out)) {
+						pkgArgs = append(pkgArgs, f)
+					}
+				} else {
+					continue
+				}
+				if !trusted {
+					for ai := 0; ai < len(pkgArgs); ai++ {
+						a := pkgArgs[ai]
+						if a == "-framework" && ai+1 < len(pkgArgs) && safeLinkWord(pkgArgs[ai+1]) {
+							ai++
+							continue
+						}
+						if !safeDependencyLinkArg(a) {
+							return args, errors.New(src + ": linker flag " + strconv.Quote(a) + " is not allowed in a dependency (only -l, -L, -F, -framework, -Wl,-rpath and library files)")
+						}
+					}
+				}
+				for _, a := range pkgArgs {
+					args = append(args, a)
+				}
+			}
+		}
+	}
+	return args, nil
+}
+
+// ldflagsOSList: the first word of `//goc:ldflags` names systems
+// (`darwin`, `linux|wasip1`, 03 2.2).
+func ldflagsOSList(w string) bool {
+	for _, o := range strings.Split(w, "|") {
+		if !isKnownOS(o) {
+			return false
+		}
+	}
+	return true
+}
+
+// ldflagsOSMatch: the target's system is one of the list.
+func ldflagsOSMatch(w string, osName string) bool {
+	for _, o := range strings.Split(w, "|") {
+		if o == osName {
+			return true
+		}
+	}
+	return false
+}
+
+// isLinkFile reports whether a path names a library or object file.
+func isLinkFile(p string) bool {
+	return strings.HasSuffix(p, ".a") || strings.HasSuffix(p, ".o") ||
+		strings.HasSuffix(p, ".dylib") || strings.HasSuffix(p, ".so") || strings.HasSuffix(p, ".tbd")
+}
+
+// safeLinkWord: a library, framework or directory name with no character a
+// driver or shell gives meaning to.
+func safeLinkWord(s string) bool {
+	if s == "" || s[0] == '-' || s[0] == '@' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == '+' || c == '/') {
+			return false
+		}
+	}
+	return true
+}
+
+// safeDependencyLinkArg: what a dependency's link directives may pass.
+func safeDependencyLinkArg(a string) bool {
+	if len(a) > 2 && (strings.HasPrefix(a, "-l") || strings.HasPrefix(a, "-L") || strings.HasPrefix(a, "-F")) {
+		return safeLinkWord(a[2:])
+	}
+	if strings.HasPrefix(a, "-Wl,-rpath,") {
+		return safeLinkWord(a[len("-Wl,-rpath,"):])
+	}
+	return safeLinkWord(a) && isLinkFile(a)
+}
+
+// validPkgConfigName: a pkg-config package name (never an option).
+func validPkgConfigName(name string) bool {
+	if name == "" || name[0] == '-' {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == '+') {
+			return false
+		}
+	}
+	return true
+}
+
+// sanitizeAttrs are the function attributes that make clang's sanitizer
+// passes instrument functions loaded from `.ll` IR (they only instrument
+// functions that carry them).
+func sanitizeAttrs(sanitize string) string {
+	attrs := ""
+	for _, s := range strings.Split(sanitize, ",") {
+		switch strings.TrimSpace(s) {
+		case "address":
+			attrs += " sanitize_address"
+		case "thread":
+			attrs += " sanitize_thread"
+		case "memory":
+			attrs += " sanitize_memory"
+		case "hwaddress":
+			attrs += " sanitize_hwaddress"
+		}
+	}
+	// Frame pointers in every frame, so the sanitizer's unwinder walks
+	// them all: clang's -fno-omit-frame-pointer does not reach functions
+	// read from `.ll`, and at -O0 an arm64 frame without the attribute
+	// saves x29 without setting it (its caller went missing from reports).
+	if attrs != "" {
+		attrs += " \"frame-pointer\"=\"all\""
+	}
+	return attrs
+}
+
+// addSanitizeAttrs annotates every LLVM `define` with the attributes.
+func addSanitizeAttrs(irText string, attrs string) string {
+	lines := strings.Split(irText, "\n")
+	var out strings.Builder
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if strings.HasPrefix(line, "define ") && strings.HasSuffix(line, "{") {
+			openIdx := strings.Index(line, "(")
+			if openIdx >= 0 {
+				depth := 0
+				closeIdx := -1
+				for j := openIdx; j < len(line); j++ {
+					if line[j] == '(' {
+						depth++
+					} else if line[j] == ')' {
+						depth--
+						if depth == 0 {
+							closeIdx = j
+							break
+						}
+					}
+				}
+				if closeIdx >= 0 {
+					line = line[:closeIdx+1] + attrs + line[closeIdx+1:]
+				}
+			}
+		}
+		out.WriteString(line)
+		if i+1 < len(lines) {
+			out.WriteString("\n")
+		}
+	}
+	return out.String()
+}
+
+// withStackScale adds to a hosted -O0 build's IR the definition of
+// goc_thread_stack_scale (runtime/cabi/rt_thread.cpp), which doubles the
+// stacks of the threads it starts: unoptimized frames are about twice as
+// large, and thread.OnStack(n) sizes n for the program's recursion depth.
+func withStackScale(ir string, optLevel int, target string) string {
+	if optLevel > 0 || target != "" {
+		return ir
+	}
+	return ir + "\n@goc_thread_stack_scale = constant i32 2, align 4\n"
+}
+
+// CompileIRWithClang compiles IR through the clang driver so sanitizer
+// instrumentation can be added (the LLVM bridge emits objects directly and
+// has no sanitizer passes).
+func CompileIRWithClang(irText string, optLevel int, sanitize string, outObj string) error {
+	dir, err := os.MkdirTemp("", "goc-san-*")
+	if err != nil {
+		return err
+	}
+	irPath := filepath.Join(dir, "in.ll")
+	irOut := irText
+	if attrs := sanitizeAttrs(sanitize); attrs != "" {
+		irOut = addSanitizeAttrs(irText, attrs)
+	}
+	if werr := os.WriteFile(irPath, irOut, 0644); werr != nil {
+		os.RemoveAll(dir)
+		return werr
+	}
+	clang := toolPath(llvmTool("clang"))
+	if clang == "" {
+		os.RemoveAll(dir)
+		return errors.New("clang not found ($GOC_LLVM_DIR, Homebrew llvm@22 or $PATH)")
+	}
+	cmd := exec.Command(clang, "-O"+strconv.Itoa(optLevel), "-fsanitize="+sanitize,
+		"-fno-sanitize-recover=all", "-fno-omit-frame-pointer", "-c", irPath, "-o", outObj)
+	out, cerr := cmd.OutputString()
+	os.RemoveAll(dir)
+	if cerr != nil {
+		return errors.New("clang sanitize compile failed: " + cerr.Error() + "\n" + out)
+	}
+	return nil
+}
+
+func LinkExecutable(objPath string, asmObjs *const Vec[string], rtLib string, outBin string, debug bool, sanitize string, prog *Program) error {
+	darwin := hostIsDarwin()
+	objDir := filepath.Dir(objPath)
+	linked := filepath.Join(objDir, "a.out")
+	dirArgs, derr := linkArgsFromDirectives(prog)
+	if derr != nil {
+		return derr
+	}
+	if _, err := os.Stat(rtLib); err != nil {
+		return errors.New("runtime library " + rtLib + ": " + err.Error())
+	}
+	if darwin && sanitize == "" && os.Getenv("GOC_LINKER") != "clang" {
+		if lcmd, ok := lldCommand(objPath, asmObjs, rtLib, linked, &dirArgs); ok {
+			if !debug {
+				// The line tables served goc.pcln (Spec34.2); no
+				// debug map in a release binary.
+				lcmd.Arg("-S")
+			}
+			out, err := lcmd.OutputString()
+			if err != nil {
+				return errors.New("link failed: " + err.Error() + "\n" + out)
+			}
+			return finishLink(linked, outBin, objDir, debug, darwin)
+		}
+	}
+	linker := toolPath(llvmTool("clang"))
+	if linker == "" {
+		return errors.New("link failed: clang not found ($GOC_LLVM_DIR, Homebrew llvm@22 or $PATH)")
+	}
+	cmd := exec.Command(linker, objPath)
+	cmd.AddArgs(*asmObjs)
+	cmd.Arg(rtLib)
+	cmd.AddArgs(dirArgs)
+	if sanitize != "" {
+		cmd.Arg("-fsanitize=" + sanitize)
+		cmd.Arg("-fno-sanitize-recover=all")
+		cmd.Arg("-fno-omit-frame-pointer")
+	}
+	// The runtime and the LLVM bridge use the platform's C++ library:
+	// libc++ on macOS, libstdc++ on Linux (what distribution LLVMs build with).
+	if darwin {
+		cmd.Arg("-lc++")
+	} else {
+		cmd.Arg("-lstdc++")
+	}
+	cmd.Arg("-lm")
+	cmd.Arg("-lpthread")
+	if !debug && sanitize == "" {
+		// The line tables served goc.pcln (Spec34.2): no DWARF or
+		// debug map in a release binary.
+		cmd.Arg("-Wl,-S")
+	}
+	if !darwin {
+		// GOCCRASH reports name the binary by its build ID (Spec34.6.2);
+		// the macOS linker always writes LC_UUID.
+		cmd.Arg("-Wl,--build-id")
+	}
+	// Link to a fixed name and move the result: the macOS linker's ad-hoc
+	// signature names the file it wrote, and its UUID hashes that, so the
+	// same program built to two paths would differ (`go build`
+	// does the same with a.out).
+	if darwin {
+		// The debug map names the temporary object and its mtime: drop the
+		// directory and zero the time; dsymutil gets the directory back.
+		cmd.Arg("-Wl,-oso_prefix," + objDir + "/")
+		cmd.SetEnv("ZERO_AR_DATE", "1")
+	}
+	cmd.Arg("-o")
+	cmd.Arg(linked)
+	out, err := cmd.OutputString()
+	if err != nil {
+		return errors.New("link failed: " + err.Error() + "\n" + out)
+	}
+	return finishLink(linked, outBin, objDir, debug, darwin)
+}
+
+func finishLink(linked string, outBin string, objDir string, debug bool, darwin bool) error {
+	if err := moveFile(linked, outBin); err != nil {
+		return errors.New("link failed: " + err.Error())
+	}
+	if debug && darwin {
+		// On macOS, generate.dSYM so lldb resolves DWARF cleanly.
+		dsym := llvmTool("dsymutil")
+		dcmd := exec.Command(dsym, "--oso-prepend-path="+objDir, outBin)
+		if out, err := dcmd.OutputString(); err != nil {
+			// The binary is fine; lldb only sees less of it.
+			errOut := os.Stderr()
+			errOut.WriteString("goc: warning: dsymutil failed (" + err.Error() + "): " + strings.TrimSpace(out) + "\n")
+		}
+	}
+	return nil
+}
+
+// lldCommand links on macOS with ld64.lld directly, with the inputs the clang
+// driver would give the system linker (a pure goc build runs
+// no clang). `-Wl,` options from `//goc:ldflags` and pkg-config are unpacked;
+// other driver-only flags are not expected there. Not ok (use the driver)
+// when lld, the SDK or an unknown driver flag is missing or present.
+func lldCommand(objPath string, asmObjs *const Vec[string], rtLib string, linked string, dirArgs *const Vec[string]) (exec.Cmd, bool) from asmObjs, dirArgs {
+	lld := toolPath(llvmTool("ld64.lld"))
+	cmd := exec.Command(lld)
+	if lld == "" {
+		return cmd, false
+	}
+	sdkCmd := exec.Command("xcrun", "--show-sdk-path")
+	sdk, serr := sdkCmd.OutputString()
+	verCmd := exec.Command("xcrun", "--show-sdk-version")
+	ver, verr := verCmd.OutputString()
+	if serr != nil || verr != nil {
+		return cmd, false
+	}
+	sdk = strings.TrimSpace(sdk)
+	ver = strings.TrimSpace(ver)
+	triple := HostTriple()
+	arch := "arm64"
+	if strings.HasPrefix(triple, "x86_64") {
+		arch = "x86_64"
+	}
+	minOS := macosMinVersion(triple, arch)
+	cmd.AddArgs(Vec[string]{"-dynamic", "-arch", arch, "-platform_version", "macos", minOS, ver, "-syslibroot", sdk, "-o", linked, objPath})
+	cmd.AddArgs(*asmObjs)
+	cmd.Arg(rtLib)
+	for _, a := range *dirArgs {
+		if strings.HasPrefix(a, "-Wl,") {
+			for _, part := range strings.Split(a[4:], ",") {
+				cmd.Arg(part)
+			}
+		} else if strings.HasPrefix(a, "-l") || strings.HasPrefix(a, "-L") || strings.HasPrefix(a, "-F") || !strings.HasPrefix(a, "-") || a == "-framework" {
+			cmd.Arg(a)
+		} else {
+			return cmd, false
+		}
+	}
+	cmd.AddArgs(Vec[string]{"-lc++", "-lm", "-lpthread", "-lSystem"})
+	if rt := compilerRtBuiltins(); rt != "" {
+		cmd.Arg(rt)
+	}
+	// As with the driver: the debug map without the temporary directory and
+	// without object mtimes (ZERO_AR_DATE), for reproducible builds.
+	cmd.Arg("-oso_prefix")
+	cmd.Arg(filepath.Dir(objPath) + "/")
+	cmd.SetEnv("ZERO_AR_DATE", "1")
+	return cmd, true
+}
+
+// macosMinVersion is the deployment target the objects were compiled for:
+// the version in the host triple, which the LLVM bridge and clang also use
+// (`arm64-apple-macosx26.0.0`, or a Darwin kernel version as LLVM maps it:
+// darwin20-24 are macOS 11-15, darwin25 on are macOS 26 on). A lower one
+// makes ld64.lld warn about every object; without one, the oldest macOS
+// the architecture runs.
+func macosMinVersion(triple string, arch string) string {
+	if i := strings.Index(triple, "-macosx"); i >= 0 {
+		v := triple[i+len("-macosx"):]
+		ok := v != ""
+		for j := 0; j < len(v); j++ {
+			if !((v[j] >= '0' && v[j] <= '9') || v[j] == '.') {
+				ok = false
+			}
+		}
+		if ok {
+			return v
+		}
+	}
+	if i := strings.Index(triple, "-darwin"); i >= 0 {
+		v := triple[i+len("-darwin"):]
+		if dot := strings.Index(v, "."); dot >= 0 {
+			v = v[:dot]
+		}
+		if n, err := strconv.Atoi(v); err == nil {
+			if n >= 25 {
+				return strconv.Itoa(n+1) + ".0.0"
+			}
+			if n >= 20 {
+				return strconv.Itoa(n-9) + ".0.0"
+			}
+		}
+	}
+	if arch == "x86_64" {
+		return "10.15"
+	}
+	return "11.0"
+}
+
+// toolPath is a tool's absolute path: as given when it has a directory,
+// else found on $PATH (never in the working directory); "" if missing.
+func toolPath(tool string) string {
+	if strings.Contains(tool, "/") {
+		if _, err := os.Stat(tool); err != nil {
+			return ""
+		}
+		return tool
+	}
+	p, err := exec.LookPath(tool)
+	if err != nil || !strings.HasPrefix(p, "/") {
+		return ""
+	}
+	return p
+}
+
+// compilerRtBuiltins finds compiler-rt's builtins archive beside the LLVM
+// tools (lib/clang/<version>/lib/darwin/libclang_rt.osx.a), or "".
+func compilerRtBuiltins() string {
+	clang := toolPath(llvmTool("clang"))
+	if clang == "" {
+		return ""
+	}
+	root := filepath.Dir(filepath.Dir(clang))
+	base := filepath.Join(root, "lib", "clang")
+	ents, err := os.ReadDir(base)
+	if err != nil {
+		return ""
+	}
+	for _, e := range ents {
+		cand := filepath.Join(base, e.Name(), "lib", "darwin", "libclang_rt.osx.a")
+		if _, serr := os.Stat(cand); serr == nil {
+			return cand
+		}
+	}
+	return ""
+}
+
+// hostIsDarwin reports whether goc runs on macOS (it links for its host).
+func hostIsDarwin() bool {
+	unameCmd := exec.Command("uname", "-s")
+	u, err := unameCmd.OutputString()
+	return err == nil && strings.HasPrefix(u, "Darwin")
+}
+
+// resolveLinkPath finds a relative library or object named in
+// `//goc:ldflags` (`bridge/llvm/libx.a`) in the directory of the file that
+// names it or its parents up to stopDir (the module root; "" for the file's
+// directory only), then in the toolchain ($GOC_ROOT or beside goc), so a
+// build works from any working directory. The working directory is never
+// searched: a stray archive there must not replace the one meant. A path
+// with a `..` element is taken relative to the file only; flags and other
+// arguments pass through unchanged.
+func resolveLinkPath(arg string, srcFile string, stopDir string) string {
+	if strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "/") || !isLinkFile(arg) {
+		return arg
+	}
+	dir := filepath.Dir(srcFile)
+	if ad, err := filepath.Abs(dir); err == nil {
+		dir = ad
+	}
+	first := filepath.Join(dir, arg)
+	for _, part := range strings.Split(arg, "/") {
+		if part == ".." {
+			// Relative to the file only: no walk with `..`.
+			return first
+		}
+	}
+	for {
+		cand := filepath.Join(dir, arg)
+		if _, err := os.Stat(cand); err == nil {
+			return cand
+		}
+		if stopDir == "" || dir == stopDir || !strings.HasPrefix(dir, stopDir+"/") {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir || parent == "" {
+			break
+		}
+		dir = parent
+	}
+	if asset := findRepoAsset(arg); asset != arg {
+		if _, err := os.Stat(asset); err == nil {
+			return asset
+		}
+	}
+	// Not found: the linker reports the missing file by its full name.
+	return first
+}
+
+// moveFile renames src to dst, copying when they are on different volumes.
+// The copy is written beside dst and renamed over it, so dst is either the
+// old file or the whole new one, never a truncated mix (ENOSPC, a reader
+// running it meanwhile).
+func moveFile(src string, dst string) error {
+	if err := os.Rename(src, dst); err == nil {
+		return nil
+	}
+	data, err := os.ReadFileString(src)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(dst, data, 0755); err != nil {
+		return err
+	}
+	os.Remove(src)
+	return nil
+}
+
+// writeFileAtomic writes data to a new file in dst's directory, gives it
+// mode perm, and renames it over dst.
+func writeFileAtomic(dst string, data string, perm os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, werr := f.WriteString(data)
+	if werr == nil {
+		werr = f.Chmod(perm)
+	}
+	if werr == nil {
+		werr = f.Sync()
+	}
+	cerr := f.Close()
+	if werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Rename(tmp, dst)
+	}
+	if werr != nil {
+		os.Remove(tmp)
+		return werr
+	}
+	return nil
+}
+
+// LinkBare links a target object with the core runtime and its linker script
+// (`//goc:target` / `//goc:ldflags -T...`).  It uses lld
+// directly: a bare-metal image has no libc and no host startup files.
+func LinkBare(objPath string, asmObjs *const Vec[string], outBin string, prog *Program) error {
+	bare := findRepoAsset("runtime/bare/libgoc_bare.a")
+	if ab, aerr := filepath.Abs(bare); aerr == nil {
+		bare = ab
+	}
+	runtimeDir := findRepoAsset("runtime")
+	if ad, aerr := filepath.Abs(runtimeDir); aerr == nil {
+		runtimeDir = ad
+	}
+	pkgDir := "."
+	if len(prog.Tree.Files) > 0 {
+		pkgDir = filepath.Dir(prog.Tree.Files[0].Path)
+	}
+	absOut, aerr := filepath.Abs(outBin)
+	if aerr != nil {
+		return aerr
+	}
+	dirArgs, derr := linkArgsFromDirectives(prog)
+	if derr != nil {
+		return derr
+	}
+	lld := toolPath(llvmTool("ld.lld"))
+	if lld == "" {
+		return errors.New("bare link failed: ld.lld not found")
+	}
+	cmd := exec.Command(lld)
+	cmd.Arg(objPath)
+	cmd.AddArgs(*asmObjs)
+	cmd.Arg(bare)
+	cmd.Arg("-o")
+	cmd.Arg(absOut)
+	cmd.Arg("-L" + pkgDir)
+	cmd.Arg("-L" + filepath.Dir(bare))
+	cmd.Arg("-L" + runtimeDir)
+	cmd.Arg("--gc-sections")
+	cmd.AddArgs(dirArgs)
+	cmd.SetDir(pkgDir)
+	out, err := cmd.OutputString()
+	if err != nil {
+		return errors.New("bare link failed: " + err.Error() + "\n" + out)
+	}
+	return nil
+}
+
+// findRuntimeLib is the runtime archive for a sanitizer list. A sanitized
+// build needs the runtime built with the same sanitizers: when that archive
+// is missing (or the list has no such build), it is an error, not a silent
+// fallback to the plain runtime (that run would check nothing in it).
+func findRuntimeLib(sanitize string) (string, error) {
+	name := "runtime/cabi/libgoc_rt.a"
+	if sanitize == "address" {
+		name = "runtime/cabi/libgoc_rt_asan.a"
+	} else if sanitize == "undefined" {
+		name = "runtime/cabi/libgoc_rt_ubsan.a"
+	} else if sanitize == "address,undefined" || sanitize == "undefined,address" {
+		name = "runtime/cabi/libgoc_rt_asan_ubsan.a"
+	} else if sanitize == "thread" {
+		name = "runtime/cabi/libgoc_rt_tsan.a"
+	} else if sanitize != "" {
+		return "", errors.New("-sanitize=" + sanitize + ": no runtime build for it (address, undefined, address,undefined, or thread)")
+	}
+	cand := findRepoAsset(name)
+	if _, err := os.Stat(cand); err != nil {
+		if sanitize != "" {
+			return "", errors.New("-sanitize=" + sanitize + ": " + cand + " is missing (scripts/build_cabi.sh builds it)")
+		}
+		return "", errors.New("runtime library " + cand + " is missing (scripts/build_cabi.sh builds it)")
+	}
+	return cand, nil
+}
+
+// findRepoAsset finds the standard library or runtime: under $GOC_ROOT,
+// else in the directories above the goc executable (bin/goc in a checkout).
+// The current directory is not searched, so a project's own `std` folder
+// never stands in for the standard library.
+func findRepoAsset(rel string) string {
+	if root := os.Getenv("GOC_ROOT"); root != "" {
+		return filepath.Join(root, rel)
+	}
+	exe, err := os.Executable()
+	if err == nil {
+		dir := filepath.Dir(exe)
+		for {
+			cand := filepath.Join(dir, rel)
+			if _, serr := os.Stat(cand); serr == nil {
+				return cand
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir || parent == "" {
+				break
+			}
+			dir = parent
+		}
+	}
+	return rel
+}

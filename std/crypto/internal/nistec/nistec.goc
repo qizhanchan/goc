@@ -1,0 +1,539 @@
+// Package nistec implements the elliptic curves from NIST SP 800-186.
+//
+// This package uses fiat-crypto or specialized assembly and Go code for its
+// backend field arithmetic (not math/big) and exposes constant-time, heap
+// allocation-free, byte slice-based safe APIs. Group operations use modern and
+// safe complete addition formulas where possible. The point at infinity is
+// handled and encoded according to SEC 1, Version 2.0, and invalid curve points
+// can't be represented.
+//
+// Ported from Go's crypto/internal/fips140/nistec (BSD license), with the
+// generic fiat-crypto field arithmetic for all four curves (no assembly).
+// goc: points and field elements are values and every operation returns
+// a new value. The p*_fiat64.goc, p*_element.goc and p*.goc files are written
+// by a script from Go's sources; Curve and its byte-level methods (below)
+// stand in for Go's generic Point[P] interfaces used by crypto/ecdh and
+// crypto/ecdsa.
+package nistec
+
+import "errors"
+
+func invertEndianness(v []byte) {
+	for i := 0; i < len(v)/2; i++ {
+		v[i], v[len(v)-1-i] = v[len(v)-1-i], v[i]
+	}
+}
+
+// lessOrEqBytes returns 1 if x <= y as big-endian numbers of the same
+// length, and 0 otherwise (Go: subtle.ConstantTimeLessOrEqBytes).
+func lessOrEqBytes(x []const byte, y []const byte) int {
+	if len(x) != len(y) {
+		return 0
+	}
+	// Compute y - x with a borrow chain from the least significant byte; x
+	// <= y iff there is no final borrow.
+	var borrow uint32
+	for i := len(x) - 1; i >= 0; i-- {
+		d := uint32(y[i]) - uint32(x[i]) - borrow
+		borrow = (d >> 8) & 1
+	}
+	return int(1 - borrow)
+}
+
+// p256Sqrt returns a square root of x and true, or false if x is not a square.
+func p256Sqrt(x P256Element) (P256Element, bool) {
+	// Since p = 3 mod 4, exponentiation by (p + 1) / 4 yields a square root candidate.
+	//
+	// The sequence of 7 multiplications and 253 squarings is derived from the
+	// following addition chain generated with github.com/mmcloughlin/addchain v0.4.0.
+	//
+	//	_10       = 2*1
+	//	_11       = 1 + _10
+	//	_1100     = _11 << 2
+	//	_1111     = _11 + _1100
+	//	_11110000 = _1111 << 4
+	//	_11111111 = _1111 + _11110000
+	//	x16       = _11111111 << 8 + _11111111
+	//	x32       = x16 << 16 + x16
+	//	return      ((x32 << 32 + 1) << 96 + 1) << 94
+	//
+	t0 := p256SquareN(x, 1)
+	t0 = x.Mul(t0)
+	t1 := p256SquareN(t0, 2)
+	t0 = t0.Mul(t1)
+	t1 = p256SquareN(t0, 4)
+	t0 = t0.Mul(t1)
+	t1 = p256SquareN(t0, 8)
+	t0 = t0.Mul(t1)
+	t1 = p256SquareN(t0, 16)
+	t0 = t0.Mul(t1)
+	t0 = p256SquareN(t0, 32)
+	t0 = x.Mul(t0)
+	t0 = p256SquareN(t0, 96)
+	t0 = x.Mul(t0)
+	t0 = p256SquareN(t0, 94)
+
+	// Check if the candidate t0 is indeed a square root of x.
+	t1 = t0.Square()
+	if t1.Equal(x) != 1 {
+		return x, false
+	}
+	return t0, true
+}
+
+// p256SquareN returns x squared n times. n must be at least 1.
+func p256SquareN(x P256Element, n int) P256Element {
+	e := x.Square()
+	for i := 1; i < n; i++ {
+		e = e.Square()
+	}
+	return e
+}
+
+// p224Sqrt returns a square root of x and true, or false if x is not a square.
+func p224Sqrt(x P224Element) (P224Element, bool) {
+	candidate := p224SqrtCandidate(x)
+	square := candidate.Square()
+	if square.Equal(x) != 1 {
+		return x, false
+	}
+	return candidate, true
+}
+
+// p224SqrtCandidate returns a square root candidate for x, using the
+// Tonelli-Shanks algorithm (P-224's p = 1 mod 4).
+func p224SqrtCandidate(x P224Element) P224Element {
+	// Since p = 1 mod 4, we can't use the exponentiation by (p + 1) / 4 like
+	// for the other primes. Instead, implement a variation of Tonelli–Shanks.
+	// The constant-time implementation is adapted from Thomas Pornin's ecGFp5.
+	//
+	// https://github.com/pornin/ecgfp5/blob/82325b965/rust/src/field.rs#L337-L385
+
+	// p = q*2^n + 1 with q odd -> q = 2^128 - 1 and n = 96
+	// g^(2^n) = 1 -> g = 11 ^ q (where 11 is the smallest non-square)
+	// GG[j] = g^(2^j) for j = 0 to n-1 (Go computes the table once.)
+	var p224GG [96]P224Element
+	p224GG[0], _ = p224ElementFromBytes([]const byte{0x6a, 0x0f, 0xec, 0x67,
+		0x85, 0x98, 0xa7, 0x92, 0x0c, 0x55, 0xb2, 0xd4,
+		0x0b, 0x2d, 0x6f, 0xfb, 0xbe, 0xa3, 0xd8, 0xce,
+		0xf3, 0xfb, 0x36, 0x32, 0xdc, 0x69, 0x1b, 0x74})
+	for i := 1; i < 96; i++ {
+		p224GG[i] = p224GG[i-1].Square()
+	}
+
+	// r <- x^((q+1)/2) = x^(2^127)
+	// v <- x^q = x^(2^128-1)
+
+	// Compute x^(2^127-1) first.
+	//
+	// The sequence of 10 multiplications and 126 squarings is derived from the
+	// following addition chain generated with github.com/mmcloughlin/addchain v0.4.0.
+	//
+	//	_10      = 2*1
+	//	_11      = 1 + _10
+	//	_110     = 2*_11
+	//	_111     = 1 + _110
+	//	_111000  = _111 << 3
+	//	_111111  = _111 + _111000
+	//	_1111110 = 2*_111111
+	//	_1111111 = 1 + _1111110
+	//	x12      = _1111110 << 5 + _111111
+	//	x24      = x12 << 12 + x12
+	//	i36      = x24 << 7
+	//	x31      = _1111111 + i36
+	//	x48      = i36 << 17 + x24
+	//	x96      = x48 << 48 + x48
+	//	return     x96 << 31 + x31
+	//
+	var t0 P224Element
+	var t1 P224Element
+
+	r := x.Square()
+	r = x.Mul(r)
+	r = r.Square()
+	r = x.Mul(r)
+	t0 = r.Square()
+	for s := 1; s < 3; s++ {
+		t0 = t0.Square()
+	}
+	t0 = r.Mul(t0)
+	t1 = t0.Square()
+	r = x.Mul(t1)
+	for s := 0; s < 5; s++ {
+		t1 = t1.Square()
+	}
+	t0 = t0.Mul(t1)
+	t1 = t0.Square()
+	for s := 1; s < 12; s++ {
+		t1 = t1.Square()
+	}
+	t0 = t0.Mul(t1)
+	t1 = t0.Square()
+	for s := 1; s < 7; s++ {
+		t1 = t1.Square()
+	}
+	r = r.Mul(t1)
+	for s := 0; s < 17; s++ {
+		t1 = t1.Square()
+	}
+	t0 = t0.Mul(t1)
+	t1 = t0.Square()
+	for s := 1; s < 48; s++ {
+		t1 = t1.Square()
+	}
+	t0 = t0.Mul(t1)
+	for s := 0; s < 31; s++ {
+		t0 = t0.Square()
+	}
+	r = r.Mul(t0)
+
+	// v = x^(2^127-1)^2 * x
+	v := r.Square()
+	v = v.Mul(x)
+
+	// r = x^(2^127-1) * x
+	r = r.Mul(x)
+
+	// for i = n-1 down to 1:
+	//     w = v^(2^(i-1))
+	//     if w == -1 then:
+	//         v <- v*GG[n-i]
+	//         r <- r*GG[n-i-1]
+
+	p224MinusOne := P224Element{}.Sub(p224One())
+
+	for i := 96 - 1; i >= 1; i-- {
+		w := v
+		for j := 0; j < i-1; j++ {
+			w = w.Square()
+		}
+		cond := w.Equal(p224MinusOne)
+		v = p224Select(v.Mul(p224GG[96-i]), v, cond)
+		r = p224Select(r.Mul(p224GG[96-i-1]), r, cond)
+	}
+	return r
+}
+
+// Curve identifies one of the four NIST curves for the byte-level
+// operations below.
+type Curve int
+
+const (
+	P224 Curve = 224
+	P256 Curve = 256
+	P384 Curve = 384
+	P521 Curve = 521
+)
+
+// ElementLength returns the length in bytes of a field element (and of a
+// scalar) of c.
+func (c Curve) ElementLength() int {
+	switch c {
+	case P224:
+		return 28
+	case P256:
+		return 32
+	case P384:
+		return 48
+	}
+	return 66
+}
+
+var errCurve = errors.New("nistec: unknown curve")
+
+// CheckPoint returns an error if b is not a valid encoding (SEC 1
+// compressed, uncompressed or infinity) of a point on c.
+func (c Curve) CheckPoint(b []const byte) error {
+	switch c {
+	case P224:
+		var p P224Point
+		return p.SetBytes(b)
+	case P256:
+		var p P256Point
+		return p.SetBytes(b)
+	case P384:
+		var p P384Point
+		return p.SetBytes(b)
+	case P521:
+		var p P521Point
+		return p.SetBytes(b)
+	}
+	return errCurve
+}
+
+// Generator returns the uncompressed encoding of the generator of c.
+func (c Curve) Generator() Vec[byte] {
+	switch c {
+	case P224:
+		var p P224Point
+		p.SetGenerator()
+		return p.Bytes()
+	case P256:
+		var p P256Point
+		p.SetGenerator()
+		return p.Bytes()
+	case P384:
+		var p P384Point
+		p.SetGenerator()
+		return p.Bytes()
+	}
+	var p P521Point
+	p.SetGenerator()
+	return p.Bytes()
+}
+
+// ScalarBaseMult returns the uncompressed encoding of scalar * G; scalar
+// is big-endian and ElementLength bytes long.
+func (c Curve) ScalarBaseMult(scalar []const byte) (Vec[byte], error) {
+	switch c {
+	case P224:
+		p, err := P224ScalarBaseMult(scalar)
+		if err != nil {
+			return Vec[byte]{}, err
+		}
+		return p.Bytes(), nil
+	case P256:
+		p, err := P256ScalarBaseMult(scalar)
+		if err != nil {
+			return Vec[byte]{}, err
+		}
+		return p.Bytes(), nil
+	case P384:
+		p, err := P384ScalarBaseMult(scalar)
+		if err != nil {
+			return Vec[byte]{}, err
+		}
+		return p.Bytes(), nil
+	case P521:
+		p, err := P521ScalarBaseMult(scalar)
+		if err != nil {
+			return Vec[byte]{}, err
+		}
+		return p.Bytes(), nil
+	}
+	return Vec[byte]{}, errCurve
+}
+
+// ScalarMult returns the uncompressed encoding of scalar * q, where q is
+// an encoded point and scalar a big-endian integer of any length.
+func (c Curve) ScalarMult(q []const byte, scalar []const byte) (Vec[byte], error) {
+	switch c {
+	case P224:
+		var p P224Point
+		if err := p.SetBytes(q); err != nil {
+			return Vec[byte]{}, err
+		}
+		r, err := p.ScalarMult(scalar)
+		if err != nil {
+			return Vec[byte]{}, err
+		}
+		return r.Bytes(), nil
+	case P256:
+		var p P256Point
+		if err := p.SetBytes(q); err != nil {
+			return Vec[byte]{}, err
+		}
+		r, err := p.ScalarMult(scalar)
+		if err != nil {
+			return Vec[byte]{}, err
+		}
+		return r.Bytes(), nil
+	case P384:
+		var p P384Point
+		if err := p.SetBytes(q); err != nil {
+			return Vec[byte]{}, err
+		}
+		r, err := p.ScalarMult(scalar)
+		if err != nil {
+			return Vec[byte]{}, err
+		}
+		return r.Bytes(), nil
+	case P521:
+		var p P521Point
+		if err := p.SetBytes(q); err != nil {
+			return Vec[byte]{}, err
+		}
+		r, err := p.ScalarMult(scalar)
+		if err != nil {
+			return Vec[byte]{}, err
+		}
+		return r.Bytes(), nil
+	}
+	return Vec[byte]{}, errCurve
+}
+
+// Add returns the uncompressed encoding of p1 + p2.
+func (c Curve) Add(p1 []const byte, p2 []const byte) (Vec[byte], error) {
+	switch c {
+	case P224:
+		var a P224Point
+		var b P224Point
+		if err := a.SetBytes(p1); err != nil {
+			return Vec[byte]{}, err
+		}
+		if err := b.SetBytes(p2); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.Add(b).Bytes(), nil
+	case P256:
+		var a P256Point
+		var b P256Point
+		if err := a.SetBytes(p1); err != nil {
+			return Vec[byte]{}, err
+		}
+		if err := b.SetBytes(p2); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.Add(b).Bytes(), nil
+	case P384:
+		var a P384Point
+		var b P384Point
+		if err := a.SetBytes(p1); err != nil {
+			return Vec[byte]{}, err
+		}
+		if err := b.SetBytes(p2); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.Add(b).Bytes(), nil
+	case P521:
+		var a P521Point
+		var b P521Point
+		if err := a.SetBytes(p1); err != nil {
+			return Vec[byte]{}, err
+		}
+		if err := b.SetBytes(p2); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.Add(b).Bytes(), nil
+	}
+	return Vec[byte]{}, errCurve
+}
+
+// Double returns the uncompressed encoding of 2 * p.
+func (c Curve) Double(p []const byte) (Vec[byte], error) {
+	switch c {
+	case P224:
+		var a P224Point
+		if err := a.SetBytes(p); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.Double().Bytes(), nil
+	case P256:
+		var a P256Point
+		if err := a.SetBytes(p); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.Double().Bytes(), nil
+	case P384:
+		var a P384Point
+		if err := a.SetBytes(p); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.Double().Bytes(), nil
+	case P521:
+		var a P521Point
+		if err := a.SetBytes(p); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.Double().Bytes(), nil
+	}
+	return Vec[byte]{}, errCurve
+}
+
+// Compress returns the compressed encoding of the encoded point p.
+func (c Curve) Compress(p []const byte) (Vec[byte], error) {
+	switch c {
+	case P224:
+		var a P224Point
+		if err := a.SetBytes(p); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.BytesCompressed(), nil
+	case P256:
+		var a P256Point
+		if err := a.SetBytes(p); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.BytesCompressed(), nil
+	case P384:
+		var a P384Point
+		if err := a.SetBytes(p); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.BytesCompressed(), nil
+	case P521:
+		var a P521Point
+		if err := a.SetBytes(p); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.BytesCompressed(), nil
+	}
+	return Vec[byte]{}, errCurve
+}
+
+// Uncompress returns the uncompressed encoding of the encoded point p.
+func (c Curve) Uncompress(p []const byte) (Vec[byte], error) {
+	switch c {
+	case P224:
+		var a P224Point
+		if err := a.SetBytes(p); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.Bytes(), nil
+	case P256:
+		var a P256Point
+		if err := a.SetBytes(p); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.Bytes(), nil
+	case P384:
+		var a P384Point
+		if err := a.SetBytes(p); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.Bytes(), nil
+	case P521:
+		var a P521Point
+		if err := a.SetBytes(p); err != nil {
+			return Vec[byte]{}, err
+		}
+		return a.Bytes(), nil
+	}
+	return Vec[byte]{}, errCurve
+}
+
+// ScalarMultX returns the x-coordinate of scalar * q (ECDH), or an error if
+// the result is the point at infinity.
+func (c Curve) ScalarMultX(q []const byte, scalar []const byte) (Vec[byte], error) {
+	switch c {
+	case P224:
+		var p P224Point
+		if err := p.SetBytes(q); err != nil {
+			return Vec[byte]{}, err
+		}
+		r, _ := p.ScalarMult(scalar)
+		return r.BytesX()
+	case P256:
+		var p P256Point
+		if err := p.SetBytes(q); err != nil {
+			return Vec[byte]{}, err
+		}
+		r, _ := p.ScalarMult(scalar)
+		return r.BytesX()
+	case P384:
+		var p P384Point
+		if err := p.SetBytes(q); err != nil {
+			return Vec[byte]{}, err
+		}
+		r, _ := p.ScalarMult(scalar)
+		return r.BytesX()
+	case P521:
+		var p P521Point
+		if err := p.SetBytes(q); err != nil {
+			return Vec[byte]{}, err
+		}
+		r, _ := p.ScalarMult(scalar)
+		return r.BytesX()
+	}
+	return Vec[byte]{}, errCurve
+}

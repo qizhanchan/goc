@@ -1,0 +1,1322 @@
+// Ported from Go's net/http transport.go and clientconn.go (BSD license).
+// HTTP/1.1 only, no TLS.
+package http
+
+import (
+	"bufio"
+	"bytes"
+	"cell"
+	"compress/gzip"
+	"context"
+	"errors"
+	"exec"
+	"fmt"
+	"future"
+	"io"
+	"mem"
+	"net"
+	"net/http/httptrace"
+	"net/netip"
+	"net/textproto"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+// DefaultTransport is the default implementation of [Transport] and is
+// used by [DefaultClient]. It establishes network connections as needed
+// and caches them for reuse by subsequent calls.
+// (goc: a Transport value. Like every Transport, it belongs to one
+// executor; the package-level Get, Post, Head and PostForm do not use it.)
+var DefaultTransport = Transport{
+	MaxIdleConns:          100,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+}
+
+// Transport is an implementation of [RoundTripper] that supports HTTP
+// (HTTPS and HTTP/2 are not supported in goc).
+//
+// By default, Transport caches connections for future re-use.
+// This may leave many open connections when accessing many hosts.
+// This behavior can be managed using [Transport.CloseIdleConnections] method
+// and the [Transport.MaxIdleConnsPerHost] and [Transport.DisableKeepAlives] fields.
+//
+// (goc: RoundTrip is async. A Transport belongs to one executor: its
+// pool of idle connections is not locked, so keep one per core, as with
+// sql.DB. It dials on the executor of the request (set by the Client),
+// the one given to NewTransport, or else the calling task's. A response's
+// body is read whole before RoundTrip returns, up to MaxResponseBodyBytes,
+// so the connection goes back to the pool at once.)
+type Transport struct {
+	idle cell.RefCell[map[string]Vec[persistConn]] // idle connections by "host:port"
+	rt   ?exec.Rt
+
+	altProto map[string]Box[RoundTripFunc]
+
+	// Proxy specifies a function to return a proxy for a given
+	// Request. If the function returns a non-nil error, the
+	// request is aborted with the provided error.
+	//
+	// If Proxy is nil or returns a nil *URL, no proxy is used.
+	Proxy ?Box[func(req *const Request) (?url.URL, error) & Owned]
+
+	// OnProxyConnectResponse is called when the Transport gets an HTTP response from
+	// a proxy for a CONNECT request (not used: no TLS).
+	OnProxyConnectResponse ?Box[func(ctx context.Context, proxyURL *const url.URL, connectReq *const Request, connectRes *const Response) error & Owned]
+
+	// DialContext specifies the dial function for creating unencrypted TCP connections.
+	// If DialContext is nil (and the deprecated Dial below is also nil),
+	// then the transport dials using package net.
+	// (goc: async, and the connection is an exec.Conn of rt.)
+	DialContext ?Box[async func(ctx context.Context, rt exec.Rt, network, addr string) (exec.Conn, error) & Owned]
+
+	// Dial specifies the dial function for creating unencrypted TCP connections.
+	//
+	// Deprecated: Use DialContext instead, which allows the transport
+	// to cancel dials as soon as they are no longer needed.
+	// If both are set, DialContext takes priority.
+	Dial ?Box[async func(rt exec.Rt, network, addr string) (exec.Conn, error) & Owned]
+
+	// DialTLSContext specifies an optional dial function for creating
+	// TLS connections for non-proxied HTTPS requests (not used: no TLS).
+	DialTLSContext ?Box[func(ctx context.Context, network, addr string) (net.Conn, error) & Owned]
+
+	// DialTLS specifies an optional dial function for creating
+	// TLS connections for non-proxied HTTPS requests (not used: no TLS).
+	//
+	// Deprecated: Use DialTLSContext instead.
+	DialTLS ?Box[func(network, addr string) (net.Conn, error) & Owned]
+
+	// TLSClientConfig specifies the TLS configuration to use with
+	// tls.Client (not used: no TLS).
+	TLSClientConfig ?tlsConfig
+
+	// TLSHandshakeTimeout specifies the maximum amount of time to
+	// wait for a TLS handshake (not used: no TLS).
+	TLSHandshakeTimeout time.Duration
+
+	// DisableKeepAlives, if true, disables HTTP keep-alives and
+	// will only use the connection to the server for a single
+	// HTTP request.
+	DisableKeepAlives bool
+
+	// DisableCompression, if true, prevents the Transport from
+	// requesting compression with an "Accept-Encoding: gzip"
+	// request header when the Request contains no existing
+	// Accept-Encoding value. If the Transport requests gzip on
+	// its own and gets a gzipped response, it's transparently
+	// decoded in the Response.Body.
+	DisableCompression bool
+
+	// MaxIdleConns controls the maximum number of idle (keep-alive)
+	// connections across all hosts. Zero means no limit.
+	MaxIdleConns int
+
+	// MaxIdleConnsPerHost, if non-zero, controls the maximum idle
+	// (keep-alive) connections to keep per-host. If zero,
+	// DefaultMaxIdleConnsPerHost is used.
+	MaxIdleConnsPerHost int
+
+	// MaxConnsPerHost optionally limits the total number of
+	// connections per host (not enforced).
+	MaxConnsPerHost int
+
+	// IdleConnTimeout is the maximum amount of time an idle
+	// (keep-alive) connection will remain idle before closing
+	// itself.
+	// Zero means no limit.
+	IdleConnTimeout time.Duration
+
+	// ResponseHeaderTimeout, if non-zero, specifies the amount of
+	// time to wait for a server's response headers after fully
+	// writing the request (including its body, if any).
+	ResponseHeaderTimeout time.Duration
+
+	// ExpectContinueTimeout, if non-zero, specifies the amount of
+	// time to wait for a server's first response headers after fully
+	// writing the request headers if the request has an
+	// "Expect: 100-continue" header. Zero means no timeout and
+	// causes the body to be sent immediately, without
+	// waiting for the server to approve.
+	ExpectContinueTimeout time.Duration
+
+	// TLSNextProto is not used (no TLS).
+	TLSNextProto map[string]bool
+
+	// ProxyConnectHeader optionally specifies headers to send to
+	// proxies during CONNECT requests (not used: no TLS).
+	ProxyConnectHeader Header
+
+	// GetProxyConnectHeader optionally specifies a func to return
+	// headers to send to proxyURL during a CONNECT request (not used).
+	GetProxyConnectHeader ?Box[func(ctx context.Context, proxyURL *const url.URL, target string) (Header, error) & Owned]
+
+	// MaxResponseHeaderBytes specifies a limit on how many
+	// response bytes are allowed in the server's response
+	// header.
+	//
+	// Zero means to use a default limit.
+	MaxResponseHeaderBytes int64
+
+	// WriteBufferSize specifies the size of the write buffer used
+	// when writing to the transport.
+	// If zero, a default (currently 4KB) is used.
+	WriteBufferSize int
+
+	// ReadBufferSize specifies the size of the read buffer used
+	// when reading from the transport.
+	// If zero, a default (currently 4KB) is used.
+	ReadBufferSize int
+
+	// ForceAttemptHTTP2 controls whether HTTP/2 is enabled (not
+	// implemented).
+	ForceAttemptHTTP2 bool
+
+	// HTTP2 configures HTTP/2 connections (not implemented).
+	HTTP2 ?HTTP2Config
+
+	// Protocols is the set of protocols supported by the transport.
+	// (goc: HTTP/1 only.)
+	Protocols ?Protocols
+
+	// MaxResponseBodyBytes is the largest response body RoundTrip reads
+	// (goc only): the body is read whole, and a larger one is an error.
+	// If zero or less, DefaultMaxResponseBodyBytes (64 MiB) is used.
+	MaxResponseBodyBytes int64
+}
+
+// DefaultMaxResponseBodyBytes is the largest response body a Transport
+// reads when Transport.MaxResponseBodyBytes is not set (goc only).
+const DefaultMaxResponseBodyBytes = 64 << 20
+
+// NewTransport returns a Transport that dials on rt when a request does
+// not say which executor it is on (goc only).
+func NewTransport(rt exec.Rt) Transport {
+	return Transport{rt: rt}
+}
+
+// persistConn is a connection to a server and the bytes read past its
+// last response.
+type persistConn struct {
+	c         exec.Conn
+	buf       Vec[byte] // from off on: read past the last response
+	off       int
+	rbuf      Vec[byte] // what one read reads into
+	eof       bool
+	idleSince time.Time
+}
+
+// Clone returns a deep copy of t's exported fields (not its idle
+// connections or registered protocols). goc: function values cannot be
+// copied (20 AB3), so the clone has none of t's hooks (Proxy, DialContext,
+// Dial, DialTLSContext, DialTLS, OnProxyConnectResponse,
+// GetProxyConnectHeader, HTTP2.CountError): set them on the clone again.
+func (t *const Transport) Clone() Transport {
+	var h2 ?HTTP2Config
+	if t.HTTP2 != nil {
+		c := &t.HTTP2
+		h2 = HTTP2Config{
+			MaxConcurrentStreams:          c.MaxConcurrentStreams,
+			StrictMaxConcurrentRequests:   c.StrictMaxConcurrentRequests,
+			MaxDecoderHeaderTableSize:     c.MaxDecoderHeaderTableSize,
+			MaxEncoderHeaderTableSize:     c.MaxEncoderHeaderTableSize,
+			MaxReadFrameSize:              c.MaxReadFrameSize,
+			MaxReceiveBufferPerConnection: c.MaxReceiveBufferPerConnection,
+			MaxReceiveBufferPerStream:     c.MaxReceiveBufferPerStream,
+			SendPingTimeout:               c.SendPingTimeout,
+			PingTimeout:                   c.PingTimeout,
+			WriteByteTimeout:              c.WriteByteTimeout,
+			PermitProhibitedCipherSuites:  c.PermitProhibitedCipherSuites,
+			CountError:                    nil,
+		}
+	}
+	return Transport{
+		Proxy:                  nil,
+		OnProxyConnectResponse: nil,
+		DialContext:            nil,
+		Dial:                   nil,
+		DialTLSContext:         nil,
+		DialTLS:                nil,
+		TLSClientConfig:        t.TLSClientConfig,
+		TLSHandshakeTimeout:    t.TLSHandshakeTimeout,
+		DisableKeepAlives:      t.DisableKeepAlives,
+		DisableCompression:     t.DisableCompression,
+		MaxIdleConns:           t.MaxIdleConns,
+		MaxIdleConnsPerHost:    t.MaxIdleConnsPerHost,
+		MaxConnsPerHost:        t.MaxConnsPerHost,
+		IdleConnTimeout:        t.IdleConnTimeout,
+		ResponseHeaderTimeout:  t.ResponseHeaderTimeout,
+		ExpectContinueTimeout:  t.ExpectContinueTimeout,
+		ProxyConnectHeader:     t.ProxyConnectHeader.Clone(),
+		GetProxyConnectHeader:  nil,
+		MaxResponseHeaderBytes: t.MaxResponseHeaderBytes,
+		MaxResponseBodyBytes:   t.MaxResponseBodyBytes,
+		rt:                     t.rt,
+		ForceAttemptHTTP2:      t.ForceAttemptHTTP2,
+		WriteBufferSize:        t.WriteBufferSize,
+		ReadBufferSize:         t.ReadBufferSize,
+		HTTP2:                  move h2,
+		Protocols:              t.Protocols,
+	}
+}
+
+// RegisterProtocol registers a new protocol with scheme.
+// The [Transport] will pass requests using the given scheme to rt.
+// It is rt's responsibility to simulate HTTP request semantics.
+//
+// RegisterProtocol can be used by other packages to provide
+// implementations of protocol schemes like "ftp" or "file".
+//
+// If rt.RoundTrip returns [ErrSkipAltProtocol], the Transport will
+// handle the [Transport.RoundTrip] itself for that one request, as if the
+// protocol were not registered.
+func (t *Transport) RegisterProtocol(scheme string, move rt Box[RoundTripFunc]) {
+	if _, exists := t.altProto[scheme]; exists {
+		panic("protocol " + scheme + " already registered")
+	}
+	t.altProto[scheme] = move rt
+}
+
+// CloseIdleConnections closes any connections which were previously
+// connected from previous requests but are now sitting idle in
+// a "keep-alive" state. It does not interrupt any connections currently
+// in use.
+func (t *const Transport) CloseIdleConnections() {
+	t.idle.With(func(m *map[string]Vec[persistConn]) { m.Clear() })
+}
+
+// maxHeaderResponseSize is the limit on a response header (Go's
+// Transport.maxHeaderResponseSize).
+func (t *const Transport) maxHeaderResponseSize() int64 {
+	if t.MaxResponseHeaderBytes > 0 {
+		return t.MaxResponseHeaderBytes
+	}
+	return 10 << 20 // conservative default; same as http2
+}
+
+// CancelRequest cancels an in-flight request by closing its connection.
+//
+// Deprecated: Use [Request.WithContext] to create a request with a
+// cancelable context instead. (goc: does nothing; a request in flight
+// is cancelled by cancelling the task that awaits it.)
+func (t *Transport) CancelRequest(req *const Request) {
+}
+
+// ProxyFromEnvironment returns the URL of the proxy to use for a
+// given request, as indicated by the environment variables
+// HTTP_PROXY, HTTPS_PROXY and NO_PROXY (or the lowercase versions
+// thereof). Requests use the proxy from the environment variable
+// matching their scheme, unless excluded by NO_PROXY.
+//
+// The environment values may be either a complete URL or a
+// "host[:port]", in which case the "http" scheme is assumed.
+// An error is returned if the value is a different form.
+//
+// A nil URL and nil error are returned if no proxy is defined in the
+// environment, or a proxy should not be used for the given request,
+// as defined by NO_PROXY.
+//
+// As a special case, if req.URL.Host is "localhost" (with or without
+// a port number), then a nil URL and nil error will be returned.
+func ProxyFromEnvironment(req *const Request) (?url.URL, error) {
+	proxy := ""
+	switch req.URL.Scheme {
+	case "http":
+		proxy = getEnvAny("HTTP_PROXY", "http_proxy")
+	case "https":
+		proxy = getEnvAny("HTTPS_PROXY", "https_proxy")
+	}
+	if proxy == "" {
+		return nil, nil
+	}
+	if !useProxy(canonicalAddr(&req.URL), getEnvAny("NO_PROXY", "no_proxy")) {
+		return nil, nil
+	}
+	u, err := url.Parse(proxy)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		// proxy was bogus. Try prepending "http://" to it and
+		// see if that parses correctly. If not, we fall
+		// through and complain about the original one.
+		u2, err2 := url.Parse("http://" + proxy)
+		if err2 == nil {
+			return u2, nil
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("invalid proxy address %q: %v", proxy, err)
+	}
+	return u, nil
+}
+
+func getEnvAny(names ...string) string {
+	for _, n := range names {
+		if val := os.Getenv(n); val != "" {
+			return val
+		}
+	}
+	return ""
+}
+
+// useProxy reports whether requests to addr should use a proxy,
+// according to the NO_PROXY or no_proxy environment variable.
+// addr is always a canonicalAddr with a host and port.
+func useProxy(addr, noProxy string) bool {
+	if len(addr) == 0 {
+		return true
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return false
+	}
+	ip := net.ParseIP(host)
+	if ip.IsLoopback() {
+		return false
+	}
+	if noProxy == "*" {
+		return false
+	}
+	host = strings.ToLower(textprotoTrim(host))
+	for _, p0 := range strings.Split(noProxy, ",") {
+		p := strings.ToLower(textprotoTrim(p0))
+		if len(p) == 0 {
+			continue
+		}
+		if h, _, e := net.SplitHostPort(p); e == nil {
+			p = h
+		}
+		if host == p {
+			return false
+		}
+		if len(p) > 0 && p[0] == '.' && (strings.HasSuffix(host, p) || host == p[1:]) {
+			// no_proxy ".foo.com" matches "bar.foo.com" or "foo.com"
+			return false
+		}
+		if p[0] != '.' && strings.HasSuffix(host, p) && host[len(host)-len(p)-1] == '.' {
+			// no_proxy "foo.com" matches "bar.foo.com"
+			return false
+		}
+	}
+	return true
+}
+
+func textprotoTrim(s string) string {
+	return strings.Trim(s, " \t\r\n")
+}
+
+// ProxyURL returns a proxy function (for use in a [Transport])
+// that always returns the same URL.
+func ProxyURL(fixedURL ?url.URL) Box[func(req *const Request) (?url.URL, error) & Owned] {
+	return new(move func(req *const Request) (?url.URL, error) {
+		return fixedURL, nil
+	})
+}
+
+// schemePort returns the default port of a scheme.
+func schemePort(scheme string) string {
+	switch scheme {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	case "socks5", "socks5h":
+		return "1080"
+	}
+	return ""
+}
+
+// canonicalAddr returns url.Host but always with a ":port" suffix.
+func canonicalAddr(u *const url.URL) string {
+	port := u.Port()
+	if port == "" {
+		port = schemePort(u.Scheme)
+	}
+	return net.JoinHostPort(u.Hostname(), port)
+}
+
+// RoundTrip implements the [RoundTripper] interface.
+//
+// For higher-level HTTP client support (such as handling of cookies
+// and redirects), see [Get], [Post], and the [Client] type.
+//
+// Like the RoundTripper interface, the error types returned
+// by RoundTrip are unspecified.
+async func (t *const Transport) RoundTrip(req *Request) (Response, error) {
+	scheme := req.URL.Scheme
+	isHTTP := scheme == "http" || scheme == "https"
+	if isHTTP {
+		if e := validateHeaders(req.Header); e != "" {
+			readAllBody(take(&req.Body))
+			return Response{}, errors.New("net/http: invalid header " + e)
+		}
+		if e := validateHeaders(req.Trailer); e != "" {
+			readAllBody(take(&req.Body))
+			return Response{}, errors.New("net/http: invalid trailer " + e)
+		}
+	}
+	if p := &t.altProto[scheme]; p != nil {
+		resp, err := await (*p)(req)
+		if err != ErrSkipAltProtocol {
+			return resp, err
+		}
+		// The registered protocol declined: handle the request here.
+	}
+	if !isHTTP {
+		readAllBody(take(&req.Body))
+		return Response{}, badStringError("unsupported protocol scheme", scheme)
+	}
+	if req.Method != "" && !validMethod(req.Method) {
+		readAllBody(take(&req.Body))
+		return Response{}, fmt.Errorf("net/http: invalid method %q", req.Method)
+	}
+	if req.URL.Host == "" {
+		readAllBody(take(&req.Body))
+		return Response{}, errors.New("http: no Host in request URL")
+	}
+	if scheme == "https" {
+		readAllBody(take(&req.Body))
+		return Response{}, errTLSUnsupported
+	}
+	var rt exec.Rt
+	if r := req.rt; r != nil {
+		rt = r
+	} else if r := t.rt; r != nil {
+		rt = r
+	} else if r := await exec.Current(); r != nil {
+		rt = r
+	} else {
+		readAllBody(take(&req.Body))
+		return Response{}, errNoExecutor
+	}
+
+	// Proxy.
+	var proxyURL ?url.URL = nil
+	if t.Proxy != nil {
+		pu, perr := t.Proxy(req)
+		if perr != nil {
+			readAllBody(take(&req.Body))
+			return Response{}, perr
+		}
+		proxyURL = pu
+	}
+	usingProxy := proxyURL != nil
+	targetAddr := canonicalAddr(&req.URL)
+	if proxyURL != nil {
+		targetAddr = canonicalAddr(&proxyURL)
+	}
+
+	// Extra headers.
+	extra := Header{}
+	requestedGzip := false
+	if !t.DisableCompression &&
+		req.Header.Get("Accept-Encoding") == "" &&
+		req.Header.Get("Range") == "" &&
+		req.Method != "HEAD" {
+		// Request gzip only, not deflate. Deflate is ambiguous and
+		// not as universally supported anyway.
+		// See: https://zlib.net/zlib_faq.html#faq39
+		requestedGzip = true
+		extra.Set("Accept-Encoding", "gzip")
+	}
+	if t.DisableKeepAlives && !req.wantsClose() && !isProtocolSwitchHeader(req.Header) {
+		extra.Set("Connection", "close")
+	}
+	if proxyURL != nil {
+		if u := proxyURL.User; u != nil {
+			if req.Header.Get("Proxy-Authorization") == "" {
+				extra.Set("Proxy-Authorization", "Basic "+basicAuth(u.Username(), u.Password() ?? ""))
+			}
+		}
+	}
+	var wire Vec[byte]
+	if err := req.appendWire(&wire, usingProxy, extra); err != nil {
+		return Response{}, err
+	}
+
+	ctx := req.ctx
+	traced := httptrace.ContextClientTrace(ctx) != nil
+	for attempt := 0; ; attempt++ {
+		if traced {
+			httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+				if tr.GetConn != nil {
+					tr.GetConn(targetAddr)
+				}
+			})
+		}
+		reused := true
+		var pc persistConn
+		if got := t.takeIdle(targetAddr); got != nil {
+			pc = move got
+		} else {
+			reused = false
+			if traced {
+				httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+					if tr.ConnectStart != nil {
+						tr.ConnectStart("tcp", targetAddr)
+					}
+				})
+			}
+			c, derr := await t.dial(ctx, rt, "tcp", targetAddr)
+			if traced {
+				httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+					if tr.ConnectDone != nil {
+						tr.ConnectDone("tcp", targetAddr, derr)
+					}
+				})
+			}
+			if derr != nil {
+				return Response{}, derr
+			}
+			pc = persistConn{c: move c}
+		}
+		if traced {
+			var idle time.Duration
+			if reused {
+				idle = time.Since(pc.idleSince)
+			}
+			info := httptrace.GotConnInfo{Conn: pc.c.LocalAddr().String(), Reused: reused, WasIdle: reused, IdleTime: idle}
+			httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+				if tr.GotConn != nil {
+					tr.GotConn(info)
+				}
+			})
+		}
+		var werr error
+		bodySent := true
+		if hl := headerEnd(wire[:]); t.ExpectContinueTimeout > 0 && hl >= 0 && hl < len(wire) && hasToken(req.Header.Get("Expect"), "100-continue") {
+			// Send the header, then the body only on a 100 or after the
+			// wait: a server that answers at once does not get it.
+			werr = await pc.c.WriteAll(wire[:hl])
+			if werr == nil {
+				send, cerr := await pc.awaitContinue(rt, t.ExpectContinueTimeout)
+				if cerr != nil {
+					werr = cerr
+				} else if send {
+					werr = await pc.c.WriteAll(wire[hl:])
+				} else {
+					bodySent = false
+				}
+			}
+		} else {
+			werr = await pc.c.WriteAll(wire[:])
+		}
+		if traced {
+			httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+				if tr.WroteHeaders != nil {
+					tr.WroteHeaders()
+				}
+			})
+			httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+				if tr.WroteRequest != nil {
+					tr.WroteRequest(httptrace.WroteRequestInfo{Err: werr})
+				}
+			})
+		}
+		if werr != nil {
+			if reused && attempt == 0 {
+				continue
+			}
+			return Response{}, werr
+		}
+		var headDeadline time.Time
+		if t.ResponseHeaderTimeout > 0 {
+			headDeadline = time.Now().Add(t.ResponseHeaderTimeout)
+		}
+		resp, sawBytes, rerr := await readResponseOn(&pc, req, t.maxHeaderResponseSize(), t.maxResponseBodySize(), rt, headDeadline)
+		if rerr == errHeaderTimeout {
+			return Response{}, rerr
+		}
+		if !bodySent {
+			pc.eof = true // the server may still read a body: do not reuse it
+		}
+		if rerr != nil {
+			if reused && !sawBytes && attempt == 0 && req.isReplayable() {
+				// The server closed the idle connection; retry on a new one.
+				continue
+			}
+			if rerr == io.EOF || rerr == io.ErrUnexpectedEOF && !sawBytes {
+				rerr = errServerClosedIdle
+			}
+			return Response{}, rerr
+		}
+		if traced {
+			httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+				if tr.GotFirstResponseByte != nil {
+					tr.GotFirstResponseByte()
+				}
+			})
+		}
+		if requestedGzip {
+			ungzipResponse(&resp)
+		}
+		if !resp.Close && !req.wantsClose() && !t.DisableKeepAlives && !pc.eof {
+			t.putIdle(targetAddr, move pc)
+			if traced {
+				httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+					if tr.PutIdleConn != nil {
+						tr.PutIdleConn(nil)
+					}
+				})
+			}
+		}
+		return resp, nil
+	}
+}
+
+var errNoExecutor = errors.New("http: no executor for the request: the calling task is not run by an exec.Rt (use NewClient or NewTransport)")
+
+func (t *const Transport) maxResponseBodySize() int64 {
+	if t.MaxResponseBodyBytes > 0 {
+		return t.MaxResponseBodyBytes
+	}
+	return DefaultMaxResponseBodyBytes
+}
+
+// ungzipResponse decodes a gzip-encoded body the Transport asked for, as
+// the caller reads it (Go's gzipReader): a small compressed body cannot
+// expand in memory before the caller asks for the data.
+func ungzipResponse(resp *Response) {
+	if !strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		return
+	}
+	if b := take(&resp.Body); b != nil {
+		resp.Body = newGzipBody(move b)
+	}
+	resp.Header.Del("Content-Encoding")
+	resp.Header.Del("Content-Length")
+	resp.ContentLength = -1
+	resp.Uncompressed = true
+}
+
+// gzipSrc is the compressed body under a gzipBody.
+type gzipSrc struct {
+	b Box[io.ReadCloser]
+}
+
+func (s *gzipSrc) Read(p []byte) (int, error) { return s.b.Read(p) }
+
+// gzipBody is a response body decompressed as it is read.
+//
+// A gzip.Reader borrows its source, and a Box[io.ReadCloser] holds only
+// Owned values (02 C5). So the reader lives in raw storage (raw), where the
+// type system does not see it, reading src through a pointer to src's heap
+// box (which stays put when the box moves). SAFETY: raw holds a live
+// gzip.Reader while live is set; Close moves it out (dropping it) before src
+// can go. A body that is never closed leaks the reader's buffers (Go's
+// bodies must be closed too).
+type gzipBody struct {
+	raw    Vec[uint64]
+	live   bool
+	err    error // from reading the gzip header
+	closed bool
+	src    Box[gzipSrc] // after raw: dropped last
+}
+
+func newGzipBody(move b Box[io.ReadCloser]) Box[io.ReadCloser] {
+	src := new(gzipSrc{b: move b})
+	var r *io.Reader = unsafe(unsafe.Cast[gzipSrc](unsafe.Of(&*src)).Raw())
+	zr, err := gzip.NewReader(r)
+	raw := make(Vec[uint64], int(unsafe.Sizeof(zr))/8+1)
+	unsafe(unsafe.Cast[gzip.Reader](unsafe.SliceData(raw[:])).Store(move zr))
+	return new(gzipBody{raw: move raw, live: true, err: err, src: move src})
+}
+
+func (g *gzipBody) Read(p []byte) (int, error) {
+	if g.closed {
+		return 0, ErrBodyReadAfterClose
+	}
+	if g.err != nil {
+		return 0, g.err
+	}
+	zr := unsafe(unsafe.Cast[gzip.Reader](unsafe.SliceData(g.raw[:])).Raw())
+	return zr.Read(p)
+}
+
+func (g *gzipBody) Close() error {
+	if g.live {
+		g.live = false
+		zr := unsafe(unsafe.Cast[gzip.Reader](unsafe.SliceData(g.raw[:])).Load())
+		_ = move zr // dropped here
+	}
+	g.closed = true
+	return g.src.b.Close()
+}
+
+var errServerClosedIdle = errors.New("http: server closed idle connection")
+
+// errHeaderTimeout is the error of a ResponseHeaderTimeout (Go's
+// errTimeout).
+var errHeaderTimeout error = new(timeoutError{"net/http: timeout awaiting response headers"})
+
+// fillBy is fill that gives up at deadline with errHeaderTimeout (the zero
+// time: never).
+async func (pc *persistConn) fillBy(rt ?exec.Rt, deadline time.Time) (bool, error) {
+	var ex exec.Rt
+	if r := rt; r != nil && !deadline.IsZero() {
+		ex = r
+	} else {
+		return await pc.fill()
+	}
+	d := time.Until(deadline)
+	if d <= 0 {
+		return false, errHeaderTimeout
+	}
+	more := false
+	var ferr error
+	timedOut := await future.Race[bool](async func() bool {
+		more, ferr = await pc.fill()
+		return false
+	}, async func() bool {
+		await ex.Sleep(d)
+		return true
+	})
+	if timedOut {
+		return false, errHeaderTimeout
+	}
+	return more, ferr
+}
+
+// awaitContinue is what a request with "Expect: 100-continue" does after
+// its header is written: it waits for the server's first response head,
+// up to timeout. It reports whether to send the body: yes on a 100
+// (which it consumes) or when the wait times out, no when the server
+// already answered (the answer stays in pc.buf for readResponseOn).
+async func (pc *persistConn) awaitContinue(rt exec.Rt, timeout time.Duration) (bool, error) {
+	deadline := time.Now().Add(timeout)
+	pc.compact()
+	for {
+		if end := headerEnd(pc.buf[pc.off:]); end >= 0 {
+			if statusOf(pc.buf[pc.off:pc.off+end]) == 100 {
+				pc.off += end
+				return true, nil
+			}
+			return false, nil
+		}
+		more, err := await pc.fillBy(rt, deadline)
+		if err == errHeaderTimeout {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !more {
+			return false, nil
+		}
+	}
+}
+
+// statusOf returns the status code of a response head, or 0.
+func statusOf(head []const byte) int {
+	i := 0
+	for i < len(head) && head[i] != ' ' {
+		i++
+	}
+	if i+4 > len(head) {
+		return 0
+	}
+	n := 0
+	for j := i + 1; j < i+4; j++ {
+		c := head[j]
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
+// fill reads more into pc.buf: false at the end of the stream (eof is
+// set) or on an error.
+async func (pc *persistConn) fill() (bool, error) {
+	if pc.eof {
+		return false, nil
+	}
+	if len(pc.rbuf) == 0 {
+		pc.rbuf = make(Vec[byte], 16<<10)
+	}
+	r, err := await pc.c.Read(pc.rbuf[:])
+	if err != nil {
+		return false, err
+	}
+	if r == 0 {
+		pc.eof = true
+		return false, nil
+	}
+	pc.buf = append(pc.buf, pc.rbuf[:r]...)
+	return true, nil
+}
+
+// compact drops the bytes before off.
+func (pc *persistConn) compact() {
+	if pc.off == 0 {
+		return
+	}
+	if pc.off >= len(pc.buf) {
+		pc.buf.Clear()
+	} else {
+		rest := Vec[byte]{}
+		rest = append(rest, pc.buf[pc.off:]...)
+		pc.buf = move rest
+	}
+	pc.off = 0
+}
+
+// readResponseOn reads a response (skipping 1xx informational responses)
+// from pc, whole, and parses it. A response header longer than maxHeader
+// bytes, or a body longer than maxBody, is an error. It also reports
+// whether any byte was read. Waiting for the head gives up at
+// headDeadline (the zero time: never) with errHeaderTimeout.
+async func readResponseOn(pc *persistConn, req *const Request, maxHeader int64, maxBody int64, rt ?exec.Rt, headDeadline time.Time) (Response, bool, error) {
+	sawBytes := false
+	method := valueOrDefault(req.Method, "GET")
+	for {
+		pc.compact() // the message starts at buf[0] (fill keeps offsets valid)
+		// The head.
+		end := -1
+		for {
+			end = headerEnd(pc.buf[pc.off:])
+			if end >= 0 {
+				break
+			}
+			if int64(len(pc.buf)-pc.off) > maxHeader {
+				return Response{}, sawBytes, fmt.Errorf("net/http: server response headers exceeded %d bytes; aborted", maxHeader)
+			}
+			more, err := await pc.fillBy(rt, headDeadline)
+			if err != nil {
+				return Response{}, sawBytes, err
+			}
+			if !more {
+				if len(pc.buf) > pc.off {
+					return Response{}, true, io.ErrUnexpectedEOF
+				}
+				return Response{}, sawBytes, io.EOF
+			}
+			sawBytes = true
+		}
+		sawBytes = true
+		if int64(end) > maxHeader {
+			return Response{}, sawBytes, fmt.Errorf("net/http: server response headers exceeded %d bytes; aborted", maxHeader)
+		}
+		// Its framing.
+		var head Response
+		var herr error
+		{
+			hr := bytes.NewReader(pc.buf[pc.off : pc.off+end])
+			hb := bufio.NewReader(&hr)
+			tp := textproto.NewReader(&hb)
+			herr = readResponseHead(&tp, &head)
+		}
+		if herr != nil {
+			return Response{}, sawBytes, herr
+		}
+		if head.StatusCode >= 100 && head.StatusCode <= 199 && head.StatusCode != 101 {
+			pc.off += end
+			continue
+		}
+		hdr := head.Header.Clone()
+		th, terr := readTransferHead(true, head.StatusCode, method, head.ProtoMajor, head.ProtoMinor, &hdr, false, maxInt64)
+		if terr != nil {
+			return Response{}, sawBytes, terr
+		}
+		bodyStart := pc.off + end
+		msgEnd := bodyStart
+		switch {
+		case th.chunked && !th.noBody:
+			var cst chunkState
+			for {
+				n, cerr := chunkedEnd(pc.buf[bodyStart:], &cst)
+				if cerr != nil {
+					return Response{}, sawBytes, cerr
+				}
+				if n >= 0 {
+					msgEnd = bodyStart + n
+					break
+				}
+				if int64(len(pc.buf)-bodyStart) > maxBody+64<<10 {
+					return Response{}, sawBytes, errBodyTooLarge
+				}
+				more, err := await pc.fill()
+				if err != nil {
+					return Response{}, sawBytes, err
+				}
+				if !more {
+					return Response{}, sawBytes, io.ErrUnexpectedEOF
+				}
+			}
+		case th.realLength > 0:
+			if th.realLength > maxBody {
+				return Response{}, sawBytes, errBodyTooLarge
+			}
+			for int64(len(pc.buf)-bodyStart) < th.realLength {
+				more, err := await pc.fill()
+				if err != nil {
+					return Response{}, sawBytes, err
+				}
+				if !more {
+					return Response{}, sawBytes, io.ErrUnexpectedEOF
+				}
+			}
+			msgEnd = bodyStart + int(th.realLength)
+		case th.realLength < 0 && th.close && !th.chunked:
+			// The body runs to the end of the connection.
+			for {
+				if int64(len(pc.buf)-bodyStart) > maxBody {
+					return Response{}, sawBytes, errBodyTooLarge
+				}
+				more, err := await pc.fill()
+				if err != nil {
+					return Response{}, sawBytes, err
+				}
+				if !more {
+					break
+				}
+			}
+			msgEnd = len(pc.buf)
+		}
+		// The whole message is in memory: parse it.
+		var resp Response
+		var perr error
+		{
+			mr := bytes.NewReader(pc.buf[pc.off:msgEnd])
+			mb := bufio.NewReader(&mr)
+			resp, perr = readResponseLimited(&mb, req, nil)
+		}
+		pc.off = msgEnd
+		if pc.off == len(pc.buf) {
+			pc.buf.Clear()
+			pc.off = 0
+		}
+		return resp, sawBytes, perr
+	}
+}
+
+var errBodyTooLarge = errors.New("http: response body larger than Transport.MaxResponseBodyBytes")
+
+// takeIdle takes an idle connection to addr from the pool.
+func (t *const Transport) takeIdle(addr string) ?persistConn {
+	var out ?persistConn
+	t.idle.With(func(m *map[string]Vec[persistConn]) {
+		if p := &(*m)[addr]; p != nil {
+			for len(*p) > 0 {
+				pc := p.Pop()
+				if pc == nil {
+					break
+				}
+				if t.IdleConnTimeout > 0 && time.Since(pc.idleSince) > t.IdleConnTimeout {
+					continue // dropped: closed
+				}
+				out = move pc
+				break
+			}
+		}
+	})
+	return out
+}
+
+async func (t *const Transport) dial(ctx context.Context, rt exec.Rt, network, addr string) (exec.Conn, error) {
+	if t.DialContext != nil {
+		return await t.DialContext(ctx, rt, network, addr)
+	}
+	if t.Dial != nil {
+		return await t.Dial(rt, network, addr)
+	}
+	// goc: an IP address is not looked up; a name is, with the C
+	// library on a thread of its own, so the executor goes on meanwhile.
+	if host, _, serr := net.SplitHostPort(addr); serr == nil {
+		if _, perr := netip.ParseAddr(host); perr == nil || host == "" {
+			ta, err := net.ResolveTCPAddr(network, addr)
+			if err != nil {
+				return _, err
+			}
+			return await rt.Dial(ta.AddrPort())
+		}
+	}
+	nw := network
+	a := addr
+	r := await exec.Offload[resolved](&rt, new(move func() resolved {
+		ta, err := net.ResolveTCPAddr(nw, a)
+		if err != nil {
+			return resolved{err: err}
+		}
+		return resolved{ap: ta.AddrPort()}
+	}))
+	if r.err != nil {
+		return _, r.err
+	}
+	return await rt.Dial(r.ap)
+}
+
+// resolved is a name lookup's result, from the thread that made it.
+type resolved struct {
+	ap  netip.AddrPort
+	err error
+}
+
+func (t *const Transport) maxIdleConnsPerHost() int {
+	if v := t.MaxIdleConnsPerHost; v != 0 {
+		return v
+	}
+	return DefaultMaxIdleConnsPerHost
+}
+
+func (t *const Transport) putIdle(addr string, move pc persistConn) {
+	pc.idleSince = time.Now()
+	perHost := t.maxIdleConnsPerHost()
+	var slot ?persistConn = move pc
+	t.idle.With(func(m *map[string]Vec[persistConn]) {
+		n := 0
+		for _, v := range *m {
+			n += len(v)
+		}
+		if t.MaxIdleConns != 0 && n >= t.MaxIdleConns {
+			return
+		}
+		if len((*m)[addr]) >= perHost {
+			return
+		}
+		if x := mem.Take(&slot); x != nil {
+			(*m)[addr] = append((*m)[addr], move x)
+		}
+	})
+	// A connection the pool did not take is dropped here: closed.
+}
+
+// A ClientConn is a client connection to an HTTP server.
+//
+// Unlike a [Transport], a ClientConn represents a single connection.
+// Most users should use a Transport rather than creating client connections directly.
+type ClientConn struct {
+	pc       ?persistConn
+	closed   error
+	reserved bool
+	inFlight bool
+	hook     ?Box[func(cc *ClientConn)]
+	lastAvailable int
+	lastInFlight  int
+	lastClosed    bool
+	disableCompression bool
+}
+
+// NewClientConn creates a new client connection to the given address.
+//
+// If scheme is "http", the connection is unencrypted.
+// If scheme is "https", the connection uses TLS (goc: not supported).
+//
+// NewClientConn always creates a new connection,
+// even if the Transport has an existing cached connection to the given host.
+//
+// The caller is responsible for closing the new connection.
+//
+// (goc: async; it dials on the Transport's executor (NewTransport), or
+// else on the calling task's (exec.Current).)
+async func (t *const Transport) NewClientConn(ctx context.Context, scheme, address string) (ClientConn, error) {
+	switch scheme {
+	case "http":
+	case "https":
+		return ClientConn{closed: errTLSUnsupported}, errTLSUnsupported
+	default:
+		err := fmt.Errorf("net/http: invalid scheme %q", scheme)
+		return ClientConn{closed: err}, err
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return ClientConn{closed: err}, err
+	}
+	if port == "" {
+		port = schemePort(scheme)
+	}
+	r := t.rt
+	if r == nil {
+		r = await exec.Current()
+	}
+	if r == nil {
+		return ClientConn{closed: errNoExecutor}, errNoExecutor
+	}
+	c, derr := await t.dial(ctx, r, "tcp", net.JoinHostPort(host, port))
+	if derr != nil {
+		return ClientConn{closed: derr}, derr
+	}
+	return ClientConn{pc: persistConn{c: move c}, lastAvailable: 1, disableCompression: t.DisableCompression}, nil
+}
+
+// Close closes the connection.
+// Outstanding RoundTrip calls are interrupted.
+func (cc *ClientConn) Close() error {
+	if cc.closed == nil {
+		cc.closed = errors.New("ClientConn closed")
+		cc.pc = nil // dropped: closed
+	}
+	cc.maybeRunStateHook()
+	return nil
+}
+
+// Err reports any fatal connection errors.
+// It returns nil if the connection is usable.
+// If it returns non-nil, the connection can no longer be used.
+func (cc *const ClientConn) Err() error {
+	return cc.closed
+}
+
+// RoundTrip implements the [RoundTripper] interface.
+//
+// The request is sent on the client connection,
+// regardless of the URL being requested or any proxy settings.
+async func (cc *ClientConn) RoundTrip(req *Request) (Response, error) {
+	if cc.closed != nil {
+		readAllBody(take(&req.Body))
+		return Response{}, cc.closed
+	}
+	if e := validateHeaders(req.Header); e != "" {
+		readAllBody(take(&req.Body))
+		return Response{}, errors.New("http: invalid header " + e)
+	}
+	if e := validateHeaders(req.Trailer); e != "" {
+		readAllBody(take(&req.Body))
+		return Response{}, errors.New("http: invalid trailer " + e)
+	}
+	if req.Method != "" && !validMethod(req.Method) {
+		readAllBody(take(&req.Body))
+		return Response{}, fmt.Errorf("http: invalid method %q", req.Method)
+	}
+	if req.URL.Host == "" {
+		readAllBody(take(&req.Body))
+		return Response{}, errors.New("http: no Host in request URL")
+	}
+	cc.reserved = false
+	cc.inFlight = true
+	var wire Vec[byte]
+	extra := Header{}
+	requestedGzip := false
+	if !cc.disableCompression && req.Header.Get("Accept-Encoding") == "" && req.Header.Get("Range") == "" && req.Method != "HEAD" {
+		requestedGzip = true
+		extra.Set("Accept-Encoding", "gzip")
+	}
+	if err := req.appendWire(&wire, false, extra); err != nil {
+		cc.inFlight = false
+		return Response{}, err
+	}
+	pc := mem.Take(&cc.pc)
+	if pc == nil {
+		cc.inFlight = false
+		cc.closed = errors.New("ClientConn closed")
+		return Response{}, cc.closed
+	}
+	if werr := await pc.c.WriteAll(wire[:]); werr != nil {
+		cc.inFlight = false
+		cc.closed = werr
+		return Response{}, werr
+	}
+	resp, _, rerr := await readResponseOn(&pc, req, 10<<20, DefaultMaxResponseBodyBytes, nil, time.Time{})
+	cc.inFlight = false
+	if rerr != nil {
+		cc.closed = rerr
+		cc.maybeRunStateHook()
+		return Response{}, rerr
+	}
+	if requestedGzip {
+		ungzipResponse(&resp)
+	}
+	if resp.Close || pc.eof {
+		cc.closed = errors.New("http: server closed connection")
+	} else {
+		cc.pc = move pc
+	}
+	cc.maybeRunStateHook()
+	return resp, nil
+}
+
+// Available reports the number of requests that may be sent
+// to the connection without blocking.
+// It returns 0 if the connection is closed.
+func (cc *const ClientConn) Available() int {
+	if cc.closed != nil || cc.reserved || cc.inFlight {
+		return 0
+	}
+	return 1
+}
+
+// InFlight reports the number of requests in flight,
+// including reserved requests.
+// It returns 0 if the connection is closed.
+func (cc *const ClientConn) InFlight() int {
+	if cc.closed == nil && (cc.reserved || cc.inFlight) {
+		return 1
+	}
+	return 0
+}
+
+// Reserve reserves a concurrency slot on the connection.
+// If Reserve returns nil, one additional RoundTrip call may be made
+// without waiting for an existing request to complete.
+//
+// The reserved concurrency slot is accounted as an in-flight request.
+// A successful call to RoundTrip will decrement the Available count
+// and increment the InFlight count.
+//
+// Each successful call to Reserve should be followed by exactly one call
+// to RoundTrip or Release, which will consume or release the reservation.
+//
+// If the connection is closed or at its concurrency limit,
+// Reserve returns an error.
+func (cc *ClientConn) Reserve() error {
+	if cc.closed != nil {
+		return cc.closed
+	}
+	if cc.reserved || cc.inFlight {
+		return errors.New("connection is unavailable")
+	}
+	cc.reserved = true
+	cc.maybeRunStateHook()
+	return nil
+}
+
+// Release releases an unused concurrency slot reserved by Reserve.
+// If there are no reserved concurrency slots, it has no effect.
+func (cc *ClientConn) Release() {
+	cc.reserved = false
+	cc.maybeRunStateHook()
+}
+
+// SetStateHook arranges for f to be called when the state of the connection changes.
+// At most one call to f is made at a time.
+// If the connection's state has changed since it was created,
+// f is called immediately in a separate goroutine.
+// f may be called synchronously from RoundTrip or Response.Body.Close.
+//
+// If SetStateHook is called multiple times, the new hook replaces the old one.
+// If f is nil, no further calls will be made to f after SetStateHook returns.
+//
+// f is called when the available concurrency on the connection increases,
+// when the number of in-flight requests decreases, or when the connection
+// is closed. (goc: f is called synchronously.)
+func (cc *ClientConn) SetStateHook(move f ?Box[func(cc *ClientConn)]) {
+	cc.hook = move f
+	cc.maybeRunStateHook()
+}
+
+func (cc *ClientConn) maybeRunStateHook() {
+	available := cc.Available()
+	inFlight := cc.InFlight()
+	closed := cc.Err() != nil
+	run := available > cc.lastAvailable || inFlight < cc.lastInFlight || closed != cc.lastClosed
+	cc.lastAvailable = available
+	cc.lastInFlight = inFlight
+	cc.lastClosed = closed
+	if run && cc.hook != nil {
+		// Taken out for the call (the hook gets cc and may replace
+		// itself), put back unless it did.
+		var h ?Box[func(cc *ClientConn)]
+		h, cc.hook = move cc.hook, nil
+		if h != nil {
+			h(cc)
+		}
+		if cc.hook == nil {
+			cc.hook = move h
+		}
+	}
+}

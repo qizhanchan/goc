@@ -1,0 +1,461 @@
+// Package expvar provides a standardized interface to public variables, such
+// as operation counters in servers.
+//
+// Ported from Go's expvar (BSD license). Differences from Go:
+//   - Int, Float, String and Map are handles: copies share the variable
+//     (each holds a sync.Mutex, which is shared like Rust's Arc<Mutex>), so
+//     NewInt returns an Int whose copy is also published. Their zero values
+//     are not usable (use the New functions; a zero Map can be Init'ed).
+//   - The registry only holds Shareable values, so Publish is generic over
+//     the published type and records a closure calling its String method;
+//     Get and Map.Get return a ?Published (Go: Var or nil) whose String
+//     calls through. Map.Add and Map.AddFloat find variables created by
+//     Add/AddFloat (Go also finds an *Int or *Float stored with Set).
+//   - Func returns the JSON text of its value (Go: any, marshalled by
+//     String); Value returns that text.
+//   - KeyValue.Value is a borrowed *const Var, valid during the Do callback.
+//   - There is no net/http: Handler is not provided, and "memstats" is not
+//     published ("cmdline" is).
+package expvar
+
+import (
+	"os"
+	"slices"
+	"strconv"
+	"sync"
+	"unicode/utf8"
+)
+
+// Var is an abstract type for all exported variables.
+type Var interface {
+	// String returns a valid JSON value for the variable.
+	// Types with String methods that do not return valid JSON
+	// (such as time.Time) must not be used as a Var.
+	String() string
+}
+
+// Int is a 64-bit integer variable that satisfies the [Var] interface.
+type Int struct {
+	i sync.Mutex[int64]
+}
+
+func newInt() Int { return Int{i: sync.NewMutex[int64](0)} }
+
+// Value returns the value of v.
+func (v Int) Value() int64 {
+	return v.i.Get()
+}
+
+// String returns v's value in JSON.
+func (v Int) String() string {
+	return strconv.FormatInt(v.i.Get(), 10)
+}
+
+// Add adds delta to v.
+func (v Int) Add(delta int64) {
+	v.i.With(func(p *int64) { *p += delta })
+}
+
+// Set sets v to value.
+func (v Int) Set(value int64) {
+	v.i.With(func(p *int64) { *p = value })
+}
+
+// Float is a 64-bit float variable that satisfies the [Var] interface.
+type Float struct {
+	f sync.Mutex[float64]
+}
+
+func newFloat() Float { return Float{f: sync.NewMutex[float64](0)} }
+
+// Value returns the value of v.
+func (v Float) Value() float64 {
+	return v.f.Get()
+}
+
+// String returns v's value in JSON.
+func (v Float) String() string {
+	return strconv.FormatFloat(v.f.Get(), 'g', -1, 64)
+}
+
+// Add adds delta to v.
+func (v Float) Add(delta float64) {
+	v.f.With(func(p *float64) { *p += delta })
+}
+
+// Set sets v to value.
+func (v Float) Set(value float64) {
+	v.f.With(func(p *float64) { *p = value })
+}
+
+// String is a string variable, and satisfies the [Var] interface.
+type String struct {
+	s sync.Mutex[string]
+}
+
+func newString() String { return String{s: sync.NewMutex[string]("")} }
+
+// Value returns the value of v.
+func (v String) Value() string {
+	return v.s.Get()
+}
+
+// String implements the [Var] interface. To get the unquoted string
+// use [String.Value].
+func (v String) String() string {
+	return string(appendJSONQuote(Vec[byte]{}, v.s.Get()))
+}
+
+// Set sets v to value.
+func (v String) Set(value string) {
+	v.s.With(func(p *string) { *p = value })
+}
+
+// Func implements [Var] by calling the function: it returns the JSON
+// encoding of its value (Go's Func returns any and String marshals it).
+// goc: a function type has no methods (20 AB1), so Func holds the boxed
+// function; make one with FuncOf (Go: Func(f)).
+type Func struct {
+	f Box[func() string & Owned & Sendable]
+}
+
+// FuncOf returns f as a Func (Go: the conversion Func(f)).
+func FuncOf(move f func() string & Owned & Sendable) Func {
+	return Func{f: new(move f)}
+}
+
+// Value returns the JSON text f returns (Go: the value).
+func (f *const Func) Value() string {
+	return f.f()
+}
+
+// String returns f's value.
+func (f *const Func) String() string {
+	return f.f()
+}
+
+// Published is a published variable as the registry and Map hold it: it
+// calls the String method of the variable it was made from. Copies share
+// the variable; the mutex serializes its String calls, as the function
+// value is Sendable but not Shareable (it may change what it captures).
+type Published struct {
+	f sync.Mutex[pubFunc]
+}
+
+type pubFunc struct {
+	f Box[func() string & Owned & Sendable]
+}
+
+// String calls the variable's String method.
+func (p Published) String() string {
+	s := ""
+	p.f.With(func(b *pubFunc) { s = b.f() })
+	return s
+}
+
+func publish[V Var & Owned & Sendable](move v V) Published {
+	return Published{f: sync.NewMutex[pubFunc](pubFunc{f: new(move func() string { return v.String() })})}
+}
+
+// KeyValue represents a single entry in a [Map].
+type KeyValue struct {
+	Key   string
+	Value *const Var
+}
+
+// mapEntry is a value stored in a Map: Add and AddFloat make Ints and Floats.
+type mapEntry struct {
+	kind int // 0: other, 1: Int, 2: Float
+	i    ?Int
+	f    ?Float
+	p    Published
+}
+
+func (e mapEntry) String() string {
+	if e.i != nil {
+		return e.i.String()
+	}
+	if e.f != nil {
+		return e.f.String()
+	}
+	return e.p.String()
+}
+
+type mapState struct {
+	m    map[string]mapEntry
+	keys Vec[string] // sorted
+}
+
+// Map is a string-to-Var map variable that satisfies the [Var] interface.
+type Map struct {
+	st ?sync.Mutex[mapState]
+}
+
+func newMap() Map { return Map{st: sync.NewMutex[mapState](mapState{})} }
+
+func (v Map) state() sync.Mutex[mapState] {
+	return v.st ?? panic("expvar: Map not initialized (use NewMap or Init)")
+}
+
+// String returns v's value as a JSON object: {"key": value, ...}.
+func (v Map) String() string {
+	var b Vec[byte]
+	b = append(b, '{')
+	first := true
+	v.Do(func(kv KeyValue) {
+		if !first {
+			b = append(b, ',', ' ')
+		}
+		first = false
+		b = appendJSONQuote(b, kv.Key)
+		b = append(b, ':', ' ')
+		b = append(b, kv.Value.String()...)
+	})
+	b = append(b, '}')
+	return string(b)
+}
+
+// Init removes all keys from the map.
+func (v *Map) Init() *Map {
+	if v.st == nil {
+		v.st = sync.NewMutex[mapState](mapState{})
+	} else {
+		v.state().With(func(s *mapState) {
+			s.m = map[string]mapEntry{}
+			s.keys = Vec[string]{}
+		})
+	}
+	return v
+}
+
+// addKey updates the sorted list of keys in v.keys.
+func addKey(s *mapState, key string) {
+	i, found := slices.BinarySearch(s.keys[:], key)
+	if found {
+		return
+	}
+	var nk Vec[string]
+	nk = append(nk, s.keys[:i]...)
+	nk = append(nk, key)
+	nk = append(nk, s.keys[i:]...)
+	s.keys = move nk
+}
+
+// Get returns the variable stored under key, or nil.
+func (v Map) Get(key string) ?Published {
+	var out ?Published
+	v.state().With(func(s *mapState) {
+		if e := &s.m[key]; e != nil {
+			c := *e
+			out = publish(c)
+		}
+	})
+	return out
+}
+
+// Set sets key to av.
+func (v Map) Set[V Var & Owned & Sendable](key string, move av V) {
+	p := publish(move av)
+	v.state().With(func(s *mapState) {
+		if _, ok := s.m[key]; !ok {
+			addKey(s, key)
+		}
+		s.m[key] = mapEntry{p: p}
+	})
+}
+
+// Add adds delta to the *[Int] value stored under the given map key.
+func (v Map) Add(key string, delta int64) {
+	v.state().With(func(s *mapState) {
+		if p := &s.m[key]; p == nil {
+			iv := newInt()
+			s.m[key] = mapEntry{kind: 1, i: iv, p: publish(iv)}
+			addKey(s, key)
+		}
+		if p := &s.m[key]; p != nil {
+			if i := p.i; i != nil {
+				i.Add(delta)
+			}
+		}
+	})
+}
+
+// AddFloat adds delta to the *[Float] value stored under the given map key.
+func (v Map) AddFloat(key string, delta float64) {
+	v.state().With(func(s *mapState) {
+		if p := &s.m[key]; p == nil {
+			fv := newFloat()
+			s.m[key] = mapEntry{kind: 2, f: fv, p: publish(fv)}
+			addKey(s, key)
+		}
+		if p := &s.m[key]; p != nil {
+			if f := p.f; f != nil {
+				f.Add(delta)
+			}
+		}
+	})
+}
+
+// Delete deletes the given key from the map.
+func (v Map) Delete(key string) {
+	v.state().With(func(s *mapState) {
+		i, found := slices.BinarySearch(s.keys[:], key)
+		if found {
+			var nk Vec[string]
+			nk = append(nk, s.keys[:i]...)
+			nk = append(nk, s.keys[i+1:]...)
+			s.keys = move nk
+			delete(s.m, key)
+		}
+	})
+}
+
+// Do calls f for each entry in the map, in lexicographical order by key.
+// The map is locked during the iteration (Go copies the entries first).
+func (v Map) Do(f func(KeyValue)) {
+	var keys Vec[string]
+	var vals Vec[mapEntry]
+	v.state().With(func(s *mapState) {
+		for _, k := range s.keys {
+			if e := &s.m[k]; e != nil {
+				keys = append(keys, k)
+				vals = append(vals, *e)
+			}
+		}
+	})
+	for i := 0; i < len(keys); i++ {
+		f(KeyValue{Key: keys[i], Value: &vals[i]})
+	}
+}
+
+// All published variables.
+type registry struct {
+	vars map[string]Published
+	keys Vec[string] // sorted
+}
+
+var vars = sync.NewMutex[registry](registry{})
+
+// Publish declares a named exported variable. This should be called from a
+// package's init function when it creates its Vars. If the name is already
+// registered then this will log.Panic.
+func Publish[V Var & Owned & Sendable](name string, move v V) {
+	p := publish(move v)
+	vars.With(func(r *registry) {
+		if _, dup := r.vars[name]; dup {
+			panic("Reuse of exported var name: " + name)
+		}
+		r.vars[name] = p
+		i, _ := slices.BinarySearch(r.keys[:], name)
+		var nk Vec[string]
+		nk = append(nk, r.keys[:i]...)
+		nk = append(nk, name)
+		nk = append(nk, r.keys[i:]...)
+		r.keys = move nk
+	})
+}
+
+// Get retrieves a named exported variable. It returns nil if the name has
+// not been registered.
+func Get(name string) ?Published {
+	var out ?Published
+	vars.With(func(r *registry) {
+		if p := &r.vars[name]; p != nil {
+			out = *p
+		}
+	})
+	return out
+}
+
+// NewInt creates a new Int and publishes it under name.
+func NewInt(name string) Int {
+	v := newInt()
+	Publish(name, v)
+	return v
+}
+
+// NewFloat creates a new Float and publishes it under name.
+func NewFloat(name string) Float {
+	v := newFloat()
+	Publish(name, v)
+	return v
+}
+
+// NewMap creates a new Map and publishes it under name.
+func NewMap(name string) Map {
+	v := newMap()
+	Publish(name, v)
+	return v
+}
+
+// NewString creates a new String and publishes it under name.
+func NewString(name string) String {
+	v := newString()
+	Publish(name, v)
+	return v
+}
+
+// Do calls f for each exported variable.
+// The global variable map is locked during the iteration,
+// but existing entries may be concurrently updated.
+func Do(f func(KeyValue)) {
+	var keys Vec[string]
+	var vals Vec[Published]
+	vars.With(func(r *registry) {
+		for _, k := range r.keys {
+			if p := &r.vars[k]; p != nil {
+				keys = append(keys, k)
+				vals = append(vals, *p)
+			}
+		}
+	})
+	for i := 0; i < len(keys); i++ {
+		f(KeyValue{Key: keys[i], Value: &vals[i]})
+	}
+}
+
+func cmdline() string {
+	var b Vec[byte]
+	b = append(b, '[')
+	args := os.Args()
+	for i, a := range args {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = appendJSONQuote(b, a)
+	}
+	b = append(b, ']')
+	return string(b)
+}
+
+func init() {
+	Publish("cmdline", FuncOf(cmdline))
+}
+
+// TODO: Use json.appendString instead.
+func appendJSONQuote(move b Vec[byte], s string) Vec[byte] {
+	hex := "0123456789abcdef"
+	b = append(b, '"')
+	for _, r := range s {
+		if r < ' ' || r == '\\' || r == '"' || r == '<' || r == '>' || r == '&' || r == ' ' || r == ' ' {
+			switch r {
+			case '\\', '"':
+				b = append(b, '\\', byte(r))
+			case '\n':
+				b = append(b, '\\', 'n')
+			case '\r':
+				b = append(b, '\\', 'r')
+			case '\t':
+				b = append(b, '\\', 't')
+			default:
+				b = append(b, '\\', 'u', hex[(r>>12)&0xf], hex[(r>>8)&0xf], hex[(r>>4)&0xf], hex[(r>>0)&0xf])
+			}
+		} else if r < utf8.RuneSelf {
+			b = append(b, byte(r))
+		} else {
+			b = utf8.AppendRune(b, r)
+		}
+	}
+	b = append(b, '"')
+	return b
+}

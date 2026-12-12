@@ -1,0 +1,573 @@
+// Package context carries deadlines, cancellation signals, and other
+// request-scoped values across API boundaries and between threads.
+// Ported from Go's context (BSD license).
+//
+// Differences from Go:
+//   - Context is a concrete type, not an interface: a cheap, shareable
+//     handle to a reference-counted node (a sync.Mutex[node]), so it can be
+//     copied to any thread. The zero Context is Background.
+//     Its methods are Go's Deadline and Err; Value is a generic
+//     package function, Value[K, V](ctx, key), since there is no `any` at
+//     run time (keys compare by type and value, as in Go).
+//   - There is no Done: the language has no channels (docs/spec 23). Code
+//     that polls asks Err; a blocking call takes its time limit from
+//     Deadline; and to interrupt a call that is already blocked, register
+//     an AfterFunc that makes it return (close the connection, or give it
+//     a deadline in the past). To wait for the cancellation itself, let an
+//     AfterFunc send to a queue.Queue.
+//   - CancelFunc and CancelCauseFunc are `& Owned & Sendable` function
+//     values, so they can be handed to other threads.
+//   - AfterFunc callbacks and deadline timers run on time's timer callback
+//     thread, one after another (see time.AfterFunc), so f must be
+//     `func() & Owned & Sendable` and must not block for long.
+//
+// Memory: there is no tracing GC, so the tree must not hold reference
+// cycles. A child node holds its parent (for Value, Deadline and Err); the
+// parent holds only the child's cancelState (error, its own children),
+// which points at no node. An uncanceled context is freed when
+// the last handle to it goes; its small cancelState stays in its parent's
+// list until the parent is canceled, as in Go. A deadline timer holds the
+// cancelState until it fires or the context is canceled.
+package context
+
+import (
+	"errors"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Canceled is the error returned by [Context.Err] when the context is canceled
+// for some reason other than its deadline passing.
+var Canceled = errors.New("context canceled")
+
+// DeadlineExceeded is the error returned by [Context.Err] when the context is canceled
+// due to its deadline passing.
+var DeadlineExceeded = errors.New("context deadline exceeded")
+
+// A CancelFunc tells an operation to abandon its work.
+// A CancelFunc does not wait for the work to stop.
+// A CancelFunc may be called by multiple threads simultaneously.
+// After the first call, subsequent calls to a CancelFunc do nothing.
+type CancelFunc func() & Owned & Sendable
+
+// A CancelCauseFunc behaves like a [CancelFunc] but additionally sets the cancellation cause.
+// This cause can be retrieved by calling [Cause] on the canceled Context or on
+// any of its derived Contexts.
+type CancelCauseFunc func(cause error) & Owned & Sendable
+
+// A Context carries a deadline, a cancellation signal, and other values across
+// API boundaries. Its methods may be called by multiple threads simultaneously.
+type Context struct {
+	n ?sync.Mutex[node]
+}
+
+// child is a canceling child as its parent sees it: only its cancelState.
+type child struct {
+	id int64
+	c  error // a csRef (a cancelState cannot hold one directly: bugs/context-1.md)
+}
+
+// ctxRef holds a Context in an error box: a node cannot hold a Context
+// directly yet (bugs/context-1.md).
+type ctxRef struct {
+	c Context
+}
+
+func (r ctxRef) Error() string { return "context" }
+
+// csRef holds a cancelState handle in an error box.
+type csRef struct {
+	m sync.Mutex[cancelState]
+}
+
+func (r csRef) Error() string { return "context cancel" }
+
+func asBox[T any, Unused any](e error) ?*const T from e {
+	return errors.As[T](e)
+}
+
+func refOf(c Context) error {
+	if c.n == nil {
+		return nil
+	}
+	return new(ctxRef{c: c})
+}
+
+func ctxOf(e error) Context {
+	if r := asBox[ctxRef, int](e); r != nil {
+		return r.c
+	}
+	return Background()
+}
+
+// afterFn holds an AfterFunc callback. f is a shared handle, so the entry
+// can be copied out of the list; the callback runs at most once.
+type afterFn struct {
+	id int64
+	cb sync.Mutex[afterBox]
+}
+
+// afterBox holds the callback itself.
+type afterBox struct {
+	f Box[func() & Owned & Sendable]
+}
+
+// runAfterFn runs the callback held by m on the timer callback thread.
+func runAfterFn(m sync.Mutex[afterBox]) {
+	time.AfterFunc(0, new(move func() {
+		m.With(func(b *afterBox) { b.f() })
+	}))
+}
+
+// cancelState is the mutable part of a cancelable context. It refers to
+// no node, so a parent can hold its children's without a cycle.
+type cancelState struct {
+	err      error
+	cause    error
+	children Vec[child]
+	funcs    Vec[afterFn]
+	timer    ?time.Timer
+}
+
+type cancelHandle = sync.Mutex[cancelState]
+
+// node is one context in the tree. It does not change after creation.
+type node struct {
+	id       int64
+	parent   error // a ctxRef; nil for Background
+	cs       ?cancelHandle // set when cancelable: own error and children
+	detached bool          // WithoutCancel: Err, Deadline stop here
+	deadline ?time.Time
+	hasKey   bool
+	key      error // a keyBox[K]
+	val      error // a valBox[V]
+}
+
+// keyBox and valBox carry WithValue's key and value as reference-counted
+// type-tagged objects (errors.As finds them by type).
+// (Tag only keeps keyBox[K].Error and valBox[V].Error apart: bugs/context-2.md.)
+type keyBox[K comparable, Tag any] struct {
+	k K
+}
+
+func (b keyBox[K, Tag]) Error() string { return "context key" }
+
+type valBox[V any] struct {
+	v V
+}
+
+func (b valBox[V]) Error() string { return "context value" }
+
+var nextID atomic.Int64
+
+// Background returns a non-nil, empty [Context]. It is never canceled, has no
+// values, and has no deadline. It is typically used by the main function,
+// initialization, and tests, and as the top-level Context for incoming
+// requests.
+func Background() Context {
+	return Context{n: nil}
+}
+
+// TODO returns a non-nil, empty [Context]. Code should use context.TODO when
+// it's unclear which Context to use or it is not yet available.
+func TODO() Context {
+	return Context{n: nil}
+}
+
+func newNode(parent Context) node {
+	return node{
+		id:       nextID.Add(1),
+		parent:   refOf(parent),
+		cs:       nil,
+		detached: false,
+		deadline: nil,
+		hasKey:   false,
+		key:      nil,
+		val:      nil,
+	}
+}
+
+// cancelState returns the cancel state of the nearest cancelable context
+// at or above c, or nil if there is none (or a WithoutCancel context comes
+// first).
+func (c Context) cancelState() ?cancelHandle {
+	cur := c
+	for {
+		m := cur.n
+		if m == nil {
+			return nil
+		}
+		var cs ?cancelHandle
+		stop := false
+		next := Background()
+		m.With(func(v *node) {
+			cs = v.cs
+			stop = v.detached
+			next = ctxOf(v.parent)
+		})
+		if cs != nil {
+			return cs
+		}
+		if stop {
+			return nil
+		}
+		cur = next
+	}
+}
+
+// Deadline returns the time when work done on behalf of this context
+// should be canceled. Deadline returns ok==false when no deadline is
+// set.
+func (c Context) Deadline() (deadline time.Time, ok bool) {
+	cur := c
+	for {
+		m := cur.n
+		if m == nil {
+			return
+		}
+		var d ?time.Time
+		stop := false
+		next := Background()
+		m.With(func(v *node) {
+			d = v.deadline
+			stop = v.detached
+			next = ctxOf(v.parent)
+		})
+		if d != nil {
+			return d, true
+		}
+		if stop {
+			return
+		}
+		cur = next
+	}
+}
+
+// Err returns nil if the context is not canceled yet; Canceled if the
+// context was canceled, or DeadlineExceeded if the context's deadline passed.
+func (c Context) Err() error {
+	var err error
+	if cs := c.cancelState(); cs != nil {
+		cs.With(func(v *cancelState) { err = v.err })
+	}
+	return err
+}
+
+// Cause returns a non-nil error explaining why c was canceled.
+// The first cancellation of c or one of its parents sets the cause.
+// If that cancellation happened via a call to CancelCauseFunc(err),
+// then [Cause] returns err.
+// Otherwise Cause(c) returns the same value as c.Err().
+// Cause returns nil if c has not been canceled yet.
+func Cause(c Context) error {
+	var cause error
+	if cs := c.cancelState(); cs != nil {
+		cs.With(func(v *cancelState) { cause = v.cause })
+	}
+	return cause
+}
+
+// Value returns the value associated with this context for key, or nil
+// if no value is associated with key. Successive calls to Value with the
+// same key return the same result. Go's Context.Value(key any) any; a key
+// matches when it has the same type K and an equal value.
+func Value[K comparable & Owned & Sendable & Shareable, V Copy & Owned & Sendable & Shareable](c Context, key K) ?V {
+	cur := c
+	for {
+		m := cur.n
+		if m == nil {
+			return nil
+		}
+		var r ?V
+		hit := false
+		next := Background()
+		m.With(func(v *node) {
+			next = ctxOf(v.parent)
+			if !v.hasKey {
+				return
+			}
+			if kb := asBox[keyBox[K, bool], int](v.key); kb != nil {
+				if kb.k == key {
+					hit = true
+					if vb := asBox[valBox[V], int](v.val); vb != nil {
+						r = vb.v
+					}
+				}
+			}
+		})
+		if hit {
+			return r
+		}
+		cur = next
+	}
+}
+
+// WithValue returns a derived context that points to the parent Context.
+// In the derived context, the value associated with key is val.
+func WithValue[K comparable & Copy & Owned & Sendable & Shareable, V Copy & Owned & Sendable & Shareable](parent Context, key K, val V) Context {
+	n := newNode(parent)
+	n.hasKey = true
+	n.key = new(keyBox[K, bool]{k: key})
+	n.val = new(valBox[V]{v: val})
+	return Context{n: sync.NewMutex[node](n)}
+}
+
+// WithoutCancel returns a derived context that points to the parent context
+// and is not canceled when parent is canceled.
+// The returned context returns no Deadline or Err.
+// Calling [Cause] on the returned context returns nil.
+func WithoutCancel(parent Context) Context {
+	n := newNode(parent)
+	n.detached = true
+	return Context{n: sync.NewMutex[node](n)}
+}
+
+// newCancel makes a cancelable child of parent and hooks its cancelState
+// into the nearest cancelable ancestor's, returned as pcs.
+func newCancel(parent Context, deadline ?time.Time) (c Context, cs cancelHandle, pcs ?cancelHandle) {
+	cs = sync.NewMutex[cancelState](cancelState{err: nil, cause: nil, timer: nil})
+	n := newNode(parent)
+	n.cs = cs
+	n.deadline = deadline
+	id := n.id
+	c = Context{n: sync.NewMutex[node](n)}
+	pcs = parent.cancelState()
+	if p := pcs; p != nil {
+		var perr error
+		var pcause error
+		ref := new(csRef{m: cs})
+		p.With(func(v *cancelState) {
+			if v.err != nil {
+				perr = v.err
+				pcause = v.cause
+			} else {
+				v.children = append(v.children, child{id: id, c: ref})
+			}
+		})
+		if perr != nil {
+			// parent is already canceled
+			cancelCS(cs, perr, pcause)
+		}
+	}
+	return
+}
+
+// cancelCS sets the error of cs, cancels its children, starts its
+// AfterFuncs and stops its timer (once).
+func cancelCS(m cancelHandle, err error, cause error) {
+	if cause == nil {
+		cause = err
+	}
+	kids := Vec[child]{}
+	fns := Vec[afterFn]{}
+	var timer ?time.Timer
+	already := false
+	m.With(func(v *cancelState) {
+		if v.err != nil {
+			already = true
+			return
+		}
+		v.err = err
+		v.cause = cause
+		for i := 0; i < len(v.children); i++ {
+			kids = append(kids, v.children[i])
+		}
+		v.children = Vec[child]{}
+		for i := 0; i < len(v.funcs); i++ {
+			fns = append(fns, v.funcs[i])
+		}
+		v.funcs = Vec[afterFn]{}
+		timer = v.timer
+		v.timer = nil
+	})
+	if already {
+		return
+	}
+	for i := 0; i < len(kids); i++ {
+		if r := asBox[csRef, int](kids[i].c); r != nil {
+			cancelCS(r.m, err, cause)
+		}
+	}
+	for i := 0; i < len(fns); i++ {
+		runAfterFn(fns[i].cb)
+	}
+	if t := timer; t != nil {
+		var tt time.Timer = t
+		tt.Stop()
+	}
+}
+
+// removeChild drops child id from the parent's list.
+func removeChild(pcs ?cancelHandle, id int64) {
+	if p := pcs; p != nil {
+		p.With(func(v *cancelState) {
+			keep := Vec[child]{}
+			for i := 0; i < len(v.children); i++ {
+				if v.children[i].id != id {
+					keep = append(keep, v.children[i])
+				}
+			}
+			v.children = move keep
+		})
+	}
+}
+
+// cancelFunc returns the CancelFunc of a context made by newCancel: it
+// holds the cancel states, not the context.
+func cancelFunc(cs cancelHandle, pcs ?cancelHandle, id int64) Box[CancelFunc] {
+	return new(move func() {
+		cancelCS(cs, Canceled, nil)
+		removeChild(pcs, id)
+	})
+}
+
+func idOf(c Context) int64 {
+	id := int64(0)
+	if m := c.n; m != nil {
+		m.With(func(v *node) { id = v.id })
+	}
+	return id
+}
+
+// WithCancel returns a derived context that points to the parent context
+// and can be canceled on its own. The returned context is canceled when the
+// returned cancel function is called or when the parent context is
+// canceled, whichever happens first.
+//
+// Canceling this context releases resources associated with it, so code should
+// call cancel as soon as the operations running in this [Context] complete.
+func WithCancel(parent Context) (Context, Box[CancelFunc]) {
+	c, cs, pcs := newCancel(parent, nil)
+	return c, cancelFunc(cs, pcs, idOf(c))
+}
+
+// WithCancelCause behaves like [WithCancel] but returns a [CancelCauseFunc] instead of a [CancelFunc].
+// Calling cancel with a non-nil error (the "cause") records that error in ctx;
+// it can then be retrieved using Cause(ctx).
+// Calling cancel with nil sets the cause to Canceled.
+func WithCancelCause(parent Context) (Context, Box[CancelCauseFunc]) {
+	c, cs, pcs := newCancel(parent, nil)
+	id := idOf(c)
+	return c, new(move func(cause error) {
+		cancelCS(cs, Canceled, cause)
+		removeChild(pcs, id)
+	})
+}
+
+// WithDeadline returns a derived context that points to the parent context
+// but has the deadline adjusted to be no later than d. If the parent's
+// deadline is already earlier than d, WithDeadline(parent, d) is semantically
+// equivalent to parent. The returned context is canceled when the deadline
+// expires, when the returned cancel function is called, or when the parent
+// context is canceled, whichever happens first.
+func WithDeadline(parent Context, d time.Time) (Context, Box[CancelFunc]) {
+	return WithDeadlineCause(parent, d, nil)
+}
+
+// WithDeadlineCause behaves like [WithDeadline] but also sets the cause of the
+// returned Context when the deadline is exceeded. The returned [CancelFunc] does
+// not set the cause.
+func WithDeadlineCause(parent Context, d time.Time, cause error) (Context, Box[CancelFunc]) {
+	if cur, ok := parent.Deadline(); ok && cur.Before(d) {
+		// The current deadline is already sooner than the new one.
+		return WithCancel(parent)
+	}
+	c, cs, pcs := newCancel(parent, d)
+	id := idOf(c)
+	dur := time.Until(d)
+	if dur <= 0 {
+		cancelCS(cs, DeadlineExceeded, cause) // deadline has already passed
+		removeChild(pcs, id)
+		return c, cancelFunc(cs, pcs, id)
+	}
+	tcs := cs
+	tpcs := pcs
+	t := time.AfterFunc(dur, new(move func() {
+		cancelCS(tcs, DeadlineExceeded, cause)
+		removeChild(tpcs, id)
+	}))
+	armed := false
+	tt := t
+	cs.With(func(v *cancelState) {
+		if v.err == nil {
+			v.timer = tt
+			armed = true
+		}
+	})
+	if !armed {
+		// Canceled (by the parent) meanwhile: nothing will stop the timer.
+		t.Stop()
+	}
+	return c, cancelFunc(cs, pcs, id)
+}
+
+// WithTimeout returns WithDeadline(parent, time.Now().Add(timeout)).
+func WithTimeout(parent Context, timeout time.Duration) (Context, Box[CancelFunc]) {
+	return WithDeadline(parent, time.Now().Add(timeout))
+}
+
+// WithTimeoutCause behaves like [WithTimeout] but also sets the cause of the
+// returned Context when the timeout expires. The returned [CancelFunc] does
+// not set the cause.
+func WithTimeoutCause(parent Context, timeout time.Duration, cause error) (Context, Box[CancelFunc]) {
+	return WithDeadlineCause(parent, time.Now().Add(timeout), cause)
+}
+
+// AfterFunc arranges to call f on the timer callback thread after ctx is
+// canceled. If ctx is already canceled, f is called there right away.
+//
+// Multiple calls to AfterFunc on a context operate independently;
+// one does not replace another.
+//
+// Calling the returned stop function stops the association of ctx with f.
+// It returns true if the call stopped f from being run.
+// If stop returns false,
+// either the context is canceled and f has been started;
+// or f was already stopped.
+// The stop function does not wait for f to complete before returning.
+func AfterFunc(ctx Context, move f Box[func() & Owned & Sendable]) (stop Box[func() bool & Owned & Sendable]) {
+	id := nextID.Add(1)
+	ccs := ctx.cancelState()
+	if ccs == nil {
+		// Never canceled: f never runs; the first stop reports stopping it.
+		stopped := sync.NewMutex[bool](false)
+		return new(move func() bool {
+			first := false
+			stopped.With(func(s *bool) {
+				first = !*s
+				*s = true
+			})
+			return first
+		})
+	}
+	cs := ccs
+	run := false
+	g := sync.NewMutex[afterBox](afterBox{f: move f})
+	cs.With(func(v *cancelState) {
+		if v.err != nil {
+			run = true
+		} else {
+			v.funcs = append(v.funcs, afterFn{id: id, cb: g})
+		}
+	})
+	if run {
+		runAfterFn(g)
+		return new(move func() bool { return false })
+	}
+	return new(move func() bool {
+		removed := false
+		cs.With(func(v *cancelState) {
+			keep := Vec[afterFn]{}
+			for i := 0; i < len(v.funcs); i++ {
+				if v.funcs[i].id == id {
+					removed = true
+				} else {
+					keep = append(keep, v.funcs[i])
+				}
+			}
+			v.funcs = move keep
+		})
+		return removed
+	})
+}

@@ -1,0 +1,1236 @@
+package sql_test
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"exec"
+	"fmt"
+	"io"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// ---- an in-memory fake driver (a much simplified fakedb_test.go) ----------
+//
+// Queries are commands separated by '|':
+//
+//	CREATE|table|col=type,...
+//	INSERT|table|col=?,col=literal,...
+//	SELECT|table|col,col,...[|col=?]
+//	WIPE|table
+
+type table struct {
+	cols  Vec[string]
+	types Vec[string]
+	rows  Vec[Vec[driver.Value]]
+}
+
+type store struct {
+	tables map[string]table
+	opens  int
+	closes int
+	nextID int64
+}
+
+// dbset is the driver's databases by name (a struct: lookups through a
+// *map crash, see bugs/database_sql-1.md).
+type dbset struct {
+	m map[string]store
+}
+
+// fakeDriver's databases are shared by all its connections, as a
+// registered Go driver's are.
+type fakeDriver struct {
+	dbs sync.Mutex[dbset]
+}
+
+var theDriver = fakeDriver{dbs: sync.NewMutex[dbset](dbset{})}
+
+// fakeConn is a connection of the fake driver: it meets driver.Conn.
+type fakeConn struct {
+	dbs    sync.Mutex[dbset]
+	name   string
+	stmts  map[int64]Vec[string] // prepared statements: the query's parts
+	nextID int64
+	cur    fakeRows // the open result set
+	snap   ?map[string]table // the tables when the transaction began
+}
+
+func (d fakeDriver) open(name string) fakeConn {
+	d.dbs.With(func(ds *dbset) {
+		ds.m[name].opens++
+	})
+	return fakeConn{dbs: d.dbs, name: name}
+}
+
+async func (c *fakeConn) Prepare(query string) (driver.Stmt, error) {
+	parts := strings.Split(query, "|")
+	cmd := parts[0]
+	if cmd != "CREATE" && cmd != "INSERT" && cmd != "SELECT" && cmd != "WIPE" {
+		return _, errors.New("fakedb: unsupported command " + strconv.Quote(cmd))
+	}
+	c.nextID++
+	c.stmts[c.nextID] = move parts
+	return driver.Stmt{ID: c.nextID, NumInput: strings.Count(query, "?")}, nil
+}
+
+func (c *fakeConn) CloseStmt(st driver.Stmt) error {
+	delete(c.stmts, st.ID)
+	return nil
+}
+
+// fakeStmt is a prepared statement's parts, as Exec and Query see them.
+type fakeStmt struct {
+	dbs   sync.Mutex[dbset]
+	name  string
+	parts Vec[string]
+}
+
+func (c *fakeConn) stmt(st driver.Stmt) fakeStmt {
+	parts := Vec[string]{}
+	if p := &c.stmts[st.ID]; p != nil {
+		parts = slices.Clone((*p)[:])
+	}
+	return fakeStmt{dbs: c.dbs, name: c.name, parts: move parts}
+}
+
+func (c *fakeConn) Close() error {
+	c.dbs.With(func(ds *dbset) {
+		ds.m[c.name].closes++
+	})
+	return nil
+}
+
+func cloneTables(src map[string]table) map[string]table {
+	out := map[string]table{}
+	for k, t := range src {
+		var nt table
+		nt.cols = slices.Clone(t.cols[:])
+		nt.types = slices.Clone(t.types[:])
+		for _, r := range t.rows {
+			nt.rows.push(slices.Clone(r[:]))
+		}
+		out[k] = move nt
+	}
+	return out
+}
+
+async func (c *fakeConn) Begin(opts driver.TxOptions) error {
+	// Go's sql reports these for a driver without ConnBeginTx.
+	if opts.Isolation != 0 {
+		return errors.New("sql: driver does not support non-default isolation level")
+	}
+	if opts.ReadOnly {
+		return errors.New("sql: driver does not support read-only transactions")
+	}
+	snap := map[string]table{}
+	c.dbs.With(func(ds *dbset) {
+		snap = cloneTables(ds.m[c.name].tables)
+	})
+	c.snap = move snap
+	return nil
+}
+
+async func (c *fakeConn) Commit() error {
+	c.snap = nil
+	return nil
+}
+
+async func (c *fakeConn) Rollback() error {
+	return c.AbortTx()
+}
+
+// AbortTx: the fake driver has no server to wait for; it rolls back now.
+func (c *fakeConn) AbortTx() error {
+	var snap ?map[string]table
+	snap, c.snap = c.snap, snap
+	if s := move snap; s != nil {
+		var tables map[string]table = move s
+		c.dbs.With(func(ds *dbset) {
+			ds.m[c.name].tables = cloneTables(tables)
+		})
+	}
+	return nil
+}
+
+func literal(typ string, s string) driver.Value {
+	switch typ {
+	case "int64":
+		n, _ := strconv.ParseInt(s, 10, 64)
+		return driver.Value.Int64V(n)
+	case "bool":
+		b, _ := strconv.ParseBool(s)
+		return driver.Value.BoolV(b)
+	case "float64":
+		f, _ := strconv.ParseFloat(s, 64)
+		return driver.Value.Float64V(f)
+	}
+	return driver.Value.StringV(s)
+}
+
+func indexOf(cols []const string, name string) int {
+	for i, c := range cols {
+		if c == name {
+			return i
+		}
+	}
+	return -1
+}
+
+async func (c *fakeConn) Exec(st driver.Stmt, args []const driver.Value) (driver.Result, error) {
+	s := c.stmt(st)
+	var err error
+	var res driver.Result
+	ddl := false
+	s.dbs.With(func(ds *dbset) {
+		st := &ds.m[s.name] ?? panic("no db")
+		tname := s.parts[1]
+		switch s.parts[0] {
+		case "CREATE":
+			if t := &st.tables[tname]; t != nil {
+				err = errors.New("fakedb: table " + strconv.Quote(tname) + " already exists")
+				return
+			}
+			var t table
+			for _, cd := range strings.Split(s.parts[2], ",") {
+				n, typ, _ := strings.Cut(cd, "=")
+				t.cols.push(n)
+				t.types.push(typ)
+			}
+			st.tables[tname] = move t
+			ddl = true
+		case "INSERT":
+			t := &st.tables[tname]
+			if t == nil {
+				err = errors.New("fakedb: table " + strconv.Quote(tname) + " does not exist")
+				return
+			}
+			row := make(Vec[driver.Value], len(t.cols))
+			ai := 0
+			for _, cv := range strings.Split(s.parts[2], ",") {
+				n, v, _ := strings.Cut(cv, "=")
+				ci := indexOf(t.cols[:], n)
+				if ci < 0 {
+					err = errors.New("fakedb: unknown column " + strconv.Quote(n))
+					return
+				}
+				if v == "?" {
+					row[ci] = args[ai]
+					ai++
+				} else {
+					row[ci] = literal(t.types[ci], v)
+				}
+			}
+			t.rows.push(move row)
+			st.nextID++
+			res = driver.Result{LastInsertId: st.nextID, RowsAffected: 1}
+		case "WIPE":
+			t := &st.tables[tname]
+			if t == nil {
+				err = errors.New("fakedb: table " + strconv.Quote(tname) + " does not exist")
+				return
+			}
+			res = driver.Result{RowsAffected: int64(len(t.rows))}
+			t.rows = Vec[Vec[driver.Value]]{}
+		default:
+			err = errors.New("fakedb: SELECT is not an Exec")
+		}
+	})
+	if err != nil {
+		return _, err
+	}
+	if ddl {
+		return driver.ResultNoRows, nil
+	}
+	return res, nil
+}
+
+func sameValue(a driver.Value, b driver.Value) bool {
+	return showValue(a) == showValue(b)
+}
+
+async func (c *fakeConn) Query(st driver.Stmt, args []const driver.Value) (Vec[string], error) {
+	s := c.stmt(st)
+	var err error
+	var out fakeRows
+	s.dbs.With(func(ds *dbset) {
+		st := &ds.m[s.name] ?? panic("no db")
+		tname := s.parts[1]
+		if s.parts[0] != "SELECT" {
+			err = errors.New("fakedb: " + s.parts[0] + " is not a query")
+			return
+		}
+		t := &st.tables[tname]
+		if t == nil {
+			err = errors.New("fakedb: table " + strconv.Quote(tname) + " does not exist")
+			return
+		}
+		idx := Vec[int]{}
+		for _, cn := range strings.Split(s.parts[2], ",") {
+			ci := indexOf(t.cols[:], cn)
+			if ci < 0 {
+				err = errors.New("fakedb: unknown column " + strconv.Quote(cn))
+				return
+			}
+			idx.push(ci)
+			out.cols.push(cn)
+		}
+		wc := -1
+		if len(s.parts) > 3 {
+			n, _, _ := strings.Cut(s.parts[3], "=")
+			wc = indexOf(t.cols[:], n)
+		}
+		for _, r := range t.rows {
+			if wc >= 0 && !sameValue(r[wc], args[0]) {
+				continue
+			}
+			pr := Vec[driver.Value]{}
+			for _, ci := range idx {
+				pr.push(r[ci])
+			}
+			out.rows.push(move pr)
+		}
+	})
+	if err != nil {
+		return _, err
+	}
+	cols := slices.Clone(out.cols[:])
+	c.cur = move out
+	return cols, nil
+}
+
+type fakeRows struct {
+	cols Vec[string]
+	rows Vec[Vec[driver.Value]]
+	pos  int
+}
+
+async func (c *fakeConn) Next(dest []driver.Value) error {
+	r := &c.cur
+	if r.pos >= len(r.rows) {
+		return io.EOF
+	}
+	for i := range dest {
+		dest[i] = r.rows[r.pos][i]
+	}
+	r.pos++
+	return nil
+}
+
+func (c *fakeConn) CloseRows() error {
+	c.cur = fakeRows{}
+	return nil
+}
+
+// openDB opens database name of the fake driver.
+func openDB(name string) sql.DB[fakeConn] {
+	d := theDriver
+	return sql.OpenDB[fakeConn](new(move async func() (fakeConn, error) {
+		return d.open(name), nil
+	}))
+}
+
+// run runs an example's async body to its end (exec.Rt.Block).
+func run(f async func()) {
+	ex, err := exec.New()
+	if err != nil {
+		panic(err.Error())
+	}
+	if err := ex.Block(f); err != nil {
+		panic(err.Error())
+	}
+	ex.Close()
+}
+
+// showValue formats a driver value as fmt's "%v (%T)" does.
+func showValue(v driver.Value) string {
+	switch x := v.(type) {
+	case NullV:
+		return "<nil> (<nil>)"
+	case Int64V:
+		return strconv.FormatInt(x, 10) + " (int64)"
+	case Float64V:
+		return strconv.FormatFloat(x, 'g', -1, 64) + " (float64)"
+	case BoolV:
+		return strconv.FormatBool(x) + " (bool)"
+	case BytesV:
+		return fmt.Sprint(Vec[byte](x)) + " ([]uint8)"
+	case StringV:
+		return x + " (string)"
+	case TimeV:
+		return x.String() + " (time.Time)"
+	}
+}
+
+async func setupPeople(db *const sql.DB[fakeConn]) {
+	await db.Exec("CREATE|people|name=string,age=int64,score=float64,photo=bytes,born=time,admin=bool")
+	born := time.Date(1990, time.March, 4, 5, 6, 7, 0, time.UTC)
+	await db.Exec("INSERT|people|name=?,age=?,score=?,photo=?,born=?,admin=?", sql.Arg("Alice"), sql.Arg(30), sql.Arg(9.5), sql.Arg(Vec[byte]("AB")), sql.Arg(born), sql.Arg(true))
+	await db.Exec("INSERT|people|name=?,age=?,score=?", sql.Arg("Bob"), sql.Arg(int8(25)), sql.Arg(float32(7.25)))
+	await db.Exec("INSERT|people|name=Chris,age=40")
+}
+
+func ExampleDB_Query() {
+	run(async func() {
+		db := openDB("query")
+		defer db.Close()
+		await setupPeople(&db)
+		rows, err := await db.Query("SELECT|people|name,age,score")
+		if err != nil {
+			fmt.Println(err)
+			return
+		}
+		cols, _ := rows.Columns()
+		fmt.Println(cols)
+		for await rows.Next() {
+			var name string
+			var age int
+			var score sql.NullFloat64
+			if err := rows.Scan(&name, &age, &score); err != nil {
+				fmt.Println(err)
+			}
+			fmt.Println(name, age, score.Float64, score.Valid)
+		}
+		fmt.Println(rows.Err(), rows.NextResultSet())
+		fmt.Println(rows.Close())
+		_, err = rows.Columns()
+		fmt.Println(err)
+		var s string
+		fmt.Println(rows.Scan(&s))
+	})
+	// Output:
+	// [name age score]
+	// Alice 30 9.5 true
+	// Bob 25 7.25 true
+	// Chris 40 0 false
+	// <nil> false
+	// <nil>
+	// sql: Rows are closed
+	// sql: Rows are closed
+}
+
+func statsLine(s sql.DBStats) string {
+	return "max=" + strconv.Itoa(s.MaxOpenConnections) + " open=" + strconv.Itoa(s.OpenConnections) + " inuse=" + strconv.Itoa(s.InUse) + " idle=" + strconv.Itoa(s.Idle) + " wait=" + strconv.FormatInt(s.WaitCount, 10) + " waited=" + strconv.FormatBool(s.WaitDuration > 0) + " maxIdleClosed=" + strconv.FormatInt(s.MaxIdleClosed, 10) + " idleTimeClosed=" + strconv.FormatInt(s.MaxIdleTimeClosed, 10) + " lifetimeClosed=" + strconv.FormatInt(s.MaxLifetimeClosed, 10)
+}
+
+func ExampleOpenDB() {
+	run(async func() {
+		d := fakeDriver{dbs: sync.NewMutex[dbset](dbset{})}
+		db := sql.OpenDB[fakeConn](new(move async func() (fakeConn, error) {
+			return d.open("other"), nil
+		}))
+		fmt.Println(await db.Ping(), db.Stats().OpenConnections)
+		fmt.Println(db.Close(), await db.Ping())
+	})
+	// Output:
+	// <nil> 1
+	// <nil> sql: database is closed
+}
+
+func ExampleDB_QueryRow() {
+	run(async func() {
+		db := openDB("row")
+		defer db.Close()
+		await setupPeople(&db)
+		var age int64
+		row1 := await db.QueryRow("SELECT|people|age|name=?", sql.Arg("Bob"))
+		err := row1.Scan(&age)
+		fmt.Println(age, err)
+		row2 := await db.QueryRow("SELECT|people|age|name=?", sql.Arg("Zed"))
+		err = row2.Scan(&age)
+		fmt.Println(err, err == sql.ErrNoRows)
+		row := await db.QueryRow("SELECT|nosuch|age")
+		fmt.Println(row.Err())
+		fmt.Println(row.Scan(&age))
+		var rb sql.RawBytes
+		row3 := await db.QueryRow("SELECT|people|name")
+		fmt.Println(row3.Scan(&rb))
+		var a, b string
+		row4 := await db.QueryRow("SELECT|people|name")
+		fmt.Println(row4.Scan(&a, &b))
+		fmt.Println(db.Stats().InUse)
+	})
+	// Output:
+	// 25 <nil>
+	// sql: no rows in result set true
+	// fakedb: table "nosuch" does not exist
+	// fakedb: table "nosuch" does not exist
+	// sql: RawBytes isn't allowed on Row.Scan
+	// sql: expected 1 destination arguments in Scan, not 2
+	// 0
+}
+
+func ExampleRows_Scan() {
+	run(async func() {
+		db := openDB("conv")
+		defer db.Close()
+		await setupPeople(&db)
+		await db.Exec("INSERT|people|name=Dan,age=300")
+		var s string
+		var i int
+		var i8 int8
+		var u16 uint16
+		var f32 float32
+		var f64 float64
+		var b Vec[byte]
+		var t time.Time
+		var ok bool
+		var rb sql.RawBytes
+		alice := sql.Arg("Alice")
+		row5 := await db.QueryRow("SELECT|people|age|name=?", alice)
+		fmt.Println(row5.Scan(&s), s)
+		row6 := await db.QueryRow("SELECT|people|score|name=?", alice)
+		fmt.Println(row6.Scan(&s), s)
+		row7 := await db.QueryRow("SELECT|people|admin|name=?", alice)
+		fmt.Println(row7.Scan(&s), s)
+		row8 := await db.QueryRow("SELECT|people|born|name=?", alice)
+		fmt.Println(row8.Scan(&s), s)
+		row9 := await db.QueryRow("SELECT|people|photo|name=?", alice)
+		fmt.Println(row9.Scan(&s), s)
+		row10 := await db.QueryRow("SELECT|people|photo|name=?", alice)
+		fmt.Println(row10.Scan(&b), b)
+		row11 := await db.QueryRow("SELECT|people|age|name=?", alice)
+		fmt.Println(row11.Scan(&b), string(b))
+		row12 := await db.QueryRow("SELECT|people|name|name=?", alice)
+		fmt.Println(row12.Scan(&i), i)
+		row13 := await db.QueryRow("SELECT|people|age|name=?", alice)
+		fmt.Println(row13.Scan(&i8), i8)
+		row14 := await db.QueryRow("SELECT|people|age|name=?", sql.Arg("Dan"))
+		fmt.Println(row14.Scan(&i8), i8)
+		row15 := await db.QueryRow("SELECT|people|age|name=?", sql.Arg("Dan"))
+		fmt.Println(row15.Scan(&u16), u16)
+		row16 := await db.QueryRow("SELECT|people|score|name=?", alice)
+		fmt.Println(row16.Scan(&i), i)
+		row17 := await db.QueryRow("SELECT|people|score|name=?", sql.Arg("Bob"))
+		fmt.Println(row17.Scan(&f32), f32)
+		row18 := await db.QueryRow("SELECT|people|age|name=?", alice)
+		fmt.Println(row18.Scan(&f64), f64)
+		row19 := await db.QueryRow("SELECT|people|born|name=?", alice)
+		fmt.Println(row19.Scan(&t), t.String())
+		row20 := await db.QueryRow("SELECT|people|admin|name=?", alice)
+		fmt.Println(row20.Scan(&ok), ok)
+		row21 := await db.QueryRow("SELECT|people|age|name=?", alice)
+		fmt.Println(row21.Scan(&ok), ok)
+		row22 := await db.QueryRow("SELECT|people|photo|name=?", sql.Arg("Chris"))
+		fmt.Println(row22.Scan(&i), i)
+		row23 := await db.QueryRow("SELECT|people|photo|name=?", sql.Arg("Chris"))
+		fmt.Println(row23.Scan(&s), s)
+		row24 := await db.QueryRow("SELECT|people|name|name=?", alice)
+		fmt.Println(row24.Scan(&t))
+		var v driver.Value
+		row25 := await db.QueryRow("SELECT|people|photo|name=?", alice)
+		fmt.Println(row25.Scan(&v), showValue(v))
+		row26 := await db.QueryRow("SELECT|people|photo|name=?", sql.Arg("Chris"))
+		fmt.Println(row26.Scan(&v), showValue(v))
+		rows, err := await db.Query("SELECT|people|name,age|name=?", sql.Arg("Bob"))
+		if err != nil {
+			panic(err.Error())
+		}
+		for await rows.Next() {
+			fmt.Println(rows.Scan(&rb, &s), string(rb), s)
+		}
+		fmt.Println(rows.Scan(&rb, &s))
+		fmt.Println(sql.ConvertAssign(driver.ScanContext{}, sql.Dest(&i), driver.Value.Int64V(7)), i)
+		fmt.Println(sql.ConvertAssign(driver.ScanContext{}, sql.Dest(&s), driver.Value.BoolV(true)), s)
+	})
+	// Output:
+	// <nil> 30
+	// <nil> 9.5
+	// <nil> true
+	// <nil> 1990-03-04T05:06:07Z
+	// <nil> AB
+	// <nil> [65 66]
+	// <nil> 30
+	// sql: Scan error on column index 0, name "name": converting driver.Value type string ("Alice") to a int: invalid syntax 0
+	// <nil> 30
+	// sql: Scan error on column index 0, name "age": converting driver.Value type int64 ("300") to a int8: value out of range 30
+	// <nil> 300
+	// sql: Scan error on column index 0, name "score": converting driver.Value type float64 ("9.5") to a int: invalid syntax 0
+	// <nil> 7.25
+	// <nil> 30
+	// <nil> 1990-03-04 05:06:07 +0000 UTC
+	// <nil> true
+	// sql: Scan error on column index 0, name "age": sql/driver: couldn't convert 30 into type bool true
+	// sql: Scan error on column index 0, name "photo": converting NULL to int is unsupported 0
+	// sql: Scan error on column index 0, name "photo": converting NULL to string is unsupported AB
+	// sql: Scan error on column index 0, name "name": unsupported Scan, storing driver.Value type string into type *time.Time
+	// <nil> [65 66] ([]uint8)
+	// <nil> <nil> (<nil>)
+	// <nil> Bob 25
+	// sql: Rows are closed
+	// <nil> 7
+	// <nil> true
+}
+
+func ExampleNullString() {
+	run(async func() {
+		db := openDB("null")
+		defer db.Close()
+		await setupPeople(&db)
+		rows, err := await db.Query("SELECT|people|name,age,score,photo,born,admin")
+		if err != nil {
+			panic(err.Error())
+		}
+		for await rows.Next() {
+			var name, photo sql.NullString
+			var age sql.NullInt64
+			var score sql.NullFloat64
+			var born sql.NullTime
+			var admin sql.NullBool
+			fmt.Println(rows.Scan(&name, &age, &score, &photo, &born, &admin))
+			fmt.Println(name.String, name.Valid, age.Int64, age.Valid, score.Float64, score.Valid, photo.String, photo.Valid)
+			fmt.Println(born.Time.String(), born.Valid, admin.Bool, admin.Valid)
+		}
+		var i32 sql.NullInt32
+		var i16 sql.NullInt16
+		var by sql.NullByte
+		var ns sql.Null[string]
+		var ni sql.Null[int64]
+		row27 := await db.QueryRow("SELECT|people|age,age,age,name,photo|name=?", sql.Arg("Bob"))
+		fmt.Println(row27.Scan(&i32, &i16, &by, &ns, &ni))
+		fmt.Println(i32.Int32, i32.Valid, i16.Int16, i16.Valid, by.Byte, by.Valid, ns.V, ns.Valid, ni.V, ni.Valid)
+
+		vs := sql.NullString{String: "x", Valid: true}
+		v, err := vs.Value()
+		fmt.Println(showValue(v), err)
+		vi := sql.NullInt64{Int64: 5, Valid: true}
+		v, err = vi.Value()
+		fmt.Println(showValue(v), err)
+		vi32 := sql.NullInt32{Int32: 6, Valid: true}
+		v, err = vi32.Value()
+		fmt.Println(showValue(v), err)
+		vi16 := sql.NullInt16{Int16: 7, Valid: true}
+		v, err = vi16.Value()
+		fmt.Println(showValue(v), err)
+		vb := sql.NullByte{Byte: 8, Valid: true}
+		v, err = vb.Value()
+		fmt.Println(showValue(v), err)
+		vf := sql.NullFloat64{Float64: 1.5, Valid: true}
+		v, err = vf.Value()
+		fmt.Println(showValue(v), err)
+		vbo := sql.NullBool{Bool: true, Valid: true}
+		v, err = vbo.Value()
+		fmt.Println(showValue(v), err)
+		vt := sql.NullTime{Time: time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC), Valid: true}
+		v, err = vt.Value()
+		fmt.Println(showValue(v), err)
+		vg := sql.Null[int16]{V: 9, Valid: true}
+		v, err = vg.Value()
+		fmt.Println(showValue(v), err)
+		var none sql.NullString
+		v, err = none.Value()
+		fmt.Println(showValue(v), err)
+		var noneG sql.Null[string]
+		v, err = noneG.Value()
+		fmt.Println(showValue(v), err)
+
+		_, err = await db.Exec("INSERT|people|name=?,age=?", sql.Arg(sql.NullString{String: "Eve", Valid: true}), sql.Arg(sql.NullInt64{}))
+		fmt.Println(err)
+		var age sql.NullInt64
+		row28 := await db.QueryRow("SELECT|people|age|name=?", sql.Arg("Eve"))
+		fmt.Println(row28.Scan(&age), age.Valid)
+		var bad sql.NullInt64
+		fmt.Println(bad.Scan(driver.Value.StringV("x1")), bad.Valid)
+	})
+	// Output:
+	// <nil>
+	// Alice true 30 true 9.5 true AB true
+	// 1990-03-04 05:06:07 +0000 UTC true true true
+	// <nil>
+	// Bob true 25 true 7.25 true  false
+	// 0001-01-01 00:00:00 +0000 UTC false false false
+	// <nil>
+	// Chris true 40 true 0 false  false
+	// 0001-01-01 00:00:00 +0000 UTC false false false
+	// <nil>
+	// 25 true 25 true 25 true Bob true 0 false
+	// x (string) <nil>
+	// 5 (int64) <nil>
+	// 6 (int64) <nil>
+	// 7 (int64) <nil>
+	// 8 (int64) <nil>
+	// 1.5 (float64) <nil>
+	// true (bool) <nil>
+	// 2001-02-03 04:05:06 +0000 UTC (time.Time) <nil>
+	// 9 (int64) <nil>
+	// <nil> (<nil>) <nil>
+	// <nil> (<nil>) <nil>
+	// <nil>
+	// <nil> false
+	// converting driver.Value type string ("x1") to a int64: invalid syntax false
+}
+
+func ExampleDB_Exec() {
+	run(async func() {
+		db := openDB("exec")
+		defer db.Close()
+		await setupPeople(&db)
+		res, err := await db.Exec("INSERT|people|name=?,age=?", sql.Arg("Dan"), sql.Arg(50))
+		if err != nil {
+			panic(err.Error())
+		}
+		id, err1 := res.LastInsertId()
+		n, err2 := res.RowsAffected()
+		fmt.Println(err, id, err1, n, err2)
+		res, err = await db.Exec("CREATE|pets|name=string")
+		if err != nil {
+			panic(err.Error())
+		}
+		_, err1 = res.RowsAffected()
+		_, err2 = res.LastInsertId()
+		fmt.Println(err, err1, err2)
+		_, err = await db.Exec("CREATE|pets|name=string")
+		fmt.Println(err)
+		_, err = await db.Exec("INSERT|people|name=?", sql.Arg("x"), sql.Arg("y"))
+		fmt.Println(err)
+		_, err = await db.Exec("DROP|people")
+		fmt.Println(err)
+		_, err = await db.Exec("INSERT|people|age=?", sql.Arg(uint64(1<<63)))
+		fmt.Println(err)
+		_, err = await db.Exec("SELECT|people|name")
+		fmt.Println(err)
+		res, err = await db.Exec("WIPE|people")
+		if err != nil {
+			panic(err.Error())
+		}
+		n, _ = res.RowsAffected()
+		fmt.Println(err, n)
+	})
+	// Output:
+	// <nil> 4 <nil> 1 <nil>
+	// <nil> no RowsAffected available after DDL statement no LastInsertId available after DDL statement
+	// fakedb: table "pets" already exists
+	// sql: expected 1 arguments, got 2
+	// fakedb: unsupported command "DROP"
+	// sql: converting argument $1 type: uint64 values with high bit set are not supported
+	// fakedb: SELECT is not an Exec
+	// <nil> 4
+}
+
+func ExampleNamed() {
+	run(async func() {
+		db := openDB("named")
+		defer db.Close()
+		await setupPeople(&db)
+		_, err := await db.Exec("INSERT|people|name=?", sql.Arg(sql.Named("name", "Zoe")))
+		fmt.Println(err)
+		_, err = await db.Exec("INSERT|people|name=?", sql.Arg(sql.Named("1x", "Zoe")))
+		fmt.Println(err)
+		var s string
+		o := sql.Out{Dest: sql.Dest(&s), In: true}
+		_, err = await db.Exec("INSERT|people|name=?", sql.Arg(sql.Named("out", o)))
+		fmt.Println(err, o.In)
+		na := sql.Named("n", 5)
+		fmt.Println(na.Name)
+	})
+	// Output:
+	// sql: driver does not support the use of Named Parameters
+	// name "1x" does not begin with a letter
+	// sql: converting argument with name "out" type: unsupported type sql.Out, a struct true
+	// n
+}
+
+func ExampleTx() {
+	run(async func() {
+		db := openDB("tx")
+		defer db.Close()
+		await setupPeople(&db)
+		tx, err := await db.Begin()
+		if err != nil {
+			panic(err.Error())
+		}
+		fmt.Println(err)
+		await tx.Exec("INSERT|people|name=?,age=?", sql.Arg("Tom"), sql.Arg(1))
+		var age int
+		row34 := await tx.QueryRow("SELECT|people|age|name=?", sql.Arg("Tom"))
+		fmt.Println(row34.Scan(&age), age)
+		fmt.Println(await tx.Rollback(), await tx.Commit())
+		_, err = await tx.Exec("INSERT|people|name=?", sql.Arg("x"))
+		fmt.Println(err)
+		row29 := await db.QueryRow("SELECT|people|age|name=?", sql.Arg("Tom"))
+		fmt.Println(row29.Scan(&age))
+		ctx := context.Background()
+		_, err = await db.BeginTx(ctx, sql.TxOptions{Isolation: sql.LevelSerializable})
+		fmt.Println(err)
+		_, err = await db.BeginTx(ctx, sql.TxOptions{ReadOnly: true})
+		fmt.Println(err)
+		tx3, err := await db.BeginTx(ctx, nil)
+		if err != nil {
+			panic(err.Error())
+		}
+		stmt, err := await db.Prepare("INSERT|people|name=?,age=?")
+		if err != nil {
+			panic(err.Error())
+		}
+		ts := await tx3.Stmt(&stmt)
+		_, err = await ts.Exec(sql.Arg("Ann"), sql.Arg(2))
+		fmt.Println(err)
+		ps, err := await tx3.Prepare("SELECT|people|age|name=?")
+		if err != nil {
+			panic(err.Error())
+		}
+		row35 := await ps.QueryRow(sql.Arg("Ann"))
+		fmt.Println(row35.Scan(&age), age)
+		rows, err := await tx3.Query("SELECT|people|name")
+		if err != nil {
+			panic(err.Error())
+		}
+		count := 0
+		for await rows.Next() {
+			count++
+		}
+		fmt.Println(count, rows.Err())
+		db2 := openDB("tx2")
+		defer db2.Close()
+		other, err := await db2.Prepare("SELECT|people|name")
+		if err != nil {
+			panic(err.Error())
+		}
+		ts2 := await tx3.Stmt(&other)
+		_, err = await ts2.Exec()
+		fmt.Println(err)
+		fmt.Println(await tx3.Commit())
+		_, err = await ps.Exec(sql.Arg("Ann"))
+		fmt.Println(err)
+		_, err = await ts.Exec(sql.Arg("Bo"), sql.Arg(3))
+		fmt.Println(err)
+		ts3 := await tx3.StmtContext(ctx, &stmt)
+		_, err = await ts3.Exec(sql.Arg("Bo"), sql.Arg(3))
+		fmt.Println(err)
+		row30 := await db.QueryRow("SELECT|people|age|name=?", sql.Arg("Ann"))
+		fmt.Println(row30.Scan(&age), age)
+		opts := sql.TxOptions{Isolation: sql.LevelReadCommitted, ReadOnly: true}
+		fmt.Println(opts.Isolation.String(), opts.ReadOnly)
+		fmt.Println(db.Stats().InUse)
+	})
+	// Output:
+	// <nil>
+	// <nil> 1
+	// <nil> sql: transaction has already been committed or rolled back
+	// sql: transaction has already been committed or rolled back
+	// sql: no rows in result set
+	// sql: driver does not support non-default isolation level
+	// sql: driver does not support read-only transactions
+	// <nil>
+	// <nil> 2
+	// 4 <nil>
+	// sql: Tx.Stmt: statement from different database used
+	// <nil>
+	// sql: statement is closed
+	// sql: statement is closed
+	// sql: transaction has already been committed or rolled back
+	// <nil> 2
+	// Read Committed true
+	// 0
+}
+
+func ExampleStmt() {
+	run(async func() {
+		db := openDB("stmt")
+		defer db.Close()
+		await setupPeople(&db)
+		ctx := context.Background()
+		ins, err := await db.Prepare("INSERT|people|name=?,age=?")
+		if err != nil {
+			panic(err.Error())
+		}
+		fmt.Println(err)
+		for i, n := range []string{"P1", "P2"} {
+			res, err := await ins.Exec(sql.Arg(n), sql.Arg(i+60))
+			if err != nil {
+				panic(err.Error())
+			}
+			id, _ := res.LastInsertId()
+			fmt.Println(err, id)
+		}
+		res, err := await ins.ExecContext(ctx, sql.Arg("P3"), sql.Arg(62))
+		if err != nil {
+			panic(err.Error())
+		}
+		id, _ := res.LastInsertId()
+		fmt.Println(err, id)
+		_, err = await ins.Exec(sql.Arg("only"))
+		fmt.Println(err)
+		sel, err := await db.PrepareContext(ctx, "SELECT|people|name|age=?")
+		if err != nil {
+			panic(err.Error())
+		}
+		var name string
+		row36 := await sel.QueryRow(sql.Arg(61))
+		fmt.Println(row36.Scan(&name), name)
+		row37 := await sel.QueryRowContext(ctx, sql.Arg(40))
+		fmt.Println(row37.Scan(&name), name)
+		rows, err := await sel.QueryContext(ctx, sql.Arg(62))
+		if err != nil {
+			panic(err.Error())
+		}
+		for await rows.Next() {
+			rows.Scan(&name)
+			fmt.Println(name)
+		}
+		rows, err = await sel.Query(sql.Arg(60))
+		if err != nil {
+			panic(err.Error())
+		}
+		for await rows.Next() {
+			rows.Scan(&name)
+			fmt.Println(name, err)
+		}
+		fmt.Println(ins.Close(), ins.Close(), sel.Close())
+		_, err = await ins.Exec(sql.Arg("a"), sql.Arg(1))
+		fmt.Println(err)
+		_, err = await db.Prepare("BOGUS|x")
+		fmt.Println(err)
+		fmt.Println(statsLine(db.Stats()))
+	})
+	// Output:
+	// <nil>
+	// <nil> 4
+	// <nil> 5
+	// <nil> 6
+	// sql: expected 2 arguments, got 1
+	// <nil> P2
+	// <nil> Chris
+	// P3
+	// P1 <nil>
+	// <nil> <nil> <nil>
+	// sql: statement is closed
+	// fakedb: unsupported command "BOGUS"
+	// max=0 open=1 inuse=0 idle=1 wait=0 waited=false maxIdleClosed=0 idleTimeClosed=0 lifetimeClosed=0
+}
+
+func ExampleDB_Stats() {
+	run(async func() {
+		db := openDB("stats")
+		fmt.Println(statsLine(db.Stats()))
+		db.SetMaxOpenConns(2)
+		db.SetMaxIdleConns(1)
+		db.SetConnMaxLifetime(time.Hour)
+		db.SetConnMaxIdleTime(time.Hour)
+		await setupPeople(&db)
+		fmt.Println(statsLine(db.Stats()))
+		r1, err := await db.Query("SELECT|people|name")
+		if err != nil {
+			panic(err.Error())
+		}
+		r2, err := await db.Query("SELECT|people|name")
+		if err != nil {
+			panic(err.Error())
+		}
+		fmt.Println(statsLine(db.Stats()))
+		r1.Close()
+		r2.Close()
+		fmt.Println(statsLine(db.Stats()))
+		db.SetMaxIdleConns(0)
+		fmt.Println(statsLine(db.Stats()))
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(5)
+		await db.Ping()
+		fmt.Println(statsLine(db.Stats()))
+		fmt.Println(db.Close(), await db.Ping())
+		fmt.Println(statsLine(db.Stats()))
+	})
+	// Output:
+	// max=0 open=0 inuse=0 idle=0 wait=0 waited=false maxIdleClosed=0 idleTimeClosed=0 lifetimeClosed=0
+	// max=2 open=1 inuse=0 idle=1 wait=0 waited=false maxIdleClosed=0 idleTimeClosed=0 lifetimeClosed=0
+	// max=2 open=2 inuse=2 idle=0 wait=0 waited=false maxIdleClosed=0 idleTimeClosed=0 lifetimeClosed=0
+	// max=2 open=1 inuse=0 idle=1 wait=0 waited=false maxIdleClosed=1 idleTimeClosed=0 lifetimeClosed=0
+	// max=2 open=0 inuse=0 idle=0 wait=0 waited=false maxIdleClosed=2 idleTimeClosed=0 lifetimeClosed=0
+	// max=1 open=1 inuse=0 idle=1 wait=0 waited=false maxIdleClosed=2 idleTimeClosed=0 lifetimeClosed=0
+	// <nil> sql: database is closed
+	// max=1 open=0 inuse=0 idle=0 wait=0 waited=false maxIdleClosed=2 idleTimeClosed=0 lifetimeClosed=0
+}
+
+func ExampleConn() {
+	run(async func() {
+		db := openDB("conn")
+		defer db.Close()
+		await setupPeople(&db)
+		ctx := context.Background()
+		conn, err := await db.Conn(ctx)
+		if err != nil {
+			panic(err.Error())
+		}
+		fmt.Println(err, await conn.PingContext(ctx))
+		res, err := await conn.ExecContext(ctx, "INSERT|people|name=?,age=?", sql.Arg("Cy"), sql.Arg(7))
+		if err != nil {
+			panic(err.Error())
+		}
+		n, _ := res.RowsAffected()
+		fmt.Println(err, n)
+		var age int
+		row38 := await conn.QueryRowContext(ctx, "SELECT|people|age|name=?", sql.Arg("Cy"))
+		fmt.Println(row38.Scan(&age), age)
+		rows, err := await conn.QueryContext(ctx, "SELECT|people|name")
+		if err != nil {
+			panic(err.Error())
+		}
+		count := 0
+		for await rows.Next() {
+			count++
+		}
+		fmt.Println(count)
+		st, err := await conn.PrepareContext(ctx, "SELECT|people|age|name=?")
+		if err != nil {
+			panic(err.Error())
+		}
+		row39 := await st.QueryRowContext(ctx, sql.Arg("Bob"))
+		fmt.Println(row39.Scan(&age), age)
+		tx, err := await conn.BeginTx(ctx, nil)
+		if err != nil {
+			panic(err.Error())
+		}
+		await tx.ExecContext(ctx, "INSERT|people|name=Dee")
+		c := 0
+		trows, err := await tx.QueryContext(ctx, "SELECT|people|name")
+		if err != nil {
+			panic(err.Error())
+		}
+		for await trows.Next() {
+			c++
+		}
+		fmt.Println(c, await tx.Rollback())
+		err = await conn.Raw(async func(dc *fakeConn) error {
+			s, err := await dc.Prepare("SELECT|people|name|age=?")
+			if err != nil {
+				return err
+			}
+			fmt.Println(s.NumInput)
+			return dc.CloseStmt(s)
+		})
+		fmt.Println(err, db.Stats().InUse)
+		fmt.Println(conn.Close(), conn.Close())
+		fmt.Println(await conn.PingContext(ctx))
+		_, err = await st.QueryContext(ctx, sql.Arg("Bob"))
+		fmt.Println(err, db.Stats().InUse)
+	})
+	// Output:
+	// <nil> <nil>
+	// <nil> 1
+	// <nil> 7
+	// 4
+	// <nil> 25
+	// 5 <nil>
+	// 1
+	// <nil> 1
+	// <nil> sql: connection is already closed
+	// sql: connection is already closed
+	// sql: connection is already closed 0
+}
+
+func ExampleDB_QueryContext() {
+	run(async func() {
+		db := openDB("ctx")
+		defer db.Close()
+		await setupPeople(&db)
+		ctx, cancel := context.WithCancel(context.Background())
+		rows, err := await db.QueryContext(ctx, "SELECT|people|name")
+		if err != nil {
+			panic(err.Error())
+		}
+		for await rows.Next() {
+			var s string
+			rows.Scan(&s)
+			fmt.Println(s)
+		}
+		fmt.Println(err, rows.Err())
+		cancel()
+		_, err = await db.QueryContext(ctx, "SELECT|people|name")
+		fmt.Println(err)
+		_, err = await db.ExecContext(ctx, "INSERT|people|name=x")
+		fmt.Println(err)
+		fmt.Println(await db.PingContext(ctx))
+		_, err = await db.PrepareContext(ctx, "SELECT|people|name")
+		fmt.Println(err)
+		_, err = await db.BeginTx(ctx, nil)
+		fmt.Println(err)
+		_, err = await db.Conn(ctx)
+		fmt.Println(err)
+		var s string
+		row40 := await db.QueryRowContext(ctx, "SELECT|people|name")
+		fmt.Println(row40.Scan(&s))
+		fmt.Println(db.Stats().InUse)
+	})
+	// Output:
+	// Alice
+	// Bob
+	// Chris
+	// <nil> <nil>
+	// context canceled
+	// context canceled
+	// context canceled
+	// context canceled
+	// context canceled
+	// context canceled
+	// context canceled
+	// 0
+}
+
+func ExampleIsolationLevel() {
+	for l := sql.LevelDefault; l <= sql.LevelLinearizable+1; l++ {
+		fmt.Println(int(l), l.String())
+	}
+	fmt.Println(sql.LevelReadUncommitted.String(), sql.LevelWriteCommitted.String(), sql.LevelRepeatableRead.String(), sql.LevelSnapshot.String())
+	// Output:
+	// 0 Default
+	// 1 Read Uncommitted
+	// 2 Read Committed
+	// 3 Write Committed
+	// 4 Repeatable Read
+	// 5 Snapshot
+	// 6 Serializable
+	// 7 Linearizable
+	// 8 IsolationLevel(8)
+	// Read Uncommitted Write Committed Repeatable Read Snapshot
+}
+
+func ExampleRows_ColumnTypes() {
+	run(async func() {
+		db := openDB("ct")
+		defer db.Close()
+		await setupPeople(&db)
+		rows, err := await db.Query("SELECT|people|name,age")
+		if err != nil {
+			panic(err.Error())
+		}
+		cts, err := rows.ColumnTypes()
+		fmt.Println(len(cts), err)
+		for _, ct := range cts {
+			l, lok := ct.Length()
+			nl, nok := ct.Nullable()
+			p, sc, dok := ct.DecimalSize()
+			fmt.Println(ct.Name(), ct.DatabaseTypeName() == "", ct.ScanType(), l, lok, nl, nok, p, sc, dok)
+		}
+		rows.Close()
+		_, err = rows.ColumnTypes()
+		fmt.Println(err)
+	})
+	// Output:
+	// 2 <nil>
+	// name true interface {} 0 false false false 0 0 false
+	// age true interface {} 0 false false false 0 0 false
+	// sql: Rows are closed
+}
+
+type upper struct{ s string }
+
+func (u *upper) Scan(src driver.Value) error {
+	switch s := src.(type) {
+	case StringV:
+		u.s = strings.ToUpper(s)
+		return nil
+	default:
+	}
+	return errors.New("upper: not a string")
+}
+
+async func countRows(rows *sql.Rows[fakeConn]) int {
+	n := 0
+	for await rows.Next() {
+		n++
+	}
+	return n
+}
+
+func rowErr(row *sql.Row) error { return row.Err() }
+
+func affected(res *const sql.Result) int64 {
+	n, _ := res.RowsAffected()
+	return n
+}
+
+async func stmtRows(st *const sql.Stmt[fakeConn]) int {
+	rows, err := await st.Query()
+	if err != nil {
+		panic(err.Error())
+	}
+	return await countRows(&rows)
+}
+
+async func endTx(tx *const sql.Tx[fakeConn]) error { return await tx.Rollback() }
+
+func closeConn(c *const sql.Conn[fakeConn]) error { return c.Close() }
+
+func firstName(cts []const sql.ColumnType) string { return cts[0].Name() }
+
+func level(l sql.IsolationLevel) string { return l.String() }
+
+func argName(a sql.NamedArg) string { return a.Name }
+
+func ExampleScanner() {
+	run(async func() {
+		db := openDB("scanner")
+		defer db.Close()
+		await setupPeople(&db)
+		var u upper
+		var sc *sql.Scanner = &u
+		row31 := await db.QueryRow("SELECT|people|name|name=?", sql.Arg("Bob"))
+		fmt.Println(row31.Scan(sc), u.s)
+		row32 := await db.QueryRow("SELECT|people|age|name=?", sql.Arg("Bob"))
+		fmt.Println(row32.Scan(&u), u.s)
+		rows, err := await db.Query("SELECT|people|name")
+		if err != nil {
+			panic(err.Error())
+		}
+		fmt.Println(await countRows(&rows))
+		row := await db.QueryRow("SELECT|nosuch|x")
+		fmt.Println(rowErr(&row))
+		res, err := await db.Exec("INSERT|people|name=Fay")
+		if err != nil {
+			panic(err.Error())
+		}
+		fmt.Println(affected(&res))
+		st, err := await db.Prepare("SELECT|people|name")
+		if err != nil {
+			panic(err.Error())
+		}
+		fmt.Println(await stmtRows(&st), st.Close())
+		tx, err := await db.Begin()
+		if err != nil {
+			panic(err.Error())
+		}
+		fmt.Println(await endTx(&tx), await tx.Rollback() == sql.ErrTxDone)
+		c, err := await db.Conn(context.Background())
+		if err != nil {
+			panic(err.Error())
+		}
+		fmt.Println(closeConn(&c), c.Close() == sql.ErrConnDone)
+		rows, err = await db.Query("SELECT|people|age,name")
+		if err != nil {
+			panic(err.Error())
+		}
+		cts, _ := rows.ColumnTypes()
+		fmt.Println(firstName(cts[:]), rows.Close())
+		fmt.Println(level(sql.LevelSerializable), argName(sql.Named("who", "me")))
+	})
+	// Output:
+	// <nil> BOB
+	// sql: Scan error on column index 0, name "age": upper: not a string BOB
+	// 3
+	// fakedb: table "nosuch" does not exist
+	// 1
+	// 4 <nil>
+	// <nil> true
+	// <nil> true
+	// age <nil>
+	// Serializable who
+}
+
+func BenchmarkQueryRow(b *testing.B) {
+	run(async func() {
+		db := openDB("bench")
+		defer db.Close()
+		await setupPeople(&db)
+		var age int64
+		for i := 0; i < b.N; i++ {
+			row33 := await db.QueryRow("SELECT|people|age|name=?", sql.Arg("Bob"))
+			row33.Scan(&age)
+		}
+	})
+}

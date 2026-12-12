@@ -1,0 +1,362 @@
+// Package json implements encoding and decoding of JSON as defined in RFC
+// 7159. The mapping between JSON and Go values is described in the
+// documentation for the Marshal and Unmarshal functions.
+//
+// Ported from Go's encoding/json (BSD license), which in Go 1.27 is
+// implemented on top of encoding/json/jsontext and encoding/json/v2 with
+// the v1 options; goc does the same with jsontext. The type-directed
+// traversal is ordinary goc code expanded per concrete type by compile
+// time reflection (`const switch`/`const for`/`const if` over meta.Kind,
+// meta.Fields and meta.Variants): there is no runtime reflection.
+//
+// goc differences:
+//   - Marshal takes a borrowed value (`json.Marshal(&v)`) and returns an
+//     owned Vec[byte]; Unmarshal takes the destination pointer.
+//   - There is no `any`: dynamic JSON is decoded into json.Value (a tree
+//     of enum/Vec/map) or kept raw in RawMessage / Raw.
+//   - Optional values are `?T` (Go's pointers); nil encodes as null and
+//     omitempty omits only nil for them. Vec and map have no nil, so an
+//     empty Vec encodes as [] (Go's nil slice gives null).
+//   - enum types encode as their variant name, or {"Variant": payload}.
+//   - Marshaler/Unmarshaler are declared but user implementations are not
+//     called yet (no meta.Implements); see RawMessage and Number.
+//   - Error type fields holding reflect.Type hold the type's name instead.
+package json
+
+import (
+	"bytes"
+	"encoding/json/jsontext"
+	"strings"
+)
+
+// Value is a dynamic JSON tree for payloads whose shape is not known until
+// run time: `{"event":"order.paid","data":{...}}`, webhook bodies, MQ
+// messages. Static fields stay statically typed; only the dynamic field is a
+// Value (Go decodes these into `any`).
+type Value enum {
+	default Null
+	Bool   bool
+	Number float64
+	String string
+	Array  Vec[Value]
+	Object map[string]Value
+}
+
+// Raw keeps one JSON value's original bytes as a string for deferred
+// parsing. RawMessage is the Go-compatible byte form.
+type Raw string
+
+// RawMessage is a raw encoded JSON value. It implements Marshaler and
+// Unmarshaler and can be used to delay JSON decoding or precompute a JSON
+// encoding.
+type RawMessage Vec[byte]
+
+// MarshalJSON returns m as the JSON encoding of m.
+func (m RawMessage) MarshalJSON() (Vec[byte], error) {
+	b := Vec[byte]{}
+	if len(m) == 0 {
+		b = append(b, "null"...)
+		return b, nil
+	}
+	b = append(b, m[:]...)
+	return b, nil
+}
+
+// UnmarshalJSON sets *m to a copy of data.
+func (m *RawMessage) UnmarshalJSON(data []const byte) error {
+	var c RawMessage
+	c = append(c, data...)
+	*m = move c
+	return nil
+}
+
+// Marshaler is the interface implemented by types that can marshal
+// themselves into valid JSON.
+type Marshaler interface {
+	MarshalJSON() (Vec[byte], error)
+}
+
+// Unmarshaler is the interface implemented by types that can unmarshal a
+// JSON description of themselves. The input can be assumed to be a valid
+// encoding of a JSON value. UnmarshalJSON must copy the JSON data if it
+// wishes to retain the data after returning.
+type Unmarshaler interface {
+	*UnmarshalJSON(data []const byte) error
+}
+
+// A Number represents a JSON number literal.
+type Number string
+
+// String returns the literal text of the number.
+func (n Number) String() string { return string(n) }
+
+// Float64 returns the number as a float64.
+func (n Number) Float64() (float64, error) {
+	return strconvParseFloat(string(n))
+}
+
+// Int64 returns the number as an int64.
+func (n Number) Int64() (int64, error) {
+	return strconvParseInt(string(n))
+}
+
+// MarshalJSONTo implements encoding/json/v2's MarshalerTo: it writes the
+// number verbatim (as a string when StringifyNumbers is set or when it is
+// an object name). The empty Number is written as 0.
+func (n Number) MarshalJSONTo(enc *jsontext.Encoder) error {
+	stringify := enc.Flag(fStringifyNumbers)
+	k, cnt := enc.StackIndex(enc.StackDepth())
+	if k == '{' && cnt%2 == 0 {
+		stringify = true
+	}
+	s := string(n)
+	if s == "" {
+		s = "0"
+	}
+	if !validNumber(s) {
+		return errorf("cannot parse " + quoteStr(s) + " as JSON number: invalid syntax")
+	}
+	if stringify {
+		return enc.WriteToken(jsontext.String(s))
+	}
+	return enc.WriteValue([]const byte(s))
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2's UnmarshalerFrom: it
+// accepts a JSON number, or a JSON string holding one.
+func (n *Number) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	st := newDecodeState(dec)
+	err := decodeNumber(dec, n, &st)
+	if err == nil && st.firstErr != nil {
+		return st.firstErr
+	}
+	return err
+}
+
+// Marshal returns the JSON encoding of *v.
+//
+// Boolean values encode as JSON booleans; floating point, integer, and
+// Number values encode as JSON numbers (NaN and ±Inf are an
+// UnsupportedValueError); strings encode as JSON strings coerced to valid
+// UTF-8 with <, >, & escaped; Vec, slices and arrays encode as JSON arrays
+// ([]byte and Vec[byte] as base64 strings); maps as JSON objects with
+// sorted keys; structs as JSON objects using the field names or their
+// `json:"name,omitempty,omitzero,string"` tags; ?T as null or the value.
+func Marshal[T any](v *const T) (Vec[byte], error) {
+	enc := jsontext.Internal.NewBufferedEncoder(DefaultOptionsV1())
+	return marshalWith(&enc, v)
+}
+
+func marshalWith[T any](enc *jsontext.Encoder, v *const T) (Vec[byte], error) {
+	st := newEncodeState(enc)
+	if err := encodeValue(enc, v, &st, false); err != nil {
+		return Vec[byte]{}, transformMarshalError(err)
+	}
+	return enc.TakeBuffer(), nil
+}
+
+// MarshalIndent is like Marshal but applies Indent to format the output.
+// Each JSON element in the output will begin on a new line beginning with
+// prefix followed by one or more copies of indent according to the
+// indentation nesting.
+func MarshalIndent[T any](v *const T, prefix, indent string) (Vec[byte], error) {
+	b, err := Marshal(v)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	return appendIndent(Vec[byte]{}, b[:], prefix, indent)
+}
+
+// Unmarshal parses the JSON-encoded data and stores the result in the
+// value pointed to by dst.
+//
+// Unmarshal uses the inverse of the encodings that Marshal uses. Object
+// keys are matched to struct fields case-insensitively; unknown keys are
+// ignored. A JSON null leaves the value unchanged (a ?T becomes nil). If a
+// JSON value is not appropriate for a given target type, Unmarshal skips
+// that field and completes the unmarshaling as best it can, then returns an
+// UnmarshalTypeError describing the earliest such error. Syntax errors are
+// reported as *SyntaxError before anything is stored.
+func Unmarshal[T any](data []const byte, dst *T) error {
+	dec := jsontext.Internal.NewBufferedDecoder(data, DefaultOptionsV1())
+	err := unmarshalFull(&dec, dst)
+	if err != nil {
+		// A syntax error anywhere in the input takes precedence (Go reports
+		// it before storing anything); validate only on the error path.
+		if serr := checkValid(data); serr != nil {
+			return serr
+		}
+	}
+	return err
+}
+
+func unmarshalFull[T any](dec *jsontext.Decoder, dst *T) error {
+	st := newDecodeState(dec)
+	err := decodeValue(dec, dst, &st, false)
+	if err == ioEOF() {
+		return new(SyntaxError{msg: "unexpected end of JSON input", Offset: dec.InputOffset() + int64(len(dec.UnreadBuffer()))})
+	}
+	if err == nil {
+		err = dec.CheckEOF()
+	}
+	if err == nil {
+		err = st.firstErr
+	}
+	if err != nil {
+		return transformUnmarshalError(err, typeName[T]())
+	}
+	return nil
+}
+
+// Valid reports whether data is a valid JSON encoding.
+func Valid(data []const byte) bool {
+	return checkValid(data) == nil
+}
+
+func checkValid(data []const byte) error {
+	d := jsontext.Internal.NewBufferedDecoder(data, jsontext.Internal.FlagsOption(fReportErrorsWithLegacySemantics|fAllowDuplicateNames|fAllowInvalidUTF8, fReportErrorsWithLegacySemantics|fAllowDuplicateNames|fAllowInvalidUTF8))
+	_, _, err := d.ReadRawValue()
+	if err != nil {
+		if err == ioEOF() {
+			off := d.InputOffset() + int64(len(d.UnreadBuffer()))
+			return new(SyntaxError{msg: "unexpected end of JSON input", Offset: off})
+		}
+		return transformSyntacticError(err)
+	}
+	if err := d.CheckEOF(); err != nil {
+		return transformSyntacticError(err)
+	}
+	return nil
+}
+
+func legacyFormatOptions() jsontext.Options {
+	f := fReportErrorsWithLegacySemantics | fAllowDuplicateNames | fAllowInvalidUTF8 | fPreserveRawStrings
+	return jsontext.Internal.FlagsOption(f, f)
+}
+
+// Compact appends to dst the JSON-encoded src with insignificant space
+// characters elided.
+func Compact(dst *bytes.Buffer, src []const byte) error {
+	b, err := jsontext.AppendFormat(Vec[byte]{}, src, legacyFormatOptions())
+	if err != nil {
+		return transformSyntacticError(err)
+	}
+	dst.Write(b[:])
+	return nil
+}
+
+// Indent appends to dst an indented form of the JSON-encoded src. Each
+// element in a JSON object or array begins on a new, indented line
+// beginning with prefix followed by one or more copies of indent according
+// to the indentation nesting. The data appended to dst does not begin with
+// the prefix nor any indentation, to make it easier to embed inside other
+// formatted JSON data. Although leading space characters (space, tab,
+// carriage return, newline) at the beginning of src are dropped, trailing
+// space characters at the end of src are preserved and copied to dst.
+func Indent(dst *bytes.Buffer, src []const byte, prefix, indent string) error {
+	b, err := appendIndent(Vec[byte]{}, src, prefix, indent)
+	dst.Write(b[:])
+	return err
+}
+
+func appendIndent(move dst Vec[byte], src []const byte, prefix0, indent0 string) (Vec[byte], error) {
+	prefix := prefix0
+	indent := indent0
+	fix := len(strings.Trim(prefix, " \t"))+len(strings.Trim(indent, " \t")) > 0
+	if fix {
+		prefix = strings.Repeat(" ", len(prefix))
+		indent = strings.Repeat(" ", len(indent))
+	}
+	start := len(dst)
+	out, err := jsontext.AppendFormat(move dst, src, legacyFormatOptions(), jsontext.Multiline(true), jsontext.WithIndentPrefix(prefix), jsontext.WithIndent(indent))
+	if err != nil {
+		return truncate(out, start), transformSyntacticError(err)
+	}
+	if fix {
+		replaceIndent(out[start:], prefix0, indent0)
+	}
+	n := len(src)
+	for n > 0 && (src[n-1] == ' ' || src[n-1] == '\n' || src[n-1] == '\r' || src[n-1] == '\t') {
+		n--
+	}
+	out = append(out, src[n:]...)
+	return out, nil
+}
+
+// replaceIndent overwrites the space runs after each newline with copies of
+// the (non-whitespace) prefix and indent, as Go does.
+func replaceIndent(b []byte, prefix, indent string) {
+	i := 0
+	for i < len(b) {
+		if b[i] != '\n' {
+			i++
+			continue
+		}
+		i++
+		j := i
+		for j < len(b) && b[j] == ' ' {
+			j++
+		}
+		k := i
+		for p := 0; p < len(prefix) && k < j; p++ {
+			b[k] = prefix[p]
+			k++
+		}
+		for k < j && len(indent) > 0 {
+			for p := 0; p < len(indent) && k < j; p++ {
+				b[k] = indent[p]
+				k++
+			}
+		}
+		i = j
+	}
+}
+
+func truncate(move b Vec[byte], n int) Vec[byte] {
+	out := Vec[byte]{}
+	out = append(out, b[:n]...)
+	return out
+}
+
+// HTMLEscape appends to dst the JSON-encoded src with <, >, &, U+2028 and
+// U+2029 characters inside string literals changed to <, >,
+// &,  ,   so that the JSON will be safe to embed inside
+// HTML <script> tags.
+func HTMLEscape(dst *bytes.Buffer, src []const byte) {
+	const hex = "0123456789abcdef"
+	out := Vec[byte]{}
+	start := 0
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if c == '<' || c == '>' || c == '&' {
+			out = append(out, src[start:i]...)
+			out = append(out, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xF])
+			start = i + 1
+		}
+		if c == 0xE2 && i+2 < len(src) && src[i+1] == 0x80 && src[i+2]&^1 == 0xA8 {
+			out = append(out, src[start:i]...)
+			out = append(out, '\\', 'u', '2', '0', '2', hex[src[i+2]&0xF])
+			start = i + 3
+		}
+	}
+	out = append(out, src[start:]...)
+	dst.Write(out[:])
+}
+
+// MarshalEncodeV1 writes *v to enc (for encoding/json/v2's MarshalEncode;
+// the options travel in the encoder).
+func MarshalEncodeV1[T any](enc *jsontext.Encoder, v *const T) error {
+	st := newEncodeState(enc)
+	return encodeValue(enc, v, &st, false)
+}
+
+// UnmarshalDecodeV1 reads the next value from dec into *dst (for
+// encoding/json/v2's UnmarshalDecode).
+func UnmarshalDecodeV1[T any](dec *jsontext.Decoder, dst *T) error {
+	st := newDecodeState(dec)
+	err := decodeValue(dec, dst, &st, false)
+	if err == nil {
+		err = st.firstErr
+	}
+	return err
+}

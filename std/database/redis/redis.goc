@@ -1,0 +1,676 @@
+// Package redis is an async Redis client (RESP2) for std/exec.
+//
+//	rdb := redis.NewClient(ex, redis.Options{Addr: addr, Password: os.Getenv("REDIS_PASSWORD")})
+//	err := await rdb.Set("k", []const byte("v"), 10*time.Second)
+//	v, err := await rdb.Get("k")      // ?Vec[byte]: nil when the key does not exist
+//	r, err := await rdb.Do("HGET", "h", "f")
+//
+// A Client is a pool of connections of one thread (an executor's), like a
+// sql.DB; its methods take a connection, run the command and put it back.
+// A Conn is one connection, for a sequence of commands on the same
+// connection (MULTI/EXEC, WATCH). Arguments are sent as bulk strings, never
+// spliced into a command line, so keys and values cannot inject commands.
+//
+// Do runs any command and returns its Reply; the typed methods (Get, Set,
+// Del, Exists, Incr, IncrBy, Expire, MGet, Ping) check the reply's kind.
+// An error reply ("-ERR ...") is returned as an Error. A connection that
+// saw a network or protocol error, or whose command was cancelled half way
+// (34 AO7), is closed instead of going back to the pool.
+package redis
+
+import (
+	"cell"
+	"errors"
+	"exec"
+	"mem"
+	"net/netip"
+	"rc"
+	"slices"
+	"strconv"
+	"time"
+)
+
+var errProto = errors.New("redis: malformed reply")
+
+var errBroken = errors.New("redis: connection is broken")
+
+var errClosed = errors.New("redis: connection closed")
+
+// An Error is an error reply: Message is its text ("ERR unknown command ...").
+type Error struct {
+	Message string
+}
+
+func (e Error) Error() string { return "redis: " + e.Message }
+
+// Kind is the type of a Reply.
+type Kind int
+
+const (
+	KindNil    Kind = iota // a nil bulk string or nil array
+	KindStatus             // "+OK": Str holds the text
+	KindInt                // ":1": Int
+	KindBulk               // "$3\r\nabc": Str
+	KindArray              // "*2 ...": Array
+)
+
+// A Reply is one reply. Error replies are returned as an Error instead.
+type Reply struct {
+	Kind  Kind
+	Str   Vec[byte]
+	Int   int64
+	Array Vec[Reply]
+}
+
+// String returns a status or bulk reply as a string ("" for other kinds).
+func (r *const Reply) String() string {
+	return string(r.Str)
+}
+
+// Options configures a connection.
+type Options struct {
+	Addr netip.AddrPort
+	// Password, if not empty, is sent with AUTH when a connection opens
+	// (with Username, if that is set). Take it from the environment or a
+	// secret store; do not write it into the program.
+	Username string
+	Password string
+	// DB, if not zero, is selected with SELECT when a connection opens.
+	DB int
+	// MaxIdle is the number of idle connections a Client keeps (default 8;
+	// negative: none).
+	MaxIdle int
+}
+
+// A Conn is one connection. It belongs to the thread of the executor it
+// was dialled on; it runs one command at a time. Dropping it closes it.
+type Conn struct {
+	c      exec.Conn
+	buf    Vec[byte]
+	lo     int
+	hi     int
+	out    Vec[byte]
+	broken bool
+}
+
+// Dial connects to opts.Addr and authenticates as opts asks.
+async func Dial(ex *const exec.Rt, opts *const Options) (Conn, error) {
+	tc, err := await ex.Dial(opts.Addr)
+	if err != nil {
+		return _, err
+	}
+	c := Conn{c: move tc, buf: make(Vec[byte], 4096)}
+	if opts.Password != "" {
+		var aerr error
+		if opts.Username != "" {
+			_, e := await c.Do("AUTH", opts.Username, opts.Password)
+			aerr = e
+		} else {
+			_, e := await c.Do("AUTH", opts.Password)
+			aerr = e
+		}
+		if aerr != nil {
+			c.Close()
+			return _, aerr
+		}
+	}
+	if opts.DB != 0 {
+		if _, serr := await c.Do("SELECT", strconv.Itoa(opts.DB)); serr != nil {
+			c.Close()
+			return _, serr
+		}
+	}
+	return move c, nil
+}
+
+// Close closes the connection.
+func (c *Conn) Close() {
+	if !c.broken {
+		c.c.Close()
+	}
+	c.broken = true
+}
+
+// Broken reports whether the connection saw an error that leaves it
+// unusable (it is then closed).
+func (c *const Conn) Broken() bool { return c.broken }
+
+func (c *Conn) fail(err error) error {
+	if !c.broken {
+		c.c.Close()
+		c.broken = true
+	}
+	return err
+}
+
+func appendBulk(out *Vec[byte], b []const byte) {
+	*out = append(*out, '$')
+	*out = append(*out, []const byte(strconv.Itoa(len(b)))...)
+	*out = append(*out, '\r', '\n')
+	*out = append(*out, b...)
+	*out = append(*out, '\r', '\n')
+}
+
+func (c *Conn) begin(n int) {
+	c.out.Clear()
+	c.out = append(c.out, '*')
+	c.out = append(c.out, []const byte(strconv.Itoa(n))...)
+	c.out = append(c.out, '\r', '\n')
+}
+
+async func (c *Conn) send() error {
+	if c.broken {
+		return errBroken
+	}
+	if err := await c.c.WriteAll(c.out[:]); err != nil {
+		return c.fail(err)
+	}
+	return nil
+}
+
+async func (c *Conn) fill() error {
+	if c.lo > 0 {
+		copy(c.buf[:], c.buf[c.lo:c.hi])
+		c.hi -= c.lo
+		c.lo = 0
+	}
+	if c.hi == len(c.buf) {
+		c.buf = append(c.buf, make(Vec[byte], len(c.buf))...)
+	}
+	n, err := await c.c.Read(c.buf[c.hi:])
+	if err != nil {
+		return c.fail(err)
+	}
+	if n == 0 {
+		return c.fail(errClosed)
+	}
+	c.hi += n
+	return nil
+}
+
+// line reads up to CRLF and returns the line's range in c.buf.
+async func (c *Conn) line() (int, int, error) {
+	for {
+		for i := c.lo; i+1 < c.hi; i++ {
+			if c.buf[i] == '\r' && c.buf[i+1] == '\n' {
+				lo := c.lo
+				c.lo = i + 2
+				return lo, i, nil
+			}
+		}
+		if err := await c.fill(); err != nil {
+			return 0, 0, err
+		}
+	}
+}
+
+// pending is an array being read: the reply so far and the elements left.
+type pending struct {
+	r    Reply
+	left int
+}
+
+// reply reads one reply (arrays nest; read with a stack, as an async
+// function cannot recurse, 34 AO5). An error reply is returned as an Error.
+async func (c *Conn) reply() (Reply, error) {
+	stack := Vec[pending]{}
+	var firstErr error
+	for {
+		lo, hi, err := await c.line()
+		if err != nil {
+			return _, err
+		}
+		if hi <= lo {
+			return _, c.fail(errProto)
+		}
+		kind := c.buf[lo]
+		text := string(c.buf[lo+1 : hi])
+		var item Reply
+		switch kind {
+		case '+':
+			item = Reply{Kind: KindStatus, Str: Vec[byte](text)}
+		case '-':
+			// An error inside an array (EXEC) is kept as a status; at the
+			// top it is the result.
+			if len(stack) == 0 {
+				return _, new(Error{Message: text})
+			}
+			if firstErr == nil {
+				firstErr = new(Error{Message: text})
+			}
+			item = Reply{Kind: KindStatus, Str: Vec[byte](text)}
+		case ':':
+			n, perr := strconv.ParseInt(text, 10, 64)
+			if perr != nil {
+				return _, c.fail(errProto)
+			}
+			item = Reply{Kind: KindInt, Int: n}
+		case '$':
+			n, perr := strconv.Atoi(text)
+			if perr != nil || n < -1 {
+				return _, c.fail(errProto)
+			}
+			if n == -1 {
+				item = Reply{Kind: KindNil}
+			} else {
+				for c.hi-c.lo < n+2 {
+					if err := await c.fill(); err != nil {
+						return _, err
+					}
+				}
+				b := Vec[byte]{}
+				b = append(b, c.buf[c.lo:c.lo+n]...)
+				c.lo += n + 2
+				item = Reply{Kind: KindBulk, Str: move b}
+			}
+		case '*':
+			n, perr := strconv.Atoi(text)
+			if perr != nil || n < -1 {
+				return _, c.fail(errProto)
+			}
+			if n > 0 {
+				stack.push(pending{r: Reply{Kind: KindArray}, left: n})
+				continue
+			}
+			if n == -1 {
+				item = Reply{Kind: KindNil}
+			} else {
+				item = Reply{Kind: KindArray}
+			}
+		default:
+			return _, c.fail(errProto)
+		}
+		// Attach item to the arrays it completes.
+		for {
+			top := stack.Pop()
+			if top == nil {
+				return move item, nil
+			}
+			var p pending = move top
+			p.r.Array.push(move item)
+			p.left--
+			if p.left > 0 {
+				stack.push(move p)
+				break
+			}
+			item = move p.r
+		}
+	}
+}
+
+// Do sends a command and returns its reply.
+async func (c *Conn) Do(args ...string) (Reply, error) {
+	return await c.DoArgs(args)
+}
+
+// DoArgs is Do with the command's words in a slice.
+async func (c *Conn) DoArgs(args []const string) (Reply, error) {
+	if len(args) == 0 {
+		return _, errors.New("redis: empty command")
+	}
+	c.begin(len(args))
+	for _, a := range args {
+		appendBulk(&c.out, []const byte(a))
+	}
+	if err := await c.send(); err != nil {
+		return _, err
+	}
+	return await c.reply()
+}
+
+// set sends SET key val [PX ms]; values are bytes, not strings.
+async func (c *Conn) set(key string, val []const byte, ttl time.Duration) error {
+	ms := ttl.Milliseconds()
+	if ms > 0 {
+		c.begin(5)
+	} else {
+		c.begin(3)
+	}
+	appendBulk(&c.out, []const byte("SET"))
+	appendBulk(&c.out, []const byte(key))
+	appendBulk(&c.out, val)
+	if ms > 0 {
+		appendBulk(&c.out, []const byte("PX"))
+		appendBulk(&c.out, []const byte(strconv.FormatInt(ms, 10)))
+	}
+	if err := await c.send(); err != nil {
+		return err
+	}
+	_, err := await c.reply()
+	return err
+}
+
+func wrongKind(cmd string, r *const Reply) error {
+	return errors.New("redis: unexpected reply to " + cmd + " (kind " + strconv.Itoa(int(r.Kind)) + ")")
+}
+
+func bulkOf(cmd string, move r Reply, err error) (?Vec[byte], error) {
+	if err != nil {
+		return _, err
+	}
+	switch r.Kind {
+	case KindNil:
+		return nil, nil
+	case KindBulk, KindStatus:
+		return move r.Str, nil
+	}
+	return _, wrongKind(cmd, &r)
+}
+
+func intOf(cmd string, move r Reply, err error) (int64, error) {
+	if err != nil {
+		return _, err
+	}
+	if r.Kind != KindInt {
+		return _, wrongKind(cmd, &r)
+	}
+	return r.Int, nil
+}
+
+// Ping sends PING.
+async func (c *Conn) Ping() error {
+	_, err := await c.Do("PING")
+	return err
+}
+
+// Get returns the value of key, nil if it does not exist.
+async func (c *Conn) Get(key string) (?Vec[byte], error) {
+	r, err := await c.Do("GET", key)
+	return bulkOf("GET", move r, err)
+}
+
+// Set stores val under key; a ttl above zero makes it expire then.
+async func (c *Conn) Set(key string, val []const byte, ttl time.Duration) error {
+	return await c.set(key, val, ttl)
+}
+
+// Del deletes keys and returns how many existed.
+async func (c *Conn) Del(keys ...string) (int64, error) {
+	args := Vec[string]{"DEL"}
+	for _, k := range keys {
+		args.push(k)
+	}
+	r, err := await c.DoArgs(args[:])
+	return intOf("DEL", move r, err)
+}
+
+// Exists returns how many of keys exist.
+async func (c *Conn) Exists(keys ...string) (int64, error) {
+	args := Vec[string]{"EXISTS"}
+	for _, k := range keys {
+		args.push(k)
+	}
+	r, err := await c.DoArgs(args[:])
+	return intOf("EXISTS", move r, err)
+}
+
+// Incr increments key by one and returns the new value.
+async func (c *Conn) Incr(key string) (int64, error) {
+	r, err := await c.Do("INCR", key)
+	return intOf("INCR", move r, err)
+}
+
+// IncrBy increments key by n and returns the new value.
+async func (c *Conn) IncrBy(key string, n int64) (int64, error) {
+	r, err := await c.Do("INCRBY", key, strconv.FormatInt(n, 10))
+	return intOf("INCRBY", move r, err)
+}
+
+// Expire sets key's time to live; it reports whether key exists.
+async func (c *Conn) Expire(key string, ttl time.Duration) (bool, error) {
+	r, err := await c.Do("PEXPIRE", key, strconv.FormatInt(ttl.Milliseconds(), 10))
+	n, ierr := intOf("PEXPIRE", move r, err)
+	if ierr != nil {
+		return _, ierr
+	}
+	return n == 1, nil
+}
+
+// MGet returns the values of keys, nil for those that do not exist.
+async func (c *Conn) MGet(keys ...string) (Vec[?Vec[byte]], error) {
+	args := Vec[string]{}
+	for _, k := range keys {
+		args.push(k)
+	}
+	return await c.mget(args[:])
+}
+
+// ---- the client: a pool of connections of one thread ------------------------
+
+type clientState struct {
+	ex   ?exec.Rt // optional: a RefCell is made empty, then Set
+	opts Options
+	idle Vec[Conn]
+}
+
+// A Client is a pool of connections to one server, used by one thread (the
+// executor's). It is a handle: copies share the pool.
+type Client struct {
+	s rc.Rc[cell.RefCell[clientState]]
+}
+
+// NewClient returns a client for the server opts names. It does not
+// connect: the first command does.
+func NewClient(ex exec.Rt, opts Options) Client {
+	c := cell.NewRefCell[clientState](clientState{ex: ex, opts: opts})
+	return Client{s: rc.New[cell.RefCell[clientState]](move c)}
+}
+
+// Conn returns an idle connection or a new one; give it back with Put.
+async func (cl *const Client) Conn() (Conn, error) {
+	var got ?Conn
+	var ex ?exec.Rt
+	var opts Options
+	cl.s.With(func(c *const cell.RefCell[clientState]) {
+		c.With(func(s *clientState) {
+			got = s.idle.Pop()
+			if got == nil {
+				ex = s.ex
+				opts = s.opts
+			}
+		})
+	})
+	if x := mem.Take(&got); x != nil {
+		return move x, nil
+	}
+	if r := ex; r != nil {
+		return await Dial(&r, &opts)
+	}
+	return _, errors.New("redis: client without an executor")
+}
+
+// Put gives c back to the pool; a broken connection is closed instead.
+func (cl *const Client) Put(move c Conn) {
+	if c.broken || c.lo != c.hi {
+		c.Close()
+		return
+	}
+	var slot ?Conn = move c
+	cl.s.With(func(cs *const cell.RefCell[clientState]) {
+		cs.With(func(s *clientState) {
+			max := s.opts.MaxIdle
+			if max == 0 {
+				max = 8
+			}
+			if len(s.idle) < max {
+				if x := mem.Take(&slot); x != nil {
+					s.idle = append(s.idle, move x)
+				}
+			}
+		})
+	})
+	if x := mem.Take(&slot); x != nil {
+		x.Close()
+	}
+}
+
+// Close closes the idle connections. (Dropping the last copy of the
+// Client closes them too.)
+func (cl *const Client) Close() {
+	idle := Vec[Conn]{}
+	cl.s.With(func(cs *const cell.RefCell[clientState]) {
+		cs.With(func(s *clientState) {
+			idle, s.idle = s.idle, idle
+		})
+	})
+	for i := 0; i < len(idle); i++ {
+		idle[i].Close()
+	}
+}
+
+// finish puts a connection back after a command, or closes it if the
+// command did not complete (cancelled half way, 34 AO7).
+func (cl *const Client) finish(c *?Conn, ok bool) {
+	var x ?Conn
+	x, *c = *c, x
+	if v := move x; v != nil {
+		if ok {
+			cl.Put(move v)
+			return
+		}
+		var dead Conn = move v
+		dead.Close()
+	}
+}
+
+// DoArgs runs a command on a pooled connection.
+async func (cl *const Client) DoArgs(args []const string) (Reply, error) {
+	c0, err := await cl.Conn()
+	if err != nil {
+		return _, err
+	}
+	var c ?Conn = move c0
+	ok := false
+	defer func() { cl.finish(&c, ok) }()
+	if c == nil {
+		return _, errBroken
+	}
+	r, derr := await c.DoArgs(args)
+	ok = true
+	return r, derr
+}
+
+// setOn runs SET on a pooled connection (the value is bytes).
+async func (cl *const Client) setOn(key string, val []const byte, ttl time.Duration) error {
+	c0, err := await cl.Conn()
+	if err != nil {
+		return err
+	}
+	var c ?Conn = move c0
+	ok := false
+	defer func() { cl.finish(&c, ok) }()
+	if c == nil {
+		return errBroken
+	}
+	serr := await c.set(key, val, ttl)
+	ok = true
+	return serr
+}
+
+// Do runs a command on a pooled connection.
+async func (cl *const Client) Do(args ...string) (Reply, error) {
+	return await cl.DoArgs(args)
+}
+
+// Ping sends PING.
+async func (cl *const Client) Ping() error {
+	_, err := await cl.Do("PING")
+	return err
+}
+
+// Get returns the value of key, nil if it does not exist.
+async func (cl *const Client) Get(key string) (?Vec[byte], error) {
+	r, err := await cl.Do("GET", key)
+	return bulkOf("GET", move r, err)
+}
+
+// Set stores val under key; a ttl above zero makes it expire then.
+async func (cl *const Client) Set(key string, val []const byte, ttl time.Duration) error {
+	return await cl.setOn(key, val, ttl)
+}
+
+// Del deletes keys and returns how many existed.
+async func (cl *const Client) Del(keys ...string) (int64, error) {
+	args := Vec[string]{"DEL"}
+	for _, k := range keys {
+		args.push(k)
+	}
+	r, err := await cl.DoArgs(args[:])
+	return intOf("DEL", move r, err)
+}
+
+// Exists returns how many of keys exist.
+async func (cl *const Client) Exists(keys ...string) (int64, error) {
+	args := Vec[string]{"EXISTS"}
+	for _, k := range keys {
+		args.push(k)
+	}
+	r, err := await cl.DoArgs(args[:])
+	return intOf("EXISTS", move r, err)
+}
+
+// Incr increments key by one and returns the new value.
+async func (cl *const Client) Incr(key string) (int64, error) {
+	r, err := await cl.Do("INCR", key)
+	return intOf("INCR", move r, err)
+}
+
+// IncrBy increments key by n and returns the new value.
+async func (cl *const Client) IncrBy(key string, n int64) (int64, error) {
+	r, err := await cl.Do("INCRBY", key, strconv.FormatInt(n, 10))
+	return intOf("INCRBY", move r, err)
+}
+
+// Expire sets key's time to live; it reports whether key exists.
+async func (cl *const Client) Expire(key string, ttl time.Duration) (bool, error) {
+	r, err := await cl.Do("PEXPIRE", key, strconv.FormatInt(ttl.Milliseconds(), 10))
+	n, ierr := intOf("PEXPIRE", move r, err)
+	if ierr != nil {
+		return _, ierr
+	}
+	return n == 1, nil
+}
+
+// MGet returns the values of keys, nil for those that do not exist.
+async func (cl *const Client) MGet(keys ...string) (Vec[?Vec[byte]], error) {
+	c0, err := await cl.Conn()
+	if err != nil {
+		return _, err
+	}
+	var c ?Conn = move c0
+	ok := false
+	defer func() { cl.finish(&c, ok) }()
+	if c == nil {
+		return _, errBroken
+	}
+	args := Vec[string]{}
+	for _, k := range keys {
+		args.push(k)
+	}
+	out, merr := await c.mget(args[:])
+	ok = true
+	return out, merr
+}
+
+async func (c *Conn) mget(keys []const string) (Vec[?Vec[byte]], error) {
+	args := Vec[string]{"MGET"}
+	for _, k := range keys {
+		args.push(k)
+	}
+	r, err := await c.DoArgs(args[:])
+	if err != nil {
+		return _, err
+	}
+	if r.Kind != KindArray {
+		return _, wrongKind("MGET", &r)
+	}
+	out := Vec[?Vec[byte]]{}
+	for i := 0; i < len(r.Array); i++ {
+		if r.Array[i].Kind == KindNil {
+			out.push(nil)
+		} else {
+			out.push(slices.Clone(r.Array[i].Str[:]))
+		}
+	}
+	return out, nil
+}

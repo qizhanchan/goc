@@ -1,0 +1,1518 @@
+// Ported from Go's net/http server.go (BSD license). HTTP/1.x only.
+package http
+
+import (
+	"cell"
+	"context"
+	"errors"
+	"exec"
+	"fmt"
+	"future"
+	"log"
+	"mem"
+	"net"
+	"net/url"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// A Handler responds to an HTTP request.
+//
+// [Handler.ServeHTTP] should write reply headers and data to the [ResponseWriter]
+// and then return. Returning signals that the request is finished; it
+// is not valid to use the [ResponseWriter] or read from the
+// [Request.Body] after or concurrently with the completion of the
+// ServeHTTP call.
+//
+// (goc: ServeHTTP is an async method (Spec27), so it can await
+// a database, a client request or a timer. An interface with an async
+// method is only a constraint (34 AO1): the handler a Server, a ServeMux
+// or a middleware holds is a Box[HandlerFunc], and [HandlerOf] makes one
+// of any Handler. A handler runs on the executor of the Server serving
+// it, one request after another on each connection's task; it need not
+// be Sendable or Shareable.)
+type Handler interface {
+	async ServeHTTP(w *ResponseWriter, r *Request)
+}
+
+// The HandlerFunc type is an adapter to allow the use of
+// ordinary functions as HTTP handlers.
+//
+// (goc: a boxed HandlerFunc is the dynamic handler; Go's
+// HandlerFunc(f) is new(f).)
+type HandlerFunc async func(w *ResponseWriter, r *Request) & Owned
+
+// HandlerOf returns h, any [Handler], as a boxed [HandlerFunc] (goc
+// only): the handler takes h.
+func HandlerOf[H Handler & Owned](move h H) Box[HandlerFunc] {
+	return new(move async func(w *ResponseWriter, r *Request) {
+		await h.ServeHTTP(w, r)
+	})
+}
+
+// A ResponseWriter interface is used by an HTTP handler to
+// construct an HTTP response.
+//
+// (goc: a zero-length Write flushes buffered data to the client, which
+// is how [ResponseController.Flush] reaches writers it cannot inspect.)
+type ResponseWriter interface {
+	// Header returns the header map that will be sent by
+	// [ResponseWriter.WriteHeader].
+	*Header() *Header
+
+	// Write writes the data to the connection as part of an HTTP reply.
+	*Write(p []const byte) (int, error)
+
+	// WriteHeader sends an HTTP response header with the provided
+	// status code.
+	*WriteHeader(statusCode int)
+}
+
+// The Flusher interface is implemented by ResponseWriters that allow
+// an HTTP handler to flush buffered data to the client.
+type Flusher interface {
+	// Flush sends any buffered data to the client.
+	*Flush()
+}
+
+// The Hijacker interface is implemented by ResponseWriters that allow
+// an HTTP handler to take over the connection. (goc: not supported by
+// the server.)
+type Hijacker interface {
+	// Hijack lets the caller take over the connection.
+	*Hijack() (net.Conn, error)
+}
+
+// The CloseNotifier interface is implemented by ResponseWriters which
+// allow detecting when the underlying connection has gone away.
+//
+// Deprecated: the CloseNotifier interface predates Go's context package.
+// New code should use [Request.Context] instead.
+type CloseNotifier interface {
+	// CloseNotify returns a context that is done when the client
+	// connection has gone away.
+	*CloseNotify() context.Context
+}
+
+// Error replies to the request with the specified error message and HTTP code.
+// It does not otherwise end the request; the caller should ensure no further
+// writes are done to w.
+// The error message should be plain text.
+//
+// Error deletes the Content-Length header,
+// sets Content-Type to “text/plain; charset=utf-8”,
+// and sets X-Content-Type-Options to “nosniff”.
+// This configures the header properly for the error message,
+// in case the caller had set it up expecting a successful output.
+func Error(w *ResponseWriter, error string, code int) {
+	h := w.Header()
+
+	// Delete the Content-Length header, which might be for some other content.
+	// Assuming the error string fits in the writer's buffer, we'll figure
+	// out the correct Content-Length for it later.
+	//
+	// We don't delete Content-Encoding, because some middleware sets
+	// Content-Encoding: gzip and wraps the ResponseWriter to compress on-the-fly.
+	// See https://go.dev/issue/66343.
+	h.Del("Content-Length")
+
+	// There might be content type already set, but we reset it to
+	// text/plain for the error message.
+	h.Set("Content-Type", "text/plain; charset=utf-8")
+	h.Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(code)
+	w.Write([]const byte(error + "\n"))
+}
+
+// NotFound replies to the request with an HTTP 404 not found error.
+func NotFound(w *ResponseWriter, r *Request) { Error(w, "404 page not found", StatusNotFound) }
+
+// NotFoundHandler returns a simple request handler
+// that replies to each request with a “404 page not found” reply.
+func NotFoundHandler() Box[HandlerFunc] {
+	return new(async func(w *ResponseWriter, r *Request) { NotFound(w, r) })
+}
+
+type stripPrefixHandler struct {
+	prefix string
+	h      Box[HandlerFunc]
+}
+
+async func (s *const stripPrefixHandler) ServeHTTP(w *ResponseWriter, r *Request) {
+	p := strings.TrimPrefix(r.URL.Path, s.prefix)
+	rp := strings.TrimPrefix(r.URL.RawPath, s.prefix)
+	if len(p) < len(r.URL.Path) && (r.URL.RawPath == "" || len(rp) < len(r.URL.RawPath)) {
+		oldPath := r.URL.Path
+		oldRaw := r.URL.RawPath
+		r.URL.Path = p
+		r.URL.RawPath = rp
+		await s.h(w, r)
+		r.URL.Path = oldPath
+		r.URL.RawPath = oldRaw
+	} else {
+		NotFound(w, r)
+	}
+}
+
+// StripPrefix returns a handler that serves HTTP requests by removing the
+// given prefix from the request URL's Path (and RawPath if set) and invoking
+// the handler h.
+//
+// StripPrefix handles a request for a path that doesn't begin with prefix by
+// replying with an HTTP 404 not found error. The prefix must match exactly:
+// if the prefix in the request contains escaped characters the reply is also
+// an HTTP 404 not found error.
+//
+// (goc: the handler sees the request with the shortened path, which is
+// restored afterwards; Go passes a shallow copy.)
+func StripPrefix(prefix string, move h Box[HandlerFunc]) Box[HandlerFunc] {
+	return HandlerOf(stripPrefixHandler{prefix: prefix, h: h})
+}
+
+// Redirect replies to the request with a redirect to url,
+// which may be a path relative to the request path.
+// Any non-ASCII characters in url will be percent-encoded,
+// but existing percent encodings will not be changed.
+//
+// The provided code should be in the 3xx range and is usually
+// [StatusMovedPermanently], [StatusFound] or [StatusSeeOther].
+//
+// If the Content-Type header has not been set, [Redirect] sets it
+// to "text/html; charset=utf-8" and writes a small HTML body.
+// Setting the Content-Type header to any value, including nil,
+// disables that behavior.
+func Redirect(w *ResponseWriter, r *const Request, u string, code int) {
+	if pu, err := url.Parse(u); err == nil {
+		// If url was relative, make its path absolute by
+		// combining with request path.
+		// The client would probably do this for us,
+		// but doing it ourselves is more reliable.
+		// See RFC 7231, section 7.1.2
+		if pu.Scheme == "" && pu.Host == "" {
+			oldpath := r.URL.EscapedPath()
+			if oldpath == "" { // should not happen, but avoid a crash if it does
+				oldpath = "/"
+			}
+
+			// no leading http://server
+			if u == "" || u[0] != '/' {
+				// make relative path absolute
+				olddir, _ := path.Split(oldpath)
+				u = olddir + u
+			}
+
+			query := ""
+			if i := strings.Index(u, "?"); i != -1 {
+				query = u[i:]
+				u = u[:i]
+			}
+
+			// clean up but preserve trailing slash
+			trailing := strings.HasSuffix(u, "/")
+			u = path.Clean(u)
+			if trailing && !strings.HasSuffix(u, "/") {
+				u += "/"
+			}
+			u += query
+		}
+	}
+
+	h := w.Header()
+
+	// RFC 7231 notes that a short HTML body is usually included in
+	// the response because older user agents may not understand 301/307.
+	// Do it only if the request didn't already have a Content-Type header.
+	hadCT := h.has("Content-Type")
+
+	h.Set("Location", hexEscapeNonASCII(u))
+	if !hadCT && (r.Method == "GET" || r.Method == "HEAD") {
+		h.Set("Content-Type", "text/html; charset=utf-8")
+	}
+	w.WriteHeader(code)
+
+	// Shouldn't send the body for POST or HEAD; that leaves GET.
+	if !hadCT && r.Method == "GET" {
+		body := "<a href=\"" + htmlEscape(u) + "\">" + StatusText(code) + "</a>.\n"
+		w.Write([]const byte(body + "\n"))
+	}
+}
+
+func htmlEscape(s string) string {
+	if !strings.ContainsAny(s, "&<>\"'") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '&':
+			b.WriteString("&amp;")
+		case '<':
+			b.WriteString("&lt;")
+		case '>':
+			b.WriteString("&gt;")
+		case '"':
+			b.WriteString("&#34;")
+		case '\'':
+			b.WriteString("&#39;")
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+// Redirect to a fixed URL
+type redirectHandler struct {
+	url  string
+	code int
+}
+
+async func (rh *const redirectHandler) ServeHTTP(w *ResponseWriter, r *Request) {
+	Redirect(w, r, rh.url, rh.code)
+}
+
+// RedirectHandler returns a request handler that redirects
+// each request it receives to the given url using the given
+// status code.
+//
+// The provided code should be in the 3xx range and is usually
+// [StatusMovedPermanently], [StatusFound] or [StatusSeeOther].
+func RedirectHandler(url string, code int) Box[HandlerFunc] {
+	return HandlerOf(redirectHandler{url, code})
+}
+
+type querySemicolonsHandler struct {
+	h Box[HandlerFunc]
+}
+
+async func (q *const querySemicolonsHandler) ServeHTTP(w *ResponseWriter, r *Request) {
+	if strings.Contains(r.URL.RawQuery, ";") {
+		old := r.URL.RawQuery
+		r.URL.RawQuery = strings.ReplaceAll(old, ";", "&")
+		await q.h(w, r)
+		r.URL.RawQuery = old
+	} else {
+		await q.h(w, r)
+	}
+}
+
+// AllowQuerySemicolons returns a handler that serves requests by converting any
+// unescaped semicolons in the URL query to ampersands, and invoking the handler h.
+//
+// This restores the pre-Go 1.17 behavior of splitting query parameters on both
+// semicolons and ampersands. (See golang.org/issue/25192). Note that this
+// behavior doesn't match that of many proxies, and the mismatch can lead to
+// security issues.
+//
+// AllowQuerySemicolons should be invoked before [Request.ParseForm] is called.
+func AllowQuerySemicolons(move h Box[HandlerFunc]) Box[HandlerFunc] {
+	return HandlerOf(querySemicolonsHandler{h: h})
+}
+
+type maxBytesHandler struct {
+	h Box[HandlerFunc]
+	n int64
+}
+
+async func (m *const maxBytesHandler) ServeHTTP(w *ResponseWriter, r *Request) {
+	r.Body = MaxBytesReader(w, take(&r.Body), m.n)
+	await m.h(w, r)
+}
+
+// MaxBytesHandler returns a [Handler] that runs h with its [ResponseWriter] and [Request.Body] wrapped by a MaxBytesReader.
+func MaxBytesHandler(move h Box[HandlerFunc], n int64) Box[HandlerFunc] {
+	return HandlerOf(maxBytesHandler{h: h, n: n})
+}
+
+// ---- ServeMux ----
+
+// ServeMux is an HTTP request multiplexer.
+// It matches the URL of each incoming request against a list of registered
+// patterns and calls the handler for the pattern that
+// most closely matches the URL.
+//
+// Patterns can match the method, host and path of a request. Some examples:
+//
+//   - "/index.html" matches the path "/index.html" for any host and method.
+//   - "GET /static/" matches a GET request whose path begins with "/static/".
+//   - "example.com/" matches any request to the host "example.com".
+//   - "example.com/{$}" matches requests with host "example.com" and path "/".
+//   - "/b/{bucket}/o/{objectname...}" matches paths whose first segment is "b"
+//     and whose third segment is "o". The name "bucket" denotes the second
+//     segment and "objectname" denotes the remainder of the path.
+//
+// (goc: the routing tree is kept in a Vec of nodes. A ServeMux
+// belongs to one executor, like the Server it is the handler of (it is a
+// Handler: serve it with HandlerOf); register patterns before serving,
+// since ServeHTTP borrows it.)
+type ServeMux struct {
+	nodes    Vec[routingNode]
+	pats     Vec[pattern]
+	handlers Vec[Box[HandlerFunc]]
+}
+
+
+// NewServeMux allocates and returns a new [ServeMux].
+func NewServeMux() ServeMux {
+	return ServeMux{}
+}
+
+
+// cleanPath returns the canonical path for p, eliminating . and .. elements.
+func cleanPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	if p[0] != '/' {
+		p = "/" + p
+	}
+	np := path.Clean(p)
+	// path.Clean removes trailing slash except for root;
+	// put the trailing slash back if necessary.
+	if p[len(p)-1] == '/' && np != "/" {
+		// Fast path for common case of p being the string we want:
+		if len(p) == len(np)+1 && strings.HasPrefix(p, np) {
+			np = p
+		} else {
+			np += "/"
+		}
+	}
+	return np
+}
+
+// stripHostPort returns h without any trailing ":<port>".
+func stripHostPort(h string) string {
+	// If no port on host, return unchanged
+	if !strings.Contains(h, ":") {
+		return h
+	}
+	host, _, err := net.SplitHostPort(h)
+	if err != nil {
+		return h // on error, return unchanged
+	}
+	return host
+}
+
+// Kinds of handler that findHandler selects.
+const (
+	foundPattern = iota
+	foundRedirect
+	foundNotAllowed
+	foundNotFound
+)
+
+type found struct {
+	kind    int
+	node    int // for foundPattern
+	url     string
+	allow   string
+	pat     string
+	matches Vec[string]
+}
+
+// muxHandler is the Handler that ServeMux.Handler returns. It refers to
+// the mux by address: a Box[HandlerFunc] holds only Owned values, and a
+// borrow is not one. SAFETY: as documented on ServeMux.Handler, the
+// handler is used only while the mux exists, and the mux is not changed
+// meanwhile (Go's keeps the mux alive through the garbage collector).
+type muxHandler struct {
+	addr  unsafe.Ptr[ServeMux]
+	kind  int
+	idx   int
+	url   string
+	allow string
+}
+
+async func (m *const muxHandler) ServeHTTP(w *ResponseWriter, r *Request) {
+	switch m.kind {
+	case foundPattern:
+		mux := unsafe(m.addr.Raw())
+		await mux.handlers[m.idx](w, r)
+	case foundRedirect:
+		Redirect(w, r, m.url, StatusTemporaryRedirect)
+	case foundNotAllowed:
+		w.Header().Set("Allow", m.allow)
+		Error(w, StatusText(StatusMethodNotAllowed), StatusMethodNotAllowed)
+	default:
+		NotFound(w, r)
+	}
+}
+
+// Handler returns the handler to use for the given request,
+// consulting r.Method, r.Host, and r.URL.Path. It always returns
+// a non-nil handler. If the path is not in its canonical form, the
+// handler will be an internally-generated handler that redirects
+// to the canonical path. If the host contains a port, it is ignored
+// when matching handlers.
+//
+// The path and host are used unchanged for CONNECT requests.
+//
+// Handler also returns the registered pattern that matches the
+// request or, in the case of internally-generated redirects,
+// the path that will match after following the redirect.
+//
+// If there is no registered handler that applies to the request,
+// Handler returns a “page not found” handler and an empty pattern.
+//
+// (goc: the handler refers to the mux, which must outlive it.)
+func (mux *const ServeMux) Handler(r *const Request) (Box[HandlerFunc], string) {
+	f := mux.findHandler(r)
+	idx := 0
+	if f.kind == foundPattern {
+		idx = mux.nodes[f.node].pat
+	}
+	return HandlerOf(muxHandler{addr: unsafe.Of(mux), kind: f.kind, idx: idx, url: f.url, allow: f.allow}), f.pat
+}
+
+// findHandler finds a handler for a request.
+// If there is a matching handler, it returns it and the pattern that matched.
+// Otherwise it returns a Redirect or NotFound handler with the path that would match
+// after the redirect.
+func (mux *const ServeMux) findHandler(r *const Request) found {
+	n := -1
+	var matches Vec[string]
+	host := r.URL.Host
+	escapedPath := r.URL.EscapedPath()
+	p := escapedPath
+	// CONNECT requests are not canonicalized.
+	if r.Method == "CONNECT" {
+		// If r.URL.Path is /tree and its handler is not registered,
+		// the /tree -> /tree/ redirect applies to CONNECT requests
+		// but the path canonicalization does not.
+		_, _, u, isRedirect := mux.matchOrRedirect(host, r.Method, p, true, r.URL.RawQuery)
+		if isRedirect {
+			return found{kind: foundRedirect, url: u.String(), pat: u.Path}
+		}
+		// Redo the match, this time with r.Host instead of r.URL.Host.
+		// Pass a nil URL to skip the trailing-slash redirect logic.
+		n, matches, _, _ = mux.matchOrRedirect(r.Host, r.Method, p, false, "")
+	} else {
+		// All other requests have any port stripped and path cleaned
+		// before passing to mux.handler.
+		host = stripHostPort(r.Host)
+		p = cleanPath(p)
+
+		// If the given path is /tree and its handler is not registered,
+		// redirect for /tree/.
+		var u url.URL
+		isRedirect := false
+		n, matches, u, isRedirect = mux.matchOrRedirect(host, r.Method, p, true, r.URL.RawQuery)
+		if isRedirect {
+			return found{kind: foundRedirect, url: u.String(), pat: mux.pats[mux.nodes[n].pat].str}
+		}
+		if p != escapedPath {
+			// Redirect to cleaned path.
+			patStr := ""
+			if n >= 0 {
+				patStr = mux.pats[mux.nodes[n].pat].str
+			}
+			u2 := urlFromEscaped(p, r.URL.RawQuery)
+			return found{kind: foundRedirect, url: u2.String(), pat: patStr}
+		}
+	}
+	if n < 0 {
+		// We didn't find a match with the request method. To distinguish between
+		// Not Found and Method Not Allowed, see if there is another pattern that
+		// matches except for the method.
+		allowedMethods := mux.matchingMethods(host, p)
+		if len(allowedMethods) > 0 {
+			return found{kind: foundNotAllowed, allow: strings.Join(allowedMethods[:], ", ")}
+		}
+		return found{kind: foundNotFound}
+	}
+	return found{kind: foundPattern, node: n, pat: mux.pats[mux.nodes[n].pat].str, matches: matches}
+}
+
+// matchOrRedirect looks up a node in the tree that matches the host, method and path.
+//
+// If the url argument is non-nil, matchOrRedirect also handles redirects.
+func (mux *const ServeMux) matchOrRedirect(host, method, p string, withURL bool, rawQuery string) (int, Vec[string], url.URL, bool) {
+	n, matches := mux.match(host, method, p)
+
+	// If we have an exact match, or we were asked not to try trailing-slash redirection,
+	// or the URL already has a trailing slash, then we're done.
+	if !mux.exactMatch(n, p) && withURL && !strings.HasSuffix(p, "/") && p != "" {
+		// If there is an exact match with a trailing slash, then redirect.
+		p += "/"
+		n2, _ := mux.match(host, method, p)
+		if mux.exactMatch(n2, p) {
+			return n2, Vec[string]{}, urlFromEscaped(p, rawQuery), true
+		}
+	}
+	return n, matches, url.URL{}, false
+}
+
+func urlFromEscaped(escaped, rawQuery string) url.URL {
+	unescaped, err := url.PathUnescape(escaped)
+	if err != nil {
+		unescaped = escaped
+	}
+	return url.URL{
+		Path:     unescaped,
+		RawPath:  escaped,
+		RawQuery: rawQuery,
+	}
+}
+
+// exactMatch reports whether the node n matches the path exactly.
+func (mux *const ServeMux) exactMatch(n int, p string) bool {
+	if n < 0 {
+		return false
+	}
+	pat := &mux.pats[mux.nodes[n].pat]
+	// We can't directly implement the definition (empty match for multi
+	// wildcard) because we don't record a match for anonymous multis.
+
+	// If there is no multi, the match is exact.
+	if !pat.lastSegment().multi {
+		return true
+	}
+
+	// If the path doesn't end in a trailing slash, then the multi match
+	// is non-empty.
+	if len(p) > 0 && p[len(p)-1] != '/' {
+		return false
+	}
+	// Only patterns ending in {$} or a multi wildcard can
+	// match a path with a trailing slash.
+	// For the match to be exact, the number of pattern
+	// segments should be the same as the number of slashes in the path.
+	// E.g. "/a/b/{$}" and "/a/b/{...}" exactly match "/a/b/", but "/a/" does not.
+	return len(pat.segments) == strings.Count(p, "/")
+}
+
+// matchingMethods return a sorted list of all methods that would match with the given host and path.
+func (mux *const ServeMux) matchingMethods(host, p string) Vec[string] {
+	ms := map[string]bool{}
+	mux.matchingMethodsTree(host, p, &ms)
+	// matchOrRedirect will try appending a trailing slash if there is no match.
+	if !strings.HasSuffix(p, "/") {
+		mux.matchingMethodsTree(host, p+"/", &ms)
+	}
+	var keys Vec[string]
+	for k, _ := range ms {
+		keys.push(k)
+	}
+	sortStrings(keys[:])
+	return keys
+}
+
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+// ServeHTTP dispatches the request to the handler whose
+// pattern most closely matches the request URL.
+async func (mux *const ServeMux) ServeHTTP(w *ResponseWriter, r *Request) {
+	if r.RequestURI == "*" {
+		if r.ProtoAtLeast(1, 1) {
+			w.Header().Set("Connection", "close")
+		}
+		w.WriteHeader(StatusBadRequest)
+		return
+	}
+	f := mux.findHandler(r)
+	r.Pattern = f.pat
+	switch f.kind {
+	case foundPattern:
+		pi := mux.nodes[f.node].pat
+		r.patSegs = Vec[segment]{}
+		for _, s := range mux.pats[pi].segments {
+			r.patSegs.push(s)
+		}
+		r.hasPat = true
+		r.matches = move f.matches
+		await mux.handlers[pi](w, r)
+	case foundRedirect:
+		r.hasPat = false
+		Redirect(w, r, f.url, StatusTemporaryRedirect)
+	case foundNotAllowed:
+		r.hasPat = false
+		w.Header().Set("Allow", f.allow)
+		Error(w, StatusText(StatusMethodNotAllowed), StatusMethodNotAllowed)
+	default:
+		r.hasPat = false
+		NotFound(w, r)
+	}
+}
+
+// Handle registers the handler for the given pattern.
+// If the given pattern conflicts with one that is already registered, Handle
+// panics.
+func (mux *ServeMux) Handle(pattern string, move handler Box[HandlerFunc]) {
+	if err := mux.registerErr(pattern, move handler); err != nil {
+		panic(err)
+	}
+}
+
+// HandleFunc registers the handler function for the given pattern.
+// If the given pattern conflicts with one that is already registered, HandleFunc
+// panics.
+func (mux *ServeMux) HandleFunc(pattern string, move handler async func(w *ResponseWriter, r *Request) & Owned) {
+	mux.Handle(pattern, new(move handler))
+}
+
+func (mux *ServeMux) registerErr(patstr string, move handler Box[HandlerFunc]) error {
+	if patstr == "" {
+		return errors.New("http: invalid pattern")
+	}
+	pat, err := parsePattern(patstr)
+	if err != nil {
+		return fmt.Errorf("parsing %q: %w", patstr, err)
+	}
+	pat.loc = "unknown location"
+	// Check for conflict.
+	for i := 0; i < len(mux.pats); i++ {
+		if pat.conflictsWith(&mux.pats[i]) {
+			d := describeConflict(&pat, &mux.pats[i])
+			return fmt.Errorf("pattern %q (registered at %s) conflicts with pattern %q (registered at %s):\n%s",
+				pat.str, pat.loc, mux.pats[i].str, mux.pats[i].loc, d)
+		}
+	}
+	idx := len(mux.pats)
+	mux.addPattern(&pat, idx)
+	mux.pats.push(move pat)
+	mux.handlers.push(move handler)
+	return nil
+}
+
+// Serve accepts incoming HTTP connections on the listener l, creating a
+// new task for each, and calls handler to reply to their requests (see
+// [Server.Serve]).
+//
+// (goc: there is no DefaultServeMux; the handler is required.)
+@blocking
+func Serve(move l net.Listener, move handler Box[HandlerFunc]) error {
+	srv := Server{Handler: move handler}
+	return srv.Serve(move l)
+}
+
+// ServeTLS is not supported: goc has no TLS. It returns an error.
+func ServeTLS(move l net.Listener, move handler Box[HandlerFunc], certFile, keyFile string) error {
+	return errTLSUnsupported
+}
+
+var errTLSUnsupported = errors.New("http: TLS is not supported")
+
+// A Server defines parameters for running an HTTP server.
+// The zero value for Server is a valid configuration.
+//
+// (goc: a Server belongs to the executor it serves on (ServeOn), and
+// its handler and hooks run on that executor's thread: they need not be
+// Sendable or Shareable. The blocking Serve and ListenAndServe run one
+// executor on the calling thread; ServePerCore runs a Server per core.)
+type Server struct {
+	// Addr optionally specifies the TCP address for the server to listen on,
+	// in the form "host:port". If empty, ":http" (port 80) is used.
+	Addr string
+
+	// Handler to invoke. goc has no DefaultServeMux: serving with a nil
+	// Handler fails (errNoHandler).
+	Handler ?Box[HandlerFunc]
+
+	// DisableGeneralOptionsHandler, if true, passes "OPTIONS *" requests to the Handler,
+	// otherwise responds with 200 OK and Content-Length: 0.
+	DisableGeneralOptionsHandler bool
+
+	// TLSConfig is not used (no TLS).
+	TLSConfig ?tlsConfig
+
+	// ReadTimeout is the maximum duration for reading the entire
+	// request, including the body. A zero or negative value means
+	// there will be no timeout.
+	ReadTimeout time.Duration
+
+	// ReadHeaderTimeout is the amount of time allowed to read
+	// request headers.
+	ReadHeaderTimeout time.Duration
+
+	// WriteTimeout is the maximum duration before timing out
+	// writes of the response.
+	WriteTimeout time.Duration
+
+	// IdleTimeout is the maximum amount of time to wait for the
+	// next request when keep-alives are enabled.
+	IdleTimeout time.Duration
+
+	// MaxHeaderBytes controls the maximum number of bytes the
+	// server will read parsing the request header's keys and
+	// values, including the request line. It does not limit the
+	// size of the request body.
+	// If zero, [DefaultMaxHeaderBytes] is used.
+	MaxHeaderBytes int
+
+	// MaxHeaderValueCount is the maximum number of header values
+	// (goc: not enforced).
+	MaxHeaderValueCount int
+
+	// TLSNextProto is not used (no TLS).
+	TLSNextProto map[string]bool
+
+	// ConnState specifies an optional callback function that is
+	// called when a client connection changes state. See the
+	// ConnState type and associated constants for details.
+	// (goc: c is the exec.Conn being served.)
+	ConnState ?Box[func(c *const exec.Conn, state ConnState) & Owned]
+
+	// ErrorLog specifies an optional logger for errors accepting
+	// connections, unexpected behavior from handlers, and
+	// underlying FileSystem errors.
+	// If nil, logging is done via the log package's standard logger.
+	// (goc: a log.Logger borrows its writer, so the hook is a function
+	// that takes the message. It is not called yet: logging always goes to
+	// the standard logger.)
+	ErrorLog ?Box[func(msg string) & Owned]
+
+	// BaseContext optionally specifies a function that returns
+	// the base context for incoming requests on this server.
+	// (goc: l is the exec.Listener ServeOn serves.)
+	BaseContext ?Box[func(l *const exec.Listener) context.Context & Owned]
+
+	// ConnContext optionally specifies a function that modifies
+	// the context used for a new connection c.
+	ConnContext ?Box[func(ctx context.Context, c *const exec.Conn) context.Context & Owned]
+
+	// HTTP2 configures HTTP/2 connections (not implemented).
+	HTTP2 ?HTTP2Config
+
+	// Protocols is the set of protocols accepted by the server.
+	// (goc: only HTTP1 is served.)
+	Protocols ?Protocols
+
+	// DisableClientPriority is accepted for compatibility (HTTP/2 only).
+	DisableClientPriority bool
+
+	// MaxBodyBytes is the largest request body the server reads (goc
+	// only): the body is read whole before the handler runs, and a request
+	// with a larger one gets 413 Request Entity Too Large. If zero or less,
+	// DefaultMaxBodyBytes (10 MiB) is used.
+	MaxBodyBytes int64
+
+	st         cell.RefCell[serverState]
+	onShutdown Vec[Box[func() & Owned]]
+}
+
+// A ConnState represents the state of a client connection to a server.
+// It's used by the optional [Server.ConnState] hook.
+type ConnState int
+
+const (
+	// StateNew represents a new connection that is expected to
+	// send a request immediately. Connections begin at this
+	// state and then transition to either StateActive or
+	// StateClosed.
+	StateNew ConnState = iota
+
+	// StateActive represents a connection that has read 1 or more
+	// bytes of a request.
+	StateActive
+
+	// StateIdle represents a connection that has finished
+	// handling a request and is in the keep-alive state, waiting
+	// for a new request.
+	StateIdle
+
+	// StateHijacked represents a hijacked connection.
+	// This is a terminal state. It does not transition to StateClosed.
+	StateHijacked
+
+	// StateClosed represents a closed connection.
+	// This is a terminal state. Hijacked connections do not
+	// transition to StateClosed.
+	StateClosed
+)
+
+func (c ConnState) String() string {
+	switch c {
+	case StateNew:
+		return "new"
+	case StateActive:
+		return "active"
+	case StateIdle:
+		return "idle"
+	case StateHijacked:
+		return "hijacked"
+	case StateClosed:
+		return "closed"
+	}
+	return ""
+}
+
+// serveRequest is Go's serverHandler.ServeHTTP.
+async func (s *const Server) serveRequest(w *ResponseWriter, req *Request) {
+	if !s.DisableGeneralOptionsHandler && req.RequestURI == "*" && req.Method == "OPTIONS" {
+		w.Header().Set("Content-Length", "0") // Go's globalOptionsHandler
+		return
+	}
+	if s.Handler != nil {
+		await s.Handler(w, req)
+		return
+	}
+	NotFound(w, req) // not reached: serving checks for a handler (errNoHandler)
+}
+
+// errNoHandler: a Server without a Handler (Go would use DefaultServeMux,
+// which goc does not have: see IMPLEMENTATION.md, open item 18).
+var errNoHandler = errors.New("http: Server.Handler is nil (goc has no DefaultServeMux: register on a ServeMux of your own)")
+
+// initialReadLimitSize is how much of a request the server reads before
+// the header must be complete (Go's Server.initialReadLimitSize).
+func (s *const Server) initialReadLimitSize() int64 {
+	n := s.MaxHeaderBytes
+	if n <= 0 {
+		n = DefaultMaxHeaderBytes
+	}
+	return int64(n) + 4096 // bufio slop
+}
+
+
+// statusError is an error used to respond to a request with an HTTP status.
+// The text should be plain text without user info or other embedded errors.
+type statusError struct {
+	code int
+	text string
+}
+
+func (e statusError) Error() string { return StatusText(e.code) + ": " + e.text }
+
+func badRequestError(e string) error { return new(statusError{StatusBadRequest, e}) }
+
+// validateServerRequest is the part of Go's conn.readRequest that checks a
+// parsed request.
+func validateServerRequest(req *Request) error {
+	if req.ProtoMajor != 1 {
+		return new(statusError{StatusHTTPVersionNotSupported, "unsupported protocol version"})
+	}
+	hosts := valuesOf(&req.Header, "Host")
+	haveHost := req.Header.has("Host")
+	if req.ProtoAtLeast(1, 1) && (!haveHost || len(hosts) == 0) && req.Method != "CONNECT" {
+		return badRequestError("missing required Host header")
+	}
+	if len(hosts) == 1 && !validHostHeader(hosts[0]) {
+		return badRequestError("malformed Host header")
+	}
+	for k, vv := range req.Header {
+		if !validHeaderFieldName(k) {
+			return badRequestError("invalid header name")
+		}
+		for _, v := range vv {
+			if !validHeaderFieldValue(v) {
+				return badRequestError("invalid header value")
+			}
+		}
+	}
+	delete(req.Header, "Host")
+	return nil
+}
+
+
+// This should be >= 512 bytes for DetectContentType,
+// but otherwise it's somewhat arbitrary.
+const bufferBeforeChunkingSize = 2048
+
+// A response represents the server side of an HTTP response.
+//
+// (goc: what the handler writes goes to out, the bytes for the wire;
+// out is sent without waiting when it grows past outLimit or the handler
+// flushes, and the connection's task writes what is left when the handler
+// has returned (drain), or when it awaits ResponseController.Flush.)
+type response struct {
+	c                *const exec.Conn
+	srv              *const Server
+	method           string
+	protoMajor       int
+	protoMinor       int
+	wants10KeepAlive bool
+	wantsClose       bool
+
+	handlerHeader Header
+	cwHeader      Header // the header as of WriteHeader
+	calledHeader  bool
+	wroteHeader   bool
+	status        int
+	contentLength int64 // explicitly-declared Content-Length; or -1
+	written       int64 // number of bytes written in body
+
+	buf             Vec[byte] // body bytes not yet sent
+	sentHeader      bool      // the header is on the wire
+	chunking        bool
+	closeAfterReply bool
+	handlerDone     bool
+	trailers        Vec[string]
+	werr            error
+
+	out    Vec[byte] // for the wire, from outOff on not yet sent
+	outOff int
+}
+
+// outLimit is how much a response buffers before it sends what the socket
+// takes.
+const outLimit = 64 << 10
+
+func (w *const response) protoAtLeast(major, minor int) bool {
+	return w.protoMajor > major || w.protoMajor == major && w.protoMinor >= minor
+}
+
+func (w *response) Header() *Header {
+	w.calledHeader = true
+	return &w.handlerHeader
+}
+
+func checkWriteHeaderCode(code int) {
+	// Issue 22880: require valid WriteHeader status codes.
+	// For now we only enforce that it's three digits.
+	// In the future we might block things over 599 (600 and above aren't defined
+	// at https://httpwg.org/specs/rfc7231.html#status.codes).
+	// But for now any three digits.
+	//
+	// We used to send "HTTP/1.1 000 0" on the wire in responses but there's
+	// no equivalent bogus thing we can realistically send in HTTP/2,
+	// so we'll consistently panic instead and help people find their bugs
+	// early. (We can't return an error from WriteHeader even if we wanted to.)
+	if code < 100 || code > 999 {
+		panic(fmt.Sprintf("invalid WriteHeader code %v", code))
+	}
+}
+
+func (w *response) WriteHeader(code int) {
+	if w.wroteHeader {
+		log.Print("http: superfluous response.WriteHeader call")
+		return
+	}
+	checkWriteHeaderCode(code)
+
+	// Handle informational headers.
+	//
+	// We shouldn't send any further headers after 101 Switching Protocols,
+	// so it takes the non-informational path.
+	if code >= 100 && code <= 199 && code != StatusSwitchingProtocols {
+		var b Vec[byte]
+		appendStatusLine(&b, w.protoAtLeast(1, 1), code)
+		w.handlerHeader.appendSubset(&b, map[string]bool{"Content-Length": true, "Transfer-Encoding": true})
+		b = append(b, "\r\n"...)
+		w.writeConn(b[:])
+		return
+	}
+
+	w.wroteHeader = true
+	w.status = code
+	w.cwHeader = w.handlerHeader.Clone()
+
+	if cl := w.handlerHeader.get("Content-Length"); cl != "" {
+		v, err := strconv.ParseInt(cl, 10, 64)
+		if err == nil && v >= 0 {
+			w.contentLength = v
+		} else {
+			log.Print(fmt.Sprintf("http: invalid Content-Length of %q", cl))
+			w.handlerHeader.Del("Content-Length")
+			w.cwHeader.Del("Content-Length")
+		}
+	}
+}
+
+func (w *response) writeConn(p []const byte) {
+	if w.werr != nil {
+		return
+	}
+	w.out = append(w.out, p...)
+	if len(w.out)-w.outOff >= outLimit {
+		w.tryOut()
+	}
+}
+
+// tryOut sends what the socket takes of out now, without waiting.
+func (w *response) tryOut() {
+	for w.werr == nil && w.outOff < len(w.out) {
+		n, err := w.c.TryWrite(w.out[w.outOff:])
+		if err != nil {
+			w.werr = err
+			return
+		}
+		if n == 0 {
+			break
+		}
+		w.outOff += n
+	}
+	if w.outOff == len(w.out) {
+		w.out.Clear()
+		w.outOff = 0
+	}
+}
+
+// drain writes the rest of out, waiting for the socket.
+async func (w *response) drain() error {
+	if w.werr == nil && w.outOff < len(w.out) {
+		if err := await w.c.WriteAll(w.out[w.outOff:]); err != nil {
+			w.werr = err
+		}
+	}
+	w.out.Clear()
+	w.outOff = 0
+	return w.werr
+}
+
+func appendStatusLine(b *Vec[byte], is11 bool, code int) {
+	if is11 {
+		*b = append(*b, "HTTP/1.1 "...)
+	} else {
+		*b = append(*b, "HTTP/1.0 "...)
+	}
+	if text := StatusText(code); text != "" {
+		*b = append(*b, strconv.Itoa(code)...)
+		*b = append(*b, ' ')
+		*b = append(*b, text...)
+		*b = append(*b, "\r\n"...)
+	} else {
+		*b = append(*b, fmt.Sprintf("%03d status code %d\r\n", code, code)...)
+	}
+}
+
+func (w *const response) bodyAllowed() bool {
+	return bodyAllowedForStatus(w.status)
+}
+
+// Write writes body data; a zero-length Write flushes (see ResponseWriter).
+func (w *response) Write(data []const byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(StatusOK)
+	}
+	if len(data) == 0 {
+		w.Flush()
+		return 0, nil
+	}
+	if !w.bodyAllowed() {
+		return 0, ErrBodyNotAllowed
+	}
+	w.written += int64(len(data)) // ignoring errors, for errorKludge
+	if w.contentLength != -1 && w.written > w.contentLength {
+		return 0, ErrContentLength
+	}
+	w.buf = append(w.buf, data...)
+	if len(w.buf) > bufferBeforeChunkingSize {
+		w.flushBuf()
+	}
+	if w.werr != nil {
+		return 0, w.werr
+	}
+	return len(data), nil
+}
+
+// WriteString writes s as body data.
+func (w *response) WriteString(s string) (int, error) {
+	return w.Write([]const byte(s))
+}
+
+// Flush sends any buffered data to the client.
+func (w *response) Flush() {
+	w.FlushError()
+}
+
+// FlushError is like Flush but returns the error. (goc: it sends what
+// the socket takes without waiting; ResponseController.Flush waits.)
+func (w *response) FlushError() error {
+	if !w.wroteHeader {
+		w.WriteHeader(StatusOK)
+	}
+	w.flushBuf()
+	w.tryOut()
+	return w.werr
+}
+
+// flushBuf sends the header if needed and the buffered body.
+func (w *response) flushBuf() {
+	var out Vec[byte]
+	if !w.sentHeader {
+		// appendHeader changes w but not w.buf: held apart for the call.
+		buf := mem.Take(&w.buf)
+		w.appendHeader(&out, buf[:])
+		w.buf = move buf
+		w.sentHeader = true
+	}
+	if len(w.buf) > 0 && w.method != "HEAD" {
+		if w.chunking {
+			appendChunk(&out, w.buf[:])
+		} else {
+			out = append(out, w.buf[:]...)
+		}
+	}
+	w.buf = Vec[byte]{}
+	if len(out) > 0 {
+		w.writeConn(out[:])
+	}
+}
+
+func (w *response) finishRequest() {
+	w.handlerDone = true
+	if !w.wroteHeader {
+		w.WriteHeader(StatusOK)
+	}
+	w.flushBuf()
+	if w.chunking {
+		var out Vec[byte]
+		out = append(out, "0\r\n"...)
+		trailers := w.finalTrailers()
+		trailers.appendSubset(&out, map[string]bool{})
+		out = append(out, "\r\n"...)
+		w.writeConn(out[:])
+	}
+}
+
+// finalTrailers is called after the Handler exits and returns a non-nil
+// value if the Handler set any trailers.
+func (w *const response) finalTrailers() Header {
+	t := Header{}
+	for k, vv := range w.handlerHeader {
+		if kk, found := strings.CutPrefix(k, TrailerPrefix); found {
+			for _, v := range vv {
+				t.Add(kk, v)
+			}
+		}
+	}
+	for _, k := range w.trailers {
+		vv := w.handlerHeader.Values(k)
+		for _, v := range vv {
+			t.Add(k, v)
+		}
+	}
+	return t
+}
+
+func (w *const response) shouldReuseConnection() bool {
+	if w.closeAfterReply {
+		// The request or something set while executing the
+		// handler indicated we shouldn't reuse this
+		// connection.
+		return false
+	}
+	if w.method != "HEAD" && w.contentLength != -1 && w.bodyAllowed() && w.contentLength != w.written {
+		// Did not write enough. Avoid getting out of sync.
+		return false
+	}
+	// There was some error writing to the underlying connection
+	// during the request, so don't re-use this conn.
+	if w.werr != nil {
+		return false
+	}
+	return true
+}
+
+// appendHeader is Go's chunkWriter.writeHeader: p is the first chunk of
+// the body (all of it if the handler is done).
+func (w *response) appendHeader(out *Vec[byte], p []const byte) {
+	keepAlivesEnabled := w.srv.doKeepAlives()
+	isHEAD := w.method == "HEAD"
+	isCONNECT := w.method == "CONNECT"
+	header := w.cwHeader.Clone()
+
+	// Extra headers to write after the handler's header.
+	contentType := ""
+	connection := ""
+	transferEncoding := ""
+	date := ""
+	contentLength := ""
+
+	// If the handler is done but never sent a Content-Length
+	// response header and this is our first (and last) write, set
+	// it, even to zero. This helps HTTP/1.0 clients keep their
+	// "keep-alive" connections alive.
+	trailers := false
+	for k, _ := range header {
+		if strings.HasPrefix(k, TrailerPrefix) {
+			trailers = true
+		}
+	}
+	for k, _ := range w.cwHeader {
+		if strings.HasPrefix(k, TrailerPrefix) {
+			delete(header, k)
+		}
+	}
+	for _, v := range valuesOf(&w.cwHeader, "Trailer") {
+		trailers = true
+		for _, k := range headerElements(v) {
+			k = CanonicalHeaderKey(k)
+			switch k {
+			case "Transfer-Encoding", "Content-Length", "Trailer":
+				// Bogus. (copy of http2/server.go)
+			default:
+				w.trailers.push(k)
+			}
+		}
+	}
+
+	te := header.get("Transfer-Encoding")
+	hasTE := te != ""
+	if w.handlerDone && !trailers && !hasTE && bodyAllowedForStatus(w.status) && !header.has("Content-Length") && (!isHEAD || len(p) > 0) {
+		w.contentLength = int64(len(p))
+		contentLength = strconv.Itoa(len(p))
+	}
+
+	// If this was an HTTP/1.0 request with keep-alive and we sent a
+	// Content-Length back, we can make this a keep-alive response ...
+	if w.wants10KeepAlive && keepAlivesEnabled {
+		sentLength := header.get("Content-Length") != "" || contentLength != ""
+		if sentLength && header.get("Connection") == "keep-alive" {
+			w.closeAfterReply = false
+		}
+	}
+
+	// Check for an explicit (and valid) Content-Length header.
+	hasCL := w.contentLength != -1
+
+	if w.wants10KeepAlive && (isHEAD || hasCL || !bodyAllowedForStatus(w.status)) {
+		if !header.has("Connection") {
+			connection = "keep-alive"
+		}
+	} else if !w.protoAtLeast(1, 1) || w.wantsClose {
+		w.closeAfterReply = true
+	}
+
+	if header.get("Connection") == "close" || !keepAlivesEnabled {
+		w.closeAfterReply = true
+	}
+
+	// We have to close the connection after a CONNECT.
+	if isCONNECT {
+		w.closeAfterReply = true
+	}
+
+	code := w.status
+	if bodyAllowedForStatus(code) {
+		// If no content type, apply sniffing algorithm to body.
+		haveType := header.has("Content-Type")
+		hasCE := len(header.Get("Content-Encoding")) > 0
+		if !hasCE && !haveType && !hasTE && len(p) > 0 {
+			contentType = DetectContentType(p)
+		}
+	} else {
+		if code == 304 {
+			header.Del("Content-Type")
+		}
+		header.Del("Content-Length")
+		header.Del("Transfer-Encoding")
+	}
+
+	if !header.has("Date") {
+		date = time.Now().UTC().Format(TimeFormat)
+	}
+
+	if hasCL && hasTE && te != "identity" {
+		// TODO: return an error if WriteHeader gets a return parameter
+		// For now just ignore the Content-Length.
+		log.Print(fmt.Sprintf("http: WriteHeader called with both Transfer-Encoding of %q and a Content-Length of %d", te, w.contentLength))
+		header.Del("Content-Length")
+		hasCL = false
+	}
+
+	isSuccessfulCONNECT := isCONNECT && code >= 200 && code < 300
+	if isSuccessfulCONNECT {
+		header.Del("Transfer-Encoding")
+		header.Del("Content-Length")
+		contentLength = ""
+	} else if isHEAD || !bodyAllowedForStatus(code) || code == StatusNoContent {
+		// Response has no body.
+		header.Del("Transfer-Encoding")
+	} else if hasCL {
+		// Content-Length has been provided, so no chunking is to be done.
+		header.Del("Transfer-Encoding")
+	} else if w.protoAtLeast(1, 1) {
+		// HTTP/1.1 or greater: Transfer-Encoding has been set to identity, and no
+		// content-length has been provided. The connection must be closed after the
+		// reply is written, and no chunking is to be done. This is the setup
+		// recommended in the Server-Sent Events candidate recommendation 11,
+		// section 8.
+		if hasTE && te == "identity" {
+			w.chunking = false
+			w.closeAfterReply = true
+			header.Del("Transfer-Encoding")
+		} else {
+			// HTTP/1.1 or greater: use chunked transfer encoding
+			// to avoid closing the connection at EOF.
+			w.chunking = true
+			transferEncoding = "chunked"
+			if hasTE && te == "chunked" {
+				// We will send the chunked Transfer-Encoding header later.
+				header.Del("Transfer-Encoding")
+			}
+		}
+	} else {
+		// HTTP version < 1.1: cannot do chunked transfer
+		// encoding and we don't know the Content-Length so
+		// signal EOF by closing connection.
+		w.closeAfterReply = true
+		header.Del("Transfer-Encoding") // in case already set
+	}
+
+	// Cannot use Content-Length with non-identity Transfer-Encoding.
+	if w.chunking {
+		header.Del("Content-Length")
+	}
+	if !w.protoAtLeast(1, 0) {
+		return
+	}
+
+	// Only override the Connection header if it is not a successful
+	// protocol switch response and if KeepAlives are not enabled.
+	// See https://golang.org/issue/36381.
+	delConnectionHeader := w.closeAfterReply &&
+		(!keepAlivesEnabled || !hasToken(w.cwHeader.get("Connection"), "close")) &&
+		!isProtocolSwitchResponse(w.status, header)
+	if delConnectionHeader {
+		header.Del("Connection")
+		if w.protoAtLeast(1, 1) && !isSuccessfulCONNECT {
+			connection = "close"
+		} else {
+			connection = ""
+		}
+	}
+
+	appendStatusLine(out, w.protoAtLeast(1, 1), code)
+	header.appendSubset(out, map[string]bool{})
+	if date != "" {
+		*out = append(*out, "Date: "...)
+		*out = append(*out, date...)
+		*out = append(*out, "\r\n"...)
+	}
+	if contentLength != "" {
+		*out = append(*out, "Content-Length: "...)
+		*out = append(*out, contentLength...)
+		*out = append(*out, "\r\n"...)
+	}
+	if contentType != "" {
+		*out = append(*out, "Content-Type: "...)
+		*out = append(*out, contentType...)
+		*out = append(*out, "\r\n"...)
+	}
+	if connection != "" {
+		*out = append(*out, "Connection: "...)
+		*out = append(*out, connection...)
+		*out = append(*out, "\r\n"...)
+	}
+	if transferEncoding != "" {
+		*out = append(*out, "Transfer-Encoding: "...)
+		*out = append(*out, transferEncoding...)
+		*out = append(*out, "\r\n"...)
+	}
+	*out = append(*out, "\r\n"...)
+}
+
+// ListenAndServe listens on the TCP network address addr and then calls
+// [Serve] with handler to handle requests on incoming connections.
+//
+// (goc: there is no DefaultServeMux; the handler is required.)
+//
+// ListenAndServe always returns a non-nil error.
+@blocking
+func ListenAndServe(addr string, move handler Box[HandlerFunc]) error {
+	server := Server{Addr: addr, Handler: move handler}
+	return server.ListenAndServe()
+}
+
+// ListenAndServeTLS is not supported: goc has no TLS. It returns an error.
+func ListenAndServeTLS(addr, certFile, keyFile string, move handler Box[HandlerFunc]) error {
+	return errTLSUnsupported
+}
+
+// TimeoutHandler returns a [Handler] that runs h with the given time limit.
+//
+// The new Handler calls h.ServeHTTP to handle each request, but if a
+// call runs for longer than its time limit, the handler responds with
+// a 503 Service Unavailable error and the given message in its body.
+// (If msg is empty, a suitable default message will be sent.)
+// After such a timeout, writes by h to its [ResponseWriter] will return
+// [ErrHandlerTimeout].
+//
+// (goc: at the time limit h is cancelled where it waits (34 AO7): its
+// deferred calls run, and it writes nothing more. A request that did not
+// come from a Server, such as one built by httptest.NewRequest, has no
+// executor to time it: h runs without a limit.)
+func TimeoutHandler(move h Box[HandlerFunc], dt time.Duration, msg string) Box[HandlerFunc] {
+	return HandlerOf(timeoutHandler{handler: h, body: msg, dt: dt})
+}
+
+type timeoutHandler struct {
+	handler Box[HandlerFunc]
+	body    string
+	dt      time.Duration
+}
+
+func (h *const timeoutHandler) errorBody() string {
+	if h.body != "" {
+		return h.body
+	}
+	return "<html><head><title>Timeout</title></head><body><h1>Timeout</h1></body></html>"
+}
+
+async func (h *const timeoutHandler) ServeHTTP(w *ResponseWriter, r *Request) {
+	ctx, cancelCtx := context.WithTimeout(r.Context(), h.dt)
+	r2 := r.WithContext(ctx)
+	tw := timeoutWriter{h: Header{}}
+	late := false
+	if x := r.rt; x != nil {
+		var rt exec.Rt = x
+		late = await future.Race[bool](async func() bool {
+			await h.handler(&tw, &r2)
+			return false
+		}, async func() bool {
+			await rt.Sleep(h.dt)
+			return true
+		})
+	} else {
+		await h.handler(&tw, &r2)
+		late = ctx.Err() == context.DeadlineExceeded
+	}
+	cancelCtx()
+	if late {
+		w.WriteHeader(StatusServiceUnavailable)
+		w.Write([]const byte(h.errorBody()))
+		return
+	}
+	dst := w.Header()
+	for k, vv := range tw.h {
+		(*dst)[k] = slices.Clone(vv[:])
+	}
+	code := tw.code
+	if !tw.wroteHeader {
+		code = StatusOK
+	}
+	w.WriteHeader(code)
+	w.Write(tw.wbuf[:])
+}
+
+type timeoutWriter struct {
+	h           Header
+	wbuf        Vec[byte]
+	wroteHeader bool
+	code        int
+}
+
+func (tw *timeoutWriter) Header() *Header { return &tw.h }
+
+func (tw *timeoutWriter) Write(p []const byte) (int, error) {
+	if !tw.wroteHeader {
+		tw.WriteHeader(StatusOK)
+	}
+	tw.wbuf = append(tw.wbuf, p...)
+	return len(p), nil
+}
+
+func (tw *timeoutWriter) WriteHeader(code int) {
+	checkWriteHeaderCode(code)
+	if tw.wroteHeader {
+		log.Print("http: superfluous response.WriteHeader call")
+		return
+	}
+	tw.wroteHeader = true
+	tw.code = code
+}
+
+// Push returns ErrNotSupported (no HTTP/2).
+func (tw *timeoutWriter) Push(target string, opts ?*const PushOptions) error {
+	return ErrNotSupported
+}

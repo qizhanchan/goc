@@ -1,0 +1,441 @@
+// Package tabwriter implements a write filter (tabwriter.Writer) that
+// translates tabbed columns in input into properly aligned text. Ported from
+// Go's text/tabwriter (BSD license), adapted to goc: the Writer borrows
+// its output writer, Go's internal panics on write errors become a recorded
+// error returned by Write/Flush, and the formatted text of one flush is
+// written to the output in a single Write.
+//
+// The text is assumed to be UTF-8 encoded; cell widths are counted in runes.
+package tabwriter
+
+import (
+	"io"
+	"unicode/utf8"
+)
+
+// A cell represents a segment of text terminated by tabs or line breaks.
+type cell struct {
+	size  int  // cell size in bytes
+	width int  // cell width in runes
+	htab  bool // true if the cell is terminated by an htab ('\t')
+}
+
+// A Writer is a filter that inserts padding around tab-delimited columns in
+// its input to align them in the output. Build one with NewWriter, or Init
+// a zero Writer.
+type Writer struct {
+	output   ?*io.Writer
+	minwidth int
+	tabwidth int
+	padding  int
+	padbytes [8]byte
+	flags    uint
+
+	buf     Vec[byte]      // collected text excluding tabs or line breaks
+	pos     int            // buffer position up to which cell.width of incomplete cell has been computed
+	cell    cell           // current incomplete cell
+	endChar byte           // terminating char of escaped sequence, or 0
+	lines   Vec[Vec[cell]] // list of lines; each line is a list of cells
+	widths  Vec[int]       // stack of column widths in runes (nwidths used)
+	nwidths int
+	out     Vec[byte]      // formatted text not yet written
+	err     error          // first output error
+}
+
+func (b *Writer) addLine() {
+	b.lines = append(b.lines, Vec[cell]{})
+}
+
+// reset the current state.
+func (b *Writer) reset() {
+	b.buf = Vec[byte]{}
+	b.pos = 0
+	b.cell = cell{}
+	b.endChar = 0
+	b.lines = Vec[Vec[cell]]{}
+	b.nwidths = 0
+	b.addLine()
+}
+
+// Formatting can be controlled with these flags.
+const (
+	// Ignore html tags and treat entities (starting with '&'
+	// and ending in ';') as single characters (width = 1).
+	FilterHTML uint = 1 << 0
+
+	// Strip Escape characters bracketing escaped text segments
+	// instead of passing them through unchanged with the text.
+	StripEscape uint = 1 << 1
+
+	// Force right-alignment of cell content.
+	// Default is left-alignment.
+	AlignRight uint = 1 << 2
+
+	// Handle empty columns as if they were not present in
+	// the input in the first place.
+	DiscardEmptyColumns uint = 1 << 3
+
+	// Always use tabs for indentation columns (i.e., padding of
+	// leading empty cells on the left) independent of padchar.
+	TabIndent uint = 1 << 4
+
+	// Print a vertical bar ('|') between columns (after formatting).
+	// Discarded columns appear as zero-width columns ("||").
+	Debug uint = 1 << 5
+)
+
+// Init initializes a Writer. The first parameter (output) specifies the
+// filter output. The remaining parameters control the formatting:
+//
+//	minwidth	minimal cell width including any padding
+//	tabwidth	width of tab characters (equivalent number of spaces)
+//	padding		padding added to a cell before computing its width
+//	padchar		ASCII char used for padding
+//			if padchar == '\t', the Writer will assume that the
+//			width of a '\t' in the formatted output is tabwidth,
+//			and cells are left-aligned independent of align_left
+//	flags		formatting control
+func (b *Writer) Init(move output *io.Writer, minwidth int, tabwidth int, padding int, padchar byte, flags uint) *Writer {
+	if minwidth < 0 || tabwidth < 0 || padding < 0 {
+		panic("negative minwidth, tabwidth, or padding")
+	}
+	b.output = output
+	b.minwidth = minwidth
+	b.tabwidth = tabwidth
+	b.padding = padding
+	for i := 0; i < len(b.padbytes); i++ {
+		b.padbytes[i] = padchar
+	}
+	if padchar == '\t' {
+		// tab padding enforces left-alignment
+		flags &^= AlignRight
+	}
+	b.flags = flags
+	b.reset()
+	return b
+}
+
+// NewWriter allocates and initializes a new tabwriter.Writer. The
+// parameters are the same as for the Init function.
+func NewWriter(output *io.Writer, minwidth int, tabwidth int, padding int, padchar byte, flags uint) Writer {
+	var w Writer
+	w.Init(output, minwidth, tabwidth, padding, padchar, flags)
+	return w
+}
+
+func (b *Writer) write0(buf []const byte) {
+	b.out = append(b.out, buf...)
+}
+
+func (b *Writer) writeN(src []const byte, n int) {
+	for n > len(src) {
+		b.write0(src)
+		n -= len(src)
+	}
+	b.write0(src[0:n])
+}
+
+const tabs = "\t\t\t\t\t\t\t\t"
+
+func (b *Writer) writePadding(textw int, cellw int, useTabs bool) {
+	if b.padbytes[0] == '\t' || useTabs {
+		// padding is done with tabs
+		if b.tabwidth == 0 {
+			return // tabs have no width - can't do any padding
+		}
+		// make cellw the smallest multiple of b.tabwidth
+		cellw = (cellw + b.tabwidth - 1) / b.tabwidth * b.tabwidth
+		n := cellw - textw // amount of padding
+		if n < 0 {
+			panic("internal error")
+		}
+		b.writeN([]const byte(tabs), (n+b.tabwidth-1)/b.tabwidth)
+		return
+	}
+	// padding is done with non-tab characters
+	pad := b.padbytes
+	b.writeN(pad[0:], cellw-textw)
+}
+
+func (b *Writer) writeLines(pos0 int, line0 int, line1 int) int {
+	pos := pos0
+	for i := line0; i < line1; i++ {
+		useTabs := b.flags&TabIndent != 0
+		n := len(b.lines[i])
+		for j := 0; j < n; j++ {
+			c := b.lines[i][j]
+			if j > 0 && b.flags&Debug != 0 {
+				// indicate column break
+				b.write0([]const byte("|"))
+			}
+			if c.size == 0 {
+				// empty cell
+				if j < b.nwidths {
+					b.writePadding(c.width, b.widths[j], useTabs)
+				}
+			} else {
+				// non-empty cell
+				useTabs = false
+				if b.flags&AlignRight == 0 { // align left
+					b.out = append(b.out, b.buf[pos:pos+c.size]...)
+					pos += c.size
+					if j < b.nwidths {
+						b.writePadding(c.width, b.widths[j], false)
+					}
+				} else { // align right
+					if j < b.nwidths {
+						b.writePadding(c.width, b.widths[j], false)
+					}
+					b.out = append(b.out, b.buf[pos:pos+c.size]...)
+					pos += c.size
+				}
+			}
+		}
+		if i+1 == len(b.lines) {
+			// last buffered line - we don't have a newline, so just write
+			// any outstanding buffered data
+			b.out = append(b.out, b.buf[pos:pos+b.cell.size]...)
+			pos += b.cell.size
+		} else {
+			// not the last line - write newline
+			b.write0([]const byte("\n"))
+		}
+	}
+	return pos
+}
+
+// format formats the text between line0 and line1 (excluding line1); pos is
+// the buffer position corresponding to the beginning of line0. Returns the
+// buffer position corresponding to the beginning of line1.
+func (b *Writer) format(pos0 int, line0 int, line1 int) int {
+	pos := pos0
+	column := b.nwidths
+	for this := line0; this < line1; this++ {
+		if column >= len(b.lines[this])-1 {
+			continue
+		}
+		// cell exists in this column => this line has more cells than the
+		// previous line (the last cell per line is ignored because cells are
+		// tab-terminated; the last cell per line describes the text before
+		// the newline/formfeed and does not belong to a column)
+
+		// print unprinted lines until beginning of block
+		pos = b.writeLines(pos, line0, this)
+		line0 = this
+
+		// column block begin
+		width := b.minwidth // minimal column width
+		discardable := true // true if all cells in this column are empty and "soft"
+		for ; this < line1; this++ {
+			if column >= len(b.lines[this])-1 {
+				break
+			}
+			// cell exists in this column
+			c := b.lines[this][column]
+			// update width
+			if w := c.width + b.padding; w > width {
+				width = w
+			}
+			// update discardable
+			if c.width > 0 || c.htab {
+				discardable = false
+			}
+		}
+		// column block end
+
+		// discard empty columns if necessary
+		if discardable && b.flags&DiscardEmptyColumns != 0 {
+			width = 0
+		}
+
+		// format and print all columns to the right of this column
+		if b.nwidths < len(b.widths) { // push width
+			b.widths[b.nwidths] = width
+		} else {
+			b.widths = append(b.widths, width)
+		}
+		b.nwidths++
+		pos = b.format(pos, line0, this)
+		b.nwidths-- // pop width
+		line0 = this
+	}
+	// print unprinted lines until end
+	return b.writeLines(pos, line0, line1)
+}
+
+// Append text to current cell.
+func (b *Writer) append(text []const byte) {
+	b.buf = append(b.buf, text...)
+	b.cell.size += len(text)
+}
+
+// Update the cell width.
+func (b *Writer) updateWidth() {
+	b.cell.width += utf8.RuneCount(b.buf[b.pos:])
+	b.pos = len(b.buf)
+}
+
+// To escape a text segment, bracket it with Escape characters. For instance,
+// the tab in this string "Ignore this tab: \xff\t\xff" does not terminate a
+// cell and constitutes a single character of width one for formatting
+// purposes.
+//
+// The value 0xff was chosen because it cannot appear in a valid UTF-8
+// sequence.
+const Escape = '\xff'
+
+// Start escaped mode.
+func (b *Writer) startEscape(ch byte) {
+	switch ch {
+	case Escape:
+		b.endChar = Escape
+	case '<':
+		b.endChar = '>'
+	case '&':
+		b.endChar = ';'
+	}
+}
+
+// Terminate escaped mode. If the escaped text was an HTML tag, its width is
+// assumed to be zero for formatting purposes; if it was an HTML entity, its
+// width is assumed to be one. In all other cases, the width is the unicode
+// width of the text.
+func (b *Writer) endEscape() {
+	switch b.endChar {
+	case Escape:
+		b.updateWidth()
+		if b.flags&StripEscape == 0 {
+			b.cell.width -= 2 // don't count the Escape chars
+		}
+	case '>': // tag of zero width
+	case ';':
+		b.cell.width++ // entity, count as one rune
+	}
+	b.pos = len(b.buf)
+	b.endChar = 0
+}
+
+// Terminate the current cell by adding it to the list of cells of the
+// current line. Returns the number of cells in that line.
+func (b *Writer) terminateCell(htab bool) int {
+	b.cell.htab = htab
+	n := len(b.lines) - 1
+	b.lines[n] = append(b.lines[n], b.cell)
+	b.cell = cell{}
+	return len(b.lines[n])
+}
+
+// emit writes the formatted text to the output, recording the first error.
+func (b *Writer) emit() {
+	if len(b.out) == 0 {
+		return
+	}
+	if b.err == nil {
+		if b.output != nil {
+			n, err := b.output.Write(b.out[:])
+			if n != len(b.out) && err == nil {
+				err = io.ErrShortWrite
+			}
+			b.err = err
+		}
+	}
+	b.out = Vec[byte]{}
+}
+
+// Flush should be called after the last call to Write to ensure that any
+// data buffered in the Writer is written to output. Any incomplete escape
+// sequence at the end is considered complete for formatting purposes.
+func (b *Writer) Flush() error {
+	b.flushNoDefers()
+	err := b.err
+	b.err = nil
+	return err
+}
+
+func (b *Writer) flushNoDefers() {
+	// add current cell if not empty
+	if b.cell.size > 0 {
+		if b.endChar != 0 {
+			// inside escape - terminate it even if incomplete
+			b.endEscape()
+		}
+		b.terminateCell(false)
+	}
+	// format contents of buffer
+	b.format(0, 0, len(b.lines))
+	b.reset()
+	b.emit()
+}
+
+// Write writes buf to the writer b. The only errors returned are ones
+// encountered while writing to the underlying output stream.
+func (b *Writer) Write(buf []const byte) (int, error) {
+	// split text into cells
+	n := 0
+	for i := 0; i < len(buf); i++ {
+		ch := buf[i]
+		if b.endChar == 0 {
+			// outside escape
+			switch ch {
+			case '\t', '\v', '\n', '\f':
+				// end of cell
+				b.append(buf[n:i])
+				b.updateWidth()
+				n = i + 1 // ch consumed
+				ncells := b.terminateCell(ch == '\t')
+				if ch == '\n' || ch == '\f' {
+					// terminate line
+					b.addLine()
+					if ch == '\f' || ncells == 1 {
+						// A '\f' always forces a flush. Otherwise, if the
+						// previous line has only one cell which does not
+						// have an impact on the formatting of the following
+						// lines (the last cell per line is ignored by
+						// format()), thus we can flush the Writer contents.
+						b.flushNoDefers()
+						if ch == '\f' && b.flags&Debug != 0 {
+							// indicate section break
+							b.write0([]const byte("---\n"))
+							b.emit()
+						}
+					}
+				}
+			case Escape:
+				// start of escaped sequence
+				b.append(buf[n:i])
+				b.updateWidth()
+				n = i
+				if b.flags&StripEscape != 0 {
+					n++ // strip Escape
+				}
+				b.startEscape(Escape)
+			case '<', '&':
+				// possibly an html tag/entity
+				if b.flags&FilterHTML != 0 {
+					// begin of tag/entity
+					b.append(buf[n:i])
+					b.updateWidth()
+					n = i
+					b.startEscape(ch)
+				}
+			}
+		} else {
+			// inside escape
+			if ch == b.endChar {
+				// end of tag/entity
+				j := i + 1
+				if ch == Escape && b.flags&StripEscape != 0 {
+					j = i // strip Escape
+				}
+				b.append(buf[n:j])
+				n = i + 1 // ch consumed
+				b.endEscape()
+			}
+		}
+	}
+	// append leftover text
+	b.append(buf[n:])
+	err := b.err
+	b.err = nil
+	return len(buf), err
+}

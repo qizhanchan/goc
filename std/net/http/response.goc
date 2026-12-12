@@ -1,0 +1,354 @@
+// Ported from Go's net/http response.go (BSD license).
+package http
+
+import (
+	"cell"
+	"bufio"
+	"fmt"
+	"io"
+	"net/textproto"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+func respExcludeHeader() map[string]bool {
+	return map[string]bool{
+		"Content-Length":    true,
+		"Transfer-Encoding": true,
+		"Trailer":           true,
+	}
+}
+
+// Response represents the response from an HTTP request.
+//
+// The [Client] and [Transport] return Responses from servers once
+// the response headers have been received. The response body
+// is streamed on demand as the Body field is read.
+// (goc: the body has been read; see the package doc.)
+type Response struct {
+	Status     string // e.g. "200 OK"
+	StatusCode int    // e.g. 200
+	Proto      string // e.g. "HTTP/1.0"
+	ProtoMajor int    // e.g. 1
+	ProtoMinor int    // e.g. 0
+
+	// Header maps header keys to values. If the response had multiple
+	// headers with the same key, they may be concatenated, with comma
+	// delimiters.
+	Header Header
+
+	// Body represents the response body.
+	Body ?Box[io.ReadCloser]
+
+	// ContentLength records the length of the associated content. The
+	// value -1 indicates that the length is unknown. Unless Request.Method
+	// is "HEAD", values >= 0 indicate that the given number of bytes may
+	// be read from Body.
+	ContentLength int64
+
+	// Contains transfer encodings from outer-most to inner-most. Value is
+	// nil, means that "identity" encoding is used.
+	TransferEncoding Vec[string]
+
+	// Close records whether the header directed that the connection be
+	// closed after reading Body. The value is advice for clients: neither
+	// ReadResponse nor Response.Write ever closes a connection.
+	Close bool
+
+	// Uncompressed reports whether the response was sent compressed but
+	// was decompressed by the http package. When true, reading from
+	// Body yields the uncompressed content instead of the compressed
+	// content actually set from the server, ContentLength is set to -1,
+	// and the "Content-Length" and "Content-Encoding" fields are deleted
+	// from the responseHeader. To get the original response from
+	// the server, set Transport.DisableCompression to true.
+	Uncompressed bool
+
+	// Trailer maps trailer keys to values in the same
+	// format as Header.
+	Trailer Header
+
+	// Request is the request that was sent to obtain this Response.
+	// Request's Body is nil (having already been consumed).
+	// This is only populated for Client requests.
+	Request ?Box[Request]
+
+	// TLS is always nil: goc has no TLS.
+	TLS ?tlsConnectionState
+}
+
+// shallow returns a copy of r without its body.
+func (r *const Response) shallow() Response {
+	out := Response{
+		Status:        r.Status,
+		StatusCode:    r.StatusCode,
+		Proto:         r.Proto,
+		ProtoMajor:    r.ProtoMajor,
+		ProtoMinor:    r.ProtoMinor,
+		Header:        r.Header.Clone(),
+		ContentLength: r.ContentLength,
+		Close:         r.Close,
+		Uncompressed:  r.Uncompressed,
+		Trailer:       r.Trailer.Clone(),
+	}
+	out.TransferEncoding = slices_clone(r.TransferEncoding[:])
+	if r.Request != nil {
+		out.Request = new(r.Request.shallow())
+	}
+	return out
+}
+
+// Cookies parses and returns the cookies set in the Set-Cookie headers.
+func (r *const Response) Cookies() Vec[Cookie] {
+	return readSetCookies(r.Header)
+}
+
+// Location returns the URL of the response's "Location" header,
+// if present. Relative redirects are resolved relative to
+// [Response.Request]. [ErrNoLocation] is returned if no
+// Location header is present.
+func (r *const Response) Location() (url.URL, error) {
+	lv := r.Header.Get("Location")
+	if lv == "" {
+		return url.URL{}, ErrNoLocation
+	}
+	if r.Request != nil {
+		return r.Request.URL.Parse(lv)
+	}
+	return url.Parse(lv)
+}
+
+// ReadResponse reads and returns an HTTP response from r.
+// The req parameter optionally specifies the [Request] that corresponds
+// to this [Response]. If nil, a GET request is assumed.
+// Clients must call resp.Body.Close when finished reading resp.Body.
+// After that call, clients can inspect resp.Trailer to find key/value
+// pairs included in the response trailer.
+//
+// (goc: Response.Request is a copy of req without its body.)
+func ReadResponse(r *bufio.Reader, req ?*const Request) (Response, error) {
+	return readResponseLimited(r, req, nil)
+}
+
+// readResponseLimited is ReadResponse; limit, if set, is the source's
+// read limit, lifted (set to -1) once the header has been read.
+func readResponseLimited(r *bufio.Reader, req ?*const Request, limit ?*const cell.Cell[int64]) (Response, error) {
+	var resp Response
+	method := "GET"
+	if req != nil {
+		method = valueOrDefault(req.Method, "GET")
+		resp.Request = new(req.shallow())
+	}
+	tp := textproto.NewReader(r)
+	err := readResponseHead(&tp, &resp)
+	if err != nil {
+		return Response{}, err
+	}
+	if lp := limit; lp != nil {
+		lp.Set(-1)
+	}
+	t, terr := readTransfer(true, resp.StatusCode, method, resp.ProtoMajor, resp.ProtoMinor, &resp.Header, false, r, maxInt64)
+	if terr != nil {
+		return Response{}, terr
+	}
+	resp.Body = move t.body
+	resp.ContentLength = t.contentLength
+	if t.chunked {
+		resp.TransferEncoding = Vec[string]{"chunked"}
+	}
+	resp.Close = t.close
+	resp.Trailer = move t.trailer
+	return resp, nil
+}
+
+func readResponseHead(tp *textproto.Reader, resp *Response) error {
+	// Parse the first line of the response.
+	line, err := tp.ReadLine()
+	if err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	proto, status, ok := strings.Cut(line, " ")
+	if !ok {
+		return badStringError("malformed HTTP response", line)
+	}
+	resp.Proto = proto
+	resp.Status = strings.TrimLeft(status, " ")
+
+	statusCode, _, _ := strings.Cut(resp.Status, " ")
+	if len(statusCode) != 3 {
+		return badStringError("malformed HTTP status code", statusCode)
+	}
+	code, cerr := strconv.Atoi(statusCode)
+	if cerr != nil || code < 0 {
+		return badStringError("malformed HTTP status code", statusCode)
+	}
+	resp.StatusCode = code
+	if resp.ProtoMajor, resp.ProtoMinor, ok = ParseHTTPVersion(resp.Proto); !ok {
+		return badStringError("malformed HTTP version", resp.Proto)
+	}
+
+	// Parse the response headers.
+	mimeHeader, herr := tp.ReadMIMEHeader()
+	if herr != nil {
+		if herr == io.EOF {
+			herr = io.ErrUnexpectedEOF
+		}
+		return herr
+	}
+	resp.Header = Header(move mimeHeader)
+	fixPragmaCacheControl(&resp.Header)
+	return nil
+}
+
+// RFC 7234, section 5.4: Should treat
+//
+//	Pragma: no-cache
+//
+// like
+//
+//	Cache-Control: no-cache
+func fixPragmaCacheControl(header *Header) {
+	if p := &(*header)["Pragma"]; p != nil {
+		if len(*p) > 0 && (*p)[0] == "no-cache" {
+			if !header.has("Cache-Control") {
+				(*header)["Cache-Control"] = Vec[string]{"no-cache"}
+			}
+		}
+	}
+}
+
+// ProtoAtLeast reports whether the HTTP protocol used
+// in the response is at least major.minor.
+func (r *const Response) ProtoAtLeast(major, minor int) bool {
+	return r.ProtoMajor > major ||
+		r.ProtoMajor == major && r.ProtoMinor >= minor
+}
+
+// Write writes r to w in the HTTP/1.x server response format,
+// including the status line, headers, body, and optional trailer.
+//
+// This method consults the following fields of the response r:
+//
+//	StatusCode
+//	ProtoMajor
+//	ProtoMinor
+//	Request.Method
+//	TransferEncoding
+//	Trailer
+//	Body
+//	ContentLength
+//	Header, values for non-canonical keys will have unpredictable behavior
+//
+// The Response Body is closed after it is sent.
+func (r *Response) Write(w *io.Writer) error {
+	var buf Vec[byte]
+	err := r.appendWire(&buf)
+	if err != nil {
+		if len(buf) > 0 {
+			w.Write(buf[:])
+		}
+		return err
+	}
+	_, err = w.Write(buf[:])
+	return err
+}
+
+func (r *Response) appendWire(buf *Vec[byte]) error {
+	// Status line
+	text := r.Status
+	if text == "" {
+		text = StatusText(r.StatusCode)
+		if text == "" {
+			text = "status code " + strconv.Itoa(r.StatusCode)
+		}
+	} else {
+		// Just to reduce stutter, if user set r.Status to "200 OK" and StatusCode to 200.
+		// Not important.
+		text = strings.TrimPrefix(text, strconv.Itoa(r.StatusCode)+" ")
+	}
+	*buf = append(*buf, fmt.Sprintf("HTTP/%d.%d %03d %s\r\n", r.ProtoMajor, r.ProtoMinor, r.StatusCode, text)...)
+
+	hadBody := r.Body != nil
+	data, berr := readAllBody(take(&r.Body))
+	if berr != nil && berr != io.EOF {
+		return berr
+	}
+	contentLength := r.ContentLength
+	probed := false
+	// Is it actually 0 length? Or just unknown?
+	if contentLength == 0 && hadBody {
+		probed = true
+		if len(data) == 0 {
+			hadBody = false // NoBody
+		} else {
+			contentLength = -1
+		}
+	}
+	close := r.Close
+	// If we're sending a non-chunked HTTP/1.1 response without a
+	// content-length, the only way to do that is the old HTTP/1.0
+	// way, by noting the EOF with a connection close, so we need
+	// to set Close.
+	if contentLength == -1 && !close && r.ProtoAtLeast(1, 1) && !chunked(r.TransferEncoding[:]) && !r.Uncompressed {
+		close = true
+	}
+
+	// Process Body,ContentLength,Close,Trailer
+	var tw transferWriter
+	tw.isResponse = true
+	if r.Request != nil {
+		tw.method = r.Request.Method
+	}
+	tw.hasBody = hadBody
+	tw.data = move data
+	tw.probeSplit = probed
+	tw.contentLength = contentLength
+	tw.close = close
+	tw.transferEncoding = slices_clone(r.TransferEncoding[:])
+	tw.trailer = r.Trailer.Clone()
+	tw.hasTrailer = len(r.Trailer) > 0
+	tw.responseToHEAD = noResponseBodyExpected(tw.method)
+	if err := tw.finish(r.ProtoAtLeast(1, 1)); err != nil {
+		return err
+	}
+	if err := tw.appendHeader(buf, r.Header); err != nil {
+		return err
+	}
+
+	// Rest of header
+	r.Header.appendSubset(buf, respExcludeHeader())
+
+	// contentLengthAlreadySent may have been already sent for
+	// POST/PUT requests, even if zero length. See Issue 8180.
+	contentLengthAlreadySent := tw.shouldSendContentLength()
+	if contentLength == 0 && !chunked(r.TransferEncoding[:]) && !contentLengthAlreadySent && bodyAllowedForStatus(r.StatusCode) {
+		*buf = append(*buf, "Content-Length: 0\r\n"...)
+	}
+
+	// End-of-header
+	*buf = append(*buf, "\r\n"...)
+
+	// Write body and trailer
+	return tw.appendBody(buf)
+}
+
+func slices_clone(s []const string) Vec[string] {
+	var v Vec[string]
+	v = append(v, s...)
+	return v
+}
+
+func isProtocolSwitchResponse(code int, h Header) bool {
+	return code == StatusSwitchingProtocols && isProtocolSwitchHeader(h)
+}
+
+// isProtocolSwitchHeader reports whether the request or response header
+// is for a protocol switch.
+func isProtocolSwitchHeader(h Header) bool {
+	return h.Get("Upgrade") != "" &&
+		headerValuesContainsToken(h.Values("Connection"), "Upgrade")
+}

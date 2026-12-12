@@ -1,0 +1,1017 @@
+// Scanning: Go's fmt/scan.go (BSD license), adapted to goc. Go unwinds
+// scan errors with panic/recover; here the first error is recorded in the
+// scan state, reading stops (getRune reports EOF) and the operand is left
+// unchanged. Without runtime reflection each operand's type is dispatched at
+// compile time (scanValue[T]); the operands are a type pack (01 B).
+package fmt
+
+import (
+	"errors"
+	"io"
+	"strconv"
+	"unicode/utf8"
+)
+
+@runtime("goc_os_file_read")
+func stdinReadRaw(fd int64, buf []byte) (int, error)
+
+// stdin reads standard input (os.Stdin).
+type stdin struct{}
+
+func (r *stdin) Read(p []byte) (int, error) {
+	n, err := stdinReadRaw(0, p)
+	if n == 0 && err == nil && len(p) > 0 {
+		return 0, io.EOF
+	}
+	return n, err
+}
+
+// ScanState represents the scanner state passed to custom scanners.
+type ScanState interface {
+	// ReadRune reads the next rune (Unicode code point) from the input.
+	*ReadRune() (rune, int, error)
+	// UnreadRune causes the next call to ReadRune to return the same rune.
+	*UnreadRune() error
+	// SkipSpace skips space in the input.
+	*SkipSpace()
+	// Token skips space if skipSpace is true, then returns the run of runes
+	// satisfying f. (Go returns a slice of an internal buffer; a copy here.)
+	*Token(skipSpace bool, f func(rune) bool) (Vec[byte], error)
+	// Width returns the value of the width option and whether it has been set.
+	Width() (int, bool)
+	// Read is there so ScanState satisfies io.Reader; it always fails.
+	*Read(buf []byte) (int, error)
+}
+
+// Scanner is implemented by any value that has a Scan method, which scans
+// the input for the representation of a value and stores the result in the
+// receiver.
+type Scanner interface {
+	*Scan(state *ScanState, verb rune) error
+}
+
+const eof = -1
+
+const hugeWid = 1 << 30
+
+// ss is the scan state: the input (a string or a borrowed reader), the token
+// buffer and the limits of the current operand.
+type ss struct {
+	rd        *io.Reader
+	pendBuf   [4]byte
+	pending   int
+	peekRune  rune
+	buf       Vec[byte]
+	count     int
+	atEOF     bool
+	nlIsEnd   bool
+	nlIsSpace bool
+	argLimit  int
+	limit     int
+	maxWid    int
+	err       error
+}
+
+// stringReader reads a string (Go's fmt.stringReader).
+type stringReader struct {
+	s   string
+	pos int
+}
+
+func (r *stringReader) Read(b []byte) (int, error) {
+	n := copy(b, r.s[r.pos:])
+	r.pos += n
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return n, nil
+}
+
+func newReaderState(r *io.Reader, nlIsSpace bool, nlIsEnd bool) ss {
+	return ss{rd: r, peekRune: -1, nlIsSpace: nlIsSpace, nlIsEnd: nlIsEnd,
+		argLimit: hugeWid, limit: hugeWid, maxWid: hugeWid}
+}
+
+// fail records the first error.
+func (s *ss) fail(err error) {
+	if s.err == nil {
+		s.err = err
+	}
+}
+
+func (s *ss) errorString(msg string) {
+	s.fail(errors.New(msg))
+}
+
+// readByte reads one byte from the reader (Go's readRune.readByte).
+func (s *ss) readByte() (byte, error) {
+	if s.pending > 0 {
+		b := s.pendBuf[0]
+		for i := 0; i+1 < s.pending; i++ {
+			s.pendBuf[i] = s.pendBuf[i+1]
+		}
+		s.pending--
+		return b, nil
+	}
+	var one [1]byte
+	n, err := io.ReadFull(s.rd, one[:])
+	if n != 1 {
+		return 0, err
+	}
+	return one[0], err
+}
+
+// rawReadRune reads the next rune of the input (Go's readRune.ReadRune).
+func (s *ss) rawReadRune() (rune, int, error) {
+	if s.peekRune >= 0 {
+		rr := s.peekRune
+		s.peekRune = ^s.peekRune
+		return rr, utf8.RuneLen(rr), nil
+	}
+	var b [4]byte
+	c, err := s.readByte()
+	if err != nil {
+		return 0, 0, err
+	}
+	b[0] = c
+	if c < utf8.RuneSelf {
+		s.peekRune = ^rune(c)
+		return rune(c), 1, nil
+	}
+	n := 1
+	for !utf8.FullRune(b[:n]) {
+		c, err = s.readByte()
+		if err != nil {
+			if err == io.EOF {
+				err = nil
+				break
+			}
+			return 0, 0, err
+		}
+		b[n] = c
+		n++
+	}
+	rr, size := utf8.DecodeRune(b[:n])
+	if size < n {
+		for i := size; i < n; i++ {
+			s.pendBuf[s.pending] = b[i]
+			s.pending++
+		}
+	}
+	s.peekRune = ^rr
+	return rr, size, nil
+}
+
+func (s *ss) rawUnreadRune() {
+	if s.peekRune < 0 {
+		s.peekRune = ^s.peekRune
+	}
+}
+
+// Read is part of ScanState; use ReadRune instead.
+func (s *ss) Read(buf []byte) (int, error) {
+	return 0, errors.New("ScanState's Read should not be called. Use ReadRune")
+}
+
+// ReadRune reads the next rune, honouring the operand's width and nlIsEnd.
+func (s *ss) ReadRune() (rune, int, error) {
+	if s.atEOF || s.count >= s.argLimit {
+		return 0, 0, io.EOF
+	}
+	r, size, err := s.rawReadRune()
+	if err == nil {
+		s.count++
+		if s.nlIsEnd && r == '\n' {
+			s.atEOF = true
+		}
+	} else if err == io.EOF {
+		s.atEOF = true
+	}
+	return r, size, err
+}
+
+// Width returns the operand's width from the format, if any.
+func (s *ss) Width() (int, bool) {
+	if s.maxWid == hugeWid {
+		return 0, false
+	}
+	return s.maxWid, true
+}
+
+// getRune returns the next rune, or eof at the end of input or after an
+// error.
+func (s *ss) getRune() rune {
+	if s.err != nil {
+		return eof
+	}
+	r, _, err := s.ReadRune()
+	if err != nil {
+		if err == io.EOF {
+			return eof
+		}
+		s.fail(err)
+		return eof
+	}
+	return r
+}
+
+func (s *ss) mustReadRune() rune {
+	r := s.getRune()
+	if r == eof {
+		s.fail(io.ErrUnexpectedEOF)
+	}
+	return r
+}
+
+// UnreadRune steps back over the last rune read.
+func (s *ss) UnreadRune() error {
+	s.rawUnreadRune()
+	s.atEOF = false
+	s.count--
+	return nil
+}
+
+// Token returns the next run of runes satisfying f (after space, if asked).
+func (s *ss) Token(skipSpace bool, f func(rune) bool) (Vec[byte], error) {
+	s.buf = Vec[byte]{}
+	if skipSpace {
+		s.SkipSpace()
+	}
+	for {
+		r := s.getRune()
+		if r == eof {
+			break
+		}
+		if !f(r) {
+			s.UnreadRune()
+			break
+		}
+		s.writeRune(r)
+	}
+	err := s.err
+	s.err = nil
+	tok := append(Vec[byte]{}, s.buf...)
+	return tok, err
+}
+
+func (s *ss) writeRune(r rune) {
+	if r >= 0 && r < utf8.RuneSelf {
+		s.buf = append(s.buf, byte(r))
+		return
+	}
+	var tmp [4]byte
+	n := utf8.EncodeRune(tmp[:], r)
+	s.buf = append(s.buf, tmp[:n]...)
+}
+
+func isSpace(r rune) bool {
+	if r >= 1<<16 {
+		return false
+	}
+	if r >= 0x0009 && r <= 0x000d {
+		return true
+	}
+	switch r {
+	case 0x0020, 0x0085, 0x00a0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000:
+		return true
+	}
+	return r >= 0x2000 && r <= 0x200a
+}
+
+func notSpace(r rune) bool {
+	return !isSpace(r)
+}
+
+// SkipSpace skips spaces; a newline is space only when nlIsSpace.
+func (s *ss) SkipSpace() {
+	for {
+		r := s.getRune()
+		if r == eof {
+			return
+		}
+		if r == '\r' && s.peek("\n") {
+			continue
+		}
+		if r == '\n' {
+			if s.nlIsSpace {
+				continue
+			}
+			s.errorString("unexpected newline")
+			return
+		}
+		if !isSpace(r) {
+			s.UnreadRune()
+			break
+		}
+	}
+}
+
+func (s *ss) token(skipSpace bool) string {
+	if skipSpace {
+		s.SkipSpace()
+	}
+	for {
+		r := s.getRune()
+		if r == eof {
+			break
+		}
+		if isSpace(r) {
+			s.UnreadRune()
+			break
+		}
+		s.writeRune(r)
+	}
+	return string(s.buf)
+}
+
+func indexRune(s string, r rune) int {
+	for i, c := range s {
+		if c == r {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *ss) consume(ok string, accept bool) bool {
+	r := s.getRune()
+	if r == eof {
+		return false
+	}
+	if indexRune(ok, r) >= 0 {
+		if accept {
+			s.writeRune(r)
+		}
+		return true
+	}
+	if accept {
+		s.UnreadRune()
+	}
+	return false
+}
+
+func (s *ss) peek(ok string) bool {
+	r := s.getRune()
+	if r != eof {
+		s.UnreadRune()
+	}
+	return indexRune(ok, r) >= 0
+}
+
+// notEOF records io.EOF when the input is exhausted.
+func (s *ss) notEOF() {
+	r := s.getRune()
+	if r == eof {
+		s.fail(io.EOF)
+		return
+	}
+	s.UnreadRune()
+}
+
+func (s *ss) accept(ok string) bool {
+	return s.consume(ok, true)
+}
+
+func (s *ss) okVerb(verb rune, okVerbs string, typ string) bool {
+	for _, v := range okVerbs {
+		if v == verb {
+			return true
+		}
+	}
+	s.errorString("bad verb '%" + string(verb) + "' for " + typ)
+	return false
+}
+
+func (s *ss) scanBool(verb rune) bool {
+	s.SkipSpace()
+	s.notEOF()
+	if !s.okVerb(verb, "tv", "boolean") {
+		return false
+	}
+	switch s.getRune() {
+	case '0':
+		return false
+	case '1':
+		return true
+	case 't', 'T':
+		if s.accept("rR") && (!s.accept("uU") || !s.accept("eE")) {
+			s.errorString("syntax error scanning boolean")
+		}
+		return true
+	case 'f', 'F':
+		if s.accept("aA") && (!s.accept("lL") || !s.accept("sS") || !s.accept("eE")) {
+			s.errorString("syntax error scanning boolean")
+		}
+		return false
+	}
+	return false
+}
+
+const (
+	binaryDigits      = "01"
+	octalDigits       = "01234567"
+	decimalDigits     = "0123456789"
+	hexadecimalDigits = "0123456789aAbBcCdDeEfF"
+	signChars         = "+-"
+	period            = "."
+	exponent          = "eEpP"
+	floatVerbs        = "beEfFgGv"
+)
+
+func (s *ss) getBase(verb rune) (int, string) {
+	s.okVerb(verb, "bdoUxXv", "integer")
+	switch verb {
+	case 'b':
+		return 2, binaryDigits
+	case 'o':
+		return 8, octalDigits
+	case 'x', 'X', 'U':
+		return 16, hexadecimalDigits
+	}
+	return 10, decimalDigits
+}
+
+func (s *ss) scanNumber(digits string, haveDigits bool) string {
+	if !haveDigits {
+		s.notEOF()
+		if !s.accept(digits) {
+			s.errorString("expected integer")
+		}
+	}
+	for s.accept(digits) {
+	}
+	return string(s.buf)
+}
+
+func (s *ss) scanRune(bitSize int) int64 {
+	s.notEOF()
+	r := s.getRune()
+	n := uint64(bitSize)
+	x := (int64(r) << (64 - n)) >> (64 - n)
+	if x != int64(r) {
+		s.errorString("overflow on character value " + string(r))
+	}
+	return int64(r)
+}
+
+func (s *ss) scanBasePrefix() (int, string, bool) {
+	if !s.peek("0") {
+		return 0, decimalDigits + "_", false
+	}
+	s.accept("0")
+	if s.peek("bB") {
+		s.consume("bB", true)
+		return 0, binaryDigits + "_", true
+	}
+	if s.peek("oO") {
+		s.consume("oO", true)
+		return 0, octalDigits + "_", true
+	}
+	if s.peek("xX") {
+		s.consume("xX", true)
+		return 0, hexadecimalDigits + "_", true
+	}
+	return 0, octalDigits + "_", true
+}
+
+func (s *ss) scanInt(verb rune, bitSize int) int64 {
+	if verb == 'c' {
+		return s.scanRune(bitSize)
+	}
+	s.SkipSpace()
+	s.notEOF()
+	base, digits := s.getBase(verb)
+	haveDigits := false
+	if verb == 'U' {
+		if !s.consume("U", false) || !s.consume("+", false) {
+			s.errorString("bad unicode format ")
+		}
+	} else {
+		s.accept(signChars)
+		if verb == 'v' {
+			base, digits, haveDigits = s.scanBasePrefix()
+		}
+	}
+	tok := s.scanNumber(digits, haveDigits)
+	if s.err != nil {
+		return 0
+	}
+	i, err := strconv.ParseInt(tok, base, 64)
+	if err != nil {
+		s.fail(err)
+		return 0
+	}
+	n := uint64(bitSize)
+	x := (i << (64 - n)) >> (64 - n)
+	if x != i {
+		s.errorString("integer overflow on token " + tok)
+	}
+	return i
+}
+
+func (s *ss) scanUint(verb rune, bitSize int) uint64 {
+	if verb == 'c' {
+		return uint64(s.scanRune(bitSize))
+	}
+	s.SkipSpace()
+	s.notEOF()
+	base, digits := s.getBase(verb)
+	haveDigits := false
+	if verb == 'U' {
+		if !s.consume("U", false) || !s.consume("+", false) {
+			s.errorString("bad unicode format ")
+		}
+	} else if verb == 'v' {
+		base, digits, haveDigits = s.scanBasePrefix()
+	}
+	tok := s.scanNumber(digits, haveDigits)
+	if s.err != nil {
+		return 0
+	}
+	i, err := strconv.ParseUint(tok, base, 64)
+	if err != nil {
+		s.fail(err)
+		return 0
+	}
+	n := uint64(bitSize)
+	x := (i << (64 - n)) >> (64 - n)
+	if x != i {
+		s.errorString("unsigned integer overflow on token " + tok)
+	}
+	return i
+}
+
+func (s *ss) floatToken() string {
+	s.buf = Vec[byte]{}
+	if s.accept("nN") && s.accept("aA") && s.accept("nN") {
+		return string(s.buf)
+	}
+	s.accept(signChars)
+	if s.accept("iI") && s.accept("nN") && s.accept("fF") {
+		return string(s.buf)
+	}
+	digits := decimalDigits + "_"
+	exp := exponent
+	if s.accept("0") && s.accept("xX") {
+		digits = hexadecimalDigits + "_"
+		exp = "pP"
+	}
+	for s.accept(digits) {
+	}
+	if s.accept(period) {
+		for s.accept(digits) {
+		}
+	}
+	if s.accept(exp) {
+		s.accept(signChars)
+		for s.accept(decimalDigits + "_") {
+		}
+	}
+	return string(s.buf)
+}
+
+func hasX(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == 'x' || s[i] == 'X' {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ss) convertFloat(str string, n int) float64 {
+	if s.err != nil {
+		return 0
+	}
+	if p := indexRune(str, 'p'); p >= 0 && !hasX(str) {
+		f, err := strconv.ParseFloat(str[:p], n)
+		if err != nil {
+			s.fail(err)
+			return 0
+		}
+		m, err2 := strconv.Atoi(str[p+1:])
+		if err2 != nil {
+			s.fail(err2)
+			return 0
+		}
+		for m > 0 {
+			f *= 2
+			m--
+		}
+		for m < 0 {
+			f /= 2
+			m++
+		}
+		return f
+	}
+	f, err := strconv.ParseFloat(str, n)
+	if err != nil {
+		s.fail(err)
+		return 0
+	}
+	return f
+}
+
+func (s *ss) convertString(verb rune) string {
+	if !s.okVerb(verb, "svqxX", "string") {
+		return ""
+	}
+	s.SkipSpace()
+	s.notEOF()
+	switch verb {
+	case 'q':
+		return s.quotedString()
+	case 'x', 'X':
+		return s.hexString()
+	}
+	return s.token(true)
+}
+
+func (s *ss) quotedString() string {
+	s.notEOF()
+	quote := s.getRune()
+	switch quote {
+	case '`':
+		for s.err == nil {
+			r := s.mustReadRune()
+			if r == quote {
+				break
+			}
+			s.writeRune(r)
+		}
+		return string(s.buf)
+	case '"':
+		s.buf = append(s.buf, '"')
+		for s.err == nil {
+			r := s.mustReadRune()
+			s.writeRune(r)
+			if r == '\\' {
+				r2 := s.mustReadRune()
+				s.writeRune(r2)
+			} else if r == '"' {
+				break
+			}
+		}
+		if s.err != nil {
+			return ""
+		}
+		result, err := strconv.Unquote(string(s.buf))
+		if err != nil {
+			s.fail(err)
+			return ""
+		}
+		return result
+	}
+	s.errorString("expected quoted string")
+	return ""
+}
+
+func hexDigit(d rune) (int, bool) {
+	digit := int(d)
+	if digit >= '0' && digit <= '9' {
+		return digit - '0', true
+	}
+	if digit >= 'a' && digit <= 'f' {
+		return 10 + digit - 'a', true
+	}
+	if digit >= 'A' && digit <= 'F' {
+		return 10 + digit - 'A', true
+	}
+	return -1, false
+}
+
+func (s *ss) hexByte() (byte, bool) {
+	rune1 := s.getRune()
+	if rune1 == eof {
+		return 0, false
+	}
+	value1, ok := hexDigit(rune1)
+	if !ok {
+		s.UnreadRune()
+		return 0, false
+	}
+	value2, ok2 := hexDigit(s.mustReadRune())
+	if !ok2 {
+		s.errorString("illegal hex digit")
+		return 0, false
+	}
+	return byte(value1<<4 | value2), true
+}
+
+func (s *ss) hexString() string {
+	s.notEOF()
+	for {
+		b, ok := s.hexByte()
+		if !ok {
+			break
+		}
+		s.buf = append(s.buf, b)
+	}
+	if len(s.buf) == 0 {
+		s.errorString("no hex data for %x string")
+		return ""
+	}
+	return string(s.buf)
+}
+
+func (s *ss) scanPercent() {
+	s.SkipSpace()
+	s.notEOF()
+	if !s.accept("%") {
+		s.errorString("missing literal %")
+	}
+}
+
+func intBits[T any]() int {
+	const if meta.TypeID[T]() == meta.TypeID[int8]() || meta.TypeID[T]() == meta.TypeID[uint8]() {
+		return 8
+	}
+	const if meta.TypeID[T]() == meta.TypeID[int16]() || meta.TypeID[T]() == meta.TypeID[uint16]() {
+		return 16
+	}
+	const if meta.TypeID[T]() == meta.TypeID[int32]() || meta.TypeID[T]() == meta.TypeID[uint32]() {
+		return 32
+	}
+	return 64
+}
+
+// scanValue scans one operand of type T (Go's ss.scanOne); *v is set only
+// when the scan succeeds.
+func scanValue[T any](s *ss, v *T, verb rune) {
+	s.buf = Vec[byte]{}
+	const switch meta.Kind[T]() {
+	case meta.Bool:
+		x := s.scanBool(verb)
+		if s.err == nil {
+			*v = x
+		}
+	case meta.Int:
+		x := s.scanInt(verb, intBits[T]())
+		if s.err == nil {
+			*v = T(x)
+		}
+	case meta.Uint:
+		x := s.scanUint(verb, intBits[T]())
+		if s.err == nil {
+			*v = T(x)
+		}
+	case meta.Float:
+		size := 64
+		name := "float64"
+		const if meta.TypeID[T]() == meta.TypeID[float32]() {
+			size = 32
+			name = "float32"
+		}
+		if s.okVerb(verb, floatVerbs, name) {
+			s.SkipSpace()
+			s.notEOF()
+			tok := s.floatToken()
+			x := s.convertFloat(tok, size)
+			if s.err == nil {
+				*v = T(x)
+			}
+		}
+	case meta.String:
+		x := s.convertString(verb)
+		if s.err == nil {
+			*v = T(x)
+		}
+	default:
+		const if meta.TypeID[T]() == meta.TypeID[Vec[byte]]() {
+			x := s.convertString(verb)
+			if s.err == nil {
+				*v = Vec[byte](x)
+			}
+		} else {
+			s.errorString("can't scan type: *" + typeName[T]())
+		}
+	}
+}
+
+// doScan scans the operands, separated by space (Go's ss.doScan). It stops
+// at the first error.
+func doScan(s *ss, args ...any) (int, error) {
+	n := 0
+	const for _, a := range args {
+		if s.err == nil {
+			scanValue(s, a, 'v')
+			if s.err == nil {
+				n++
+			}
+		}
+	}
+	if s.err == nil && s.nlIsEnd {
+		for {
+			r := s.getRune()
+			if r == '\n' || r == eof {
+				break
+			}
+			if !isSpace(r) {
+				s.errorString("expected newline")
+				break
+			}
+		}
+	}
+	return n, s.err
+}
+
+// scanArg scans operand argNum under verb.
+func scanArg(s *ss, argNum int, verb rune, args ...any) {
+	const for j, a := range args {
+		if j == argNum {
+			scanValue(s, a, verb)
+		}
+	}
+}
+
+// advance matches the format's literal text and spaces against the input
+// (Go's ss.advance).
+func (s *ss) advance(format string) int {
+	i := 0
+	for i < len(format) && s.err == nil {
+		fmtc, w := utf8.DecodeRuneInString(format[i:])
+		if isSpace(fmtc) {
+			newlines := 0
+			trailingSpace := false
+			for isSpace(fmtc) && i < len(format) {
+				if fmtc == '\n' {
+					newlines++
+					trailingSpace = false
+				} else {
+					trailingSpace = true
+				}
+				i += w
+				fmtc, w = utf8.DecodeRuneInString(format[i:])
+			}
+			for j := 0; j < newlines; j++ {
+				inputc := s.getRune()
+				for isSpace(inputc) && inputc != '\n' {
+					inputc = s.getRune()
+				}
+				if inputc != '\n' && inputc != eof {
+					s.errorString("newline in format does not match input")
+				}
+			}
+			if trailingSpace {
+				inputc := s.getRune()
+				if newlines == 0 {
+					if !isSpace(inputc) && inputc != eof {
+						s.errorString("expected space in input to match format")
+					}
+					if inputc == '\n' {
+						s.errorString("newline in input does not match format")
+					}
+				}
+				for isSpace(inputc) && inputc != '\n' {
+					inputc = s.getRune()
+				}
+				if inputc != eof {
+					s.UnreadRune()
+				}
+			}
+			continue
+		}
+		if fmtc == '%' {
+			if i+w == len(format) {
+				s.errorString("missing verb: % at end of format string")
+				return i
+			}
+			nextc, _ := utf8.DecodeRuneInString(format[i+w:])
+			if nextc != '%' {
+				return i
+			}
+			i += w
+		}
+		inputc := s.mustReadRune()
+		if s.err != nil {
+			return i
+		}
+		if fmtc != inputc {
+			s.UnreadRune()
+			return -1
+		}
+		i += w
+	}
+	return i
+}
+
+// doScanf scans the operands under a format (Go's ss.doScanf).
+func doScanf(s *ss, format string, args ...any) (int, error) {
+	numProcessed := 0
+	numArgs := len(args)
+	end := len(format) - 1
+	i := 0
+	for i <= end && s.err == nil {
+		w := s.advance(format[i:])
+		if s.err != nil {
+			break
+		}
+		if w > 0 {
+			i += w
+			continue
+		}
+		if format[i] != '%' {
+			if w < 0 {
+				s.errorString("input does not match format")
+			}
+			break
+		}
+		i++
+		wid, widPresent, ni := parsenum(format, i, end)
+		i = ni
+		s.maxWid = wid
+		if !widPresent {
+			s.maxWid = hugeWid
+		}
+		c, cw := utf8.DecodeRuneInString(format[i:])
+		i += cw
+		if c != 'c' {
+			s.SkipSpace()
+		}
+		if c == '%' {
+			s.scanPercent()
+			continue
+		}
+		s.argLimit = s.limit
+		if f := s.count + s.maxWid; f < s.argLimit {
+			s.argLimit = f
+		}
+		if numProcessed >= numArgs {
+			s.errorString("too few operands for format '%" + format[i-cw:] + "'")
+			break
+		}
+		scanArg(s, numProcessed, c, args...)
+		if s.err != nil {
+			break
+		}
+		numProcessed++
+		s.argLimit = s.limit
+	}
+	if s.err == nil && numProcessed < numArgs {
+		s.errorString("too many operands")
+	}
+	return numProcessed, s.err
+}
+
+// Sscan scans the argument string, storing successive space-separated values
+// into successive operands, which are pointers. Newlines count as space. It
+// returns the number of items successfully scanned.
+func Sscan(str string, args ...any) (int, error) {
+	sr := stringReader{s: str}
+	s := newReaderState(&sr, true, false)
+	return doScan(&s, args...)
+}
+
+// Sscanln is like Sscan, but stops scanning at a newline and after the final
+// item there must be a newline or EOF.
+func Sscanln(str string, args ...any) (int, error) {
+	sr := stringReader{s: str}
+	s := newReaderState(&sr, false, true)
+	return doScan(&s, args...)
+}
+
+// Sscanf scans the argument string, storing successive space-separated values
+// into successive operands as determined by the format.
+func Sscanf(str string, format string, args ...any) (int, error) {
+	sr := stringReader{s: str}
+	s := newReaderState(&sr, false, false)
+	return doScanf(&s, format, args...)
+}
+
+// Fscan scans text read from r into successive operands. Newlines count as
+// space.
+func Fscan(r *io.Reader, args ...any) (int, error) {
+	s := newReaderState(r, true, false)
+	return doScan(&s, args...)
+}
+
+// Fscanln is like Fscan, but stops scanning at a newline.
+func Fscanln(r *io.Reader, args ...any) (int, error) {
+	s := newReaderState(r, false, true)
+	return doScan(&s, args...)
+}
+
+// Fscanf scans text read from r into successive operands as determined by the
+// format.
+func Fscanf(r *io.Reader, format string, args ...any) (int, error) {
+	s := newReaderState(r, false, false)
+	return doScanf(&s, format, args...)
+}
+
+// Scan scans text read from standard input into successive operands.
+func Scan(args ...any) (int, error) {
+	var in stdin
+	return Fscan(&in, args...)
+}
+
+// Scanln is like Scan, but stops scanning at a newline.
+func Scanln(args ...any) (int, error) {
+	var in stdin
+	return Fscanln(&in, args...)
+}
+
+// Scanf scans text read from standard input as determined by the format.
+func Scanf(format string, args ...any) (int, error) {
+	var in stdin
+	return Fscanf(&in, format, args...)
+}

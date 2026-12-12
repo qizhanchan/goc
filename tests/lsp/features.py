@@ -1,0 +1,275 @@
+"""Drives every `goc lsp` feature over tests/lsp/features and prints one
+compact line per answer; scripts/goc_check.sh compares it with
+tests/lsp/features.want.
+
+usage: python3 -I features.py <goc> <dir>    (dir: tests/lsp/features)
+
+Positions are written `line:col`, 1-based, col in UTF-16 code units (the
+fixture has Chinese text, so byte and UTF-16 columns differ).
+"""
+
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+
+TIMEOUT = 60
+
+
+def frame(msg):
+    body = json.dumps(msg).encode()
+    return b"Content-Length: %d\r\n\r\n" % len(body) + body
+
+
+class Server:
+    def __init__(self, goc, root):
+        self.proc = subprocess.Popen([goc, "lsp"], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.msgs = queue.Queue()
+        self.diags = {}
+        self.next_id = 100
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        out = self.proc.stdout
+        while True:
+            head = b""
+            while not head.endswith(b"\r\n\r\n"):
+                c = out.read(1)
+                if not c:
+                    self.msgs.put(None)
+                    return
+                head += c
+            n = 0
+            for line in head.split(b"\r\n"):
+                if line.lower().startswith(b"content-length:"):
+                    n = int(line.split(b":")[1])
+            self.msgs.put(json.loads(out.read(n)))
+
+    def send(self, msg):
+        self.proc.stdin.write(frame(msg))
+        self.proc.stdin.flush()
+
+    def request(self, method, params):
+        self.next_id += 1
+        i = self.next_id
+        self.send({"jsonrpc": "2.0", "id": i, "method": method, "params": params})
+        while True:
+            try:
+                m = self.msgs.get(timeout=TIMEOUT)
+            except queue.Empty:
+                return "TIMEOUT"
+            if m is None:
+                return "EOF"
+            if m.get("method") == "textDocument/publishDiagnostics":
+                self.diags[os.path.basename(m["params"]["uri"])] = m["params"]["diagnostics"]
+                continue
+            if m.get("id") == i:
+                if "error" in m:
+                    return {"error": m["error"]["message"]}
+                return m.get("result")
+
+    def notify(self, method, params):
+        self.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+
+def pos(p):
+    return "%d:%d" % (p["line"] + 1, p["character"] + 1)
+
+
+def rng(r):
+    return pos(r["start"]) + "-" + pos(r["end"])
+
+
+def loc(l):
+    return os.path.basename(l["uri"]) + ":" + rng(l["range"])
+
+
+def main():
+    goc, d = sys.argv[1], os.path.abspath(sys.argv[2])
+    files = {}
+    for name in ("shapes.goc", "util.goc"):
+        with open(os.path.join(d, name), encoding="utf-8") as f:
+            files[name] = f.read()
+    uri = {n: "file://" + os.path.join(d, n) for n in files}
+
+    def at(name, text, nth=0, delta=0):
+        """The LSP position of the nth occurrence of text in a file."""
+        src = files[name]
+        i = -1
+        for _ in range(nth + 1):
+            i = src.index(text, i + 1)
+        i += delta
+        line = src.count("\n", 0, i)
+        col16 = len(src[src.rfind("\n", 0, i) + 1:i].encode("utf-16-le")) // 2
+        return {"textDocument": {"uri": uri[name]}, "position": {"line": line, "character": col16}}
+
+    s = Server(goc, d)
+    r = s.request("initialize", {"rootUri": "file://" + d, "capabilities": {}})
+    caps = r["capabilities"]
+    print("initialize:", caps["positionEncoding"], "sync", caps["textDocumentSync"]["change"],
+          "providers", len([k for k in caps if k.endswith("Provider")]))
+    s.notify("initialized", {})
+    for n in files:
+        s.notify("textDocument/didOpen", {"textDocument": {"uri": uri[n], "languageId": "goc", "version": 1, "text": files[n]}})
+
+    def hover(name, text, nth=0, delta=0):
+        h = s.request("textDocument/hover", at(name, text, nth, delta))
+        if not isinstance(h, dict):
+            return h
+        return h["contents"]["value"].replace("```go\n", "").replace("\n```", "").replace("\n", " | ")
+
+    def locs(res):
+        if res is None:
+            return "null"
+        if isinstance(res, dict):
+            if "error" in res:
+                return "error: " + res["error"]
+            return loc(res)
+        return " ".join(sorted(loc(l) for l in res))
+
+    # Hover and definition, on lines with Chinese text before the name.
+    print("hover describe call:", hover("shapes.goc", "describe(&r"))
+    print("hover Rect type:", hover("shapes.goc", "Rect{W"))
+    print("hover strings pkg:", hover("shapes.goc", "strings.ToUpper"))
+    print("hover ToUpper:", hover("shapes.goc", "ToUpper"))
+    print("hover field W:", hover("shapes.goc", "W: 2"))
+    print("hover variant:", hover("shapes.goc", "Red\n\t_", delta=0))
+    print("hover pick T arg:", hover("shapes.goc", "pick(1"))
+    print("hover generic body a:", hover("shapes.goc", "return a", delta=7))
+    print("definition describe:", locs(s.request("textDocument/definition", at("shapes.goc", "describe(&r"))))
+    print("definition Limit from util:", locs(s.request("textDocument/definition", at("util.goc", "Limit"))))
+    print("definition strings qualifier:", locs(s.request("textDocument/definition", at("shapes.goc", "strings.ToUpper"))))
+    print("definition after 中文:", locs(s.request("textDocument/definition", at("shapes.goc", "up, k"))))
+    print("typeDefinition r:", locs(s.request("textDocument/typeDefinition", at("shapes.goc", "r := Rect"))))
+    print("implementation Shape:", locs(s.request("textDocument/implementation", at("shapes.goc", "Shape interface"))))
+    print("implementation Rect:", locs(s.request("textDocument/implementation", at("shapes.goc", "Rect struct"))))
+    print("implementation Shape.Area:", locs(s.request("textDocument/implementation", at("shapes.goc", "Area() int\n"))))
+
+    # References, highlight, rename.
+    ctx = {"includeDeclaration": True}
+    p = at("shapes.goc", "Limit = 10")
+    p["context"] = ctx
+    print("references Limit:", locs(s.request("textDocument/references", p)))
+    p = at("util.goc", "double(x")
+    p["context"] = {"includeDeclaration": False}
+    print("references double (no decl):", locs(s.request("textDocument/references", p)))
+    hl = s.request("textDocument/documentHighlight", at("shapes.goc", "n := s"))
+    print("highlight n:", " ".join(rng(h["range"]) + "/" + str(h["kind"]) for h in hl))
+    pr = s.request("textDocument/prepareRename", at("shapes.goc", "msg :="))
+    print("prepareRename msg:", rng(pr["range"]), pr["placeholder"])
+    print("prepareRename Sprint (std):", s.request("textDocument/prepareRename", at("shapes.goc", "Sprint")))
+    p = at("util.goc", "double(x")
+    p["newName"] = "twice"
+    ren = s.request("textDocument/rename", p)
+    print("rename double:", " ".join("%s:%s" % (os.path.basename(u), ",".join(rng(e["range"]) for e in es))
+                                     for u, es in sorted(ren["changes"].items())))
+    p = at("shapes.goc", "n := s")
+    p["newName"] = "label"
+    print("rename n to label (taken):", s.request("textDocument/rename", p))
+    p["newName"] = "func"
+    print("rename to keyword:", s.request("textDocument/rename", p))
+
+    # Symbols.
+    ds = s.request("textDocument/documentSymbol", {"textDocument": {"uri": uri["shapes.goc"]}})
+    print("documentSymbol:", " ".join("%s(%d)[%s]" % (x["name"], x["kind"], ",".join(c["name"] for c in x.get("children", []))) for x in ds))
+    ws = s.request("workspace/symbol", {"query": "dbl"})
+    print("workspace/symbol dbl:", " ".join(x["name"] + "@" + loc(x["location"]) for x in ws))
+
+    # Semantic tokens: decoded back to (line:col len type mods) for one line.
+    st = s.request("textDocument/semanticTokens/full", {"textDocument": {"uri": uri["shapes.goc"]}})
+    data = st["data"]
+    line = col = 0
+    toks = []
+    for k in range(0, len(data), 5):
+        dl, dc, ln, ty, md = data[k:k + 5]
+        line += dl
+        col = dc if dl else col + dc
+        toks.append((line + 1, col + 1, ln, ty, md))
+    print("semanticTokens count:", len(toks))
+    msg_line = files["shapes.goc"][:files["shapes.goc"].index("msg := describe")].count("\n") + 1
+    print("semanticTokens msg line:", " ".join("%d:%d/%d/t%d/m%d" % t for t in toks if t[0] == msg_line))
+    zh_line = files["shapes.goc"][:files["shapes.goc"].index("\"中文\"")].count("\n") + 1
+    print("semanticTokens 中文 line:", " ".join("%d:%d/%d/t%d/m%d" % t for t in toks if t[0] == zh_line))
+
+    # Inlay hints.
+    ih = s.request("textDocument/inlayHint", {"textDocument": {"uri": uri["shapes.goc"]},
+                                               "range": {"start": {"line": 0, "character": 0}, "end": {"line": 999, "character": 0}}})
+    print("inlayHints:", " ".join(pos(h["position"]) + "=" + h["label"] for h in sorted(ih, key=lambda h: (h["position"]["line"], h["position"]["character"]))))
+
+    # Completion: members of a value, of a package, and names in scope.
+    # Edit main: type `r.` on a new line (the buffer no longer checks).
+    src = files["shapes.goc"]
+    i = src.index("\tfmt.Println(\"中文\"")
+    line = src.count("\n", 0, i)
+    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["shapes.goc"], "version": 2},
+                                        "contentChanges": [{"range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 0}},
+                                                            "text": "\tr.\n\tstrings.Has\n\tde\n\tif {\n"}]})
+    comp = s.request("textDocument/completion", {"textDocument": {"uri": uri["shapes.goc"]}, "position": {"line": line, "character": 3}})
+    print("completion r.:", " ".join(sorted(i["label"] for i in comp["items"])))
+    comp = s.request("textDocument/completion", {"textDocument": {"uri": uri["shapes.goc"]}, "position": {"line": line + 1, "character": 12}})
+    print("completion strings.Has:", " ".join(sorted(i["label"] for i in comp["items"])))
+    comp = s.request("textDocument/completion", {"textDocument": {"uri": uri["shapes.goc"]}, "position": {"line": line + 2, "character": 3}})
+    print("completion de:", " ".join(sorted(i["label"] for i in comp["items"])))
+    # While the buffer does not check, hover and definition still answer.
+    print("hover describe (broken buffer):", hover("shapes.goc", "describe(&r"))
+    print("diagnostics (broken buffer):", " ".join(rng(x["range"]) + " " + x["message"][:40] for x in s.diags.get("shapes.goc", [])))
+    # Back to the original text.
+    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["shapes.goc"], "version": 3},
+                                        "contentChanges": [{"text": files["shapes.goc"]}]})
+    print("hover describe (fixed):", hover("shapes.goc", "describe(&r"))
+    print("diagnostics (fixed):", len(s.diags.get("shapes.goc", [])))
+
+    # Signature help inside describe(&r, |"长方形").
+    sh = s.request("textDocument/signatureHelp", at("shapes.goc", "\"长方形\")"))
+    sig = sh["signatures"][0]
+    print("signatureHelp:", sig["label"], [sig["label"][p["label"][0]:p["label"][1]] if isinstance(p["label"], list) else p["label"] for p in sig["parameters"]], "active", sh["activeParameter"])
+
+    # Code actions: an undefined name close to a declared one, a missing import.
+    bad = files["util.goc"].replace("return x * 2", "return xx * 2 + len(sort.Ints)")
+    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["util.goc"], "version": 2}, "contentChanges": [{"text": bad}]})
+    s.request("textDocument/hover", at("util.goc", "double(x"))
+    dg = s.diags.get("util.goc", [])
+    print("diagnostics util:", " | ".join(rng(x["range"]) + " " + x["message"] for x in dg))
+    acts = s.request("textDocument/codeAction", {"textDocument": {"uri": uri["util.goc"]}, "range": dg[0]["range"] if dg else {},
+                                                 "context": {"diagnostics": dg}})
+    print("codeActions:", " | ".join(a["title"] for a in acts))
+    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["util.goc"], "version": 3}, "contentChanges": [{"text": files["util.goc"]}]})
+
+    # Formatting a badly indented copy.
+    ugly = files["util.goc"].replace("\treturn x * 2", "      return x*2")
+    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["util.goc"], "version": 4}, "contentChanges": [{"text": ugly}]})
+    fm = s.request("textDocument/formatting", {"textDocument": {"uri": uri["util.goc"]}, "options": {"tabSize": 4, "insertSpaces": False}})
+    print("formatting:", " ".join(rng(e["range"]) + "=" + json.dumps(e["newText"]) for e in fm))
+    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["util.goc"], "version": 5}, "contentChanges": [{"text": files["util.goc"]}]})
+
+    # Call hierarchy of double, type hierarchy of Rect.
+    items = s.request("textDocument/prepareCallHierarchy", at("util.goc", "double(x"))
+    print("prepareCallHierarchy:", items[0]["name"], rng(items[0]["selectionRange"]))
+    inc = s.request("callHierarchy/incomingCalls", {"item": items[0]})
+    print("incomingCalls:", " ".join(c["from"]["name"] + "@" + ",".join(rng(r) for r in c["fromRanges"]) for c in inc))
+    items = s.request("textDocument/prepareCallHierarchy", at("util.goc", "useDouble"))
+    out = s.request("callHierarchy/outgoingCalls", {"item": items[0]})
+    print("outgoingCalls useDouble:", " ".join(c["to"]["name"] + "x" + str(len(c["fromRanges"])) for c in out))
+    items = s.request("textDocument/prepareCallHierarchy", at("shapes.goc", "main()"))
+    out = s.request("callHierarchy/outgoingCalls", {"item": items[0]})
+    print("outgoingCalls main:", " ".join(sorted(c["to"]["name"] for c in out)))
+    ti = s.request("textDocument/prepareTypeHierarchy", at("shapes.goc", "Rect struct"))
+    sup = s.request("typeHierarchy/supertypes", {"item": ti[0]})
+    print("supertypes Rect:", " ".join(x["name"] for x in sup))
+    ti = s.request("textDocument/prepareTypeHierarchy", at("shapes.goc", "Shape interface"))
+    sub = s.request("typeHierarchy/subtypes", {"item": ti[0]})
+    print("subtypes Shape:", " ".join(x["name"] for x in sub))
+
+    print("shutdown:", s.request("shutdown", None))
+    s.notify("exit", None)
+    try:
+        print("exit status:", s.proc.wait(timeout=TIMEOUT))
+    except subprocess.TimeoutExpired:
+        s.proc.kill()
+        print("exit status: TIMEOUT")
+
+
+main()

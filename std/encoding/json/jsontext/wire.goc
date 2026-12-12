@@ -1,0 +1,822 @@
+// Low-level JSON grammar helpers (Go's encoding/json/internal/jsonwire),
+// ported from Go (BSD license) into jsontext. Inputs are read-only views;
+// appending functions take the destination by value and return it.
+package jsontext
+
+import (
+	"errors"
+	"io"
+	"math"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
+)
+
+// valueFlags is a set of flags reported while consuming a JSON string.
+type valueFlags uint
+
+const (
+	stringNonVerbatim  valueFlags = 1 // string cannot be naively treated as valid UTF-8
+	stringNonCanonical valueFlags = 2 // string not formatted according to RFC 8785
+)
+
+func (f valueFlags) isVerbatim() bool  { return f&stringNonVerbatim == 0 }
+func (f valueFlags) isCanonical() bool { return f&stringNonCanonical == 0 }
+
+var errInvalidUTF8 = errors.New("invalid UTF-8")
+
+// invalidTextError is Go's jsonwire.InvalidTextError.
+type invalidTextError struct {
+	Label string // e.g., "character" | "escape sequence" | "surrogate pair"
+	What  string // raw invalid text
+	Where string // e.g., "in string" | "at start of value"
+}
+
+func (e invalidTextError) Error() string {
+	var what string
+	needEscape := false
+	for _, r := range e.What {
+		if r == '`' || r == utf8.RuneError || unicode.IsSpace(r) || !unicode.IsPrint(r) {
+			needEscape = true
+		}
+	}
+	if utf8.RuneCountInString(e.What) == 1 {
+		what = quoteRune([]const byte(e.What))
+	} else if needEscape {
+		what = strconv.Quote(e.What)
+	} else {
+		what = "`" + e.What + "`"
+	}
+	return strings.TrimSuffix("invalid "+e.Label+" "+what+" "+e.Where, " ")
+}
+
+func newInvalidCharacterError(prefix []const byte, where string) error {
+	_, n := utf8.DecodeRune(prefix)
+	if n > len(prefix) {
+		n = len(prefix)
+	}
+	return new(invalidTextError{Label: "character", What: string(prefix[:n]), Where: where})
+}
+
+func newInvalidEscapeSequenceError(what []const byte) error {
+	if len(what) > 6 {
+		return new(invalidTextError{Label: "surrogate pair", What: string(what), Where: "in string"})
+	}
+	return new(invalidTextError{Label: "escape sequence", What: string(what), Where: "in string"})
+}
+
+func quoteRune(b []const byte) string {
+	r, n := utf8.DecodeRune(b)
+	if r == utf8.RuneError && n == 1 {
+		return `'\x` + strconv.FormatUint(uint64(b[0]), 16) + `'`
+	}
+	return strconv.QuoteRune(r)
+}
+
+func isInvalidUTF8(r rune, rn int) bool {
+	return r == utf8.RuneError && rn == 1
+}
+
+func isWS(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+func consumeWhitespace(b []const byte) int {
+	n := 0
+	for n < len(b) && isWS(b[n]) {
+		n++
+	}
+	return n
+}
+
+func hasLiteral(b []const byte, lit string) bool {
+	if len(b) < len(lit) {
+		return false
+	}
+	for i := 0; i < len(lit); i++ {
+		if b[i] != lit[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func consumeLiteral(b []const byte, lit string) (int, error) {
+	for i := 0; i < len(b) && i < len(lit); i++ {
+		if b[i] != lit[i] {
+			return i, newInvalidCharacterError(b[i:], "in literal "+lit+" (expecting "+strconv.QuoteRune(rune(lit[i]))+")")
+		}
+	}
+	if len(b) < len(lit) {
+		return len(b), io.ErrUnexpectedEOF
+	}
+	return len(lit), nil
+}
+
+// needsEscapeASCII reports whether an ASCII byte may need escaping.
+func needsEscapeASCII(c byte) bool {
+	return c < ' ' || c == '"' || c == '\\' || c == '&' || c == '<' || c == '>'
+}
+
+func consumeSimpleString(b []const byte) int {
+	n := 0
+	if len(b) > 0 && b[0] == '"' {
+		n++
+		for n < len(b) && b[n] < utf8.RuneSelf && !needsEscapeASCII(b[n]) {
+			n++
+		}
+		if n < len(b) && b[n] == '"' {
+			n++
+			return n
+		}
+	}
+	return 0
+}
+
+func noEscape(c byte) bool {
+	return c < utf8.RuneSelf && ' ' <= c && c != '\\' && c != '"'
+}
+
+// consumeString consumes the next JSON string per RFC 7159, section 7.
+func consumeString(flags *valueFlags, b []const byte, validateUTF8 bool) (int, error) {
+	n := 0
+	if len(b) == 0 {
+		return n, io.ErrUnexpectedEOF
+	}
+	if b[0] != '"' {
+		return n, newInvalidCharacterError(b[n:], `at start of string (expecting '"')`)
+	}
+	n++
+	for n < len(b) {
+		for n < len(b) && noEscape(b[n]) {
+			n++
+		}
+		if n >= len(b) {
+			return n, io.ErrUnexpectedEOF
+		}
+		if b[n] == '"' {
+			n++
+			return n, nil
+		}
+		r, rn := utf8.DecodeRune(b[n:])
+		if rn > 1 {
+			n += rn
+		} else if r == '\\' {
+			*flags |= stringNonVerbatim
+			resumeOffset := n
+			if len(b) < n+2 {
+				return resumeOffset, io.ErrUnexpectedEOF
+			}
+			c := b[n+1]
+			if c == '/' {
+				*flags |= stringNonCanonical
+				n += 2
+			} else if c == '"' || c == '\\' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't' {
+				n += 2
+			} else if c == 'u' {
+				if len(b) < n+6 {
+					if hasEscapedUTF16Prefix(b[n:], false) {
+						return resumeOffset, io.ErrUnexpectedEOF
+					}
+					*flags |= stringNonCanonical
+					return n, newInvalidEscapeSequenceError(b[n:])
+				}
+				v1, ok := parseHexUint16(b[n+2 : n+6])
+				if !ok {
+					*flags |= stringNonCanonical
+					return n, newInvalidEscapeSequenceError(b[n : n+6])
+				}
+				if v1 == '\b' || v1 == '\f' || v1 == '\n' || v1 == '\r' || v1 == '\t' {
+					*flags |= stringNonCanonical
+				} else if v1 >= ' ' {
+					*flags |= stringNonCanonical
+				} else {
+					for k := n + 2; k < n+6; k++ {
+						if 'A' <= b[k] && b[k] <= 'F' {
+							*flags |= stringNonCanonical
+						}
+					}
+				}
+				n += 6
+				r1 := rune(v1)
+				if validateUTF8 && utf16.IsSurrogate(r1) {
+					if len(b) < n+6 {
+						if hasEscapedUTF16Prefix(b[n:], true) {
+							return resumeOffset, io.ErrUnexpectedEOF
+						}
+						*flags |= stringNonCanonical
+						return n - 6, newInvalidEscapeSequenceError(b[n-6:])
+					}
+					v2, ok2 := parseHexUint16(b[n+2 : n+6])
+					if b[n] != '\\' || b[n+1] != 'u' || !ok2 {
+						*flags |= stringNonCanonical
+						return n - 6, newInvalidEscapeSequenceError(b[n-6 : n+6])
+					}
+					if utf16.DecodeRune(r1, rune(v2)) == utf8.RuneError {
+						*flags |= stringNonCanonical
+						return n - 6, newInvalidEscapeSequenceError(b[n-6 : n+6])
+					}
+					n += 6
+				}
+			} else {
+				*flags |= stringNonCanonical
+				return n, newInvalidEscapeSequenceError(b[n : n+2])
+			}
+		} else if r == utf8.RuneError {
+			if !utf8.FullRune(b[n:]) {
+				return n, io.ErrUnexpectedEOF
+			}
+			*flags |= stringNonVerbatim | stringNonCanonical
+			if validateUTF8 {
+				return n, errInvalidUTF8
+			}
+			n++
+		} else {
+			// r < ' '
+			*flags |= stringNonVerbatim | stringNonCanonical
+			return n, newInvalidCharacterError(b[n:], "in string (expecting non-control character)")
+		}
+	}
+	return n, io.ErrUnexpectedEOF
+}
+
+func hasEscapedUTF16Prefix(b []const byte, lowerSurrogateHalf bool) bool {
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		isHex := ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
+		if i == 0 && c != '\\' {
+			return false
+		} else if i == 1 && c != 'u' {
+			return false
+		} else if i == 2 && lowerSurrogateHalf && c != 'd' && c != 'D' {
+			return false
+		} else if i == 3 && lowerSurrogateHalf && !('c' <= c && c <= 'f') && !('C' <= c && c <= 'F') {
+			return false
+		} else if i >= 2 && i < 6 && !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func parseHexUint16(b []const byte) (uint16, bool) {
+	if len(b) != 4 {
+		return 0, false
+	}
+	var v uint16
+	for i := 0; i < 4; i++ {
+		c := b[i]
+		if '0' <= c && c <= '9' {
+			c = c - '0'
+		} else if 'a' <= c && c <= 'f' {
+			c = 10 + c - 'a'
+		} else if 'A' <= c && c <= 'F' {
+			c = 10 + c - 'A'
+		} else {
+			return 0, false
+		}
+		v = v*16 + uint16(c)
+	}
+	return v, true
+}
+
+// appendUnquote appends the unescaped form of a JSON string in src to dst.
+func appendUnquote(move dst Vec[byte], src []const byte) (Vec[byte], error) {
+	var err error
+	i := 0
+	n := 0
+	if len(src) == 0 {
+		return dst, io.ErrUnexpectedEOF
+	}
+	if src[0] != '"' {
+		return dst, newInvalidCharacterError(src, `at start of string (expecting '"')`)
+	}
+	i = 1
+	n = 1
+	for n < len(src) {
+		for n < len(src) && noEscape(src[n]) {
+			n++
+		}
+		if n >= len(src) {
+			dst = append(dst, src[i:n]...)
+			return dst, io.ErrUnexpectedEOF
+		}
+		if src[n] == '"' {
+			dst = append(dst, src[i:n]...)
+			n++
+			if n < len(src) {
+				err = newInvalidCharacterError(src[n:], "after string value")
+			}
+			return dst, err
+		}
+		r, rn := utf8.DecodeRune(src[n:])
+		if rn > 1 {
+			n += rn
+		} else if r == '\\' {
+			dst = append(dst, src[i:n]...)
+			if len(src) < n+2 {
+				return dst, io.ErrUnexpectedEOF
+			}
+			c := src[n+1]
+			switch c {
+			case '"', '\\', '/':
+				dst = append(dst, c)
+				n += 2
+			case 'b':
+				dst = append(dst, '\b')
+				n += 2
+			case 'f':
+				dst = append(dst, '\f')
+				n += 2
+			case 'n':
+				dst = append(dst, '\n')
+				n += 2
+			case 'r':
+				dst = append(dst, '\r')
+				n += 2
+			case 't':
+				dst = append(dst, '\t')
+				n += 2
+			case 'u':
+				if len(src) < n+6 {
+					if hasEscapedUTF16Prefix(src[n:], false) {
+						return dst, io.ErrUnexpectedEOF
+					}
+					return dst, newInvalidEscapeSequenceError(src[n:])
+				}
+				v1, ok := parseHexUint16(src[n+2 : n+6])
+				if !ok {
+					return dst, newInvalidEscapeSequenceError(src[n : n+6])
+				}
+				n += 6
+				r1 := rune(v1)
+				if utf16.IsSurrogate(r1) {
+					r1 = utf8.RuneError
+					if len(src) < n+6 {
+						if hasEscapedUTF16Prefix(src[n:], true) {
+							return utf8.AppendRune(dst, r1), io.ErrUnexpectedEOF
+						}
+						err = newInvalidEscapeSequenceError(src[n-6:])
+					} else {
+						v2, ok2 := parseHexUint16(src[n+2 : n+6])
+						if src[n] != '\\' || src[n+1] != 'u' || !ok2 {
+							err = newInvalidEscapeSequenceError(src[n-6 : n+6])
+						} else {
+							r1 = utf16.DecodeRune(rune(v1), rune(v2))
+							if r1 == utf8.RuneError {
+								err = newInvalidEscapeSequenceError(src[n-6 : n+6])
+							} else {
+								n += 6
+							}
+						}
+					}
+				}
+				dst = utf8.AppendRune(dst, r1)
+			default:
+				return dst, newInvalidEscapeSequenceError(src[n : n+2])
+			}
+			i = n
+		} else if r == utf8.RuneError {
+			dst = append(dst, src[i:n]...)
+			if !utf8.FullRune(src[n:]) {
+				return dst, io.ErrUnexpectedEOF
+			}
+			dst = append(dst, "�"...)
+			n += rn
+			i = n
+			err = errInvalidUTF8
+		} else {
+			dst = append(dst, src[i:n]...)
+			return dst, newInvalidCharacterError(src[n:], "in string (expecting non-control character)")
+		}
+	}
+	dst = append(dst, src[i:n]...)
+	return dst, io.ErrUnexpectedEOF
+}
+
+// unquoteString returns the unescaped string of a quoted JSON string.
+func unquoteString(b []const byte, isVerbatim bool) string {
+	if isVerbatim && len(b) >= 2 {
+		return string(b[1 : len(b)-1])
+	}
+	out, _ := appendUnquote(Vec[byte]{}, b)
+	return string(out)
+}
+
+func consumeSimpleNumber(b []const byte) int {
+	n := 0
+	if len(b) > 0 {
+		if b[0] == '0' {
+			n++
+		} else if '1' <= b[0] && b[0] <= '9' {
+			n++
+			for n < len(b) && '0' <= b[n] && b[n] <= '9' {
+				n++
+			}
+		} else {
+			return 0
+		}
+		if n >= len(b) || (b[n] != '.' && b[n] != 'e' && b[n] != 'E') {
+			return n
+		}
+	}
+	return 0
+}
+
+// consumeNumber consumes the next JSON number per RFC 7159, section 6.
+// It reports io.ErrUnexpectedEOF if b ends before the number could be
+// complete, and the offset at which it stopped.
+func consumeNumber(b []const byte) (int, error) {
+	n := 0
+	resumeOffset := 0
+	if len(b) > 0 && b[0] == '-' {
+		n++
+	}
+	if n >= len(b) {
+		return resumeOffset, io.ErrUnexpectedEOF
+	}
+	if b[n] == '0' {
+		n++
+	} else if '1' <= b[n] && b[n] <= '9' {
+		n++
+		for n < len(b) && '0' <= b[n] && b[n] <= '9' {
+			n++
+		}
+	} else {
+		return n, newInvalidCharacterError(b[n:], "in number (expecting digit)")
+	}
+	if n < len(b) && b[n] == '.' {
+		resumeOffset = n
+		n++
+		if n >= len(b) {
+			return resumeOffset, io.ErrUnexpectedEOF
+		}
+		if !('0' <= b[n] && b[n] <= '9') {
+			return n, newInvalidCharacterError(b[n:], "in number (expecting digit)")
+		}
+		for n < len(b) && '0' <= b[n] && b[n] <= '9' {
+			n++
+		}
+	}
+	if n < len(b) && (b[n] == 'e' || b[n] == 'E') {
+		resumeOffset = n
+		n++
+		if n < len(b) && (b[n] == '-' || b[n] == '+') {
+			n++
+		}
+		if n >= len(b) {
+			return resumeOffset, io.ErrUnexpectedEOF
+		}
+		if !('0' <= b[n] && b[n] <= '9') {
+			return n, newInvalidCharacterError(b[n:], "in number (expecting digit)")
+		}
+		for n < len(b) && '0' <= b[n] && b[n] <= '9' {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// parseUint parses b as a decimal unsigned integer.
+func parseUint(b []const byte) (uint64, bool) {
+	const unsafeWidth = 20
+	var v uint64
+	n := 0
+	for n < len(b) && '0' <= b[n] && b[n] <= '9' {
+		v = 10*v + uint64(b[n]-'0')
+		n++
+	}
+	if n == 0 || len(b) != n || (b[0] == '0' && len(b) != 1) {
+		return 0, false
+	}
+	if n >= unsafeWidth && (b[0] != '1' || v < 10000000000000000000 || n > unsafeWidth) {
+		return math.MaxUint64, false
+	}
+	return v, true
+}
+
+// needEscape reports whether src must be escaped to be a valid JSON string.
+func needEscape(src []const byte) bool {
+	i := 0
+	for i < len(src) {
+		c := src[i]
+		if c < utf8.RuneSelf {
+			if needsEscapeASCII(c) {
+				return true
+			}
+			i++
+		} else {
+			r, rn := utf8.DecodeRune(src[i:])
+			if r == utf8.RuneError || r == ' ' || r == ' ' {
+				return true
+			}
+			i += rn
+		}
+	}
+	return false
+}
+
+// appendQuote appends src to dst as a JSON string per RFC 7159, section 7.
+func appendQuote(move dst Vec[byte], src []const byte, flags *const flagSet) (Vec[byte], error) {
+	i := 0
+	n := 0
+	hasInvalid := false
+	escHTML := flags.Get(fEscapeForHTML)
+	escJS := flags.Get(fEscapeForJS)
+	dst = append(dst, '"')
+	for n < len(src) {
+		c := src[n]
+		if c < utf8.RuneSelf {
+			n++
+			if !needsEscapeASCII(c) {
+				continue
+			}
+			if !(c == '<' || c == '>' || c == '&') || escHTML {
+				dst = append(dst, src[i:n-1]...)
+				dst = appendEscapedASCII(dst, c)
+				i = n
+			}
+		} else {
+			r, rn := utf8.DecodeRune(src[n:])
+			n += rn
+			if r != utf8.RuneError && r != ' ' && r != ' ' {
+				continue
+			}
+			if isInvalidUTF8(r, rn) {
+				hasInvalid = true
+				dst = append(dst, src[i:n-rn]...)
+				dst = append(dst, "�"...)
+				i = n
+			} else if (r == ' ' || r == ' ') && escJS {
+				dst = append(dst, src[i:n-rn]...)
+				dst = appendEscapedUnicode(dst, r)
+				i = n
+			}
+		}
+	}
+	dst = append(dst, src[i:n]...)
+	dst = append(dst, '"')
+	if hasInvalid && !flags.Get(fAllowInvalidUTF8) {
+		return dst, errInvalidUTF8
+	}
+	return dst, nil
+}
+
+func appendEscapedASCII(move dst Vec[byte], c byte) Vec[byte] {
+	switch c {
+	case '"', '\\':
+		dst = append(dst, '\\', c)
+	case '\b':
+		dst = append(dst, '\\', 'b')
+	case '\f':
+		dst = append(dst, '\\', 'f')
+	case '\n':
+		dst = append(dst, '\\', 'n')
+	case '\r':
+		dst = append(dst, '\\', 'r')
+	case '\t':
+		dst = append(dst, '\\', 't')
+	default:
+		dst = appendEscapedUTF16(dst, uint16(c))
+	}
+	return dst
+}
+
+func appendEscapedUnicode(move dst Vec[byte], r rune) Vec[byte] {
+	r1, r2 := utf16.EncodeRune(r)
+	if r1 != '�' && r2 != '�' {
+		dst = appendEscapedUTF16(dst, uint16(r1))
+		dst = appendEscapedUTF16(dst, uint16(r2))
+	} else {
+		dst = appendEscapedUTF16(dst, uint16(r))
+	}
+	return dst
+}
+
+func appendEscapedUTF16(move dst Vec[byte], x uint16) Vec[byte] {
+	const hex = "0123456789abcdef"
+	return append(dst, '\\', 'u', hex[(x>>12)&0xf], hex[(x>>8)&0xf], hex[(x>>4)&0xf], hex[x&0xf])
+}
+
+// reformatString consumes a JSON string from src and appends it to dst,
+// reformatting it if necessary for the given escapeRune parameters.
+func reformatString(move dst Vec[byte], src []const byte, flags *const flagSet) (Vec[byte], int, error) {
+	var vf valueFlags
+	n, err := consumeString(&vf, src, !flags.Get(fAllowInvalidUTF8))
+	if err != nil {
+		return dst, n, err
+	}
+	anyEscape := flags.Get(fEscapeForHTML) || flags.Get(fEscapeForJS)
+	if !anyEscape && (vf.isCanonical() || flags.Get(fPreserveRawStrings)) {
+		dst = append(dst, src[:n]...)
+		return dst, n, nil
+	}
+	if flags.Get(fPreserveRawStrings) {
+		i := 0
+		last := 0
+		for i < n {
+			c := src[i]
+			if c < utf8.RuneSelf {
+				if (c == '<' || c == '>' || c == '&') && flags.Get(fEscapeForHTML) {
+					dst = append(dst, src[last:i]...)
+					dst = appendEscapedASCII(dst, c)
+					last = i + 1
+				}
+				i++
+			} else {
+				r, rn := utf8.DecodeRune(src[i:])
+				if (r == ' ' || r == ' ') && flags.Get(fEscapeForJS) {
+					dst = append(dst, src[last:i]...)
+					dst = appendEscapedUnicode(dst, r)
+					last = i + rn
+				}
+				i += rn
+			}
+		}
+		dst = append(dst, src[last:n]...)
+		return dst, n, nil
+	}
+	b, _ := appendUnquote(Vec[byte]{}, src[:n])
+	dst, _ = appendQuote(move dst, b[:], flags)
+	return dst, n, nil
+}
+
+// appendFloat appends src to dst as a JSON number per RFC 7159, section 6.
+func appendFloat(move dst Vec[byte], src float64, bits int) Vec[byte] {
+	if bits == 32 {
+		src = float64(float32(src))
+	}
+	abs := math.Abs(src)
+	f := byte('f')
+	if abs != 0 {
+		if bits == 64 && (abs < 1e-6 || abs >= 1e21) || bits == 32 && (float32(abs) < 1e-6 || float32(abs) >= 1e21) {
+			f = 'e'
+		}
+	}
+	if f != 'e' {
+		return strconv.AppendFloat(dst, src, f, -1, bits)
+	}
+	tmp := strconv.AppendFloat(Vec[byte]{}, src, f, -1, bits)
+	n := len(tmp)
+	if n >= 4 && tmp[n-4] == 'e' && tmp[n-3] == '-' && tmp[n-2] == '0' {
+		dst = append(dst, tmp[:n-2]...)
+		dst = append(dst, tmp[n-1])
+		return dst
+	}
+	dst = append(dst, tmp[:]...)
+	return dst
+}
+
+// reformatNumber consumes a JSON number from src and appends it to dst,
+// canonicalizing it if requested.
+func reformatNumber(move dst Vec[byte], src []const byte, flags *const flagSet) (Vec[byte], int, error) {
+	n, err := consumeNumber(src)
+	if err != nil {
+		return dst, n, err
+	}
+	if !flags.Get(fCanonicalizeRawInts) && !flags.Get(fCanonicalizeRawFloats) {
+		dst = append(dst, src[:n]...)
+		return dst, n, nil
+	}
+	isFloat := false
+	for k := 0; k < n; k++ {
+		if src[k] == '.' || src[k] == 'e' || src[k] == 'E' {
+			isFloat = true
+			break
+		}
+	}
+	isNegZero := n == 2 && src[0] == '-' && src[1] == '0'
+	if !isNegZero {
+		if isFloat {
+			if !flags.Get(fCanonicalizeRawFloats) {
+				dst = append(dst, src[:n]...)
+				return dst, n, nil
+			}
+		} else {
+			if !flags.Get(fCanonicalizeRawInts) || n < 16 {
+				dst = append(dst, src[:n]...)
+				return dst, n, nil
+			}
+		}
+	}
+	fv, _ := strconv.ParseFloat(string(src[:n]), 64)
+	if fv == 0 {
+		fv = 0
+	} else if math.IsInf(fv, 1) {
+		fv = math.MaxFloat64
+	} else if math.IsInf(fv, -1) {
+		fv = -math.MaxFloat64
+	}
+	return appendFloat(dst, fv, 64), n, nil
+}
+
+// compareUTF16 lexicographically compares x to y according to the UTF-16
+// codepoints of the UTF-8 encoded input strings (RFC 8785).
+func compareUTF16(x0, y0 []const byte) int {
+	x := x0
+	y := y0
+	for {
+		if len(x) == 0 || len(y) == 0 {
+			return cmpInt(len(x), len(y))
+		}
+		if x[0] < utf8.RuneSelf || y[0] < utf8.RuneSelf {
+			if x[0] != y[0] {
+				return cmpInt(int(x[0]), int(y[0]))
+			}
+			x = x[1:]
+			y = y[1:]
+			continue
+		}
+		rx, nx := utf8.DecodeRune(x)
+		ry, ny := utf8.DecodeRune(y)
+		selfx := isUTF16Self(rx)
+		selfy := isUTF16Self(ry)
+		if selfx && !selfy {
+			ry, _ = utf16.EncodeRune(ry)
+		} else if selfy && !selfx {
+			rx, _ = utf16.EncodeRune(rx)
+		}
+		if rx != ry {
+			return cmpInt(int(rx), int(ry))
+		}
+		if isInvalidUTF8(rx, nx) || isInvalidUTF8(ry, ny) {
+			if x[0] != y[0] {
+				return cmpInt(int(x[0]), int(y[0]))
+			}
+		}
+		x = x[nx:]
+		y = y[ny:]
+	}
+}
+
+func isUTF16Self(r rune) bool {
+	return (0 <= r && r <= 0xD7FF) || (0xE000 <= r && r <= 0xFFFF)
+}
+
+func cmpInt(a, b int) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+// truncatePointer truncates a JSON pointer string to at most about n bytes.
+func truncatePointer(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	i := n / 2
+	j := len(s) - n/2
+	if k := strings.LastIndexByte(s[:i], '/'); k > 0 {
+		i = k
+	}
+	if k := strings.IndexByte(s[j:], '/'); k >= 0 {
+		j += k + 1
+	}
+	for i > 0 {
+		r, rn := utf8.DecodeLastRuneInString(s[:i])
+		if !isInvalidUTF8(r, rn) {
+			break
+		}
+		i--
+	}
+	for j < len(s) {
+		r, rn := utf8.DecodeRuneInString(s[j:])
+		if !isInvalidUTF8(r, rn) {
+			break
+		}
+		j++
+	}
+	var middle string
+	switch strings.Count(s[i:j], "/") {
+	case 0:
+		middle = "…"
+	case 1:
+		middle = "…/…"
+	default:
+		middle = "…/…/…"
+	}
+	if strings.HasPrefix(s[i:j], "/") && middle != "…" {
+		middle = strings.TrimPrefix(middle, "…")
+	}
+	if strings.HasSuffix(s[i:j], "/") && middle != "…" {
+		middle = strings.TrimSuffix(middle, "…")
+	}
+	return s[:i] + middle + s[j:]
+}
+
+// truncBytes returns b shortened to n bytes. (Vec has no in-place
+// truncation yet, so this copies.)
+func truncBytes(move b Vec[byte], n int) Vec[byte] {
+	if n == len(b) {
+		return b
+	}
+	out := make(Vec[byte], 0, cap(b))
+	out = append(out, b[:n]...)
+	return out
+}

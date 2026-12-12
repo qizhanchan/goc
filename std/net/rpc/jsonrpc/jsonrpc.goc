@@ -1,0 +1,454 @@
+// Package jsonrpc implements a JSON-RPC 1.0 ClientCodec and ServerCodec
+// for the rpc package. For JSON-RPC 2.0 support, see
+// https://godoc.org/?q=json-rpc+2.0
+//
+// Ported from Go's net/rpc/jsonrpc (BSD license), adapted to goc: the
+// codecs own their connection (Box[io.ReadWriteCloser]) and are returned as
+// Box[rpc.ClientCodec] / Box[rpc.ServerCodec]; NewClient and Dial return an
+// rpc.Client value. Bodies are encoded with the rpc.Value / rpc.Target
+// methods (EncodeJSON, DecodeJSON). A codec reads one JSON value at a time
+// from the connection with its own buffer (Go uses a json.Decoder over the
+// connection, which a goc codec cannot own together with the
+// connection).
+package jsonrpc
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/rpc"
+	"strconv"
+)
+
+var errMissingParams = errors.New("jsonrpc: request body missing params")
+
+// valueReader reads whitespace-separated JSON values from a connection.
+type valueReader struct {
+	buf  Vec[byte]
+	r, w int
+}
+
+// fill reads more input; it returns false at the end of input (err set).
+func (v *valueReader) fill(rwc *Box[io.ReadWriteCloser]) error {
+	if v.r > 0 {
+		copy(v.buf[:], v.buf[v.r:v.w])
+		v.w -= v.r
+		v.r = 0
+	}
+	if v.w == len(v.buf) {
+		grown := make(Vec[byte], 2*len(v.buf)+512)
+		copy(grown[:], v.buf[:v.w])
+		v.buf = move grown
+	}
+	for {
+		n, err := (*rwc).Read(v.buf[v.w:])
+		v.w += n
+		if n > 0 {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func isSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+// next returns the next JSON value, raw.
+func (v *valueReader) next(rwc *Box[io.ReadWriteCloser]) (Vec[byte], error) {
+	// Skip white space.
+	for {
+		for v.r < v.w && isSpace(v.buf[v.r]) {
+			v.r++
+		}
+		if v.r < v.w {
+			break
+		}
+		if err := v.fill(rwc); err != nil {
+			return Vec[byte]{}, err
+		}
+	}
+	i := v.r // scan position
+	depth := 0
+	inString := false
+	escaped := false
+	scalar := v.buf[v.r] != '{' && v.buf[v.r] != '[' && v.buf[v.r] != '"'
+	for {
+		for i < v.w {
+			c := v.buf[i]
+			if inString {
+				i++
+				if escaped {
+					escaped = false
+				} else if c == '\\' {
+					escaped = true
+				} else if c == '"' {
+					inString = false
+					if depth == 0 {
+						return v.take(i), nil
+					}
+				}
+				continue
+			}
+			if scalar {
+				if isSpace(c) || c == '{' || c == '[' || c == '"' || c == ',' || c == ']' || c == '}' {
+					return v.take(i), nil
+				}
+				i++
+				continue
+			}
+			i++
+			switch c {
+			case '"':
+				inString = true
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth <= 0 {
+					return v.take(i), nil
+				}
+			}
+		}
+		off := i - v.r
+		err := v.fill(rwc)
+		i = v.r + off
+		if err != nil {
+			if err == io.EOF {
+				if scalar && i > v.r {
+					return v.take(i), nil
+				}
+				err = io.ErrUnexpectedEOF
+			}
+			return Vec[byte]{}, err
+		}
+	}
+}
+
+func (v *valueReader) take(end int) Vec[byte] {
+	out := Vec[byte]{}
+	out = append(out, v.buf[v.r:end]...)
+	v.r = end
+	return out
+}
+
+func newValueReader() valueReader {
+	return valueReader{buf: make(Vec[byte], 4096)}
+}
+
+type clientCodec struct {
+	rwc Box[io.ReadWriteCloser]
+	rd  valueReader
+
+	// temporary work space
+	resp clientResponse
+
+	// JSON-RPC responses include the request id but not the request method.
+	// Package rpc expects both.
+	// We save the request method in pending when sending a request
+	// and then look it up by request ID when filling out the rpc Response.
+	pending map[uint64]string // map request id to method name
+}
+
+// NewClientCodec returns a new rpc.ClientCodec using JSON-RPC on conn.
+func NewClientCodec(move conn Box[io.ReadWriteCloser]) Box[rpc.ClientCodec] {
+	var c Box[rpc.ClientCodec] = new(clientCodec{rwc: move conn, rd: newValueReader()})
+	return c
+}
+
+func (c *clientCodec) WriteRequest(r *const rpc.Request, param *const rpc.Value) error {
+	c.pending[r.Seq] = r.ServiceMethod
+	method, err := json.Marshal(&r.ServiceMethod)
+	if err != nil {
+		return err
+	}
+	body, err := param.EncodeJSON()
+	if err != nil {
+		return err
+	}
+	out := Vec[byte]{}
+	out = append(out, "{\"method\":"...)
+	out = append(out, method[:]...)
+	out = append(out, ",\"params\":["...)
+	out = append(out, body[:]...)
+	out = append(out, "],\"id\":"...)
+	out = append(out, strconv.FormatUint(r.Seq, 10)...)
+	out = append(out, "}\n"...)
+	_, err = c.rwc.Write(out[:])
+	return err
+}
+
+type clientResponse struct {
+	Id     uint64           `json:"id"`
+	Result ?json.RawMessage `json:"result"`
+	Error  json.Value       `json:"error"`
+}
+
+func (c *clientCodec) ReadResponseHeader(r *rpc.Response) error {
+	raw, err := c.rd.next(&c.rwc)
+	if err != nil {
+		return err
+	}
+	c.resp = clientResponse{}
+	if err := json.Unmarshal(raw[:], &c.resp); err != nil {
+		return err
+	}
+	id := c.resp.Id
+	r.ServiceMethod = c.pending[id]
+	delete(c.pending, id)
+
+	r.Error = ""
+	r.Seq = id
+	isNull := false
+	x := ""
+	ok := false
+	switch e := c.resp.Error.(type) {
+	case Null:
+		isNull = true
+	case String:
+		x = e
+		ok = true
+	default:
+	}
+	if !isNull || c.resp.Result == nil {
+		if !ok {
+			return errors.New("invalid error " + valueString(&c.resp.Error))
+		}
+		if x == "" {
+			x = "unspecified error"
+		}
+		r.Error = x
+	}
+	return nil
+}
+
+// valueString formats a dynamic JSON value as Go's %v of the decoded any.
+func valueString(v *const json.Value) string {
+	switch e := (*v).(type) {
+	case Null:
+		return "<nil>"
+	case Bool:
+		return strconv.FormatBool(e)
+	case Number:
+		return strconv.FormatFloat(e, 'g', -1, 64)
+	case String:
+		return e
+	default:
+	}
+	b, _ := json.Marshal(v)
+	return string(b[:])
+}
+
+func (c *clientCodec) ReadResponseBody(x ?*rpc.Target) error {
+	if x == nil {
+		return nil
+	}
+	if c.resp.Result != nil {
+		return x.DecodeJSON(c.resp.Result[:])
+	}
+	return x.DecodeJSON([]const byte("null"))
+}
+
+func (c *clientCodec) Close() error {
+	return c.rwc.Close()
+}
+
+// NewClient returns a new rpc.Client to handle requests to the set of
+// services at the other end of the connection.
+func NewClient(move conn Box[io.ReadWriteCloser]) rpc.Client {
+	return rpc.NewClientWithCodec(NewClientCodec(conn))
+}
+
+// Dial connects to a JSON-RPC server at the specified network address.
+func Dial(network, address string) (rpc.Client, error) {
+	conn, err := net.Dial(network, address)
+	if err != nil {
+		return _, err
+	}
+	return NewClient(new(conn)), nil
+}
+
+type serverCodec struct {
+	rwc Box[io.ReadWriteCloser]
+	rd  valueReader
+
+	// temporary work space
+	req serverRequest
+
+	// JSON-RPC clients can use arbitrary json values as request IDs.
+	// Package rpc expects uint64 request IDs.
+	// We assign uint64 sequence numbers to incoming requests
+	// but save the original request ID in the pending map.
+	// When rpc responds, we use the sequence number in
+	// the response to find the original request ID.
+	seq     uint64
+	pending map[uint64]?json.RawMessage
+}
+
+// NewServerCodec returns a new rpc.ServerCodec using JSON-RPC on conn.
+func NewServerCodec(move conn Box[io.ReadWriteCloser]) Box[rpc.ServerCodec] {
+	var c Box[rpc.ServerCodec] = new(serverCodec{rwc: move conn, rd: newValueReader()})
+	return c
+}
+
+type serverRequest struct {
+	Method string           `json:"method"`
+	Params ?json.RawMessage `json:"params"`
+	Id     ?json.RawMessage `json:"id"`
+}
+
+func (c *serverCodec) ReadRequestHeader(r *rpc.Request) error {
+	c.req = serverRequest{}
+	raw, err := c.rd.next(&c.rwc)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw[:], &c.req); err != nil {
+		return err
+	}
+	r.ServiceMethod = c.req.Method
+
+	// JSON request id can be any JSON value;
+	// RPC package expects uint64.  Translate to
+	// internal uint64 and save JSON on the side.
+	c.seq++
+	// One statement: the id moves to pending and c.req.Id is set again.
+	c.pending[c.seq], c.req.Id = c.req.Id, nil
+	r.Seq = c.seq
+	return nil
+}
+
+func (c *serverCodec) ReadRequestBody(x ?*rpc.Target) error {
+	if x == nil {
+		return nil
+	}
+	if c.req.Params == nil {
+		return errMissingParams
+	}
+	// JSON params is array value.
+	// RPC params is struct.
+	// Unmarshal into array containing struct for now.
+	// Should think about making RPC more general.
+	first, err := firstElement(c.req.Params[:])
+	if err != nil {
+		return err
+	}
+	if len(first) == 0 {
+		return nil
+	}
+	return x.DecodeJSON(first[:])
+}
+
+// firstElement returns the first element of the JSON array b (empty for an
+// empty array or null), as Go's json.Unmarshal into [1]any{x} reads it.
+func firstElement(b []const byte) (Vec[byte], error) {
+	i := 0
+	for i < len(b) && isSpace(b[i]) {
+		i++
+	}
+	if i == len(b) {
+		return Vec[byte]{}, nil
+	}
+	kind := ""
+	switch b[i] {
+	case '[':
+	case 'n':
+		return Vec[byte]{}, nil
+	case '{':
+		kind = "object"
+	case '"':
+		kind = "string"
+	case 't', 'f':
+		kind = "bool"
+	default:
+		kind = "number"
+	}
+	if kind != "" {
+		return Vec[byte]{}, errors.New("json: cannot unmarshal " + kind + " into Go value of type [1]interface {}")
+	}
+	i++
+	for i < len(b) && isSpace(b[i]) {
+		i++
+	}
+	start := i
+	depth := 0
+	inString := false
+	escaped := false
+	for i < len(b) {
+		c := b[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			i++
+			continue
+		}
+		if depth == 0 && (c == ',' || c == ']') {
+			break
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		}
+		i++
+	}
+	out := Vec[byte]{}
+	out = append(out, b[start:i]...)
+	return out, nil
+}
+
+func (c *serverCodec) WriteResponse(r *const rpc.Response, x *const rpc.Value) error {
+	p := &c.pending[r.Seq]
+	if p == nil {
+		return errors.New("invalid sequence number in response")
+	}
+	id := Vec[byte]("null")
+	var q *const ?json.RawMessage = p
+	if *q != nil {
+		// A copy: the entry still owns its bytes until delete below.
+		id = append(Vec[byte]{}, (*q)[:]...)
+	}
+	delete(c.pending, r.Seq)
+
+	out := Vec[byte]{}
+	out = append(out, "{\"id\":"...)
+	out = append(out, id[:]...)
+	out = append(out, ",\"result\":"...)
+	if r.Error == "" {
+		body, err := x.EncodeJSON()
+		if err != nil {
+			return err
+		}
+		out = append(out, body[:]...)
+		out = append(out, ",\"error\":null}\n"...)
+	} else {
+		msg, _ := json.Marshal(&r.Error)
+		out = append(out, "null,\"error\":"...)
+		out = append(out, msg[:]...)
+		out = append(out, "}\n"...)
+	}
+	_, err := c.rwc.Write(out[:])
+	return err
+}
+
+func (c *serverCodec) Close() error {
+	return c.rwc.Close()
+}
+
+// ServeConn runs the JSON-RPC server on a single connection. ServeConn
+// blocks, serving the connection until the client hangs up. The caller
+// typically invokes ServeConn on a thread of its own.
+func ServeConn(move conn Box[io.ReadWriteCloser]) {
+	rpc.ServeCodec(NewServerCodec(move conn))
+}

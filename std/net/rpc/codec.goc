@@ -1,0 +1,327 @@
+// Ported from Go's net/rpc (BSD license).
+package rpc
+
+import (
+	"bytes"
+	"encoding/gob"
+	"encoding/json"
+	"errors"
+	"io"
+)
+
+// Value is a request or response body to send. Go passes bodies to codecs
+// as `any` and the codecs encode them by reflection; goc codecs call
+// these methods instead, which the generic Client and Method functions
+// implement for the concrete type with encoding/gob and encoding/json.
+// ValueOf makes one for a custom codec or test.
+type Value interface {
+	// EncodeGob encodes the body with enc (Go: enc.Encode(body)).
+	EncodeGob(enc *gob.Encoder) error
+	// EncodeJSON returns the JSON encoding of the body (Go:
+	// json.Marshal(body)).
+	EncodeJSON() (Vec[byte], error)
+}
+
+// Target is where a codec decodes a request or response body (Go: the
+// `any` pointer passed to ReadRequestBody / ReadResponseBody). TargetOf
+// makes one.
+type Target interface {
+	// DecodeGob decodes the next value of dec into the body.
+	*DecodeGob(dec *gob.Decoder) error
+	// DecodeJSON decodes the JSON value data into the body.
+	*DecodeJSON(data []const byte) error
+}
+
+// valueOf implements Value for a *T.
+type valueOf[T any] struct {
+	p *const T
+}
+
+// ValueOf returns the Value of *p, borrowing p.
+func ValueOf[T any](p *const T) valueOf[T] {
+	return valueOf[T]{p: p}
+}
+
+func (v valueOf[T]) EncodeGob(enc *gob.Encoder) error {
+	return enc.Encode(v.p)
+}
+
+func (v valueOf[T]) EncodeJSON() (Vec[byte], error) {
+	return json.Marshal(v.p)
+}
+
+// targetOf implements Target for a *T.
+type targetOf[T any] struct {
+	p *T
+}
+
+// TargetOf returns a Target decoding into *p, borrowing p.
+func TargetOf[T any](p *T) targetOf[T] {
+	return targetOf[T]{p: p}
+}
+
+func (t *targetOf[T]) DecodeGob(dec *gob.Decoder) error {
+	return dec.Decode(t.p)
+}
+
+func (t *targetOf[T]) DecodeJSON(data []const byte) error {
+	return json.Unmarshal(data, t.p)
+}
+
+// gobConn is the gob stream over one connection shared by the default
+// client and server codecs (Go's gob.Encoder / gob.Decoder pair).
+//
+// A gob.Decoder borrows its reader, so a codec cannot own both the
+// connection and a Decoder reading it. gobConn frames the messages itself,
+// keeps the type definitions it has received, and decodes each value with
+// a fresh Decoder over those definitions and the value's message; it
+// encodes with a fresh Encoder and drops the definitions it has already
+// sent. The bytes on the wire are those of Go's long-lived Encoder and
+// Decoder.
+type gobConn struct {
+	rwc  Box[io.ReadWriteCloser]
+	rbuf Vec[byte] // read buffer: rbuf[r:w] is unread
+	r, w int
+	defs Vec[byte]    // type definition messages received, as framed on the wire
+	sent map[int]bool // ids of the type definitions sent
+}
+
+func newGobConn(move rwc Box[io.ReadWriteCloser]) gobConn {
+	return gobConn{rwc: rwc, rbuf: make(Vec[byte], 4096)}
+}
+
+var errBadCount = errors.New("gob: bad message length")
+
+// readByte returns the next input byte.
+func (g *gobConn) readByte() (byte, error) {
+	for g.r == g.w {
+		n, err := g.rwc.Read(g.rbuf[:])
+		g.r = 0
+		g.w = n
+		if n > 0 {
+			break
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+	c := g.rbuf[g.r]
+	g.r++
+	return c, nil
+}
+
+// readMessage reads the next message and returns it as framed on the wire
+// (count, then the message) and the offset of the message in it.
+func (g *gobConn) readMessage() (Vec[byte], int, error) {
+	c, err := g.readByte()
+	if err != nil {
+		return Vec[byte]{}, 0, err
+	}
+	out := Vec[byte]{c}
+	n := uint64(c)
+	if c >= 0x80 {
+		k := -int(int8(c))
+		if k > 8 {
+			return Vec[byte]{}, 0, errBadCount
+		}
+		n = 0
+		for i := 0; i < k; i++ {
+			d, err2 := g.readByte()
+			if err2 != nil {
+				return Vec[byte]{}, 0, io.ErrUnexpectedEOF
+			}
+			out = append(out, d)
+			n = n<<8 | uint64(d)
+		}
+	}
+	if n > 1<<30 {
+		return Vec[byte]{}, 0, errBadCount
+	}
+	start := len(out)
+	need := int(n)
+	for need > 0 {
+		if g.r == g.w {
+			m, rerr := g.rwc.Read(g.rbuf[:])
+			g.r = 0
+			g.w = m
+			if m == 0 {
+				if rerr == nil {
+					continue
+				}
+				if rerr == io.EOF {
+					rerr = io.ErrUnexpectedEOF
+				}
+				return Vec[byte]{}, 0, rerr
+			}
+		}
+		k := min(need, g.w-g.r)
+		out = append(out, g.rbuf[g.r:g.r+k]...)
+		g.r += k
+		need -= k
+	}
+	return out, start, nil
+}
+
+// msgTypeId returns the type id that starts the message b[off:].
+func msgTypeId(b []const byte, off int) int {
+	if off >= len(b) {
+		return 0
+	}
+	c := b[off]
+	u := uint64(c)
+	if c >= 0x80 {
+		k := -int(int8(c))
+		u = 0
+		for i := 1; i <= k && off+i < len(b); i++ {
+			u = u<<8 | uint64(b[off+i])
+		}
+	}
+	if u&1 != 0 {
+		return int(^(u >> 1))
+	}
+	return int(u >> 1)
+}
+
+// nextValue reads messages up to the next value message, keeping the type
+// definitions before it, and returns that message framed.
+func (g *gobConn) nextValue() (Vec[byte], error) {
+	for {
+		msg, off, err := g.readMessage()
+		if err != nil {
+			return Vec[byte]{}, err
+		}
+		if msgTypeId(msg[:], off) < 0 {
+			g.defs = append(g.defs, msg[:]...)
+			continue
+		}
+		return msg, nil
+	}
+}
+
+// decoderInput returns the type definitions followed by msg.
+func (g *const gobConn) decoderInput(msg []const byte) Vec[byte] {
+	in := make(Vec[byte], 0, len(g.defs)+len(msg))
+	in = append(in, g.defs[:]...)
+	in = append(in, msg...)
+	return in
+}
+
+// readInto decodes the next value into *v.
+func readInto[T any](g *gobConn, v *T) error {
+	msg, err := g.nextValue()
+	if err != nil {
+		return err
+	}
+	in := g.decoderInput(msg[:])
+	br := bytes.NewReader(in[:])
+	dec := gob.NewDecoder(&br)
+	return dec.Decode(v)
+}
+
+// readBody decodes the next value into body, or discards it.
+func (g *gobConn) readBody(body ?*Target) error {
+	msg, err := g.nextValue()
+	if err != nil {
+		return err
+	}
+	if body == nil {
+		return nil
+	}
+	in := g.decoderInput(msg[:])
+	br := bytes.NewReader(in[:])
+	dec := gob.NewDecoder(&br)
+	return body.DecodeGob(&dec)
+}
+
+// write encodes a header and a body and writes them, without the type
+// definitions sent before.
+func writePair[H any](g *gobConn, h *const H, body *const Value) error {
+	var out bytes.Buffer
+	enc := gob.NewEncoder(&out)
+	if err := enc.Encode(h); err != nil {
+		return err
+	}
+	if err := body.EncodeGob(&enc); err != nil {
+		return err
+	}
+	b := out.Bytes()
+	res := make(Vec[byte], 0, len(b))
+	i := 0
+	for i < len(b) {
+		// message count
+		c := b[i]
+		j := i + 1
+		n := uint64(c)
+		if c >= 0x80 {
+			k := -int(int8(c))
+			n = 0
+			for m := 0; m < k; m++ {
+				n = n<<8 | uint64(b[j])
+				j++
+			}
+		}
+		end := j + int(n)
+		id := msgTypeId(b, j)
+		if id < 0 {
+			if g.sent[-id] {
+				i = end
+				continue
+			}
+			g.sent[-id] = true
+		}
+		res = append(res, b[i:end]...)
+		i = end
+	}
+	_, err := g.rwc.Write(res[:])
+	return err
+}
+
+type gobClientCodec struct {
+	g gobConn
+}
+
+func (c *gobClientCodec) WriteRequest(r *const Request, body *const Value) error {
+	return writePair(&c.g, r, body)
+}
+
+func (c *gobClientCodec) ReadResponseHeader(r *Response) error {
+	return readInto(&c.g, r)
+}
+
+func (c *gobClientCodec) ReadResponseBody(body ?*Target) error {
+	return c.g.readBody(body)
+}
+
+func (c *gobClientCodec) Close() error {
+	return c.g.rwc.Close()
+}
+
+type gobServerCodec struct {
+	g      gobConn
+	closed bool
+}
+
+func (c *gobServerCodec) ReadRequestHeader(r *Request) error {
+	return readInto(&c.g, r)
+}
+
+func (c *gobServerCodec) ReadRequestBody(body ?*Target) error {
+	return c.g.readBody(body)
+}
+
+func (c *gobServerCodec) WriteResponse(r *const Response, body *const Value) error {
+	err := writePair(&c.g, r, body)
+	if err != nil {
+		c.Close()
+	}
+	return err
+}
+
+func (c *gobServerCodec) Close() error {
+	if c.closed {
+		// Only call c.rwc.Close once; otherwise the semantics are undefined.
+		return nil
+	}
+	c.closed = true
+	return c.g.rwc.Close()
+}

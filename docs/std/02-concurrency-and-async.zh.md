@@ -1,0 +1,146 @@
+# 并发与异步标准库设计
+
+依据 `Spec26` 与 `Spec27`，goc 语言本身不内置 goroutine、channel、`select` 或运行时调度器：语言认识的执行单位只有 OS 线程（`Spec26.1.2`），异步能力仅由编译器负责将 `async`/`await` 变换为无栈状态机帧并提供最小协议（`Spec27.3.8`）。线程管理、阻塞队列、事件循环、执行器以及异步网络/数据库生态全部作为标准库设计与演进。
+
+## 1. OS 线程与同步原语
+
+### 1.1 `std/thread`：纯库线程入口
+
+`std/thread` 完全用 goc 编写，仅经运行时封装的平台线程原语（`goc_os_thread_spawn`/`join`/`detach`/`num_cpu`）工作，编译器对其没有任何特例；所有跨线程安全边界均通过函数签名上的 `Owned`、`Sendable`、`Shareable` 约束表达（`Spec26.1.3`）。
+
+| 接口 | 签名要点 | 语义与工程考量 |
+|---|---|---|
+| `Spawn` / `SpawnStack` | `move f Box[func() & Owned & Sendable]`，返回 `Handle` | 内部将闭包封装后经 `unsafe.Leak` 与 `unsafe.FuncOf` 交给 OS 线程，新线程经 `unsafe.Adopt` 取回执行并销毁。`SpawnStack` 允许显式指定栈大小以应对深递归或 C 栈开销。`Handle` 内部持 `atomic.Uintptr`（只能移动），`Join`/`Detach` 经 `Swap(0)` 保证幂等。 |
+| `Parallel` | `Parallel(n int, body func(i int) & Shareable)` | fork-join 入口：精确启动 `n-1` 个辅助线程（不按 CPU 核数封顶，方便按角色分工），调用线程执行第 0 份，并在返回前等待全部线程结束。因为回调不会活过本次调用，允许安全借用调用者局部变量。 |
+| `Both` | `Both(side func() & Sendable, body func())` | 两路 fork-join：`side` 放新线程、`body` 留本线程，返回前汇合。两条回调对同一变量的冲突修改由借用检查器按同次调用别名规则（`Spec12.2.6`）拒绝。 |
+| `Scope` | `Scope(body func(g *const Group))`，`g.Spawn(move f Box[func() & Owned & Sendable])` | 面向 accept 循环等动态派发场景：无需逐个保存 `Handle`，`Scope` 在 `body` 返回且组内全部线程结束后才返回（计数放在 `Scope` 栈帧上）。**与 Rust `std::thread::scope` 的关键区别**：组内线程不借用外部局部变量，要求 `Owned`；需借用局部变量时请使用 `Parallel` 或 `Both`。 |
+| `OnStack` | `OnStack(stackBytes int, f func() & Sendable)` | 在指定栈大小的新线程上同步执行 `f` 并等待返回，用于深递归隔离或小栈深度上限测试。在 ASan（4 倍）和 `-O0`（2 倍）构建下，运行时会按倍率自动放大请求的栈空间，防止插桩或未优化帧导致误判溢出。 |
+| `NumCPU` | `NumCPU() int` | 返回宿主机逻辑核数。 |
+
+### 1.2 `std/queue`：线程间阻塞队列
+
+`std/queue` 提供 `Queue[T Sendable & Owned]` 句柄类型（可拷贝、满足 `Sendable` 与 `Shareable`），取代 Go 的跨线程 channel：
+
+- **数据结构**：底层由 `sync.Mutex[state[T]]`（内部为 `Vec[?T]` 环形缓冲区，元素进出用 `mem.Swap`）加两个指向 `state` 内等待字的裸指针构成，结构体标注 `unsafe @assume(Sendable, Shareable)`（`Mutex` 内部数据位于堆上且活到最后一个句柄销毁，地址稳定）。
+- **无丢唤醒等待协议**：运行时提供基于 256 个地址散列桶（parking lot）的 `goc_futex_wait(addr, expected, timeout_ns)` 与 `goc_futex_wake(addr)`，无需为每个等待字单独分配系统对象。队列维护 `recvSeq`/`sendSeq` 序号与 `recvWaiters`/`sendWaiters` 计数：等待方先读序号，加锁确认队列为空/满后再按原序号调用 `goc_futex_wait`；唤醒方先更新序号再检查等待者计数，无人等待时跳过系统调用。
+- **语义约定**：向已关闭队列 `Send` 触发 panic；`Close` 幂等；`TrySend` 在满或已关闭时将值原样退还；`RecvTimeout` 返回 `(item ?T, ok bool)`（`ok == false` 表示超时）；提供 `Iter()` 返回满足 `Next() ?T` 的迭代器（`Spec21.2.6`），因为 `Queue` 自身方法在 `*const` 上而 `range` 迭代器要求指针接收者的 `Next`。
+
+### 1.3 `sync`、`io.Pipe`、`time` 与 `context`
+
+- **`sync` 原语**：`sync.Mutex[T]` 直接封装平台互斥锁并记录持锁线程，同线程重入加锁确定 panic（`Spec10.1.5`）。`RWMutex`、`Once`、`WaitGroup.Wait`、`Cond.Wait`、`Map`/`Pool` 内部锁以及 `sync/atomic.Value`/`Pointer` 的锁字，统一采用"短自旋 64 轮后转入 `goc_futex_wait` 阻塞线程"的机制（`WaitGroup` 另配 32 位代号字、`Cond` 配序号字，计数与序号读写均用 `seq_cst` 防止丢失唤醒）。`WaitGroup.Go` 因新线程借用 `WaitGroup` 地址，按 `Spec26.1.3` 保持 `unsafe func`。
+- **`io.Pipe`**：重构为跨线程安全句柄（`PipeReader`/`PipeWriter` 满足 `Sendable` 与 `Shareable`），底层同样采用 `sync.Mutex[pipeState]` 加等待字。语义对齐 Go（`Write` 阻塞直至读端取走或管道关闭，多写者排队），唯一差异是 `Write` 将数据拷贝一份至共享状态中，避免借用切片跨线程传递。
+- **`time`**：删除依赖 channel 的 `Timer.C`、`Ticker.C`、`After`、`Tick`，改为 `Timer.Wait() bool`（触发返回 `true`，被 `Stop` 或已消费返回 `false`）与 `Ticker.Next() ?Time`（`Stop` 后返回 `nil`，可直接用于 `for t := range &ticker`）。后台通过两个分离的 OS 线程（定时器服务线程与回调线程）驱动，`AfterFunc` 回调在回调线程顺序执行。
+- **`context`**：删除 `Done()`，不再为取消提供 channel 替身。轮询代码检查 `Err()`；阻塞调用时限取自 `Deadline()`；打断阻塞操作统一使用 `context.AfterFunc`（例如触发 `Stopper.Stop()` 或设置过期 deadline）；需要阻塞等待取消事件时，由 `AfterFunc` 向一个 `queue.Queue` 发送信号。`AfterFunc` 回调与定时取消共享 `time` 的回调线程，文档明确要求回调不得长时间阻塞。
+
+## 2. 跨线程停止模式（`Stopper`）
+
+### 2.1 统一契约
+
+在独占借用模型下，监听套接字（`*net.Listener`）或运行中的服务（`*http.Server`）在同一时刻只能归单个线程独占使用，外部控制线程无法在阻塞期间直接调用其 `Close()`。标准库为此确立了统一的 **`Stopper` 跨线程停止模式**：
+
+1. 资源持有者在进入服务循环前调用 `Stopper()` 取得一个可拷贝、满足 `Sendable` 与 `Shareable` 的控制句柄。
+2. 任意线程调用 `Stop()` 均幂等且立即返回，用于安全唤醒并终止阻塞在接收或事件循环中的一方。
+3. 底层资源（套接字、监听器、服务状态）仍归原持有者负责关闭与析构，`Stopper` 不抢夺所有权。
+
+### 2.2 两种实现路径
+
+- **`net.Listener.Stopper()`**（含 `TCPListener`、`UnixListener`）：惰性创建一对唤醒管道，有 `Stopper` 的监听器在 `Accept` 中通过 `poll` 同时等待监听套接字与管道读端；`Stop()` 写入管道后，进行中及后续 `Accept` 均立即返回 `ErrClosed`。该机制不依赖"关闭或 `shutdown` 监听套接字能否唤醒 `accept`"这类跨平台行为差异（例如 macOS 上 `shutdown` 不唤醒监听 `accept`），且未调用 `Stopper()` 的监听器不额外占用文件描述符。同时配套提供 `Listener.SetDeadline` 支持非阻塞探测。
+- **`http.Server.Stopper()`**：底层经 `exec.Signal` 通知服务器所在执行器的看守任务发起优雅停止（与 `Shutdown` 触发停止的部分一致），`ServeOn` 随后返回 `ErrServerClosed`。在多核 `ServePerCore` 场景下，调用方可在每核构造回调 `mk` 中收集各核的 `Stopper` 句柄实现统一停服。
+
+### 2.3 `net.Conn` 的边界
+
+同步 `net.Conn` 的方法接收 `*Conn`，同一时刻只归一个线程持有，超时中止依靠预先设置的 deadline。当前尚未提供跨线程全双工（一线程读、另一线程写同一连接）接口，待实际需求明确时连同连接读写拆分一并设计（见 [03-spec-feedback.md](03-spec-feedback.zh.md) 第 6.1 节）。
+
+## 3. 每核事件循环与异步运行时
+
+面对高并发网络与数据库服务，goc 的主推模型是**每核一个独立事件循环（shared-nothing / per-core）**，运行基于 `Spec27` 的无栈协程。
+
+### 3.1 `std/future`：编译器与执行器的协议层
+
+`std/future` 定义语言认识的最小异步协议（`Spec27.3.8`）：
+- `future.New(f(args)) Task[R]`：求值全部 `Owned` 实参并分配帧，得到未启动的 `Task[R]`；`Start()` 将其绑定到当前线程转为 `Frame[R]`（不可转移，不满足 `Sendable`/`Shareable`）。
+- `Poll[R]`（`Ready(R)` / `Pending`）、`Context` 与 `Waker`：执行器驱动 `Frame.Poll(cx)` 推进状态机，底层叶子在 `Pending` 前保存 `Waker` 拷贝并在就绪时唤醒。
+- 组合函数 `future.Join` 与 `future.Race`（`Spec27.3.13`）：标准库内部使用 `unsafe(future.New(…))` 将两个 `async` 回调构造为内嵌于组合函数帧内的子帧，对外提供完全安全的签名；两支回调对同一变量的并发写冲突在编译期由 `Spec12.2.6` 拦截，`Race` 在任一支完成后立即销毁（取消）另一支。
+
+### 3.2 `std/eventloop`：平台事件循环层
+
+`std/eventloop` 封装平台的 `kqueue`（macOS/BSD）与 `epoll`（Linux），提供非阻塞 TCP 监听与连接、定时器管理、`Group`（多核端口共享监听组）、`Single`、`ListenerFromFd`、`ShutdownFd`、`Listener.Addr` 及跨线程唤醒器，供执行器与上层网络库构建异步叶子。
+
+### 3.3 `std/exec`：每核执行器与阻塞卸载
+
+`std/exec` 构建在 `std/future` 与 `std/eventloop` 之上，承担单线程任务调度、I/O 与定时器叶子、取消回收及跨线程桥接：
+
+- **执行器与任务生命周期**：`Rt` 封装单核事件循环与就绪队列；`Rt.Run` 带重入检查；`Rt.Block(f async func())` 为同步代码提供阻塞跑完单个异步入口的薄封装。`exec.Spawn[R](rt, task)` 返回 `JoinHandle[R]`，借助 `drop`（`Spec16.2.4`），若调用方丢弃句柄则自动取消对应任务，显式调用 `Detach()` 则允许任务继续运行。
+- **多核启动**：`exec.PerCore(n, start)` 按指定核数启动独立线程与每核 `Rt`。当前 0 号执行器（调用线程）的错误原样返回，其余执行器的错误暂仅保留错误消息（原因见 [03-spec-feedback.md](03-spec-feedback.zh.md) 第 5 节）。
+- **执行器上下文与跨线程协作**：
+  - `await exec.Current()`：经 `future.Context` 传递的执行器句柄取得当前任务所属的 `Rt`，使零值初始化的上层组件（如零值 `http.Client`）无需显式传入 `Rt`。
+  - `exec.Signal`：允许任意 OS 线程调用 `Fire()`，在目标执行器内经 `await sig.Wait()` 唤醒任务。
+  - `exec.Offload[R](rt, f)`：基于 `exec.Signal` 构建的通用阻塞卸载设施，将无法异步化的阻塞系统调用（如 `getaddrinfo` 域名解析）放到辅助线程执行，避免卡住当前事件循环上的其他任务（配合 `Spec27.3.11` 的 `@blocking` 检查）。
+- **叶子的严格就绪与 `drop` 取消**：`exec.Listener`、`exec.Conn` 与定时器叶子均实现 `drop`（`Spec27.3.9`），任务被取消或完成时自动撤回事件循环中已登记的唤醒者，杜绝悬垂唤醒。所有 I/O 叶子在 `Poll` 时显式校验自身的唤醒者是否已被事件循环消费，避免在 `future.Join`/`future.Race` 中因另一分支唤醒导致提前误判就绪（例如 `Dial` 尚未建连即返回）。
+
+## 4. 异步 `net/http` 架构设计
+
+`net/http` 早期曾探索过"单 kqueue/epoll 轮询线程 + 多工作线程"的同步多线程方案，但在 `Spec27` 落地后，为避免同步/异步两套 HTTP 生态并存，整体重构于 `std/exec` 每核事件循环之上。架构围绕四项核心裁决展开：
+
+### 4.1 处理器抽象：带 `async` 方法的约束 + `Box[HandlerFunc]`
+
+- `Handler` 的 `ServeHTTP` 与 `RoundTripper` 的 `RoundTrip` 均为 `async` 方法。依据 `Spec27.3.1`，带 `async` 方法的接口只能作泛型约束、不能作动态接口。
+- 需要动态持有的位置（`Server.Handler`、`ServeMux` 路由表、中间件链、`Client.Transport`）统一存储 `Box[HandlerFunc]` 与 `Box[RoundTripFunc]`（`HandlerFunc` 为 `async func(w *ResponseWriter, r *Request) & Owned`），并提供 `HandlerOf[H Handler](move h H)` 与 `RoundTripperOf` 辅助装箱（经装箱函数调用会在堆上分配被调用者帧，见 `Spec27.3.4`）。
+- **不再要求处理器 `Sendable`/`Shareable`**：每个 `Server` 归属其运行所在的单个执行器线程（`ServeOn`），处理器在同一线程上并发交错执行，可直接持有本核的 `sql.DB`、`http.Client` 或 `rc.Rc`/`cell.RefCell` 状态，无需加锁。
+
+### 4.2 同步 `ResponseWriter` 与异步 `Flush`
+
+- `ResponseWriter` 保持普通动态接口，`Header()`、`Write([]const byte)`、`WriteHeader(int)` 均为同步方法，从而直接兼容 `fmt.Fprintf`、`io.Copy`、`ServeContent`、`httptest.ResponseRecorder` 及各类同步中间件包装。
+- 服务端将写入数据缓存在内存中，超过 64 KiB 时先尝试非阻塞直写套接字；处理器返回后由连接任务异步刷完剩余字节。需要显式背压或流式推送时，调用 `await http.NewResponseController(w).Flush()`（内部经 `Spec23.2.8` 的 `rw.(?*response)` 识别服务端写入器并挂起等待发送完成）。
+
+### 4.3 有上限预读缓冲的请求体与响应体
+
+- **服务端请求体**：连接任务在调用处理器前先读完请求头（受 `MaxHeaderBytes` 限制）并按分帧（`Content-Length` 或 chunked 扫描解包及 trailer）读完请求体。若超过 `Server.MaxBodyBytes`（默认 `DefaultMaxBodyBytes` 为 10 MiB），直接回复 `413` 并关闭连接，不调用处理器；带 `Expect: 100-continue` 的请求在读体前先回 `100 Continue`。这样 `r.Body` 保持同步 `io.Reader`，`io.ReadAll`、`json.NewDecoder(r.Body)` 等生态代码可原样工作。
+- **客户端响应体**：`Transport.RoundTrip` 在返回前读完响应体（上限 `Transport.MaxResponseBodyBytes`，默认 64 MiB）并立刻将空闲连接放回本核无锁连接池（`cell.RefCell`），从根源消除了 Go 中"忘记 `Close` 响应体导致连接池耗尽"的常见缺陷。
+- 真正的流式 `async` 请求体/响应体留作向前兼容扩展（见 [03-spec-feedback.md](03-spec-feedback.zh.md) 第 6.2 节）。
+
+### 4.4 异步客户端、零值解析与阻塞薄封装
+
+- `http.NewClient(rt)` / `http.NewTransport(rt)` 创建绑定到执行器的异步客户端，`Do`/`Get`/`Post`/`PostForm`/`Head` 均为 `async` 方法；未显式绑定执行器的零值 `Client`/`Transport`/`NewClientConn` 在调用时自动经 `await exec.Current()` 获取当前执行器。
+- 包级阻塞函数（`http.Get`/`Post`/`PostForm`/`Head`）与阻塞服务入口（`Server.Serve`/`ListenAndServe`）不再维护第二套实现，全部作为 `exec.Rt.Block` 上的薄封装（包级客户端函数每次在临时执行器上完成单次请求，不复用连接）。
+- 多核 HTTP 服务入口为 `http.ServePerCore(addr, n, mk)`：基于 `exec.PerCore` 与 `eventloop.Group`，在每个核心的线程上调用 `mk(rt, i)` 独立构造该核专属的 `Server`。
+- 彻底删除全局 `DefaultServeMux` 与包级路由注册（见 [00-overview.md](00-overview.zh.md) 第 3.1 节）。
+
+### 4.5 连接任务、超时、域名解析与关闭语义
+
+- **子任务集与借用**：连接任务作为 `ServeOn` 帧内的子任务集运行，因此可安全借用 `Server`；当 `ServeOn` 被取消时，子任务按后进先出顺序优先销毁。
+- **超时与真取消**：服务端的 `ReadTimeout`、`ReadHeaderTimeout`、`WriteTimeout`、`IdleTimeout` 由按四分之一超时周期巡检的子任务触发 `eventloop.ShutdownFd` 执行；客户端的 `Client.Timeout`、请求 context 期限、`ResponseHeaderTimeout`、`ExpectContinueTimeout`（等待 `100 Continue` 或超时后再发请求体）以及服务端的 `TimeoutHandler` 均以 `future.Race` 加定时器实现，在超时挂起点立即取消处理器或请求（`Spec27.3.7`），完整恢复 Go 语义。
+- **异步域名解析**：`Transport.DialContext`/`Dial` 为 `async`；默认拨号对 IP 地址直连，对域名通过 `exec.Offload` 在辅助线程执行 `net.ResolveTCPAddr`，不阻塞事件循环。
+- **`Close` 与 `Shutdown` 的差异**：`Shutdown` 关闭监听、对空闲连接调用 `shutdown(2)` 并等待每个 `ServeOn` 返回，保证返回时端口已释放；`Close` 立即对所有连接调用 `shutdown(2)` 但不等待监听循环退出，若需确保端口立即可重新绑定应等待 `Shutdown`。
+
+## 5. 异步泛型 `database/sql` 与驱动体系
+
+`database/sql` 同样面向每核异步执行器模型重构，成为验证泛型 `async` 约束（`Spec27.3.1`）、类型包（`Spec18.3`）与 `drop` 清理（`Spec16.2.4`）的核心实践样本。
+
+### 5.1 单核单线程的 `sql.DB[C driver.Conn]`
+
+- `sql.DB[C driver.Conn]` 按驱动连接类型 `C` 参数化，连接池存放在本核的 `cell.RefCell` 中，完全无锁且不跨线程共享。**这是与每核事件循环对齐的刻意设计**，而非功能缺口：多核服务在每个核的启动回调中各开一个 `DB`，部署容量规划时总连接数按 `单核 MaxOpenConns × 核数` 估算。
+- 驱动执行异步 I/O 期间，连接对象已从 `RefCell` 池中移出归当前任务所有，严格满足 `Spec27.3.6`（`RefCell` 借用守卫绝不跨挂起点存活）；当活跃连接数达到 `SetMaxOpenConns` 上限时，任务挂起等待连接归还。
+
+### 5.2 去除全局驱动注册表
+
+- `driver.Conn` 是声明了 `async` 方法的泛型约束（以连接为中心：prepare、按句柄执行、读行），不再使用动态接口组合。
+- 删除 Go 的全局驱动注册表（`sql.Register` 与按字符串名查找的 `sql.Open(name, dsn)`），改由各驱动包直接提供强类型的 `Open` 函数构造 `sql.DB[C]`，既消除了包级可变状态与隐式 `init` 副作用，也让热路径上的驱动调用全部静态单态化、帧内联零分配（`Spec27.3.5`）。
+- `CloseStmt` 与 `CloseRows` 保持为同步方法，驱动可将清理命令延迟排入下一次操作前执行，使业务代码中常见的 `defer rows.Close()` 照常成立（`Spec27.3.3` 禁止 `defer` 内 `await`）。
+
+### 5.3 `Scan`、`ScanDests` 与热路径优化
+
+- `Exec*`、`Query*`、`QueryRow*`（覆盖 `DB`、`Tx`、`Conn`、`Stmt`）恢复 Go 风格的 `args ...any` 变参（`Spec18.3`），公开方法作为薄壳在编译期将异构实参收束为同质参数切片交给内部核心；`QueryRow` 在返回前读出第一行，使 `Row.Scan` 保持同步。
+- `Rows.Scan` 与 `Row.Scan` 同样以 `dest ...any` 提供与 Go 相同的调用体验；由于 `Spec18.3.9` 不允许将切片展开进类型包、`Spec18.3.5` 不允许辅助函数返回借自类型包的视图，标准库额外公开 `Rows.ScanDests` 与 `Row.ScanDests` 专门处理列数在运行时才确定的动态扫描场景。
+- 热路径优化：`Rows` 在打开期间直接持有连接避免逐行归还再取出；参数换算合并为单次 `Vec` 分配；`Scan` 对整数、浮点目标直接按数值读取而不经临时目的地容器与文本转换，在无 I/O 基准下将 20 行 6 列查询耗时从 5.0 µs 降至 1.3 µs，在真实电商压测中与手写专用客户端吞吐持平。
+
+### 5.4 `drop` 驱动的自动归还与即时回滚
+
+`Rows`、`Tx`、`Conn` 与 `DB` 均实现了 `drop`（`Spec16.2.4`）：
+- 任务在查询或事务中途被取消（`Spec27.3.7`）或函数提前返回时，对象析构自动将连接还回池中，避免连接泄漏，也省去了 Go 中反复手写的 `defer tx.Rollback()`。
+- 为了防止未提交事务仅把 `ROLLBACK` 排到下一次复用连接前才发送、导致数据库行锁长时间滞留（并发下单场景下其余请求等锁直至超时），`driver.Conn` 特别定义了同步方法 `AbortTx`：未提交的 `Tx` 在 `drop` 时立即经非阻塞套接字发出 `ROLLBACK` 指令，而将其回复留待该连接下一次命令执行前消费，从而在同步析构约束下即时释放服务端行锁。
+
+### 5.5 驱动与客户端实践：`mysql` 与 `redis`
+
+- **`std/database/mysql`**：完整实现 `driver.Conn` 约束，支持 DSN 解析、`parseTime`、`driver.Value` 二进制协议编解码、按 SQL 缓存最多 256 条服务端预编译语句，以及上述 `AbortTx` 即时回滚机制。
+- **`std/database/redis`**：提供每核单线程连接池、通用 `Do` 与类型化命令。由于 `Spec27.3.5` 禁止 `async` 函数直接或间接递归（避免内联协程帧无限大），RESP 协议中任意深度的嵌套数组回复不使用递归解析，而是改用显式栈配合循环迭代完成解析。

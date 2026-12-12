@@ -1,0 +1,714 @@
+// Standard sync package in pure goc calling runtime/cabi.
+//
+// goc's own lock is Mutex[T] (compiler-wired): it owns the value it
+// guards, copies share the lock (an Arc<Mutex<T>>), and access is
+// m.With(func(v *T) { ... }) or m.Get(). Go's API is added beside it, ported
+// from Go's sync (BSD license), with these differences:
+//
+//   - Go's data-less Mutex (Lock/Unlock/TryLock) does not exist: the name is
+//     Mutex[T]. RWMutex is Go's data-less reader/writer lock; it and
+//     RLocker implement Locker.
+//   - Map[K, V] and Pool[T] are generic (no `any` at run time); Map.Load,
+//     LoadAndDelete, Swap and Pool.Get return ?V instead of (any, bool).
+//   - WaitGroup.Go runs f on a new thread (thread.Spawn) and is unsafe: the
+//     thread keeps the WaitGroup's address, so the caller must Wait before
+//     the WaitGroup ends. To run code that borrows, use thread.Parallel or
+//     thread.Both, which wait by themselves.
+//   - Cond's L is a borrowed *Locker, so a Cond lives no longer than its lock.
+//   - OnceFunc/OnceValue/OnceValues hold a Mutex while f runs, so callers
+//     arriving meanwhile wait for it, as in Go.
+//   - The zero values work as in Go. Waiting (Mutex[T], RWMutex, Once,
+//     WaitGroup.Wait, Cond.Wait) blocks the thread (docs/spec 23 AN2);
+//     locking a Mutex[T] again on the thread that holds it panics (14 W3).
+package sync
+
+import (
+	"sync/atomic"
+	"thread"
+)
+
+type Mutex[T any] struct {
+	raw int64
+}
+
+// The methods of Mutex[T] as functions (docs/spec 10 1.5): the language
+// knows what the handle is; a method value or an interface's method table
+// of a Mutex calls these, and a direct call compiles the same operation in
+// place. (Inside this package `Mutex[T]` in a signature is the handle.)
+
+func mutexGet[T Owned & Copy](m *const Mutex[T]) T { return m.Get() }
+
+func mutexWith[T Owned](m *const Mutex[T], f func(p *T)) { m.With(f) }
+
+@runtime("goc_futex_wait")
+unsafe func futexWait(addr unsafe.Ptr[atomic.Int32], expected int32, timeoutNs int64) bool
+
+@runtime("goc_futex_wake")
+unsafe func futexWake(addr unsafe.Ptr[atomic.Int32])
+
+// The waits below spin a little, then block the thread on a word until a
+// wake on that word (goc_futex_wait). A waker changes the word first and
+// then wakes; one that counts sleepers wakes only when there are some. The
+// two sides order their steps the other way round (sleeper: count, then
+// read the word; waker: write the word, then read the count), and all are
+// seq_cst, so a waker either sees the sleeper or the sleeper sees the new
+// word and does not sleep.
+
+// spinning reports whether a waiter should try again at once rather than
+// sleep: true for the first rounds.
+func spinning(round *int) bool {
+	*round += 1
+	return *round <= 64
+}
+
+// wordOf returns the address of a wait word: the key the runtime's wait
+// and wake take.
+func wordOf(p *const atomic.Int32) unsafe.Ptr[atomic.Int32] {
+	return unsafe(unsafe.Cast[atomic.Int32](unsafe.Of(p)))
+}
+
+// waitWord blocks the calling thread while *w is old, until a wake on w.
+// It may return early: callers check their condition again.
+func waitWord(w *const atomic.Int32, old int32) {
+	unsafe(futexWait(wordOf(w), old, -1))
+}
+
+// wakeWord wakes the threads waiting on w.
+func wakeWord(w *const atomic.Int32) {
+	unsafe(futexWake(wordOf(w)))
+}
+
+// A Locker represents an object that can be locked and unlocked.
+type Locker interface {
+	*Lock()
+	*Unlock()
+}
+
+// spinLock guards Map and Pool; its zero value is unlocked. v is 0
+// (unlocked), 1 (locked) or 2 (locked, and a thread may be waiting).
+type spinLock struct {
+	v atomic.Int32
+}
+
+func (l *spinLock) lock() {
+	round := 0
+	for spinning(&round) {
+		if l.v.CompareAndSwap(0, 1) {
+			return
+		}
+	}
+	for l.v.Swap(2) != 0 {
+		waitWord(&l.v, 2)
+	}
+}
+
+func (l *spinLock) unlock() {
+	if l.v.Swap(0) == 2 {
+		wakeWord(&l.v)
+	}
+}
+
+// ---- RWMutex ---------------------------------------------------------------
+
+const rwWriter = 1 << 30 // set while a writer holds the lock
+
+// A RWMutex is a reader/writer mutual exclusion lock.
+// The lock can be held by an arbitrary number of readers or a single writer.
+// The zero value for a RWMutex is an unlocked mutex. A waiting writer keeps
+// new readers out, so writers do not starve.
+type RWMutex struct {
+	state    atomic.Int32 // readers, plus rwWriter when a writer holds it
+	writers  atomic.Int32 // writers waiting or holding
+	sleepers atomic.Int32 // threads blocked on state or writers
+}
+
+// sleep blocks on w (state or writers) while it is old.
+func (rw *const RWMutex) sleep(w *const atomic.Int32, old int32) {
+	rw.sleepers.Add(1)
+	waitWord(w, old)
+	rw.sleepers.Add(-1)
+}
+
+// wake wakes the blocked threads, if any, after state or writers changed.
+func (rw *const RWMutex) wake() {
+	if rw.sleepers.Load() != 0 {
+		wakeWord(&rw.state)
+		wakeWord(&rw.writers)
+	}
+}
+
+// Lock locks rw for writing.
+// If the lock is already locked for reading or writing,
+// Lock blocks until the lock is available.
+func (rw *const RWMutex) Lock() {
+	rw.writers.Add(1)
+	round := 0
+	for !rw.state.CompareAndSwap(0, rwWriter) {
+		if !spinning(&round) {
+			if s := rw.state.Load(); s != 0 {
+				rw.sleep(&rw.state, s)
+			}
+		}
+	}
+}
+
+// TryLock tries to lock rw for writing and reports whether it succeeded.
+func (rw *const RWMutex) TryLock() bool {
+	rw.writers.Add(1)
+	if rw.state.CompareAndSwap(0, rwWriter) {
+		return true
+	}
+	rw.writers.Add(-1)
+	rw.wake() // readers wait for writers to drop to zero
+	return false
+}
+
+// Unlock unlocks rw for writing. It is a run-time error if rw is
+// not locked for writing on entry to Unlock.
+func (rw *const RWMutex) Unlock() {
+	// One CAS, so two racing (erroneous) Unlocks cannot both succeed and
+	// drive writers negative.
+	if !rw.state.CompareAndSwap(rwWriter, 0) {
+		panic("sync: Unlock of unlocked RWMutex")
+	}
+	rw.writers.Add(-1)
+	rw.wake()
+}
+
+// RLock locks rw for reading.
+// It should not be used for recursive read locking; a blocked Lock
+// call excludes new readers from acquiring the lock.
+func (rw *const RWMutex) RLock() {
+	round := 0
+	for !rw.TryRLock() {
+		if spinning(&round) {
+			continue
+		}
+		if w := rw.writers.Load(); w != 0 {
+			rw.sleep(&rw.writers, w)
+		} else if s := rw.state.Load(); s&rwWriter != 0 {
+			rw.sleep(&rw.state, s)
+		}
+	}
+}
+
+// TryRLock tries to lock rw for reading and reports whether it succeeded.
+// It fails only when a writer holds or waits for the lock; a CAS lost to
+// another reader is retried.
+func (rw *const RWMutex) TryRLock() bool {
+	for {
+		if rw.writers.Load() != 0 {
+			return false
+		}
+		s := rw.state.Load()
+		if s&rwWriter != 0 {
+			return false
+		}
+		if rw.state.CompareAndSwap(s, s+1) {
+			return true
+		}
+	}
+}
+
+// RUnlock undoes a single RLock call;
+// it does not affect other simultaneous readers.
+// It is a run-time error if rw is not locked for reading
+// on entry to RUnlock.
+func (rw *const RWMutex) RUnlock() {
+	for {
+		s := rw.state.Load()
+		if s <= 0 || s&rwWriter != 0 {
+			panic("sync: RUnlock of unlocked RWMutex")
+		}
+		if rw.state.CompareAndSwap(s, s-1) {
+			if s == 1 {
+				rw.wake() // the last reader lets a writer in
+			}
+			return
+		}
+	}
+}
+
+// RLocker returns a Locker that implements the Lock and Unlock methods
+// by calling rw.RLock and rw.RUnlock. It borrows rw.
+func (rw *const RWMutex) RLocker() RLocker {
+	return RLocker{rw: rw}
+}
+
+// RLocker is the Locker RWMutex.RLocker returns (Go hides it behind the
+// Locker interface).
+type RLocker struct {
+	rw *const RWMutex
+}
+
+// Lock read-locks the RWMutex.
+func (r *RLocker) Lock() { r.rw.RLock() }
+
+// Unlock read-unlocks the RWMutex.
+func (r *RLocker) Unlock() { r.rw.RUnlock() }
+
+// ---- Once --------------------------------------------------------------------
+
+// Once is an object that will perform exactly one action.
+// The zero value is ready to use.
+type Once struct {
+	state atomic.Int32 // 0: not run, 1: running, 2: done
+}
+
+// Do calls the function f if and only if Do is being called for the
+// first time for this instance of Once. No call to Do returns until the
+// one call to f returns; later calls return without calling f.
+func (o *const Once) Do(f func()) {
+	if o.state.Load() == 2 {
+		return
+	}
+	if o.state.CompareAndSwap(0, 1) {
+		// f returns or panics; a panic ends the process (05 H7), so the
+		// store after it is as good as Go's deferred one.
+		f()
+		o.state.Store(2)
+		wakeWord(&o.state)
+		return
+	}
+	round := 0
+	for {
+		s := o.state.Load()
+		if s == 2 {
+			return
+		}
+		if !spinning(&round) {
+			waitWord(&o.state, s)
+		}
+	}
+}
+
+// OnceFunc returns a function that invokes f only once. The returned
+// function may be called concurrently.
+func OnceFunc(move f Box[func() & Owned & Sendable]) Box[func() & Owned & Sendable] {
+	m := sync.NewMutex[bool](false)
+	return new(move func() {
+		m.With(func(done *bool) {
+			if !*done {
+				*done = true
+				f()
+			}
+		})
+	})
+}
+
+// OnceValue returns a function that invokes f only once and returns the
+// value returned by f. The returned function may be called concurrently.
+func OnceValue[T Copy & Owned & Sendable](move f Box[func() T & Owned & Sendable]) Box[func() T & Owned & Sendable] {
+	m := sync.NewMutex[?T](nil)
+	return new(move func() T {
+		var r ?T
+		m.With(func(v *?T) {
+			if *v == nil {
+				*v = f()
+			}
+			r = *v
+		})
+		return r ?? panic("sync: OnceValue")
+	})
+}
+
+// OnceValues returns a function that invokes f only once and returns the
+// values returned by f. The returned function may be called concurrently.
+func OnceValues[T1 Copy & Owned & Sendable, T2 Copy & Owned & Sendable](move f Box[func() (T1, T2) & Owned & Sendable]) Box[func() (T1, T2) & Owned & Sendable] {
+	// Two cells: a Mutex type argument cannot itself be generic yet
+	// (bugs/sync-1.md). m1 is the gate; m2 is only written under it.
+	m1 := sync.NewMutex[?T1](nil)
+	m2 := sync.NewMutex[?T2](nil)
+	return new(move func() (T1, T2) {
+		var a ?T1
+		var b ?T2
+		m1.With(func(v *?T1) {
+			if *v == nil {
+				x, y := f()
+				*v = x
+				m2.With(func(w *?T2) { *w = y })
+			}
+			a = *v
+		})
+		m2.With(func(w *?T2) { b = *w })
+		return a ?? panic("sync: OnceValues"), b ?? panic("sync: OnceValues")
+	})
+}
+
+// ---- WaitGroup ---------------------------------------------------------------
+
+// A WaitGroup waits for a collection of threads to finish. The zero value
+// is ready to use.
+type WaitGroup struct {
+	n        atomic.Int64
+	gen      atomic.Int32 // changed each time n reaches zero with sleepers
+	sleepers atomic.Int32 // threads blocked in Wait
+}
+
+// Add adds delta, which may be negative, to the WaitGroup counter.
+// If the counter becomes zero, all threads blocked on Wait are released.
+// If the counter goes negative, Add panics.
+func (wg *const WaitGroup) Add(delta int) {
+	n := wg.n.Add(int64(delta))
+	if n < 0 {
+		panic("sync: negative WaitGroup counter")
+	}
+	if n == 0 && wg.sleepers.Load() != 0 {
+		wg.gen.Add(1)
+		wakeWord(&wg.gen)
+	}
+}
+
+// Done decrements the WaitGroup counter by one.
+// It is equivalent to Add(-1).
+func (wg *const WaitGroup) Done() {
+	wg.Add(-1)
+}
+
+// Wait blocks until the WaitGroup counter is zero.
+@blocking
+func (wg *const WaitGroup) Wait() {
+	round := 0
+	for spinning(&round) {
+		if wg.n.Load() == 0 {
+			return
+		}
+	}
+	for {
+		wg.sleepers.Add(1)
+		g := wg.gen.Load()
+		if wg.n.Load() == 0 {
+			wg.sleepers.Add(-1)
+			return
+		}
+		waitWord(&wg.gen, g)
+		wg.sleepers.Add(-1)
+	}
+}
+
+// Go calls f on a new thread and adds that thread to the WaitGroup; when f
+// returns, the thread is removed from the WaitGroup.
+//
+// unsafe: the thread keeps the address of wg, which belongs to the caller.
+// The caller promises that wg outlives the thread, which in practice means
+// calling wg.Wait() before wg goes out of scope, and writes
+// unsafe(wg.Go(f)). f owns what it captured (docs/spec 23 AN3).
+unsafe func (wg *const WaitGroup) Go(move f Box[func() & Owned & Sendable]) {
+	wg.Add(1)
+	r := wgRef{p: unsafe.Of(wg)}
+	h := thread.Spawn(new(move func() {
+		f()
+		unsafe(r.p.Raw()).Done()
+	}))
+	h.Detach()
+}
+
+// wgRef carries a WaitGroup's address to the thread Go starts.
+unsafe @assume(Sendable)
+type wgRef struct {
+	p unsafe.Ptr[WaitGroup]
+}
+
+// ---- Cond --------------------------------------------------------------------
+
+// Cond implements a condition variable, a rendezvous point
+// for threads waiting for or announcing the occurrence
+// of an event.
+//
+// Each Cond has an associated Locker L (often a *RWMutex), which must be
+// held when changing the condition and when calling the Wait method.
+//
+// unsafe @assume: a Cond is for threads to share, and so is the lock L
+// points to; a `*Locker` alone is not known to be Shareable (10 Q9 is not
+// implemented, so Locker cannot say so itself).
+unsafe @assume(Sendable, Shareable)
+type Cond struct {
+	// L is held while observing or changing the condition
+	L *Locker
+
+	wait   atomic.Int64 // tickets handed out by Wait
+	notify atomic.Int64 // tickets released by Signal and Broadcast
+	seq    atomic.Int32 // changed whenever notify is
+}
+
+// NewCond returns a new Cond with Locker l.
+func NewCond(l *Locker) Cond {
+	return Cond{L: l}
+}
+
+// Wait atomically unlocks c.L and suspends execution
+// of the calling thread. After later resuming execution,
+// Wait locks c.L before returning. Wait cannot return unless awoken by
+// Broadcast or Signal.
+func (c *Cond) Wait() {
+	t := c.wait.Add(1) - 1
+	c.L.Unlock()
+	for {
+		s := c.seq.Load()
+		if c.notify.Load() > t {
+			break
+		}
+		waitWord(&c.seq, s)
+	}
+	c.L.Lock()
+}
+
+// Signal wakes one thread waiting on c, if there is any.
+func (c *Cond) Signal() {
+	for {
+		n := c.notify.Load()
+		if n >= c.wait.Load() {
+			return
+		}
+		if c.notify.CompareAndSwap(n, n+1) {
+			c.seq.Add(1)
+			wakeWord(&c.seq)
+			return
+		}
+	}
+}
+
+// Broadcast wakes all threads waiting on c.
+func (c *Cond) Broadcast() {
+	for {
+		n := c.notify.Load()
+		w := c.wait.Load()
+		if n >= w {
+			return
+		}
+		if c.notify.CompareAndSwap(n, w) {
+			c.seq.Add(1)
+			wakeWord(&c.seq)
+			return
+		}
+	}
+}
+
+// ---- Map ---------------------------------------------------------------------
+
+// Map is like a map[K]V but is safe for concurrent use by multiple threads.
+// The zero Map is empty and ready for use. Go's Map holds `any` keys and
+// values; goc's is generic, and V must be copyable (Load returns a copy).
+type Map[K comparable & Copy & Owned, V comparable & Copy & Owned] struct {
+	mu spinLock
+	m  map[K]V
+}
+
+// Load returns the value stored in the map for a key, or nil if no
+// value is present (Go: (value any, ok bool)).
+func (m *Map[K, V]) Load(key K) ?V {
+	m.mu.lock()
+	var r ?V
+	if p := &m.m[key]; p != nil {
+		r = *p
+	}
+	m.mu.unlock()
+	return r
+}
+
+// Store sets the value for a key.
+func (m *Map[K, V]) Store(key K, value V) {
+	m.mu.lock()
+	m.m[key] = value
+	m.mu.unlock()
+}
+
+// Clear deletes all the entries, resulting in an empty Map.
+func (m *Map[K, V]) Clear() {
+	m.mu.lock()
+	m.m = map[K]V{}
+	m.mu.unlock()
+}
+
+// LoadOrStore returns the existing value for the key if present.
+// Otherwise, it stores and returns the given value.
+// The loaded result is true if the value was loaded, false if stored.
+func (m *Map[K, V]) LoadOrStore(key K, value V) (V, bool) {
+	m.mu.lock()
+	actual := value
+	loaded := false
+	if p := &m.m[key]; p != nil {
+		actual = *p
+		loaded = true
+	} else {
+		m.m[key] = value
+	}
+	m.mu.unlock()
+	return actual, loaded
+}
+
+// LoadAndDelete deletes the value for a key, returning the previous value
+// if any, or nil (Go: (value any, loaded bool)).
+func (m *Map[K, V]) LoadAndDelete(key K) ?V {
+	m.mu.lock()
+	var r ?V
+	if p := &m.m[key]; p != nil {
+		r = *p
+		delete(m.m, key)
+	}
+	m.mu.unlock()
+	return r
+}
+
+// Delete deletes the value for a key.
+func (m *Map[K, V]) Delete(key K) {
+	m.mu.lock()
+	delete(m.m, key)
+	m.mu.unlock()
+}
+
+// Swap swaps the value for a key and returns the previous value if any,
+// or nil (Go: (previous any, loaded bool)).
+func (m *Map[K, V]) Swap(key K, value V) ?V {
+	m.mu.lock()
+	var r ?V
+	if p := &m.m[key]; p != nil {
+		r = *p
+	}
+	m.m[key] = value
+	m.mu.unlock()
+	return r
+}
+
+// CompareAndSwap swaps the old and new values for key
+// if the value stored in the map is equal to old.
+func (m *Map[K, V]) CompareAndSwap(key K, old, new V) bool {
+	m.mu.lock()
+	swapped := false
+	if p := &m.m[key]; p != nil && *p == old {
+		m.m[key] = new
+		swapped = true
+	}
+	m.mu.unlock()
+	return swapped
+}
+
+// CompareAndDelete deletes the entry for key if its value is equal to old.
+// If there is no current value for key in the map, CompareAndDelete
+// returns false.
+func (m *Map[K, V]) CompareAndDelete(key K, old V) bool {
+	m.mu.lock()
+	deleted := false
+	if p := &m.m[key]; p != nil && *p == old {
+		delete(m.m, key)
+		deleted = true
+	}
+	m.mu.unlock()
+	return deleted
+}
+
+// Range calls f sequentially for each key and value present in the map.
+// If f returns false, range stops the iteration. Range works on a snapshot
+// taken under the lock, so f may use the Map. The order is unspecified, as
+// in Go.
+func (m *Map[K, V]) Range(f func(key K, value V) bool) {
+	m.mu.lock()
+	keys := Vec[K]{}
+	vals := Vec[V]{}
+	for k, v := range m.m {
+		keys = append(keys, k)
+		vals = append(vals, v)
+	}
+	m.mu.unlock()
+	for i := 0; i < len(keys); i++ {
+		if !f(keys[i], vals[i]) {
+			break
+		}
+	}
+}
+
+// ---- Pool --------------------------------------------------------------------
+
+// A Pool is a set of temporary objects that may be individually saved and
+// retrieved. Go's Pool may drop items at any garbage collection (an item
+// survives at most two). There is no collector here, so a Pool drops on
+// its own: it holds at most poolMax items (a Put beyond that discards x),
+// and items that sat unused through a whole sweep period (poolSweepNs)
+// are dropped at the next Get or Put after it. T must be copyable.
+type Pool[T Copy & Owned] struct {
+	// New optionally specifies a function to generate
+	// a value when Get would otherwise return nil.
+	New ?Box[func() T]
+
+	mu    spinLock
+	items Vec[?T] // items[:n] are held; the oldest first
+	n     int
+	low   int   // the fewest items held since the last sweep
+	swept int64 // runtime clock at the last sweep; 0 before the first use
+}
+
+const poolMax = 1024
+
+const poolSweepNs = 250 * 1000 * 1000
+
+@runtime("goc_time_now_ns")
+func nowNs() int64
+
+// sweep (under p.mu) drops the items that sat unused for a whole period:
+// the p.low oldest ones.
+func (p *Pool[T]) sweep() {
+	now := nowNs()
+	if p.swept == 0 {
+		p.swept = now
+		p.low = p.n
+		return
+	}
+	if now-p.swept < poolSweepNs {
+		return
+	}
+	p.swept = now
+	drop := p.low
+	if drop > 0 {
+		keep := Vec[?T]{}
+		for i := drop; i < p.n; i++ {
+			// Taken out (nil left behind), so the old Vec drops only the
+			// swept items.
+			var it ?T
+			it, p.items[i] = p.items[i], it
+			keep = append(keep, it)
+		}
+		p.n = len(keep)
+		p.items = move keep
+	}
+	p.low = p.n
+}
+
+// Get selects an arbitrary item from the Pool, removes it from the
+// Pool, and returns it to the caller. If the Pool is empty, Get returns
+// the result of calling p.New, or nil if New is nil.
+func (p *Pool[T]) Get() ?T {
+	p.mu.lock()
+	p.sweep()
+	var r ?T
+	if p.n > 0 {
+		p.n--
+		r = p.items[p.n]
+		p.items[p.n] = nil
+		if p.n < p.low {
+			p.low = p.n
+		}
+	}
+	p.mu.unlock()
+	if r != nil {
+		return r
+	}
+	if p.New != nil {
+		return p.New()
+	}
+	return nil
+}
+
+// Put adds x to the pool (or drops it when the pool is full).
+func (p *Pool[T]) Put(x T) {
+	p.mu.lock()
+	p.sweep()
+	if p.n < poolMax {
+		if p.n < len(p.items) {
+			p.items[p.n] = x
+		} else {
+			p.items = append(p.items, x)
+		}
+		p.n++
+	}
+	p.mu.unlock()
+}

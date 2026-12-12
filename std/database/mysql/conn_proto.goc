@@ -1,0 +1,567 @@
+// Package mysql is an async MySQL driver for package database/sql: a
+// connection type meeting driver.Conn (Spec27), on std/exec.
+//
+//	db, err := mysql.Open(ex, "app:"+os.Getenv("MYSQL_PASSWORD")+"@tcp(127.0.0.1:3306)/shop?parseTime=true")
+//	rows, err := await db.Query("SELECT id, name FROM product WHERE price_cents < ?", 1000)
+//
+// It speaks protocol 4.1 with caching_sha2_password (the MySQL 8/9
+// default, including the full exchange with the server's RSA key) and
+// mysql_native_password, and runs every statement as a server-side
+// prepared statement with the binary protocol: arguments are sent apart
+// from the SQL text, never spliced into it. Prepared statements are cached
+// per connection by their SQL (up to 256; a statement evicted from the
+// cache is prepared again when it is used).
+//
+// Values: integers are Int64V (an unsigned BIGINT above the int64 range is
+// its decimal text), FLOAT and DOUBLE Float64V, DECIMAL, strings, blobs,
+// JSON and TIME BytesV; DATE, DATETIME and TIMESTAMP are BytesV text
+// ("2006-01-02 15:04:05") unless the DSN says parseTime=true, then TimeV
+// (in UTC).
+//
+// Not supported: TLS, multi-statements and multiple result sets, packets of
+// 16 MiB or more, cursors, LOAD DATA, host names other than localhost in a
+// DSN (an IP address and port).
+package mysql
+
+import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/pem"
+	"errors"
+	"exec"
+	"math/big"
+	"net/netip"
+	"strconv"
+)
+
+// Config says where and as whom to connect. Take the password from the
+// environment or a secret store; do not write it into the program.
+type Config struct {
+	Addr      netip.AddrPort
+	User      string
+	Password  string
+	DB        string
+	ParseTime bool // DATE, DATETIME and TIMESTAMP as time.Time (UTC)
+}
+
+// An Error is an error the server sent.
+type Error struct {
+	Code    int
+	Message string
+}
+
+func (e Error) Error() string {
+	return "mysql: error " + strconv.Itoa(e.Code) + ": " + e.Message
+}
+
+var errProto = errors.New("mysql: malformed packet")
+
+// stmt is a statement prepared on the server.
+type stmt struct {
+	id      uint32
+	nParams int
+	nCols   int
+}
+
+type colDef struct {
+	name     string
+	typ      byte
+	unsigned bool
+}
+
+const maxCachedStmts = 256
+
+// A Conn is one connection; it meets driver.Conn. It belongs to the
+// thread of the executor it was opened on. A Conn that failed in the
+// middle of an exchange is broken: its next operation returns
+// driver.ErrBadConn (nothing was sent, so package sql can retry it on
+// another connection).
+type Conn struct {
+	c         exec.Conn
+	buf       Vec[byte]
+	n         int
+	seq       byte
+	pkt       Vec[byte]
+	out       Vec[byte]
+	parseTime bool
+	stmts     map[string]stmt  // server statements by SQL
+	handles   map[int64]string // driver.Stmt IDs: their SQL
+	nextH     int64
+	toClose   Vec[uint32] // server statements to close before the next command
+	cols      Vec[colDef] // the open result set
+	inRows    bool
+	skipRows  bool // CloseRows: skip the rest before the next command
+	// AbortTx sent ROLLBACK without waiting: pendingOut is what did not
+	// fit in the socket yet, rollbacks the replies not read yet.
+	pendingOut Vec[byte]
+	rollbacks  int
+	broken    bool // failed in the middle of an exchange
+	closed    bool // the socket is closed
+}
+
+// Capability flags.
+const (
+	capLongPassword     = 0x1
+	capConnectWithDB    = 0x8
+	capProtocol41       = 0x200
+	capTransactions     = 0x2000
+	capSecureConnection = 0x8000
+	capPluginAuth       = 0x80000
+	capPluginAuthLenenc = 0x200000
+)
+
+// --- packets ---
+
+async func (c *Conn) readPacket() error {
+	for c.n < 4 {
+		if err := await c.fill(); err != nil {
+			return err
+		}
+	}
+	ln := int(c.buf[0]) | int(c.buf[1])<<8 | int(c.buf[2])<<16
+	if ln == 0xffffff {
+		c.broken = true
+		return errors.New("mysql: packets of 16 MiB or more are not supported")
+	}
+	c.seq = c.buf[3] + 1
+	for c.n < 4+ln {
+		if err := await c.fill(); err != nil {
+			return err
+		}
+	}
+	c.pkt.Clear()
+	c.pkt = append(c.pkt, c.buf[4:4+ln]...)
+	copy(c.buf[:], c.buf[4+ln:c.n])
+	c.n -= 4 + ln
+	return nil
+}
+
+async func (c *Conn) fill() error {
+	if c.n == len(c.buf) {
+		c.buf = append(c.buf, make(Vec[byte], len(c.buf))...)
+	}
+	r, err := await c.c.Read(c.buf[c.n:])
+	if err != nil {
+		c.broken = true
+		return err
+	}
+	if r == 0 {
+		c.broken = true
+		return errors.New("mysql: connection closed by the server")
+	}
+	c.n += r
+	return nil
+}
+
+// writePacket sends c.out as one packet with the next sequence number.
+async func (c *Conn) writePacket() error {
+	ln := len(c.out)
+	hdr := [4]byte{byte(ln), byte(ln >> 8), byte(ln >> 16), c.seq}
+	c.seq++
+	frame := Vec[byte]{}
+	frame = append(frame, hdr[:]...)
+	frame = append(frame, c.out[:]...)
+	if err := await c.c.WriteAll(frame[:]); err != nil {
+		c.broken = true
+		return err
+	}
+	return nil
+}
+
+func serverError(p []const byte) error {
+	if len(p) < 3 {
+		return errProto
+	}
+	code := int(p[1]) | int(p[2])<<8
+	msg := p[3:]
+	if len(msg) > 6 && msg[0] == '#' {
+		msg = msg[6:] // the SQL state
+	}
+	return new(Error{Code: code, Message: string(msg)})
+}
+
+func isEOF(p []const byte) bool { return len(p) > 0 && p[0] == 0xfe && len(p) < 9 }
+
+// lenenc reads a length-encoded integer at *pos.
+func lenenc(p []const byte, pos *int) (uint64, bool) {
+	i := *pos
+	if i >= len(p) {
+		return 0, false
+	}
+	b := p[i]
+	switch {
+	case b < 0xfb:
+		*pos = i + 1
+		return uint64(b), true
+	case b == 0xfc:
+		if i+3 > len(p) {
+			return 0, false
+		}
+		*pos = i + 3
+		return uint64(p[i+1]) | uint64(p[i+2])<<8, true
+	case b == 0xfd:
+		if i+4 > len(p) {
+			return 0, false
+		}
+		*pos = i + 4
+		return uint64(p[i+1]) | uint64(p[i+2])<<8 | uint64(p[i+3])<<16, true
+	case b == 0xfe:
+		if i+9 > len(p) {
+			return 0, false
+		}
+		*pos = i + 9
+		return le(p[i+1:i+9]), true
+	}
+	return 0, false
+}
+
+func le(b []const byte) uint64 {
+	v := uint64(0)
+	for i := len(b) - 1; i >= 0; i-- {
+		v = v<<8 | uint64(b[i])
+	}
+	return v
+}
+
+func putLE(out *Vec[byte], v uint64, n int) {
+	for i := 0; i < n; i++ {
+		*out = append(*out, byte(v>>(8*uint(i))))
+	}
+}
+
+func putLenenc(out *Vec[byte], v uint64) {
+	switch {
+	case v < 251:
+		*out = append(*out, byte(v))
+	case v < 1<<16:
+		*out = append(*out, 0xfc)
+		putLE(out, v, 2)
+	case v < 1<<24:
+		*out = append(*out, 0xfd)
+		putLE(out, v, 3)
+	default:
+		*out = append(*out, 0xfe)
+		putLE(out, v, 8)
+	}
+}
+
+// lenencStr reads a length-encoded string at *pos as a range of p.
+func lenencStr(p []const byte, pos *int) (int, int, bool) {
+	n, ok := lenenc(p, pos)
+	if !ok || *pos+int(n) > len(p) {
+		return 0, 0, false
+	}
+	lo := *pos
+	*pos = lo + int(n)
+	return lo, lo + int(n), true
+}
+
+// --- authentication ---
+
+func xorInto(dst []byte, a []const byte, b []const byte) {
+	for i := 0; i < len(dst); i++ {
+		dst[i] = a[i] ^ b[i]
+	}
+}
+
+// scrambleSHA256 is caching_sha2_password's fast answer:
+// SHA256(pw) XOR SHA256(SHA256(SHA256(pw)) + nonce).
+func scrambleSHA256(pw string, nonce []const byte) Vec[byte] {
+	if len(pw) == 0 {
+		return Vec[byte]{}
+	}
+	h1 := sha256.Sum256([]const byte(pw))
+	h2 := sha256.Sum256(h1[:])
+	m := Vec[byte]{}
+	m = append(m, h2[:]...)
+	m = append(m, nonce...)
+	h3 := sha256.Sum256(m[:])
+	out := make(Vec[byte], 32)
+	xorInto(out[:], h1[:], h3[:])
+	return out
+}
+
+// scrambleSHA1 is mysql_native_password's answer:
+// SHA1(pw) XOR SHA1(nonce + SHA1(SHA1(pw))).
+func scrambleSHA1(pw string, nonce []const byte) Vec[byte] {
+	if len(pw) == 0 {
+		return Vec[byte]{}
+	}
+	h1 := sha1.Sum([]const byte(pw))
+	h2 := sha1.Sum(h1[:])
+	m := Vec[byte]{}
+	m = append(m, nonce...)
+	m = append(m, h2[:]...)
+	h3 := sha1.Sum(m[:])
+	out := make(Vec[byte], 20)
+	xorInto(out[:], h1[:], h3[:])
+	return out
+}
+
+func authAnswer(plugin string, pw string, nonce []const byte) (Vec[byte], error) {
+	switch plugin {
+	case "caching_sha2_password":
+		return scrambleSHA256(pw, nonce), nil
+	case "mysql_native_password":
+		return scrambleSHA1(pw, nonce), nil
+	}
+	return Vec[byte]{}, errors.New("mysql: unsupported authentication plugin " + plugin)
+}
+
+// derItem reads one DER element at pos: its tag and the range of its
+// contents.
+func derItem(b []const byte, pos int) (byte, int, int, bool) {
+	if pos+2 > len(b) {
+		return 0, 0, 0, false
+	}
+	tag := b[pos]
+	l := int(b[pos+1])
+	i := pos + 2
+	if l >= 0x80 {
+		nb := l & 0x7f
+		if nb == 0 || nb > 4 || i+nb > len(b) {
+			return 0, 0, 0, false
+		}
+		l = 0
+		for k := 0; k < nb; k++ {
+			l = l<<8 | int(b[i+k])
+		}
+		i += nb
+	}
+	if i+l > len(b) {
+		return 0, 0, 0, false
+	}
+	return tag, i, i + l, true
+}
+
+// rsaKey parses the PEM public key the server sends: PKIX ("PUBLIC KEY")
+// or PKCS #1 ("RSA PUBLIC KEY").
+func rsaKey(pemText []const byte) (rsa.PublicKey, error) {
+	bad := errors.New("mysql: cannot parse the server's public key")
+	blk, _ := pem.Decode(pemText)
+	if blk == nil {
+		return rsa.PublicKey{}, bad
+	}
+	der := blk.Bytes[:]
+	seq := 0
+	if blk.Type == "PUBLIC KEY" {
+		tag, lo, _, ok := derItem(der, 0) // SubjectPublicKeyInfo
+		if !ok || tag != 0x30 {
+			return rsa.PublicKey{}, bad
+		}
+		tag2, _, aend, ok2 := derItem(der, lo) // AlgorithmIdentifier
+		if !ok2 || tag2 != 0x30 {
+			return rsa.PublicKey{}, bad
+		}
+		tag3, blo, _, ok3 := derItem(der, aend) // BIT STRING
+		if !ok3 || tag3 != 0x03 {
+			return rsa.PublicKey{}, bad
+		}
+		seq = blo + 1 // after the unused-bits byte
+	}
+	tag, lo, _, ok := derItem(der, seq) // RSAPublicKey
+	if !ok || tag != 0x30 {
+		return rsa.PublicKey{}, bad
+	}
+	tn, nlo, nhi, okn := derItem(der, lo)
+	if !okn || tn != 0x02 {
+		return rsa.PublicKey{}, bad
+	}
+	te, elo, ehi, oke := derItem(der, nhi)
+	if !oke || te != 0x02 || ehi-elo > 4 {
+		return rsa.PublicKey{}, bad
+	}
+	var n big.Int
+	n.SetBytes(der[nlo:nhi])
+	e := int(le(reverse(der[elo:ehi])[:]))
+	return rsa.PublicKey{N: move n, E: e}, nil
+}
+
+func reverse(b []const byte) Vec[byte] {
+	out := make(Vec[byte], len(b))
+	for i := 0; i < len(b); i++ {
+		out[i] = b[len(b)-1-i]
+	}
+	return out
+}
+
+// fullAuth answers the server's request for the password over a
+// connection without TLS: the password XOR the nonce, encrypted with the
+// server's key (RSA-OAEP, SHA-1).
+func fullAuth(pemText []const byte, pw string, nonce []const byte) (Vec[byte], error) {
+	key, err := rsaKey(pemText)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	plain := make(Vec[byte], len(pw)+1)
+	for i := 0; i < len(pw); i++ {
+		plain[i] = pw[i]
+	}
+	for i := 0; i < len(plain); i++ {
+		plain[i] ^= nonce[i%len(nonce)]
+	}
+	return rsa.EncryptOAEP(&sha1.New(), &rand.Reader, key, plain[:], []const byte{})
+}
+
+
+// Connect opens a connection with cfg on ex and logs in.
+async func Connect(ex *const exec.Rt, cfg *const Config) (Conn, error) {
+	tc, err := await ex.Dial(cfg.Addr)
+	if err != nil {
+		return _, err
+	}
+	conn := Conn{c: move tc, buf: make(Vec[byte], 4096), parseTime: cfg.ParseTime, stmts: map[string]stmt{}, handles: map[int64]string{}}
+	if err := await conn.handshake(cfg); err != nil {
+		conn.Close()
+		return _, err
+	}
+	return move conn, nil
+}
+
+async func (c *Conn) handshake(cfg *const Config) error {
+	if err := await c.readPacket(); err != nil {
+		return err
+	}
+	p := c.pkt[:]
+	if len(p) > 0 && p[0] == 0xff {
+		return serverError(p)
+	}
+	if len(p) < 1 || p[0] != 10 {
+		return errors.New("mysql: unsupported protocol version")
+	}
+	i := 1
+	for i < len(p) && p[i] != 0 {
+		i++ // server version
+	}
+	i += 1 + 4 // NUL, connection id
+	if i+8+1+2+1+2+2+1+10 > len(p) {
+		return errProto
+	}
+	nonce := Vec[byte]{}
+	nonce = append(nonce, p[i:i+8]...)
+	i += 8 + 1
+	caps := uint32(p[i]) | uint32(p[i+1])<<8
+	i += 2 + 1 + 2
+	caps |= uint32(p[i])<<16 | uint32(p[i+1])<<24
+	i += 2
+	authLen := int(p[i])
+	i += 1 + 10
+	if caps&capProtocol41 == 0 || caps&capPluginAuth == 0 {
+		return errors.New("mysql: the server is too old")
+	}
+	n2 := authLen - 8
+	if n2 < 13 {
+		n2 = 13
+	}
+	if i+n2 > len(p) {
+		return errProto
+	}
+	part2 := p[i : i+n2]
+	if len(part2) > 0 && part2[len(part2)-1] == 0 {
+		part2 = part2[:len(part2)-1]
+	}
+	nonce = append(nonce, part2...)
+	i += n2
+	j := i
+	for j < len(p) && p[j] != 0 {
+		j++
+	}
+	plugin := string(p[i:j])
+	answer, aerr := authAnswer(plugin, cfg.Password, nonce[:])
+	if aerr != nil {
+		return aerr
+	}
+
+	c.out.Clear()
+	flags := uint64(capLongPassword | capProtocol41 | capTransactions | capSecureConnection | capPluginAuth | capPluginAuthLenenc)
+	if cfg.DB != "" {
+		flags |= capConnectWithDB
+	}
+	putLE(&c.out, flags, 4)
+	putLE(&c.out, 1<<24, 4) // max packet
+	c.out = append(c.out, 255) // utf8mb4_0900_ai_ci
+	c.out = append(c.out, make(Vec[byte], 23)...)
+	c.out = append(c.out, []const byte(cfg.User)...)
+	c.out = append(c.out, 0)
+	putLenenc(&c.out, uint64(len(answer)))
+	c.out = append(c.out, answer[:]...)
+	if cfg.DB != "" {
+		c.out = append(c.out, []const byte(cfg.DB)...)
+		c.out = append(c.out, 0)
+	}
+	c.out = append(c.out, []const byte(plugin)...)
+	c.out = append(c.out, 0)
+	if err := await c.writePacket(); err != nil {
+		return err
+	}
+
+	askedKey := false
+	for {
+		if err := await c.readPacket(); err != nil {
+			return err
+		}
+		q := c.pkt[:]
+		if len(q) == 0 {
+			return errProto
+		}
+		switch q[0] {
+		case 0x00:
+			return nil
+		case 0xff:
+			return serverError(q)
+		case 0xfe: // switch to another plugin, with a new nonce
+			k := 1
+			for k < len(q) && q[k] != 0 {
+				k++
+			}
+			plugin = string(q[1:k])
+			nonce.Clear()
+			if k+1 <= len(q) {
+				nonce = append(nonce, q[k+1:]...)
+			}
+			if len(nonce) > 0 && nonce[len(nonce)-1] == 0 {
+				nonce.Truncate(len(nonce) - 1)
+			}
+			ans, err := authAnswer(plugin, cfg.Password, nonce[:])
+			if err != nil {
+				return err
+			}
+			c.out.Clear()
+			c.out = append(c.out, ans[:]...)
+			if err := await c.writePacket(); err != nil {
+				return err
+			}
+		case 0x01:
+			if askedKey {
+				ans, err := fullAuth(q[1:], cfg.Password, nonce[:])
+				if err != nil {
+					return err
+				}
+				c.out.Clear()
+				c.out = append(c.out, ans[:]...)
+				if err := await c.writePacket(); err != nil {
+					return err
+				}
+				continue
+			}
+			if len(q) >= 2 && q[1] == 3 {
+				continue // fast authentication succeeded: an OK follows
+			}
+			if len(q) >= 2 && q[1] == 4 {
+				// Full authentication: ask for the server's public key.
+				askedKey = true
+				c.out.Clear()
+				c.out = append(c.out, 2)
+				if err := await c.writePacket(); err != nil {
+					return err
+				}
+				continue
+			}
+			return errProto
+		default:
+			return errProto
+		}
+	}
+}

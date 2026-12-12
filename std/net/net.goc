@@ -1,0 +1,1255 @@
+// Package net provides a portable interface for network I/O, including
+// TCP/IP, UDP, domain name resolution, and Unix domain sockets.
+// Ported from Go's net (BSD license).
+//
+// Differences from Go:
+//   - Conn, Listener and PacketConn are concrete types (Go's interfaces):
+//     a Conn owns a socket and closes it when dropped. The typed
+//     connections (TCPConn, UDPConn, UnixConn, IPConn) and listeners
+//     (TCPListener, UnixListener) wrap them; Dial and Listen return the
+//     generic types, DialTCP etc. the typed ones.
+//   - Addr is an interface; methods that return an Addr return Box[Addr]
+//     (?Box[Addr] where Go may return nil). Functions taking an address
+//     take the concrete type by borrow (?*const TCPAddr where Go accepts nil).
+//   - IP, IPMask and HardwareAddr are values, not byte slices (see IP).
+//     ParseCIDR returns an IPNet value.
+//   - Dial and Listen also accept a single argument, the TCP address
+//     (the original goc API): Dial("127.0.0.1:80") is
+//     Dial("tcp", "127.0.0.1:80"). Listener.Addr returns the address as a
+//     string (the original API); TCPListener.Addr returns a Box[Addr].
+//   - Lookups that return lists return Vec values; MX/SRV/NS are values.
+//   - Deadlines apply to calls that wait (read, write, accept, connect);
+//     a call that waits blocks its thread until then. A connection is
+//     used by one thread at a time (its methods take *Conn); hand it to
+//     another thread by moving it.
+//   - ReadMsg*/WriteMsg* carry no out-of-band data (oobn is 0).
+//   - File returns an os.File holding a duplicate descriptor; SyscallConn
+//     returns a RawConn (Go's syscall.RawConn) whose callbacks get the fd.
+package net
+
+import (
+	"context"
+	"io"
+	"os"
+	"sync"
+	"time"
+)
+
+// Conn is a generic stream-oriented (or connected datagram) network
+// connection. It owns its socket: dropping a Conn closes it.
+type Conn struct {
+	fd   int64
+	rdl  int64 // read deadline, Unix ns (0: none)
+	wdl  int64 // write deadline
+	kind int32 // 0: socket, 1: Pipe end
+}
+
+// Listener is a generic network listener for stream-oriented protocols.
+// Dropping a Listener closes it.
+type Listener struct {
+	fd   int64
+	dl   int64                  // accept deadline, Unix ns
+	stop ?sync.Mutex[stopState] // set once Stopper was called
+}
+
+// stopState is what a Listener shares with its Stoppers: a pipe whose read
+// end Accept waits on next to the socket.
+type stopState struct {
+	r       int32 // -1 once the listener is closed
+	w       int32
+	stopped bool
+}
+
+// A Stopper stops a [Listener] from another thread. A Listener is used by
+// one thread at a time (Accept takes *Listener), so the thread that wants
+// the accept loop to end cannot close it; it calls Stop instead. A Stopper
+// is a handle: copies stop the same listener, and it may outlive it.
+type Stopper struct {
+	st sync.Mutex[stopState]
+}
+
+// Stopper returns a handle that stops l: after Stop, the Accept in
+// progress and every later one return an error wrapping [ErrClosed]. The
+// listener still has to be closed by its owner. The first call allocates
+// a pipe (two descriptors, closed with the listener).
+func (l *Listener) Stopper() (Stopper, error) {
+	if st := l.stop; st != nil {
+		return Stopper{st: st}, nil
+	}
+	if l.fd < 0 {
+		return Stopper{st: sync.NewMutex[stopState](stopState{r: -1, w: -1, stopped: true})}, nil
+	}
+	var fds [2]int32
+	if c_pipe(&fds[0]) != 0 {
+		return Stopper{st: sync.NewMutex[stopState](stopState{r: -1, w: -1, stopped: true})}, newSyscallError("pipe", errno())
+	}
+	closeOnExec(fds[0])
+	closeOnExec(fds[1])
+	st := sync.NewMutex[stopState](stopState{r: fds[0], w: fds[1], stopped: false})
+	l.stop = st
+	return Stopper{st: st}, nil
+}
+
+// Stop makes the listener's Accept calls return. Stopping twice, or after
+// the listener was closed, does nothing.
+func (s *const Stopper) Stop() {
+	s.st.With(func(v *stopState) {
+		if v.stopped {
+			return
+		}
+		v.stopped = true
+		if v.w >= 0 {
+			one := byte(1)
+			c_write(v.w, &one, 1)
+		}
+	})
+}
+
+func (c *const Conn) netName() string {
+	if c.kind == 1 {
+		return "pipe"
+	}
+	return netNameOf(int32(c.fd))
+}
+
+func netNameOf(fd int32) string {
+	sa := sockName(fd)
+	t := sockType(fd)
+	if sa.family() == afUnix {
+		if t == sockDgram {
+			return "unixgram"
+		}
+		if t == sockSeqpacket {
+			return "unixpacket"
+		}
+		return "unix"
+	}
+	if t == sockStream {
+		return "tcp"
+	}
+	if t == sockDgram {
+		return "udp"
+	}
+	return "ip"
+}
+
+func (c *const Conn) opErr(op string, err error) error {
+	if c.kind == 1 {
+		if err == ErrClosed {
+			return io.ErrClosedPipe
+		}
+		return err
+	}
+	if c.fd < 0 {
+		return opError(op, "", nil, nil, err)
+	}
+	var src ?Box[Addr] = c.LocalAddr()
+	var dst ?Box[Addr] = c.remoteAddr()
+	return opError(op, c.netName(), src, dst, err)
+}
+
+// Read reads data from the connection. When the peer has closed the
+// connection it returns (0, io.EOF).
+func (c *Conn) Read(p []byte) (int, error) {
+	if c.fd < 0 {
+		return 0, c.opErr("read", ErrClosed)
+	}
+	n := 0
+	var err error
+	if c.rdl == 0 {
+		n, err = readRaw(c.fd, p)
+		err = fromRuntime(err)
+	} else {
+		n, err = sysRead(int32(c.fd), p, c.rdl)
+	}
+	if err != nil {
+		return n, c.opErr("read", err)
+	}
+	if n == 0 && len(p) > 0 {
+		if c.kind == 0 && sockType(int32(c.fd)) != sockStream {
+			return 0, nil
+		}
+		return 0, io.EOF
+	}
+	return n, nil
+}
+
+// Write writes data to the connection.
+func (c *Conn) Write(p []const byte) (int, error) {
+	if c.fd < 0 {
+		return 0, c.opErr("write", ErrClosed)
+	}
+	n := 0
+	var err error
+	if c.wdl == 0 {
+		n, err = writeRaw(c.fd, p)
+		err = fromRuntime(err)
+	} else {
+		n, err = sysWrite(int32(c.fd), p, c.wdl)
+	}
+	if err != nil {
+		return n, c.opErr("write", err)
+	}
+	return n, nil
+}
+
+// Close closes the connection.
+// A Conn that was not closed is closed when it is destroyed (16 2.4).
+drop (c *Conn) {
+	if c.fd > 2 {
+		closeRaw(c.fd)
+		c.fd = -1
+	}
+}
+
+func (c *Conn) Close() error {
+	if c.fd < 0 {
+		return c.opErr("close", ErrClosed)
+	}
+	closeRaw(c.fd)
+	c.fd = -1
+	return nil
+}
+
+// LocalAddr returns the local network address.
+func (c *const Conn) LocalAddr() Box[Addr] {
+	if c.kind == 1 {
+		return new(pipeAddr{})
+	}
+	if c.fd < 0 {
+		return new(TCPAddr{})
+	}
+	fd := int32(c.fd)
+	sa := sockName(fd)
+	return sockaddrToAddr(&sa, sockType(fd))
+}
+
+func (c *const Conn) remoteAddr() ?Box[Addr] {
+	if c.kind == 1 {
+		return new(pipeAddr{})
+	}
+	if c.fd < 0 {
+		return nil
+	}
+	fd := int32(c.fd)
+	if sa := peerName(fd); sa != nil {
+		return sockaddrToAddr(&sa, sockType(fd))
+	}
+	return nil
+}
+
+// RemoteAddr returns the remote network address (an empty address of the
+// connection's kind when it is not connected; Go returns nil).
+func (c *const Conn) RemoteAddr() Box[Addr] {
+	if a := c.remoteAddr(); a != nil {
+		return a
+	}
+	if c.fd >= 0 && sockName(int32(c.fd)).family() == afUnix {
+		return new(UnixAddr{Net: c.netName()})
+	}
+	return new(UDPAddr{})
+}
+
+// SetDeadline sets the read and write deadlines associated with the
+// connection. A zero value for t means I/O operations will not time out.
+func (c *Conn) SetDeadline(t time.Time) error {
+	if c.fd < 0 {
+		return c.opErr("set", ErrClosed)
+	}
+	c.rdl = deadlineNanos(t)
+	c.wdl = c.rdl
+	return nil
+}
+
+// SetReadDeadline sets the deadline for future Read calls and any
+// currently-blocked Read call.
+func (c *Conn) SetReadDeadline(t time.Time) error {
+	if c.fd < 0 {
+		return c.opErr("set", ErrClosed)
+	}
+	c.rdl = deadlineNanos(t)
+	return nil
+}
+
+// SetWriteDeadline sets the deadline for future Write calls.
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	if c.fd < 0 {
+		return c.opErr("set", ErrClosed)
+	}
+	c.wdl = deadlineNanos(t)
+	return nil
+}
+
+func (c *Conn) setsockopt(level, name int32, v int) error {
+	if c.fd < 0 {
+		return c.opErr("set", ErrClosed)
+	}
+	if err := setsockoptInt(int32(c.fd), level, name, v); err != nil {
+		return c.opErr("set", err)
+	}
+	return nil
+}
+
+// SetReadBuffer sets the size of the operating system's receive buffer
+// associated with the connection.
+func (c *Conn) SetReadBuffer(bytes int) error { return c.setsockopt(solSocket(), soRcvbuf(), bytes) }
+
+// SetWriteBuffer sets the size of the operating system's transmit buffer
+// associated with the connection.
+func (c *Conn) SetWriteBuffer(bytes int) error { return c.setsockopt(solSocket(), soSndbuf(), bytes) }
+
+// File returns a copy of the underlying os.File (a duplicate descriptor).
+func (c *const Conn) File() (os.File, error) {
+	if c.fd < 0 {
+		return badFile(), c.opErr("file", ErrClosed)
+	}
+	return fileFromFD(c.fd)
+}
+
+// SyscallConn returns a raw network connection.
+func (c *const Conn) SyscallConn() (RawConn, error) {
+	if c.fd < 0 {
+		return RawConn{fd: -1}, c.opErr("raw-control", ErrClosed)
+	}
+	return RawConn{fd: c.fd}, nil
+}
+
+func (c *Conn) shutdown(how int32, op string) error {
+	if c.fd < 0 {
+		return c.opErr(op, ErrClosed)
+	}
+	if c_shutdown(int32(c.fd), how) != 0 {
+		return c.opErr(op, newSyscallError("shutdown", errno()))
+	}
+	return nil
+}
+
+
+// Accept waits for and returns the next connection to the listener.
+func (l *Listener) Accept() (Conn, error) {
+	if l.fd < 0 {
+		return Conn{fd: -1}, l.opErr(ErrClosed)
+	}
+	if l.stop == nil && l.dl == 0 {
+		cfd, err := acceptRaw(l.fd) // waits as long as it takes
+		if err != nil {
+			return Conn{fd: -1}, l.opErr(fromRuntime(err))
+		}
+		return Conn{fd: cfd}, nil
+	}
+	// With a deadline or a Stopper: accept what is pending, else wait for
+	// the socket (or the Stopper, or the deadline) and try again. Trying
+	// first, without waiting, means a connection reset between the wait and
+	// the accept sends Accept back to waiting instead of blocking past the
+	// deadline; and a deadline already past makes Accept take only what is
+	// pending.
+	for {
+		wake := int32(-1)
+		if st := l.stop; st != nil {
+			stopped := false
+			st.With(func(v *stopState) {
+				wake = v.r
+				stopped = v.stopped
+			})
+			if stopped {
+				return Conn{fd: -1}, l.opErr(ErrClosed)
+			}
+		}
+		cfd, err := tryAcceptRaw(l.fd)
+		if err != nil {
+			return Conn{fd: -1}, l.opErr(fromRuntime(err))
+		}
+		if cfd >= 0 {
+			return Conn{fd: cfd}, nil
+		}
+		if wake >= 0 {
+			if err := waitFDOrWake(int32(l.fd), wake, l.dl); err != nil {
+				return Conn{fd: -1}, l.opErr(err)
+			}
+		} else if err := waitFD(int32(l.fd), pollIn, l.dl); err != nil {
+			return Conn{fd: -1}, l.opErr(err)
+		}
+	}
+}
+
+// SetDeadline sets the deadline for Accept. A zero time value disables the
+// deadline; one in the past makes Accept return only a connection that is
+// already pending, and a timeout error otherwise.
+func (l *Listener) SetDeadline(t time.Time) error {
+	if l.fd < 0 {
+		return l.opErr(ErrClosed)
+	}
+	l.dl = deadlineNanos(t)
+	return nil
+}
+
+func (l *const Listener) opErr(err error) error {
+	if l.fd < 0 {
+		return opError("accept", "", nil, nil, err)
+	}
+	return opError("accept", netNameOf(int32(l.fd)), nil, l.addrBox(), err)
+}
+
+func (l *const Listener) addrBox() Box[Addr] {
+	if l.fd < 0 {
+		return new(TCPAddr{})
+	}
+	sa := sockName(int32(l.fd))
+	return sockaddrToAddr(&sa, sockStream)
+}
+
+// Addr returns the listener's network address as a string, as
+// Addr().String() in Go (the original goc API).
+func (l Listener) Addr() string {
+	return l.addrBox().String()
+}
+
+// SyscallConn returns a raw network connection for the listener's socket.
+func (l *const Listener) SyscallConn() (RawConn, error) {
+	if l.fd < 0 {
+		return RawConn{fd: -1}, l.opErr(ErrClosed)
+	}
+	return RawConn{fd: l.fd}, nil
+}
+
+// Close closes the listener.
+// A Listener that was not closed is closed when it is destroyed (16 2.4).
+drop (l *Listener) {
+	if l.fd > 2 {
+		closeRaw(l.fd)
+		l.fd = -1
+	}
+}
+
+func (l *Listener) Close() error {
+	if l.fd < 0 {
+		return l.opErr(ErrClosed)
+	}
+	closeRaw(l.fd)
+	l.fd = -1
+	if st := l.stop; st != nil {
+		st.With(func(v *stopState) {
+			if v.r >= 0 {
+				c_close(v.r)
+				c_close(v.w)
+			}
+			v.r = -1
+			v.w = -1
+			v.stopped = true
+		})
+	}
+	return nil
+}
+
+// netArgs maps Dial/Listen's arguments to (network, address).
+func netArgs(args []const string) (string, string) {
+	if len(args) == 1 {
+		return "tcp", args[0]
+	}
+	if len(args) == 2 {
+		return args[0], args[1]
+	}
+	panic("net: Dial and Listen take (address) or (network, address)")
+}
+
+// Dial connects to the address on the named network.
+//
+// Known networks are "tcp", "tcp4" (IPv4-only), "tcp6" (IPv6-only), "udp",
+// "udp4", "udp6", "ip", "ip4", "ip6", "unix", "unixgram" and "unixpacket".
+// Called with one argument, it dials that TCP address.
+@blocking
+func Dial(args ...string) (Conn, error) {
+	network, address := netArgs(args)
+	d := Dialer{}
+	return d.Dial(network, address)
+}
+
+// DialTimeout acts like Dial but takes a timeout.
+@blocking
+func DialTimeout(network, address string, timeout time.Duration) (Conn, error) {
+	d := Dialer{Timeout: timeout}
+	return d.Dial(network, address)
+}
+
+// Listen announces on the local network address. The network must be
+// "tcp", "tcp4", "tcp6", "unix" or "unixpacket". Called with one argument,
+// it listens on that TCP address.
+func Listen(args ...string) (Listener, error) {
+	network, address := netArgs(args)
+	lc := ListenConfig{}
+	return lc.Listen(context.Background(), network, address)
+}
+
+// ListenPacket announces on the local network address. The network must be
+// "udp", "udp4", "udp6", "unixgram", or an IP transport.
+func ListenPacket(network, address string) (PacketConn, error) {
+	lc := ListenConfig{}
+	return lc.ListenPacket(context.Background(), network, address)
+}
+
+// KeepAliveConfig contains TCP keep-alive options.
+type KeepAliveConfig struct {
+	// If Enable is true, keep-alive probes are enabled.
+	Enable bool
+
+	// Idle is the time that the connection must be idle before the first
+	// keep-alive probe is sent. If zero, a default value of 15 seconds is
+	// used.
+	Idle time.Duration
+
+	// Interval is the time between keep-alive probes. If zero, a default
+	// value of 15 seconds is used.
+	Interval time.Duration
+
+	// Count is the maximum number of keep-alive probes that can go
+	// unanswered before dropping a connection. If zero, a default value of
+	// 9 is used.
+	Count int
+}
+
+// A Dialer contains options for connecting to an address.
+type Dialer struct {
+	// Timeout is the maximum amount of time a dial will wait for a connect
+	// to complete. The default is no timeout.
+	Timeout time.Duration
+
+	// Deadline is the absolute point in time after which dials will fail.
+	Deadline time.Time
+
+	// LocalAddr is the local address to use when dialing an address.
+	LocalAddr ?Box[Addr]
+
+	// DualStack previously enabled RFC 6555 Fast Fallback support.
+	// Deprecated: Fast Fallback is enabled by default.
+	DualStack bool
+
+	// FallbackDelay specifies the length of time to wait before spawning a
+	// RFC 6555 Fast Fallback connection. Addresses are tried in order here.
+	FallbackDelay time.Duration
+
+	// KeepAlive specifies the interval between keep-alive probes for an
+	// active network connection. Negative disables keep-alive probes.
+	KeepAlive time.Duration
+
+	// KeepAliveConfig specifies the keep-alive probe configuration for an
+	// active network connection, when supported by the protocol and
+	// operating system.
+	KeepAliveConfig KeepAliveConfig
+
+	// Resolver optionally specifies an alternate resolver to use.
+	Resolver ?Box[Resolver]
+
+	// Cancel is an optional channel whose closure indicates that the dial
+	// should be canceled. Deprecated: use DialContext. Ignored.
+	Cancel ?Box[context.Context]
+
+	// If Control is not nil, it is called after creating the network
+	// connection but before actually dialing.
+	Control ?Box[func(network, address string, c RawConn) error]
+
+	// If ControlContext is not nil, it is called after creating the
+	// network connection but before actually dialing.
+	ControlContext ?Box[func(ctx context.Context, network, address string, c RawConn) error]
+
+	mptcp int8
+}
+
+// MultipathTCP reports whether MPTCP will be used. MPTCP is not supported
+// by this implementation; it reports what was set.
+func (d *const Dialer) MultipathTCP() bool { return d.mptcp > 0 }
+
+// SetMultipathTCP directs the Dial methods to use, or not use, MPTCP.
+func (d *Dialer) SetMultipathTCP(use bool) {
+	if use {
+		d.mptcp = 1
+	} else {
+		d.mptcp = -1
+	}
+}
+
+func (d *const Dialer) deadline(ctx context.Context) int64 {
+	dl := int64(0)
+	if d.Timeout > 0 {
+		dl = time.NowUnixNano() + int64(d.Timeout)
+	}
+	if !d.Deadline.IsZero() {
+		n := deadlineNanos(d.Deadline)
+		if dl == 0 || n < dl {
+			dl = n
+		}
+	}
+	if t, ok := ctx.Deadline(); ok {
+		n := deadlineNanos(t)
+		if dl == 0 || n < dl {
+			dl = n
+		}
+	}
+	return dl
+}
+
+// Dial connects to the address on the named network.
+func (d *const Dialer) Dial(network, address string) (Conn, error) {
+	return d.DialContext(context.Background(), network, address)
+}
+
+// DialContext connects to the address on the named network using the
+// provided context.
+func (d *const Dialer) DialContext(ctx context.Context, network, address string) (Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return Conn{fd: -1}, opError("dial", network, nil, nil, mapCtxErr(err))
+	}
+	afnet, proto, err := parseNetwork(network, true)
+	if err != nil {
+		return Conn{fd: -1}, opError("dial", network, nil, nil, err)
+	}
+	dl := d.deadline(ctx)
+	var la ?sockaddr = nil
+	if d.LocalAddr != nil {
+		sa, lerr := literalSockaddr(d.LocalAddr.Network(), d.LocalAddr.String())
+		if lerr != nil {
+			return Conn{fd: -1}, opError("dial", network, nil, nil, lerr)
+		}
+		la = sa
+	}
+	if afnet == "unix" || afnet == "unixgram" || afnet == "unixpacket" {
+		ra, uerr := sockaddrUnix(address)
+		if uerr != nil {
+			return Conn{fd: -1}, opError("dial", network, nil, new(UnixAddr{Name: address, Net: afnet}), uerr)
+		}
+		fd, serr := d.open(ctx, network, address, afUnix, unixSotype(afnet), 0, la, &ra, dl)
+		if serr != nil {
+			return Conn{fd: -1}, opError("dial", network, nil, new(UnixAddr{Name: address, Net: afnet}), serr)
+		}
+		return Conn{fd: int64(fd)}, nil
+	}
+	if address == "" {
+		return Conn{fd: -1}, opError("dial", network, nil, nil, errMissingAddress)
+	}
+	addrs, port, rerr := internetAddrList(afnet, address)
+	if rerr != nil {
+		return Conn{fd: -1}, opError("dial", network, nil, nil, rerr)
+	}
+	sotype := int32(sockStream)
+	if afnet[0] == 'u' {
+		sotype = sockDgram
+	} else if afnet[0] == 'i' {
+		sotype = sockRaw
+	}
+	var firstErr error
+	for _, a := range addrs {
+		ip := a.IP
+		if ip.n == 0 {
+			ip = IPv4(127, 0, 0, 1)
+			if afnet[len(afnet)-1] == '6' {
+				ip = IPv6loopback
+			}
+		}
+		family := int32(afInet)
+		if afnet[len(afnet)-1] == '6' || ip.To4().n == 0 {
+			family = afInet6()
+		}
+		var ra sockaddr
+		if family == afInet {
+			ra = sockaddrInet4(ip, port)
+		} else {
+			ra = sockaddrInet6(ip, port, a.Zone)
+		}
+		fd, serr := d.open(ctx, network, JoinHostPort(ip.String(), itoa(port)), family, sotype, int32(proto), la, &ra, dl)
+		if serr == nil {
+			c := Conn{fd: int64(fd)}
+			if sotype == sockStream && d.KeepAlive >= 0 {
+				cfg := d.KeepAliveConfig
+				if !cfg.Enable && d.KeepAlive >= 0 {
+					cfg = KeepAliveConfig{Enable: true, Idle: d.KeepAlive}
+				}
+				setKeepAliveConfig(fd, cfg)
+			}
+			return c, nil
+		}
+		if firstErr == nil {
+			var src ?Box[Addr] = nil
+			if d.LocalAddr != nil {
+				src = boxAddrOf(d.LocalAddr.Network(), d.LocalAddr.String())
+			}
+			var dst Box[Addr] = new(TCPAddr{IP: a.IP, Port: port, Zone: a.Zone})
+			if sotype == sockDgram {
+				dst = new(UDPAddr{IP: a.IP, Port: port, Zone: a.Zone})
+			} else if sotype == sockRaw {
+				dst = new(IPAddr{IP: a.IP, Zone: a.Zone})
+			}
+			firstErr = opError("dial", network, move src, move dst, serr)
+		}
+	}
+	return Conn{fd: -1}, firstErr
+}
+
+func mapCtxErr(err error) error {
+	if err == context.Canceled {
+		return errCanceled
+	}
+	if err == context.DeadlineExceeded {
+		return errTimeout
+	}
+	return err
+}
+
+func unixSotype(afnet string) int32 {
+	if afnet == "unixgram" {
+		return sockDgram
+	}
+	if afnet == "unixpacket" {
+		return sockSeqpacket
+	}
+	return sockStream
+}
+
+// open creates a socket, runs the Control hooks, binds la and connects to
+// ra.
+func (d *const Dialer) open(ctx context.Context, network, address string, family, sotype, proto int32, la ?sockaddr, ra *const sockaddr, dl int64) (int32, error) {
+	fd, err := sysSocket(family, sotype, proto)
+	if err != nil {
+		return -1, err
+	}
+	if family == afInet || family == afInet6() {
+		if sotype == sockDgram || sotype == sockRaw {
+			setsockoptInt(fd, solSocket(), soBroadcast(), 1)
+		}
+	}
+	if d.Control != nil {
+		if cerr := d.Control(network, address, RawConn{fd: int64(fd)}); cerr != nil {
+			closeRaw(int64(fd))
+			return -1, cerr
+		}
+	} else if d.ControlContext != nil {
+		if cerr := d.ControlContext(ctx, network, address, RawConn{fd: int64(fd)}); cerr != nil {
+			closeRaw(int64(fd))
+			return -1, cerr
+		}
+	}
+	if la != nil {
+		if c_bind(fd, la.bytes()) != 0 {
+			e := errno()
+			closeRaw(int64(fd))
+			return -1, newSyscallError("bind", e)
+		}
+	}
+	if cerr := sysConnect(fd, ra, dl); cerr != nil {
+		closeRaw(int64(fd))
+		return -1, cerr
+	}
+	return fd, nil
+}
+
+// boxAddrOf builds the Addr of a network and literal address string.
+func boxAddrOf(network, s string) Box[Addr] {
+	if network == "unix" || network == "unixgram" || network == "unixpacket" {
+		return new(UnixAddr{Name: s, Net: network})
+	}
+	if network == "ip" {
+		h, z := splitHostZone(s)
+		return new(IPAddr{IP: ParseIP(h), Zone: z})
+	}
+	host, port, _ := SplitHostPort(s)
+	h, z := splitHostZone(host)
+	p, _ := parsePort(port)
+	if network == "udp" {
+		return new(UDPAddr{IP: ParseIP(h), Port: p, Zone: z})
+	}
+	return new(TCPAddr{IP: ParseIP(h), Port: p, Zone: z})
+}
+
+// literalSockaddr converts the String form of an Addr to a sockaddr.
+func literalSockaddr(network, s string) (sockaddr, error) {
+	if network == "unix" || network == "unixgram" || network == "unixpacket" {
+		return sockaddrUnix(s)
+	}
+	host := s
+	port := 0
+	if network != "ip" {
+		h, ps, err := SplitHostPort(s)
+		if err != nil {
+			return sockaddr{}, err
+		}
+		host = h
+		p, _ := parsePort(ps)
+		port = p
+	}
+	h, zone := splitHostZone(host)
+	ip := ParseIP(h)
+	if h != "" && ip.n == 0 {
+		return sockaddr{}, new(AddrError{Err: "non-IP address", Addr: s})
+	}
+	if ip.n == 0 || ip.To4().n != 0 && zone == "" {
+		return sockaddrInet4(ip, port), nil
+	}
+	return sockaddrInet6(ip, port, zone), nil
+}
+
+// A ListenConfig contains options for listening to an address.
+type ListenConfig struct {
+	// If Control is not nil, it is called after creating the network
+	// connection but before binding it to the operating system.
+	Control ?Box[func(network, address string, c RawConn) error]
+
+	// KeepAlive specifies the keep-alive period for network connections
+	// accepted by this listener.
+	KeepAlive time.Duration
+
+	// KeepAliveConfig specifies the keep-alive probe configuration for an
+	// active network connection.
+	KeepAliveConfig KeepAliveConfig
+
+	mptcp int8
+}
+
+// MultipathTCP reports whether MPTCP will be used (not supported; it
+// reports what was set).
+func (lc *const ListenConfig) MultipathTCP() bool { return lc.mptcp > 0 }
+
+// SetMultipathTCP directs the Listen method to use, or not use, MPTCP.
+func (lc *ListenConfig) SetMultipathTCP(use bool) {
+	if use {
+		lc.mptcp = 1
+	} else {
+		lc.mptcp = -1
+	}
+}
+
+// bindSocket creates a socket bound to la (listening for streams).
+func (lc *const ListenConfig) bindSocket(network, address string, family, sotype, proto int32, la *const sockaddr, dualStack bool) (int32, error) {
+	fd, err := sysSocket(family, sotype, proto)
+	if err != nil {
+		return -1, err
+	}
+	if family == afInet6() && dualStack {
+		setsockoptInt(fd, ipprotoIPv6(), ipv6V6only(), 0)
+	}
+	if (family == afInet || family == afInet6()) && sotype == sockStream {
+		setsockoptInt(fd, solSocket(), soReuseaddr(), 1)
+	}
+	if (family == afInet || family == afInet6()) && (sotype == sockDgram || sotype == sockRaw) {
+		setsockoptInt(fd, solSocket(), soBroadcast(), 1)
+	}
+	if lc.Control != nil {
+		if cerr := lc.Control(network, address, RawConn{fd: int64(fd)}); cerr != nil {
+			closeRaw(int64(fd))
+			return -1, cerr
+		}
+	}
+	if c_bind(fd, la.bytes()) != 0 {
+		e := errno()
+		closeRaw(int64(fd))
+		return -1, newSyscallError("bind", e)
+	}
+	if sotype == sockStream || sotype == sockSeqpacket {
+		if c_listen(fd, 4096) != 0 {
+			e := errno()
+			closeRaw(int64(fd))
+			return -1, newSyscallError("listen", e)
+		}
+	}
+	return fd, nil
+}
+
+// listenInet resolves address and binds an Internet socket.
+func (lc *const ListenConfig) listenInet(network, afnet, address string, sotype, proto int32) (int32, Box[Addr], error) {
+	addrs, port, err := internetAddrList(afnet, address)
+	if err != nil {
+		return -1, new(TCPAddr{}), opError("listen", network, nil, nil, err)
+	}
+	a := forResolve(addrs[:], afnet, address)
+	last := afnet[len(afnet)-1]
+	family := int32(afInet)
+	dual := false
+	if last == '6' {
+		family = afInet6()
+	} else if last != '4' && (a.IP.n == 0 || a.IP.IsUnspecified()) {
+		family = afInet6()
+		dual = true
+	} else if a.IP.To4().n == 0 {
+		family = afInet6()
+	}
+	var la sockaddr
+	if family == afInet {
+		la = sockaddrInet4(a.IP, port)
+	} else {
+		ip := a.IP
+		if dual {
+			ip = IP{}
+		}
+		la = sockaddrInet6(ip, port, a.Zone)
+	}
+	var abox Box[Addr] = new(TCPAddr{IP: a.IP, Port: port, Zone: a.Zone})
+	if sotype == sockDgram {
+		abox = new(UDPAddr{IP: a.IP, Port: port, Zone: a.Zone})
+	} else if sotype == sockRaw {
+		abox = new(IPAddr{IP: a.IP, Zone: a.Zone})
+	}
+	fd, serr := lc.bindSocket(network, address, family, sotype, proto, &la, dual)
+	if serr != nil {
+		// abox goes to the error (a Box moves once); the address result
+		// is a placeholder, as on the error above.
+		return -1, new(TCPAddr{}), opError("listen", network, nil, abox, serr)
+	}
+	return fd, abox, nil
+}
+
+// Listen announces on the local network address.
+func (lc *const ListenConfig) Listen(ctx context.Context, network, address string) (Listener, error) {
+	afnet, _, err := parseNetwork(network, true)
+	if err != nil {
+		return Listener{fd: -1}, opError("listen", network, nil, nil, err)
+	}
+	if afnet == "unix" || afnet == "unixpacket" {
+		la, uerr := sockaddrUnix(address)
+		if uerr != nil {
+			return Listener{fd: -1}, opError("listen", network, nil, new(UnixAddr{Name: address, Net: afnet}), uerr)
+		}
+		fd, serr := lc.bindSocket(network, address, afUnix, unixSotype(afnet), 0, &la, false)
+		if serr != nil {
+			return Listener{fd: -1}, opError("listen", network, nil, new(UnixAddr{Name: address, Net: afnet}), serr)
+		}
+		return Listener{fd: int64(fd)}, nil
+	}
+	if afnet != "tcp" && afnet != "tcp4" && afnet != "tcp6" {
+		return Listener{fd: -1}, unexpectedAddr(network, afnet, address)
+	}
+	fd, _, lerr := lc.listenInet(network, afnet, address, sockStream, 0)
+	if lerr != nil {
+		return Listener{fd: -1}, lerr
+	}
+	return Listener{fd: int64(fd)}, nil
+}
+
+// ListenPacket announces on the local network address.
+func (lc *const ListenConfig) ListenPacket(ctx context.Context, network, address string) (PacketConn, error) {
+	afnet, proto, err := parseNetwork(network, true)
+	if err != nil {
+		return PacketConn{c: Conn{fd: -1}}, opError("listen", network, nil, nil, err)
+	}
+	if afnet == "unixgram" {
+		la, uerr := sockaddrUnix(address)
+		if uerr != nil {
+			return PacketConn{c: Conn{fd: -1}}, opError("listen", network, nil, new(UnixAddr{Name: address, Net: afnet}), uerr)
+		}
+		fd, serr := lc.bindSocket(network, address, afUnix, sockDgram, 0, &la, false)
+		if serr != nil {
+			return PacketConn{c: Conn{fd: -1}}, opError("listen", network, nil, new(UnixAddr{Name: address, Net: afnet}), serr)
+		}
+		return PacketConn{c: Conn{fd: int64(fd)}}, nil
+	}
+	sotype := int32(sockDgram)
+	if afnet[0] == 'i' {
+		sotype = sockRaw
+	} else if afnet[0] != 'u' {
+		return PacketConn{c: Conn{fd: -1}}, unexpectedAddr(network, afnet, address)
+	}
+	fd, _, lerr := lc.listenInet(network, afnet, address, sotype, int32(proto))
+	if lerr != nil {
+		return PacketConn{c: Conn{fd: -1}}, lerr
+	}
+	return PacketConn{c: Conn{fd: int64(fd)}}, nil
+}
+
+// PacketConn is a generic packet-oriented network connection (Go's
+// PacketConn interface, here the concrete type ListenPacket returns).
+type PacketConn struct {
+	c Conn
+}
+
+// ReadFrom reads a packet from the connection, copying the payload into
+// p. It returns the number of bytes copied into p and the return address
+// that was on the packet (nil on error).
+func (c *PacketConn) ReadFrom(p []byte) (int, ?Box[Addr], error) {
+	return c.c.readFrom(p)
+}
+
+// WriteTo writes a packet with payload p to addr.
+func (c *PacketConn) WriteTo(p []const byte, addr Addr) (int, error) {
+	return c.c.writeTo(p, addr.Network(), addr.String())
+}
+
+// Close closes the connection.
+func (c *PacketConn) Close() error { return c.c.Close() }
+
+// LocalAddr returns the local network address, if known.
+func (c *const PacketConn) LocalAddr() Box[Addr] { return c.c.LocalAddr() }
+
+// SetDeadline sets the read and write deadlines associated with the
+// connection.
+func (c *PacketConn) SetDeadline(t time.Time) error { return c.c.SetDeadline(t) }
+
+// SetReadDeadline sets the deadline for future ReadFrom calls.
+func (c *PacketConn) SetReadDeadline(t time.Time) error { return c.c.SetReadDeadline(t) }
+
+// SetWriteDeadline sets the deadline for future WriteTo calls.
+func (c *PacketConn) SetWriteDeadline(t time.Time) error { return c.c.SetWriteDeadline(t) }
+
+func (c *Conn) readFromRaw(p []byte, from *sockaddr) (int, error) {
+	if c.fd < 0 {
+		return 0, c.opErr("read", ErrClosed)
+	}
+	n, err := sysRecvfrom(int32(c.fd), p, c.rdl, from)
+	if err != nil {
+		return 0, c.opErr("read", err)
+	}
+	return n, nil
+}
+
+func (c *Conn) readFrom(p []byte) (int, ?Box[Addr], error) {
+	var from sockaddr
+	n, err := c.readFromRaw(p, &from)
+	if err != nil {
+		return 0, nil, err
+	}
+	if from.n == 0 {
+		return n, nil, nil
+	}
+	return n, sockaddrToAddr(&from, sockType(int32(c.fd))), nil
+}
+
+func (c *Conn) writeToSockaddr(p []const byte, to *const sockaddr, network, s string) (int, error) {
+	if c.fd < 0 {
+		return 0, c.opErr("write", ErrClosed)
+	}
+	if peerName(int32(c.fd)) != nil {
+		return 0, opError("write", c.netName(), c.LocalAddr(), boxAddrOf(network, s), ErrWriteToConnected)
+	}
+	n, err := sysSendto(int32(c.fd), p, to, c.wdl)
+	if err != nil {
+		return n, opError("write", c.netName(), c.LocalAddr(), boxAddrOf(network, s), err)
+	}
+	return n, nil
+}
+
+func (c *Conn) writeTo(p []const byte, network, s string) (int, error) {
+	sa, err := literalSockaddr(network, s)
+	if err != nil {
+		return 0, c.opErr("write", err)
+	}
+	if sockName(int32(c.fd)).family() == afInet6() && sa.family() == afInet {
+		h, _ := splitHostZone(s)
+		if network != "ip" {
+			hh, _, _ := SplitHostPort(s)
+			h = hh
+		}
+		_ = h
+		sa = sockaddrInet6(sa.ip(), sa.port(), "")
+	}
+	return c.writeToSockaddr(p, &sa, network, s)
+}
+
+// pipeAddr is the address of a Pipe end.
+type pipeAddr struct {
+	unused int
+}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "pipe" }
+
+// Pipe creates a synchronous, in-memory, full duplex network connection;
+// both ends implement the Conn interface. Here the ends are a Unix socket
+// pair, so writes are buffered by the kernel rather than synchronous.
+func Pipe() (Conn, Conn) {
+	var fds [2]int32
+	if c_socketpair(afUnix, sockStream, 0, &fds[0]) != 0 {
+		panic("net: socketpair: " + errnoString(errno()))
+	}
+	setNonblock(fds[0])
+	setNonblock(fds[1])
+	if isDarwin {
+		setsockoptInt(fds[0], 0xffff, 0x1022, 1)
+		setsockoptInt(fds[1], 0xffff, 0x1022, 1)
+	}
+	return Conn{fd: int64(fds[0]), kind: 1}, Conn{fd: int64(fds[1]), kind: 1}
+}
+
+// Buffers contains zero or more runs of bytes to write.
+//
+// On certain machines, for certain types of connections, this is optimized
+// into an OS-specific batch write operation (such as "writev"). Here it is
+// written buffer by buffer.
+type Buffers Vec[Vec[byte]]
+
+// WriteTo writes contents of the buffers to w.
+//
+// WriteTo modifies the slice v as well as v[i] for 0 <= i < len(v), but
+// does not modify v[i][j] for any i, j.
+func (v *Buffers) WriteTo(w *io.Writer) (int64, error) {
+	n := int64(0)
+	for i := 0; i < len(*v); i++ {
+		nb, err := w.Write((*v)[i][:])
+		n += int64(nb)
+		if err != nil {
+			v.consume(n)
+			return n, err
+		}
+	}
+	v.consume(n)
+	return n, nil
+}
+
+// Read from the buffers.
+//
+// Read implements io.Reader for Buffers.
+func (v *Buffers) Read(p []byte) (int, error) {
+	n := 0
+	for len(p) > n && len(*v) > 0 {
+		b := (*v)[0][:]
+		n0 := copy(p[n:], b)
+		v.consume(int64(n0))
+		n += n0
+	}
+	if len(*v) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (v *Buffers) consume(n int64) {
+	drop := 0
+	for drop < len(*v) {
+		ln0 := int64(len((*v)[drop]))
+		if ln0 > n {
+			break
+		}
+		n -= ln0
+		drop++
+	}
+	rest := Buffers{}
+	for i := drop; i < len(*v); i++ {
+		b := (*v)[i][:]
+		if i == drop && n > 0 {
+			b = b[int(n):]
+		}
+		nb := Vec[byte]{}
+		nb = append(nb, b...)
+		rest = append(rest, move nb)
+	}
+	*v = move rest
+}
+
+// RawConn is Go's syscall.RawConn: it gives access to the socket's file
+// descriptor.
+type RawConn struct {
+	fd int64
+}
+
+// Control invokes f on the underlying connection's file descriptor.
+func (c RawConn) Control(f func(fd uintptr)) error {
+	if c.fd < 0 {
+		return ErrClosed
+	}
+	f(uintptr(c.fd))
+	return nil
+}
+
+// Read invokes f on the underlying connection's file descriptor until f
+// returns true (it waits for the descriptor to become readable between
+// calls).
+func (c RawConn) Read(f func(fd uintptr) bool) error {
+	if c.fd < 0 {
+		return ErrClosed
+	}
+	for !f(uintptr(c.fd)) {
+		if err := waitFD(int32(c.fd), pollIn, 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Write is like Read but for writing.
+func (c RawConn) Write(f func(fd uintptr) bool) error {
+	if c.fd < 0 {
+		return ErrClosed
+	}
+	for !f(uintptr(c.fd)) {
+		if err := waitFD(int32(c.fd), pollOut, 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func badFile() os.File {
+	f := os.Stdout()
+	p := unsafe(unsafe.Cast[int64](unsafe.Of(&f)))
+	unsafe(p.Store(-1))
+	return f
+}
+
+// fileFromFD returns an os.File owning a duplicate of fd.
+func fileFromFD(fd int64) (os.File, error) {
+	nfd := c_dup(int32(fd))
+	if nfd < 0 {
+		return badFile(), newSyscallError("dup", errno())
+	}
+	c_fcntl3(nfd, 2, 1)
+	f := os.Stdout()
+	p := unsafe(unsafe.Cast[int64](unsafe.Of(&f)))
+	unsafe(p.Store(int64(nfd)))
+	return f, nil
+}
+
+func fdOfFile(f *const os.File) int64 {
+	p := unsafe(unsafe.Cast[int64](unsafe.Of(f)))
+	return unsafe(p.Load())
+}
+
+func dupFile(f *const os.File) (int32, error) {
+	fd := c_dup(int32(fdOfFile(f)))
+	if fd < 0 {
+		return -1, newSyscallError("dup", errno())
+	}
+	setNonblock(fd)
+	c_fcntl3(fd, 2, 1)
+	return fd, nil
+}
+
+// FileConn returns a copy of the network connection corresponding to the
+// open file f.
+func FileConn(f *const os.File) (Conn, error) {
+	fd, err := dupFile(f)
+	if err != nil {
+		return Conn{fd: -1}, opError("file", "", nil, nil, err)
+	}
+	return Conn{fd: int64(fd)}, nil
+}
+
+// FileListener returns a copy of the network listener corresponding to the
+// open file f.
+func FileListener(f *const os.File) (Listener, error) {
+	fd, err := dupFile(f)
+	if err != nil {
+		return Listener{fd: -1}, opError("file", "", nil, nil, err)
+	}
+	return Listener{fd: int64(fd)}, nil
+}
+
+// FilePacketConn returns a copy of the packet network connection
+// corresponding to the open file f.
+func FilePacketConn(f *const os.File) (PacketConn, error) {
+	fd, err := dupFile(f)
+	if err != nil {
+		return PacketConn{c: Conn{fd: -1}}, opError("file", "", nil, nil, err)
+	}
+	return PacketConn{c: Conn{fd: int64(fd)}}, nil
+}
+
+// unexpectedAddr is Listen's error for a network of the wrong kind: the
+// address is resolved first, as in Go.
+func unexpectedAddr(network, afnet, address string) error {
+	addrs, port, err := internetAddrList(afnet, address)
+	if err != nil {
+		return opError("listen", network, nil, nil, err)
+	}
+	a := forResolve(addrs[:], afnet, address)
+	var box Box[Addr] = new(TCPAddr{IP: a.IP, Port: port, Zone: a.Zone})
+	if afnet[0] == 'u' {
+		box = new(UDPAddr{IP: a.IP, Port: port, Zone: a.Zone})
+	} else if afnet[0] == 'i' {
+		box = new(IPAddr{IP: a.IP, Zone: a.Zone})
+	}
+	return opError("listen", network, nil, box, new(AddrError{Err: "unexpected address type", Addr: address}))
+}

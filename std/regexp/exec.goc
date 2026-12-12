@@ -1,0 +1,794 @@
+// Ported from Go's regexp exec.go (BSD license).
+//
+// The engines take []const byte: a string is viewed as its bytes (no
+// copy). An io.RuneReader is read lazily, one rune ahead, by the NFA in
+// nfaMatchReader (Go runs the one-pass engine on readers too when it can;
+// the NFA gives the same results).
+package regexp
+
+import (
+	"io"
+	"math/bits"
+	"regexp/syntax"
+	"unicode"
+	"unicode/utf8"
+)
+
+const endOfText rune = -1
+
+// step decodes the rune at pos (Go's input.step).
+func step(inp []const byte, pos int) (rune, int) {
+	if pos < len(inp) {
+		c := inp[pos]
+		if c < utf8.RuneSelf {
+			return rune(c), 1
+		}
+		return utf8.DecodeRune(inp[pos:])
+	}
+	return endOfText, 0
+}
+
+// context returns the empty-width context at pos (Go's input.context).
+func context(inp []const byte, pos int) lazyFlag {
+	r1, r2 := endOfText, endOfText
+	// 0 < pos && pos <= len(inp)
+	if uint(pos-1) < uint(len(inp)) {
+		c := inp[pos-1]
+		if c < utf8.RuneSelf {
+			r1 = rune(c)
+		} else {
+			r1, _ = utf8.DecodeLastRune(inp[:pos])
+		}
+	}
+	// 0 <= pos && pos < len(inp)
+	if uint(pos) < uint(len(inp)) {
+		c := inp[pos]
+		if c < utf8.RuneSelf {
+			r2 = rune(c)
+		} else {
+			r2, _ = utf8.DecodeRune(inp[pos:])
+		}
+	}
+	return newLazyFlag(r1, r2)
+}
+
+// hasPrefix reports whether inp begins with prefix.
+func hasPrefix(inp []const byte, prefix string) bool {
+	if len(inp) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if inp[i] != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// index returns the index of the first occurrence of prefix in inp[pos:],
+// or -1 (Go's input.index, which uses the assembly strings.Index).
+func index(inp []const byte, pos int, prefix string) int {
+	n := len(prefix)
+	c0 := prefix[0]
+	last := len(inp) - n
+	i := pos
+	for i <= last {
+		i = indexByte(inp, i, last+1, c0)
+		if i < 0 {
+			return -1
+		}
+		j := 1
+		for j < n && inp[i+j] == prefix[j] {
+			j++
+		}
+		if j == n {
+			return i - pos
+		}
+		i++
+	}
+	return -1
+}
+
+// indexByte returns the index of the first c in inp[i:end], or -1.
+// It tests 8 bytes at a time (the lowest byte flagged by the zero-byte
+// test is always a true match). The word is assembled from byte loads,
+// which the backend merges into one unaligned-safe load: a uint64 load at
+// an arbitrary byte offset would be an under-aligned (UB) access.
+func indexByte(inp []const byte, i, end int, c byte) int {
+	if end-i >= 16 {
+		pat := uint64(c) * 0x0101010101010101
+		for i+8 <= end {
+			w := load64(inp, i)
+			x := w ^ pat
+			t := (x - 0x0101010101010101) &^ x & 0x8080808080808080
+			if t != 0 {
+				return i + bits.TrailingZeros64(t)/8
+			}
+			i += 8
+		}
+	}
+	for ; i < end; i++ {
+		if inp[i] == c {
+			return i
+		}
+	}
+	return -1
+}
+
+// load64 reads the little-endian word at inp[i:i+8] (in bounds) one byte
+// at a time, without bounds checks.
+func load64(inp []const byte, i int) uint64 {
+	p := unsafe.SliceData(inp)
+	return unsafe(uint64(p.Add(i).Load()) | uint64(p.Add(i+1).Load())<<8 |
+		uint64(p.Add(i+2).Load())<<16 | uint64(p.Add(i+3).Load())<<24 |
+		uint64(p.Add(i+4).Load())<<32 | uint64(p.Add(i+5).Load())<<40 |
+		uint64(p.Add(i+6).Load())<<48 | uint64(p.Add(i+7).Load())<<56)
+}
+
+// A lazyFlag is a lazily-evaluated syntax.EmptyOp,
+// for checking zero-width flags like ^ $ \A \z \B \b.
+// It records the pair of relevant runes and does not
+// determine the implied flags until absolutely necessary
+// (most of the time, that means never).
+type lazyFlag uint64
+
+func newLazyFlag(r1, r2 rune) lazyFlag {
+	return lazyFlag(uint64(uint32(r1))<<32 | uint64(uint32(r2)))
+}
+
+func (f lazyFlag) match(op syntax.EmptyOp) bool {
+	if op == 0 {
+		return true
+	}
+	r1 := rune(int32(uint32(f >> 32)))
+	if op&syntax.EmptyBeginLine != 0 {
+		if r1 != '\n' && r1 >= 0 {
+			return false
+		}
+		op &^= syntax.EmptyBeginLine
+	}
+	if op&syntax.EmptyBeginText != 0 {
+		if r1 >= 0 {
+			return false
+		}
+		op &^= syntax.EmptyBeginText
+	}
+	if op == 0 {
+		return true
+	}
+	r2 := rune(int32(uint32(f)))
+	if op&syntax.EmptyEndLine != 0 {
+		if r2 != '\n' && r2 >= 0 {
+			return false
+		}
+		op &^= syntax.EmptyEndLine
+	}
+	if op&syntax.EmptyEndText != 0 {
+		if r2 >= 0 {
+			return false
+		}
+		op &^= syntax.EmptyEndText
+	}
+	if op == 0 {
+		return true
+	}
+	if syntax.IsWordChar(r1) != syntax.IsWordChar(r2) {
+		op &^= syntax.EmptyWordBoundary
+	} else {
+		op &^= syntax.EmptyNoWordBoundary
+	}
+	return op == 0
+}
+
+// matchRunePos is syntax.Inst.MatchRunePos on an instruction's runes and Arg.
+func matchRunePos(runes []const rune, arg uint32, r rune) int {
+	switch len(runes) {
+	case 0:
+		return -1
+
+	case 1:
+		// Special case: single-rune slice is from literal string, not char class.
+		r0 := runes[0]
+		if r == r0 {
+			return 0
+		}
+		if syntax.Flags(arg)&syntax.FoldCase != 0 {
+			for r1 := unicode.SimpleFold(r0); r1 != r0; r1 = unicode.SimpleFold(r1) {
+				if r == r1 {
+					return 0
+				}
+			}
+		}
+		return -1
+
+	case 2:
+		if r >= runes[0] && r <= runes[1] {
+			return 0
+		}
+		return -1
+
+	case 4, 6, 8:
+		// Linear search for a few pairs.
+		// Should handle ASCII well.
+		for j := 0; j < len(runes); j += 2 {
+			if r < runes[j] {
+				return -1
+			}
+			if r <= runes[j+1] {
+				return j / 2
+			}
+		}
+		return -1
+	}
+
+	// Otherwise binary search.
+	lo := 0
+	hi := len(runes) / 2
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if c := runes[2*m]; c <= r {
+			if r <= runes[2*m+1] {
+				return m
+			}
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return -1
+}
+
+// ---- NFA --------------------------------------------------------------------
+
+// init prepares the queues and thread storage for re with ncap captures.
+func (m *machine) initNFA(re Regexp, ncap int) {
+	n := len(re.prog.Inst)
+	if len(m.q0.sparse) < n {
+		m.q0.sparse = make(Vec[uint32], n)
+		m.q0.dense = make(Vec[entry], n)
+		m.q1.sparse = make(Vec[uint32], n)
+		m.q1.dense = make(Vec[entry], n)
+	}
+	m.q0.n = 0
+	m.q1.n = 0
+	th := &m.th
+	if th.ncap != ncap {
+		th.ncap = ncap
+		th.caps = make(Vec[int], ncap)
+		th.count = 0
+		th.nfree = 0
+		th.matchcap = make(Vec[int], ncap)
+	}
+}
+
+// alloc returns a free thread.
+func (th *threads) alloc() int32 {
+	if th.nfree > 0 {
+		th.nfree--
+		return th.free[th.nfree]
+	}
+	t := int32(th.count)
+	th.count++
+	for i := 0; i < th.ncap; i++ {
+		th.caps.push(0)
+	}
+	return t
+}
+
+// release returns thread t to the free pool.
+func (th *threads) release(t int32) {
+	if th.nfree < len(th.free) {
+		th.free[th.nfree] = t
+	} else {
+		th.free.push(t)
+	}
+	th.nfree++
+}
+
+// nfaMatch runs the machine over the input starting at pos.
+// It reports whether a match was found.
+// If so, m.th.matchcap holds the submatch information.
+func nfaMatch(re Regexp, m *machine, inp []const byte, pos int) bool {
+	startCond := re.cond
+	if startCond == ^syntax.EmptyOp(0) { // impossible
+		return false
+	}
+	th := &m.th
+	th.matched = false
+	for i := 0; i < th.ncap; i++ {
+		th.matchcap[i] = -1
+	}
+	run0 := true // runq is q0
+	r, r1 := endOfText, endOfText
+	width, width1 := 0, 0
+	r, width = step(inp, pos)
+	if r != endOfText {
+		r1, width1 = step(inp, pos+width)
+	}
+	var flag lazyFlag
+	if pos == 0 {
+		flag = newLazyFlag(-1, r)
+	} else {
+		flag = context(inp, pos)
+	}
+	for {
+		runEmpty := m.q1.n == 0
+		if run0 {
+			runEmpty = m.q0.n == 0
+		}
+		if runEmpty {
+			if startCond&syntax.EmptyBeginText != 0 && pos != 0 {
+				// Anchored match, past beginning of text.
+				break
+			}
+			if th.matched {
+				// Have match; finished exploring alternatives.
+				break
+			}
+			if len(re.prefix) > 0 && r1 != re.prefixRune {
+				// Match requires literal prefix; fast search for it.
+				advance := index(inp, pos, re.prefix)
+				if advance < 0 {
+					break
+				}
+				pos += advance
+				r, width = step(inp, pos)
+				r1, width1 = step(inp, pos+width)
+			}
+		}
+		if !th.matched {
+			if th.ncap > 0 {
+				th.matchcap[0] = pos
+			}
+			for i := 0; i < th.ncap; i++ {
+				th.caps[i] = th.matchcap[i]
+			}
+			th.curBase = 0
+			if run0 {
+				nfaAdd(re.prog, &m.q0, th, uint32(re.prog.Start), pos, flag, -1)
+			} else {
+				nfaAdd(re.prog, &m.q1, th, uint32(re.prog.Start), pos, flag, -1)
+			}
+		}
+		flag = newLazyFlag(r, r1)
+		if run0 {
+			nfaStep(re, &m.q0, &m.q1, th, pos, pos+width, r, flag)
+		} else {
+			nfaStep(re, &m.q1, &m.q0, th, pos, pos+width, r, flag)
+		}
+		if width == 0 {
+			break
+		}
+		if th.ncap == 0 && th.matched {
+			// Found a match and not paying attention
+			// to where it is, so any match will do.
+			break
+		}
+		pos += width
+		r, width = r1, width1
+		if r != endOfText {
+			r1, width1 = step(inp, pos+width)
+		}
+		run0 = !run0
+	}
+	// clear both queues (Go clears nextq; runq is empty here)
+	clearQueue(&m.q0, th)
+	clearQueue(&m.q1, th)
+	return th.matched
+}
+
+// readStep reads the next rune of rr (Go's inputReader.step): endOfText
+// and width 0 at the end or on an error, and from then on.
+func readStep(rr *io.RuneReader, eot *bool) (rune, int) {
+	if *eot {
+		return endOfText, 0
+	}
+	c, w, err := rr.ReadRune()
+	if err != nil {
+		*eot = true
+		return endOfText, 0
+	}
+	return c, w
+}
+
+// nfaMatchReader is nfaMatch over a rune reader starting at position 0:
+// it reads one rune ahead of the one being matched and stops reading as
+// soon as the match is decided, as Go does (no literal-prefix skipping,
+// which needs random access).
+func nfaMatchReader(re Regexp, m *machine, rr *io.RuneReader) bool {
+	startCond := re.cond
+	if startCond == ^syntax.EmptyOp(0) { // impossible
+		return false
+	}
+	th := &m.th
+	th.matched = false
+	for i := 0; i < th.ncap; i++ {
+		th.matchcap[i] = -1
+	}
+	eot := false
+	pos := 0
+	run0 := true // runq is q0
+	r, r1 := endOfText, endOfText
+	width, width1 := 0, 0
+	r, width = readStep(rr, &eot)
+	if r != endOfText {
+		r1, width1 = readStep(rr, &eot)
+	}
+	flag := newLazyFlag(-1, r)
+	for {
+		runEmpty := m.q1.n == 0
+		if run0 {
+			runEmpty = m.q0.n == 0
+		}
+		if runEmpty {
+			if startCond&syntax.EmptyBeginText != 0 && pos != 0 {
+				// Anchored match, past beginning of text.
+				break
+			}
+			if th.matched {
+				// Have match; finished exploring alternatives.
+				break
+			}
+		}
+		if !th.matched {
+			if th.ncap > 0 {
+				th.matchcap[0] = pos
+			}
+			for i := 0; i < th.ncap; i++ {
+				th.caps[i] = th.matchcap[i]
+			}
+			th.curBase = 0
+			if run0 {
+				nfaAdd(re.prog, &m.q0, th, uint32(re.prog.Start), pos, flag, -1)
+			} else {
+				nfaAdd(re.prog, &m.q1, th, uint32(re.prog.Start), pos, flag, -1)
+			}
+		}
+		flag = newLazyFlag(r, r1)
+		if run0 {
+			nfaStep(re, &m.q0, &m.q1, th, pos, pos+width, r, flag)
+		} else {
+			nfaStep(re, &m.q1, &m.q0, th, pos, pos+width, r, flag)
+		}
+		if width == 0 {
+			break
+		}
+		if th.ncap == 0 && th.matched {
+			// Found a match and not paying attention
+			// to where it is, so any match will do.
+			break
+		}
+		pos += width
+		r, width = r1, width1
+		if r != endOfText {
+			r1, width1 = readStep(rr, &eot)
+		}
+		run0 = !run0
+	}
+	clearQueue(&m.q0, th)
+	clearQueue(&m.q1, th)
+	return th.matched
+}
+
+// findReader is find over a rune reader.
+func (re Regexp) findReader(m *machine, rr *io.RuneReader, ncap int) bool {
+	m.initNFA(re, ncap)
+	if !nfaMatchReader(re, m, rr) {
+		return false
+	}
+	m.setResultLen(ncap)
+	for i := 0; i < ncap; i++ {
+		m.result[i] = m.th.matchcap[i]
+	}
+	return true
+}
+
+// clearQueue frees all threads on the thread queue.
+func clearQueue(q *queue, th *threads) {
+	for i := 0; i < q.n; i++ {
+		if t := q.dense[i].t; t >= 0 {
+			th.release(t)
+		}
+	}
+	q.n = 0
+}
+
+// nfaStep executes one step of the machine, running each of the threads
+// on runq and appending new threads to nextq.
+// The step processes the rune c (which may be endOfText),
+// which starts at position pos and ends at nextPos.
+// nextCond gives the setting for the empty-width flags after c.
+func nfaStep(re Regexp, runq *queue, nextq *queue, th *threads, pos, nextPos int, c rune, nextCond lazyFlag) {
+	longest := re.longest
+	ncap := th.ncap
+	for j := 0; j < runq.n; j++ {
+		t := runq.dense[j].t
+		if t < 0 {
+			continue
+		}
+		base := int(t+1) * ncap
+		if longest && th.matched && ncap > 0 && th.matchcap[0] < th.caps[base] {
+			th.release(t)
+			continue
+		}
+		pc := runq.dense[j].pc
+		add := false
+		switch re.prog.Inst[pc].Op {
+		default:
+			panic("bad inst")
+
+		case syntax.InstMatch:
+			if ncap > 0 && (!longest || !th.matched || th.matchcap[1] < pos) {
+				th.caps[base+1] = pos
+				for k := 0; k < ncap; k++ {
+					th.matchcap[k] = th.caps[base+k]
+				}
+			}
+			if !longest {
+				// First-match mode: cut off all lower-priority threads.
+				for k := j + 1; k < runq.n; k++ {
+					if t2 := runq.dense[k].t; t2 >= 0 {
+						th.release(t2)
+					}
+				}
+				runq.n = 0
+			}
+			th.matched = true
+
+		case syntax.InstRune:
+			add = matchRunePos(re.prog.Inst[pc].Rune[:], re.prog.Inst[pc].Arg, c) >= 0
+		case syntax.InstRune1:
+			add = c == re.prog.Inst[pc].Rune[0]
+		case syntax.InstRuneAny:
+			add = true
+		case syntax.InstRuneAnyNotNL:
+			add = c != '\n'
+		}
+		if add {
+			th.curBase = base
+			t = nfaAdd(re.prog, nextq, th, re.prog.Inst[pc].Out, nextPos, nextCond, t)
+		}
+		if t >= 0 {
+			th.release(t)
+		}
+	}
+	runq.n = 0
+}
+
+// nfaAdd adds an entry to q for pc, unless the q already has such an entry.
+// It also adds an entry for all instructions reachable from pc by following
+// empty-width conditions satisfied by cond.  pos gives the current position
+// in the input. The captures are th.caps[th.curBase:]; t is a thread to
+// reuse (or -1),
+// and the thread still unused is returned.
+// Go recurses on Alt and Capture; this walks the same order with an
+// explicit stack (th.adds) so long chains cannot overflow a coroutine stack.
+func nfaAdd(p syntax.Prog, q *queue, th *threads, pc uint32, pos int, cond lazyFlag, t int32) int32 {
+	base := th.nadds
+	for {
+		// Explore pc until a leaf; then take the next pending job.
+		leaf := false
+		for !leaf {
+			if pc == 0 {
+				break
+			}
+			// sparse[pc] may hold anything; it is trusted only if dense agrees.
+			if j := q.sparse[pc]; int(j) < q.n && q.dense[j].pc == pc {
+				break
+			}
+
+			j := q.n
+			q.n++
+			q.dense[j] = entry{pc: pc, t: -1}
+			q.sparse[pc] = uint32(j)
+
+			op := p.Inst[pc].Op
+			out := p.Inst[pc].Out
+			switch op {
+			default:
+				panic("unhandled")
+			case syntax.InstFail:
+				// nothing
+				leaf = true
+			case syntax.InstAlt, syntax.InstAltMatch:
+				// out first, then arg with the thread out leaves unused.
+				th.pushAdd(addJob{pc: p.Inst[pc].Arg, k: -1})
+				pc = out
+			case syntax.InstEmptyWidth:
+				if !cond.match(syntax.EmptyOp(p.Inst[pc].Arg)) {
+					leaf = true
+				} else {
+					pc = out
+				}
+			case syntax.InstNop:
+				pc = out
+			case syntax.InstCapture:
+				arg := int(p.Inst[pc].Arg)
+				if arg < th.ncap {
+					// Explore out with caps[k] = pos and no thread to reuse,
+					// then restore caps[k] and hand t on unchanged.
+					k := th.curBase + arg
+					th.pushAdd(addJob{t: t, k: k, opos: th.caps[k]})
+					th.caps[k] = pos
+					t = -1
+				}
+				pc = out
+			case syntax.InstMatch, syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
+				if t < 0 {
+					t = th.alloc()
+				}
+				tb := int(t+1) * th.ncap
+				if tb != th.curBase {
+					cb := th.curBase
+					for k := 0; k < th.ncap; k++ {
+						th.caps[tb+k] = th.caps[cb+k]
+					}
+				}
+				q.dense[j].t = t
+				t = -1
+				leaf = true
+			}
+		}
+		// Pop: restore captures until a pc to explore turns up.
+		for {
+			if th.nadds == base {
+				return t
+			}
+			th.nadds--
+			job := th.adds[th.nadds]
+			if job.k < 0 {
+				pc = job.pc
+				break
+			}
+			th.caps[job.k] = job.opos
+			t = job.t
+		}
+	}
+}
+
+// pushAdd pushes a job on nfaAdd's work stack.
+func (th *threads) pushAdd(j addJob) {
+	if th.nadds < len(th.adds) {
+		th.adds[th.nadds] = j
+	} else {
+		th.adds.push(j)
+	}
+	th.nadds++
+}
+
+// ---- one-pass ---------------------------------------------------------------
+
+// doOnePass implements r.find using the one-pass execution engine.
+func (re Regexp) doOnePass(m *machine, inp []const byte, pos, ncap int) bool {
+	startCond := re.cond
+	if startCond == ^syntax.EmptyOp(0) { // impossible
+		return false
+	}
+
+	m.setResultLen(ncap)
+	for i := 0; i < ncap; i++ {
+		m.result[i] = -1
+	}
+	matched := false
+
+	r, r1 := endOfText, endOfText
+	width, width1 := 0, 0
+	r, width = step(inp, pos)
+	if r != endOfText {
+		r1, width1 = step(inp, pos+width)
+	}
+	var flag lazyFlag
+	if pos == 0 {
+		flag = newLazyFlag(-1, r)
+	} else {
+		flag = context(inp, pos)
+	}
+	pc := re.onepass.Start
+	// If there is a simple literal prefix, skip over it.
+	if pos == 0 && flag.match(syntax.EmptyOp(re.onepass.Inst[pc].Arg)) &&
+		len(re.prefix) > 0 {
+		// Match requires literal prefix; fast search for it.
+		if !hasPrefix(inp, re.prefix) {
+			return false
+		}
+		pos += len(re.prefix)
+		r, width = step(inp, pos)
+		r1, width1 = step(inp, pos+width)
+		flag = context(inp, pos)
+		pc = int(re.prefixEnd)
+	}
+Loop:
+	for {
+		cur := pc
+		pc = int(re.onepass.Inst[cur].Out)
+		switch re.onepass.Inst[cur].Op {
+		default:
+			panic("bad inst")
+		case syntax.InstMatch:
+			matched = true
+			if ncap > 0 {
+				m.result[0] = 0
+			}
+			if ncap > 1 {
+				m.result[1] = pos
+			}
+			break Loop
+		case syntax.InstRune:
+			if matchRunePos(re.onepass.Inst[cur].Rune[:], re.onepass.Inst[cur].Arg, r) < 0 {
+				break Loop
+			}
+		case syntax.InstRune1:
+			if r != re.onepass.Inst[cur].Rune[0] {
+				break Loop
+			}
+		case syntax.InstRuneAny:
+			// Nothing
+		case syntax.InstRuneAnyNotNL:
+			if r == '\n' {
+				break Loop
+			}
+		// peek at the input rune to see which branch of the Alt to take
+		case syntax.InstAlt, syntax.InstAltMatch:
+			pc = int(onePassNext(re.onepass.Inst[cur], r))
+			continue
+		case syntax.InstFail:
+			break Loop
+		case syntax.InstNop:
+			continue
+		case syntax.InstEmptyWidth:
+			if !flag.match(syntax.EmptyOp(re.onepass.Inst[cur].Arg)) {
+				break Loop
+			}
+			continue
+		case syntax.InstCapture:
+			if arg := int(re.onepass.Inst[cur].Arg); arg < ncap {
+				m.result[arg] = pos
+			}
+			continue
+		}
+		if width == 0 {
+			break
+		}
+		flag = newLazyFlag(r, r1)
+		pos += width
+		r, width = r1, width1
+		if r != endOfText {
+			r1, width1 = step(inp, pos+width)
+		}
+	}
+	return matched
+}
+
+// setResultLen makes m.result hold n values.
+func (m *machine) setResultLen(n int) {
+	for len(m.result) < n {
+		m.result.push(-1)
+	}
+	m.nresult = n
+}
+
+// find finds the leftmost match in the input starting at pos, recording
+// ncap capture positions in m.result[:ncap]. It reports whether there was
+// a match (Go's find returns the appended dstCap, nil for no match).
+func (re Regexp) find(m *machine, inp []const byte, pos int, ncap int) bool {
+	if len(inp) < re.minInputLen {
+		return false
+	}
+
+	if re.hasOnepass {
+		return re.doOnePass(m, inp, pos, ncap)
+	}
+	if len(inp) < re.maxBitStateLen {
+		return re.backtrack(m, inp, pos, ncap)
+	}
+
+	m.initNFA(re, ncap)
+	if !nfaMatch(re, m, inp, pos) {
+		return false
+	}
+	m.setResultLen(ncap)
+	for i := 0; i < ncap; i++ {
+		m.result[i] = m.th.matchcap[i]
+	}
+	return true
+}

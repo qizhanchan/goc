@@ -1,0 +1,362 @@
+// Ported from Go's io/fs: glob.go, sub.go, walk.go (BSD license).
+package fs
+
+import (
+	"errors"
+	"path"
+)
+
+// A GlobFS is a file system with a Glob method.
+type GlobFS interface {
+	FS
+
+	// Glob returns the names of all files matching pattern,
+	// providing an implementation of the top-level
+	// Glob function.
+	Glob(pattern string) (Vec[string], error)
+}
+
+// Glob returns the names of all files matching pattern or nil
+// if there is no matching file. The syntax of patterns is the same
+// as in path.Match. The pattern may describe hierarchical names such as
+// usr/*/bin/ed.
+//
+// Glob ignores file system errors such as I/O errors reading directories.
+// The only possible returned error is path.ErrBadPattern, reporting that
+// the pattern is malformed.
+//
+// (goc: fsys must be a ReadDirFS; a GlobFS's Glob is not looked for.)
+func Glob(fsys *const ReadDirFS, pattern string) (Vec[string], error) {
+	return globWithLimit(fsys, pattern, 0)
+}
+
+func globWithLimit(fsys *const ReadDirFS, pattern string, depth int) (Vec[string], error) {
+	// This limit is added to prevent stack exhaustion issues. See
+	// CVE-2022-30630.
+	const pathSeparatorsLimit = 10000
+	if depth > pathSeparatorsLimit {
+		return Vec[string]{}, path.ErrBadPattern
+	}
+
+	// Check pattern is well-formed.
+	if _, err := path.Match(pattern, ""); err != nil {
+		return Vec[string]{}, err
+	}
+	if !hasMeta(pattern) {
+		if _, err := statRD(fsys, pattern); err != nil {
+			return Vec[string]{}, nil
+		}
+		return Vec[string]{pattern}, nil
+	}
+
+	dir, file := path.Split(pattern)
+	dir = cleanGlobPath(dir)
+
+	if !hasMeta(dir) {
+		return glob(fsys, dir, file, Vec[string]{})
+	}
+
+	// Prevent infinite recursion. See issue 15879.
+	if dir == pattern {
+		return Vec[string]{}, path.ErrBadPattern
+	}
+
+	m, err := globWithLimit(fsys, dir, depth+1)
+	if err != nil {
+		return Vec[string]{}, err
+	}
+	matches := Vec[string]{}
+	for _, d := range m {
+		matches, err = glob(fsys, d, file, move matches)
+		if err != nil {
+			return matches, err
+		}
+	}
+	return matches, nil
+}
+
+// cleanGlobPath prepares path for glob matching.
+func cleanGlobPath(path string) string {
+	switch path {
+	case "":
+		return "."
+	default:
+		return path[0 : len(path)-1] // chop off trailing separator
+	}
+}
+
+// glob searches for files matching pattern in the directory dir
+// and appends them to matches, returning the updated slice.
+// If the directory cannot be opened, glob returns the existing matches.
+// New matches are added in lexicographical order.
+func glob(fs *const ReadDirFS, dir, pattern string, move matches Vec[string]) (Vec[string], error) {
+	infos, err := fs.ReadDir(dir)
+	if err != nil {
+		return matches, nil // ignore I/O error
+	}
+
+	for i := 0; i < len(infos); i++ {
+		n := infos[i].Name()
+		matched, merr := path.Match(pattern, n)
+		if merr != nil {
+			return matches, merr
+		}
+		if matched {
+			matches = append(matches, path.Join(dir, n))
+		}
+	}
+	return matches, nil
+}
+
+// hasMeta reports whether path contains any of the magic characters
+// recognized by path.Match.
+func hasMeta(path string) bool {
+	for i := 0; i < len(path); i++ {
+		switch path[i] {
+		case '*', '?', '[', '\\':
+			return true
+		}
+	}
+	return false
+}
+
+// A SubFS is a file system with a Sub method.
+type SubFS interface {
+	FS
+
+	// Sub returns an FS corresponding to the subtree rooted at dir.
+	Sub(dir string) (?Box[FS], error)
+}
+
+// Sub returns an FS corresponding to the subtree rooted at fsys's dir.
+//
+// If dir is ".", Sub returns fsys unchanged (goc: a sub-FS for ".").
+// Otherwise the result's Open(name) is fsys.Open(path.Join(dir, name)),
+// and ReadDir, ReadFile, Glob and Sub work the same way, with errors naming
+// paths relative to dir.
+//
+// (goc: fsys must be a ReadDirFS, and the result is the concrete subFS
+// borrowing fsys; Go returns an FS. A SubFS's Sub is not looked for.)
+func Sub(fsys *const ReadDirFS, dir string) (subFS, error) {
+	if !ValidPath(dir) {
+		return subFS{fsys: fsys, dir: "."}, new(PathError{Op: "sub", Path: dir, Err: ErrInvalid})
+	}
+	return subFS{fsys: fsys, dir: dir}, nil
+}
+
+type subFS struct {
+	fsys *const ReadDirFS
+	dir  string
+}
+
+// fullName maps name to the fully-qualified name dir/name.
+func (f subFS) fullName(op string, name string) (string, error) {
+	if !ValidPath(name) {
+		return "", new(PathError{Op: op, Path: name, Err: ErrInvalid})
+	}
+	if f.dir == "." {
+		return name, nil
+	}
+	return path.Join(f.dir, name), nil
+}
+
+// shorten maps name, which should start with f.dir, back to the suffix after f.dir.
+func (f subFS) shorten(name string) (string, bool) {
+	if f.dir == "." {
+		return name, true
+	}
+	if name == f.dir {
+		return ".", true
+	}
+	if len(name) >= len(f.dir)+2 && name[len(f.dir)] == '/' && name[:len(f.dir)] == f.dir {
+		return name[len(f.dir)+1:], true
+	}
+	return "", false
+}
+
+// fixErr shortens any reported names in PathErrors by stripping f.dir.
+// (Go changes the PathError in place; goc returns a new one.)
+func (f subFS) fixErr(err error) error {
+	if e := errors.As[PathError](err); e != nil {
+		if short, ok := f.shorten(e.Path); ok {
+			return new(PathError{Op: e.Op, Path: short, Err: e.Err})
+		}
+	}
+	return err
+}
+
+func (f subFS) Open(name string) (?Box[File], error) {
+	full, err := f.fullName("open", name)
+	if err != nil {
+		return nil, err
+	}
+	file, oerr := f.fsys.Open(full)
+	return file, f.fixErr(oerr)
+}
+
+func (f subFS) ReadDir(name string) (Vec[Box[DirEntry]], error) {
+	full, err := f.fullName("read", name)
+	if err != nil {
+		return Vec[Box[DirEntry]]{}, err
+	}
+	dir, rerr := f.fsys.ReadDir(full)
+	return dir, f.fixErr(rerr)
+}
+
+func (f subFS) ReadFile(name string) (Vec[byte], error) {
+	full, err := f.fullName("read", name)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	data, rerr := readFileRD(f.fsys, full)
+	return data, f.fixErr(rerr)
+}
+
+func (f subFS) Stat(name string) (?Box[FileInfo], error) {
+	full, err := f.fullName("stat", name)
+	if err != nil {
+		return nil, err
+	}
+	info, serr := statRD(f.fsys, full)
+	return info, f.fixErr(serr)
+}
+
+func (f subFS) Glob(pattern string) (Vec[string], error) {
+	// Check pattern is well-formed.
+	if _, err := path.Match(pattern, ""); err != nil {
+		return Vec[string]{}, err
+	}
+	if pattern == "." {
+		return Vec[string]{"."}, nil
+	}
+
+	full := pattern
+	if f.dir != "." {
+		full = f.dir + "/" + pattern
+	}
+	list, err := Glob(f.fsys, full)
+	for i := 0; i < len(list); i++ {
+		name, ok := f.shorten(list[i])
+		if !ok {
+			return Vec[string]{}, errors.New("invalid result from inner fsys Glob: " + list[i] + " not in " + f.dir) // can't use fmt in this package
+		}
+		list[i] = name
+	}
+	return list, f.fixErr(err)
+}
+
+// Sub returns the subtree rooted at dir of this subtree.
+func (f subFS) Sub(dir string) (subFS, error) {
+	if dir == "." {
+		return subFS{fsys: f.fsys, dir: f.dir}, nil
+	}
+	full, err := f.fullName("sub", dir)
+	if err != nil {
+		return subFS{fsys: f.fsys, dir: f.dir}, err
+	}
+	return subFS{fsys: f.fsys, dir: full}, nil
+}
+
+// SkipDir is used as a return value from WalkDirFuncs to indicate that
+// the directory named in the call is to be skipped. It is not returned
+// as an error by any function.
+var SkipDir = errors.New("skip this directory")
+
+// SkipAll is used as a return value from WalkDirFuncs to indicate that
+// all remaining files and directories are to be skipped. It is not returned
+// as an error by any function.
+var SkipAll = errors.New("skip everything and stop the walk")
+
+// WalkDirFunc is the type of the function called by WalkDir to visit
+// each file or directory.
+//
+// The path argument contains the argument to WalkDir as a prefix.
+// That is, if WalkDir is called with root argument "dir" and finds a file
+// named "a" in that directory, the walk function will be called with
+// argument "dir/a".
+//
+// The d argument is the DirEntry for the named path. (goc: when WalkDir
+// can't Stat the root, Go passes a nil d; goc passes an entry whose Name
+// is "" and whose IsDir is false, along with the error.)
+//
+// The error result returned by the function controls how WalkDir
+// continues. If the function returns the special value SkipDir, WalkDir
+// skips the current directory (path if d.IsDir() is true, otherwise
+// path's parent directory). If the function returns the special value
+// SkipAll, WalkDir skips all remaining files and directories. Otherwise,
+// if the function returns a non-nil error, WalkDir stops entirely and
+// returns that error.
+type WalkDirFunc func(path string, d DirEntry, err error) error
+
+// walkDir recursively descends path, calling walkDirFn.
+func walkDir(fsys *const ReadDirFS, name string, d DirEntry, walkDirFn WalkDirFunc) error {
+	if err := walkDirFn(name, d, nil); err != nil || !d.IsDir() {
+		if err == SkipDir && d.IsDir() {
+			// Successfully skipped directory.
+			err = nil
+		}
+		return err
+	}
+
+	dirs, err := fsys.ReadDir(name)
+	if err != nil {
+		// Second call, to report ReadDir error.
+		err = walkDirFn(name, d, err)
+		if err != nil {
+			if err == SkipDir && d.IsDir() {
+				err = nil
+			}
+			return err
+		}
+	}
+
+	for i := 0; i < len(dirs); i++ {
+		name1 := path.Join(name, dirs[i].Name())
+		if err := walkDir(fsys, name1, dirs[i], walkDirFn); err != nil {
+			if err == SkipDir {
+				break
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// noEntry stands for the nil DirEntry Go passes when the root can't be read.
+type noEntry struct{}
+
+func (e noEntry) Name() string                    { return "" }
+func (e noEntry) IsDir() bool                     { return false }
+func (e noEntry) Type() FileMode                  { return 0 }
+func (e noEntry) Info() (?Box[FileInfo], error)   { return nil, ErrNotExist }
+
+// WalkDir walks the file tree rooted at root, calling fn for each file or
+// directory in the tree, including root.
+//
+// All errors that arise visiting files and directories are filtered by fn:
+// see the WalkDirFunc documentation for details.
+//
+// The files are walked in lexical order, which makes the output deterministic
+// but requires WalkDir to read an entire directory into memory before proceeding
+// to walk that directory.
+//
+// WalkDir does not follow symbolic links found in directories,
+// but if root itself is a symbolic link, its target will be walked.
+//
+// (goc: fsys must be a ReadDirFS.)
+func WalkDir(fsys *const ReadDirFS, root string, fn WalkDirFunc) error {
+	info, err := statRD(fsys, root)
+	if err == nil {
+		if fi := move info; fi != nil {
+			de := FileInfoToDirEntry(move fi)
+			err = walkDir(fsys, root, de, fn)
+		}
+	} else {
+		ne := noEntry{}
+		err = fn(root, ne, err)
+	}
+	if err == SkipDir || err == SkipAll {
+		return nil
+	}
+	return err
+}

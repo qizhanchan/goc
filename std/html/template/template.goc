@@ -1,0 +1,631 @@
+// Package template (html/template) implements data-driven templates for
+// generating HTML output safe against code injection. It provides the same
+// interface as text/template and should be used instead of text/template
+// whenever the output is HTML. Ported from Go's html/template (BSD
+// license); see Go's documentation for the contextual autoescaping, which
+// is implemented in full (HTML text, RCDATA, tags and attribute names,
+// quoted and unquoted attributes, URLs and srcset, JS values, strings,
+// template literals and regexps, CSS values and strings, comments).
+//
+// The differences from Go are those of text/template (data are
+// text/template Values, Template is a copyable handle, methods return the
+// updated handle, Lookup returns ?Template, lists are sorted) and:
+//
+//   - The trusted content types (HTML, JS, CSS, URL, ...) are string types
+//     whose Value method makes a Value of the named type the escapers trust.
+//   - Error.Node is the text of the offending node (Go: the parse.Node).
+//   - jsValEscaper encodes Values as encoding/json encodes the
+//     corresponding Go values (maps with sorted keys, struct fields in order).
+package template
+
+import (
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sync"
+	tt "text/template"
+	"text/template/parse"
+)
+
+// tmplInfo is the escaping state of one template of a name space.
+type tmplInfo struct {
+	escapeErr error // the escaping error, or nil
+	escapeOK  bool  // escaped successfully
+}
+
+// nameSpace is the data structure shared by all templates in an association.
+type nameSpace struct {
+	set     map[string]tmplInfo
+	escaped bool
+	esc     escaper
+}
+
+// sharedNS is a name space shared by the handles of its templates: the
+// sync.Mutex[sharedNS] of a Template is reference counted (like an Arc), so
+// the name space is freed with its last handle. mu guards ns; code reaches
+// it through the raw pointer of nsOf, valid while the handle lives. The
+// critical sections are short (escaping, bookkeeping): execution runs on
+// the text template after mu is released.
+unsafe @assume(Sendable)
+type sharedNS struct {
+	mu sync.RWMutex
+	ns nameSpace
+}
+
+// newNameSpace makes the name space of text, with name defined in it.
+func newNameSpace(text tt.Template, name string) ?sync.Mutex[sharedNS] {
+	sn := sharedNS{ns: nameSpace{esc: makeEscaper(text)}}
+	sn.ns.set[name] = tmplInfo{}
+	return sync.NewMutex[sharedNS](sn)
+}
+
+// nsOf returns the name space of t, nil for a zero Template. The pointer is
+// valid while t (or another handle of the name space) lives.
+func nsOf(t *const Template) ?*sharedNS {
+	if t.ns == nil {
+		return nil
+	}
+	m := t.ns
+	var p ?*sharedNS
+	m.With(func(v *sharedNS) { p = unsafe(unsafe.Of(v).Raw()) })
+	return p
+}
+
+// ensure gives a zero Template a name space of its own.
+func (t Template) ensure() Template {
+	if t.ns != nil {
+		return t
+	}
+	text := t.text.New(t.text.Name())
+	return Template{text: text, ns: newNameSpace(text, text.Name())}
+}
+
+// Template is a specialized Template from "text/template" that produces a safe
+// HTML document fragment.
+type Template struct {
+	// The underlying template's parse tree, updated to be HTML-safe, is
+	// reached through text (Go: the Tree field).
+	text tt.Template
+	ns   ?sync.Mutex[sharedNS] // nil in the zero Template
+}
+
+// Templates returns a slice of the templates associated with t, including t
+// itself, sorted by name.
+func (t Template) Templates() Vec[Template] {
+	out := Vec[Template]{}
+	if t.ns == nil {
+		return out
+	}
+	sn := nsOf(&t) ?? panic("html/template: internal error")
+	names := Vec[string]{}
+	sn.mu.RLock()
+	for name, _ := range sn.ns.set {
+		names.push(name)
+	}
+	sn.mu.RUnlock()
+	sortStrings(names[:])
+	for _, n := range names {
+		out.push(Template{text: t.text.New(n), ns: t.ns})
+	}
+	return out
+}
+
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+// Option sets options for the template. Options are described by
+// strings, either a simple string or "key=value". There can be at
+// most one equals sign in an option string. If the option string
+// is unrecognized or otherwise invalid, Option panics.
+//
+// Known options:
+//
+// missingkey: Control the behavior during execution if a map is
+// indexed with a key that is not present in the map.
+//
+//	"missingkey=default" or "missingkey=invalid"
+//		The default behavior: Do nothing and continue execution.
+//		If printed, the result of the index operation is the string
+//		"<no value>".
+//	"missingkey=zero"
+//		The operation returns the zero value for the map type's element.
+//	"missingkey=error"
+//		Execution stops immediately with an error.
+func (t0 Template) Option(opt ...string) Template {
+	t := t0
+	t.text = t.text.Option(opt...)
+	return t
+}
+
+// checkCanParse checks whether it is OK to parse templates.
+// If not, it returns an error.
+func (t Template) checkCanParse() error {
+	if t.ns == nil {
+		return nil
+	}
+	sn := nsOf(&t) ?? panic("html/template: internal error")
+	sn.mu.RLock()
+	escaped := sn.ns.escaped
+	sn.mu.RUnlock()
+	if escaped {
+		return errors.New("html/template: cannot Parse after Execute")
+	}
+	return nil
+}
+
+// escape escapes all associated templates.
+func (t Template) escape() error {
+	name := t.Name()
+	if t.ns == nil {
+		return errors.New("template: " + quote(name) + " is an incomplete or empty template")
+	}
+	sn := nsOf(&t) ?? panic("html/template: internal error")
+	sn.mu.Lock()
+	err := escapeLocked(&sn.ns, t.text, name)
+	sn.mu.Unlock()
+	return err
+}
+
+func escapeLocked(ns *nameSpace, text tt.Template, name string) error {
+	ns.escaped = true
+	info := ns.set[name]
+	if info.escapeErr == nil && !info.escapeOK {
+		if text.Lookup(name) == nil {
+			return errors.New("template: " + quote(name) + " is an incomplete or empty template")
+		}
+		if err := escapeTemplate(ns, name); err != nil {
+			return err
+		}
+	} else if info.escapeErr != nil {
+		return info.escapeErr
+	}
+	return nil
+}
+
+// escapeTemplate rewrites the named template, which must be
+// associated with t, to guarantee that the output of any of the named
+// templates is properly escaped. If no error is returned, then the named templates have
+// been modified. Otherwise the named templates have been rendered
+// unusable.
+func escapeTemplate(ns *nameSpace, name string) error {
+	c, _ := ns.esc.escapeTree(context{}, "", "", name, 0)
+	var err error
+	if c.err != nil {
+		info := errorInfo(c.err)
+		info.Name = name
+		err = new(info)
+	} else if c.state != stateText {
+		err = new(Error{ErrorCode: ErrEndContext, Name: name, Description: "ends in a non-text context: " + c.String()})
+	}
+	if err != nil {
+		// Prevent execution of unsafe templates.
+		if _, ok := ns.set[name]; ok {
+			ns.set[name] = tmplInfo{escapeErr: err}
+		}
+		return err
+	}
+	ns.esc.commit()
+	if _, ok := ns.set[name]; ok {
+		ns.set[name] = tmplInfo{escapeOK: true}
+	}
+	return nil
+}
+
+// Execute applies a parsed template to the specified data object,
+// writing the output to wr.
+// If an error occurs executing the template or writing its output,
+// execution stops, but partial results may already have been written to
+// the output writer.
+// A template may be executed safely in parallel, although if parallel
+// executions share a Writer the output may be interleaved.
+func (t Template) Execute(wr *io.Writer, data tt.Value) error {
+	if err := t.escape(); err != nil {
+		return err
+	}
+	return t.text.Execute(wr, data)
+}
+
+// ExecuteTemplate applies the template associated with t that has the given
+// name to the specified data object and writes the output to wr.
+// If an error occurs executing the template or writing its output,
+// execution stops, but partial results may already have been written to
+// the output writer.
+// A template may be executed safely in parallel, although if parallel
+// executions share a Writer the output may be interleaved.
+func (t Template) ExecuteTemplate(wr *io.Writer, name string, data tt.Value) error {
+	if err := t.lookupAndEscapeTemplate(name); err != nil {
+		return err
+	}
+	return t.text.ExecuteTemplate(wr, name, data)
+}
+
+// lookupAndEscapeTemplate guarantees that the template with the given name
+// is escaped, or returns an error if it cannot be. It returns the named
+// template.
+func (t Template) lookupAndEscapeTemplate(name string) error {
+	if t.ns == nil {
+		return errors.New("html/template: " + quote(name) + " is undefined")
+	}
+	sn := nsOf(&t) ?? panic("html/template: internal error")
+	sn.mu.Lock()
+	err := lookupAndEscapeLocked(&sn.ns, t.text, name)
+	sn.mu.Unlock()
+	return err
+}
+
+func lookupAndEscapeLocked(ns *nameSpace, text tt.Template, name string) error {
+	ns.escaped = true
+	info, ok := ns.set[name]
+	if !ok {
+		return errors.New("html/template: " + quote(name) + " is undefined")
+	}
+	if info.escapeErr != nil {
+		return info.escapeErr
+	}
+	if text.Lookup(name) == nil {
+		return errors.New("html/template: " + quote(name) + " is an incomplete template")
+	}
+	if !info.escapeOK {
+		return escapeTemplate(ns, name)
+	}
+	return nil
+}
+
+// DefinedTemplates returns a string listing the defined templates,
+// prefixed by the string "; defined templates are: ". If there are none,
+// it returns the empty string. Used to generate an error message.
+func (t Template) DefinedTemplates() string {
+	return t.text.DefinedTemplates()
+}
+
+// Parse parses text as a template body for t.
+// Named template definitions ({{define ...}} or {{block ...}} statements) in text
+// define additional templates associated with t and are removed from the
+// definition of t itself.
+//
+// Templates can be redefined in successive calls to Parse,
+// before the first use of [Template.Execute] on t or any associated template.
+// A template definition with a body containing only white space and comments
+// is considered empty and will not replace an existing template's body.
+func (t0 Template) Parse(text string) (Template, error) {
+	t := t0.ensure()
+	if err := t.checkCanParse(); err != nil {
+		return t, err
+	}
+	ret, err := t.text.Parse(text)
+	if err != nil {
+		return t, err
+	}
+	names := ret.Templates()
+	sn := nsOf(&t) ?? panic("html/template: internal error")
+	sn.mu.Lock()
+	for _, v := range names {
+		name := v.Name()
+		if _, ok := sn.ns.set[name]; !ok {
+			sn.ns.set[name] = tmplInfo{}
+		}
+	}
+	sn.mu.Unlock()
+	return Template{text: ret, ns: t.ns}, nil
+}
+
+// AddParseTree creates a new template with the name and parse tree
+// and associates it with t.
+//
+// It returns an error if t or any associated template has already been executed.
+func (t0 Template) AddParseTree(name string, move tree parse.Tree) (Template, error) {
+	t := t0.ensure()
+	if err := t.checkCanParse(); err != nil {
+		return t, err
+	}
+	text, err := t.text.AddParseTree(name, move tree)
+	if err != nil {
+		return t, err
+	}
+	sn := nsOf(&t) ?? panic("html/template: internal error")
+	sn.mu.Lock()
+	sn.ns.set[name] = tmplInfo{}
+	sn.mu.Unlock()
+	return Template{text: text, ns: t.ns}, nil
+}
+
+// Clone returns a duplicate of the template, including all associated
+// templates. The actual representation is not copied, but the name space of
+// associated templates is, so further calls to [Template.Parse] in the copy will add
+// templates to the copy but not to the original. [Template.Clone] can be used to prepare
+// common templates and use them with variant definitions for other templates
+// by adding the variants after the clone is made.
+//
+// It returns an error if t has already been executed.
+func (t0 Template) Clone() (Template, error) {
+	t := t0.ensure()
+	sn := nsOf(&t) ?? panic("html/template: internal error")
+	// Hold the name space so no execution escapes it while it is copied.
+	sn.mu.Lock()
+	r, err := cloneLocked(t, &sn.ns)
+	sn.mu.Unlock()
+	return r, err
+}
+
+func cloneLocked(t Template, ns *nameSpace) (Template, error) {
+	info := ns.set[t.Name()]
+	if info.escapeErr != nil || info.escapeOK {
+		return t, errors.New("html/template: cannot Clone " + quote(t.Name()) + " after it has executed")
+	}
+	textClone, err := t.text.Clone()
+	if err != nil {
+		return t, err
+	}
+	nt := Template{text: textClone, ns: newNameSpace(textClone, t.Name())}
+	nsn := nsOf(&nt) ?? panic("html/template: internal error")
+	// nt is not reachable by anyone else yet.
+	for _, x := range textClone.Templates() {
+		name := x.Name()
+		src, ok := ns.set[name]
+		if !ok || src.escapeErr != nil || src.escapeOK {
+			return t, errors.New("html/template: cannot Clone " + quote(t.Name()) + " after it has executed")
+		}
+		nsn.ns.set[name] = tmplInfo{}
+	}
+	return nt, nil
+}
+
+// New allocates a new HTML template with the given name.
+func New(name string) Template {
+	text := tt.New(name)
+	return Template{text: text, ns: newNameSpace(text, name)}
+}
+
+// New allocates a new HTML template associated with the given one
+// and with the same delimiters. The association, which is transitive,
+// allows one template to invoke another with a {{template}} action.
+//
+// If a template with the given name already exists, the new HTML template
+// will replace it. The existing template will be reset and disassociated with
+// t.
+func (t0 Template) New(name string) Template {
+	t := t0.ensure()
+	sn := nsOf(&t) ?? panic("html/template: internal error")
+	sn.mu.Lock()
+	sn.ns.set[name] = tmplInfo{}
+	sn.mu.Unlock()
+	return Template{text: t.text.New(name), ns: t.ns}
+}
+
+// Name returns the name of the template.
+func (t Template) Name() string {
+	return t.text.Name()
+}
+
+// FuncMap is a map of functions, as in text/template.
+type FuncMap = tt.FuncMap
+
+// Funcs adds the elements of the argument map to the template's function map.
+// It must be called before the template is parsed.
+// It panics if a value in the map is not a function with appropriate return
+// type. However, it is legal to overwrite elements of the map. The return
+// value is the template, so calls can be chained.
+func (t Template) Funcs(move funcMap FuncMap) Template {
+	return Template{text: t.text.Funcs(move funcMap), ns: t.ns}
+}
+
+// Delims sets the action delimiters to the specified strings, to be used in
+// subsequent calls to [Template.Parse], [ParseFiles], or [ParseGlob]. Nested template
+// definitions will inherit the settings. An empty delimiter stands for the
+// corresponding default: {{ or }}.
+// The return value is the template (handle) with the delimiters set.
+func (t Template) Delims(left string, right string) Template {
+	return Template{text: t.text.Delims(left, right), ns: t.ns}
+}
+
+// Lookup returns the template with the given name that is associated with t,
+// or nil if there is no such template.
+func (t Template) Lookup(name string) ?Template {
+	if t.ns == nil {
+		return nil
+	}
+	sn := nsOf(&t) ?? panic("html/template: internal error")
+	sn.mu.RLock()
+	_, ok := sn.ns.set[name]
+	sn.mu.RUnlock()
+	if ok {
+		return Template{text: t.text.New(name), ns: t.ns}
+	}
+	return nil
+}
+
+// Must is a helper that wraps a call to a function returning (Template, error)
+// and panics if the error is non-nil. It is intended for use in variable initializations
+// such as
+//
+//	var t = template.Must(template.New("name").Parse("html"))
+func Must(t Template, err error) Template {
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
+
+// ParseFiles creates a new [Template] and parses the template definitions from
+// the named files. The returned template's name will have the (base) name and
+// (parsed) contents of the first file. There must be at least one file.
+// If an error occurs, parsing stops and the returned [Template] is the zero
+// Template (Go: nil).
+func ParseFiles(filenames ...string) (Template, error) {
+	return parseFiles(Template{}, false, nil, filenames)
+}
+
+// ParseFiles parses the named files and associates the resulting templates with
+// t. If an error occurs, parsing stops and the returned template is nil;
+// otherwise it is t. There must be at least one file.
+func (t Template) ParseFiles(filenames ...string) (Template, error) {
+	return parseFiles(t, true, nil, filenames)
+}
+
+func readFile(fsys ?*const fs.ReadDirFS, file string) (string, string, error) {
+	if fsys != nil {
+		b, err := fs.ReadFile(fsys, file)
+		return path.Base(file), string(b), err
+	}
+	b, err := os.ReadFile(file)
+	return filepath.Base(file), string(b), err
+}
+
+// parseFiles is the helper for the method and function. If the argument
+// template is nil, it is created from the first file.
+func parseFiles(t Template, haveT bool, fsys ?*const fs.ReadDirFS, filenames []const string) (Template, error) {
+	if haveT {
+		if err := t.checkCanParse(); err != nil {
+			return Template{}, err
+		}
+	}
+	if len(filenames) == 0 {
+		// Not really a problem, but be consistent.
+		return Template{}, errors.New("html/template: no files named in call to ParseFiles")
+	}
+	var cur = t
+	have := haveT
+	for _, filename := range filenames {
+		name, s, err := readFile(fsys, filename)
+		if err != nil {
+			return Template{}, err
+		}
+		// First template becomes return value if not already defined,
+		// and we use that one for subsequent New calls to associate
+		// all the templates together.
+		if !have {
+			cur = New(name)
+			have = true
+		}
+		var tmpl Template
+		if name == cur.Name() {
+			tmpl = cur
+		} else {
+			tmpl = cur.New(name)
+		}
+		if _, err2 := tmpl.Parse(s); err2 != nil {
+			return Template{}, err2
+		}
+	}
+	return cur, nil
+}
+
+// ParseGlob creates a new [Template] and parses the template definitions from
+// the files identified by the pattern. The files are matched according to the
+// semantics of filepath.Match, and the pattern must match at least one file.
+// The returned template will have the (base) name and (parsed) contents of the
+// first file matched by the pattern.
+func ParseGlob(pattern string) (Template, error) {
+	return parseGlob(Template{}, false, pattern)
+}
+
+// ParseGlob parses the template definitions in the files identified by the
+// pattern and associates the resulting templates with t.
+func (t Template) ParseGlob(pattern string) (Template, error) {
+	return parseGlob(t, true, pattern)
+}
+
+// parseGlob is the implementation of the function and method ParseGlob.
+func parseGlob(t Template, haveT bool, pattern string) (Template, error) {
+	if haveT {
+		if err := t.checkCanParse(); err != nil {
+			return Template{}, err
+		}
+	}
+	filenames, err := filepath.Glob(pattern)
+	if err != nil {
+		return Template{}, err
+	}
+	if len(filenames) == 0 {
+		return Template{}, errors.New("html/template: pattern matches no files: `" + pattern + "`")
+	}
+	return parseFiles(t, haveT, nil, filenames[:])
+}
+
+// IsTrue reports whether the value is 'true', in the sense of not the zero of its type,
+// and whether the value has a meaningful truth value. This is the definition of
+// truth used by if and other such actions.
+func IsTrue(val tt.Value) (bool, bool) {
+	return tt.IsTrue(val)
+}
+
+// ParseFS is like [ParseFiles] or [ParseGlob] but reads from the file system fs
+// instead of the host operating system's file system.
+// It accepts a list of glob patterns.
+func ParseFS(fsys *const fs.ReadDirFS, patterns ...string) (Template, error) {
+	return parseFS(Template{}, false, fsys, patterns)
+}
+
+// ParseFS is like [Template.ParseFiles] or [Template.ParseGlob] but reads from the file system fs
+// instead of the host operating system's file system.
+// It accepts a list of glob patterns.
+func (t Template) ParseFS(fsys *const fs.ReadDirFS, patterns ...string) (Template, error) {
+	return parseFS(t, true, fsys, patterns)
+}
+
+func parseFS(t Template, haveT bool, fsys *const fs.ReadDirFS, patterns []const string) (Template, error) {
+	filenames := Vec[string]{}
+	for _, pattern := range patterns {
+		list, err := fs.Glob(fsys, pattern)
+		if err != nil {
+			return Template{}, err
+		}
+		if len(list) == 0 {
+			return Template{}, errors.New("template: pattern matches no files: `" + pattern + "`")
+		}
+		for _, f := range list {
+			filenames.push(f)
+		}
+	}
+	return parseFiles(t, haveT, fsys, filenames[:])
+}
+
+// HTMLEscape writes to w the escaped HTML equivalent of the plain text data b.
+func HTMLEscape(w *io.Writer, b []const byte) {
+	tt.HTMLEscape(w, b)
+}
+
+// HTMLEscapeString returns the escaped HTML equivalent of the plain text data s.
+func HTMLEscapeString(s string) string {
+	return tt.HTMLEscapeString(s)
+}
+
+// HTMLEscaper returns the escaped HTML equivalent of the textual
+// representation of its arguments.
+func HTMLEscaper(args ...tt.Value) string {
+	return tt.HTMLEscaper(args...)
+}
+
+// JSEscape writes to w the escaped JavaScript equivalent of the plain text data b.
+func JSEscape(w *io.Writer, b []const byte) {
+	tt.JSEscape(w, b)
+}
+
+// JSEscapeString returns the escaped JavaScript equivalent of the plain text data s.
+func JSEscapeString(s string) string {
+	return tt.JSEscapeString(s)
+}
+
+// JSEscaper returns the escaped JavaScript equivalent of the textual
+// representation of its arguments.
+func JSEscaper(args ...tt.Value) string {
+	return tt.JSEscaper(args...)
+}
+
+// URLQueryEscaper returns the escaped value of the textual representation of
+// its arguments in a form suitable for embedding in a URL query.
+func URLQueryEscaper(args ...tt.Value) string {
+	return tt.URLQueryEscaper(args...)
+}
+
+func quote(s string) string {
+	return q([]const byte(s))
+}

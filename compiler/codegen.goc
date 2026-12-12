@@ -1,0 +1,4438 @@
+// Deterministic LLVM 22 IR code generator for self-hosted goc.
+package main
+
+import (
+	"strconv"
+	"strings"
+)
+
+type Codegen struct {
+	chk            *Checker
+	mir            *const MirProgram
+	debug          bool
+	checkSpan      Span // the expression a runtime check reports (Spec34.4.5)
+	dbg            DebugInfo
+	buf            strings.Builder
+	typeBuf        strings.Builder
+	constBuf       strings.Builder
+	entryBuf       strings.Builder
+	fnBuf          strings.Builder
+	thunkBuf       strings.Builder
+	tmpCounter     int
+	lblCounter     int
+	strConsts      map[string]string // text -> "@.str.N"
+	strCount       int
+	emittedDrops   map[int]bool
+	dropQueue      Vec[int]
+	emittedRetains map[int]bool
+	retainQueue    Vec[int]
+	emittedMaps    map[int]bool
+	mapQueue       Vec[int]
+	emittedJsonEnc map[int]bool
+	jsonEncQueue   Vec[int]
+	emittedJsonDec map[int]bool
+	jsonDecQueue   Vec[int]
+	emittedVtables map[string]bool
+	// Interface ==: the concrete types behind interfaces, and
+	// whether any comparison needs @goc_iface_eq.
+	vtConcrete   Vec[int]
+	vtConcreteOK map[int]bool
+	ifaceEqUsed  bool
+	emittedAsserts map[int]bool
+	assertQueue    Vec[int]
+	vtableQueue    Vec[VtableRequest]
+	emittedThunks  map[int]bool
+	exportWrappers Vec[int]     // @export functions with view parameters (31 1.4)
+	cancelTemps     Vec[string] // argument temporaries pending at an await (27 3.7)
+	cancelTempTypes Vec[int]
+	cWrappers      map[int]bool // C-ABI wrappers emitted for unsafe.FuncOf (31 1.2)
+	emittedEnvDrops map[int]bool
+	emittedVtThunks map[int]bool
+	rawLValue       int // emitLValue gives this expression's own address, not a narrowed ?T's payload
+	emittedExterns map[string]bool
+	cppConvBusy    int // the expression a C++ pointer conversion is evaluating
+	emittedKeyHash map[int]bool
+	// Current function state
+	curFunc        int
+	borrowSites    int // RefCell borrow site records emitted (Spec34.4.6)
+	valTrail       Vec[CheckVal] // values a failing check reports (Spec34.4.5)
+	condRegions    Vec[int]
+	regionSeq      int
+	checkValSeq    int
+	awaitSite      string // the static record of the await being emitted (Spec34.8.1)
+	callerLocs     int // call-site records for @track_caller callees (Spec34.7)
+	srcCache       map[int]string
+	curClosure     int // >= 0 if emitting a closure body
+	curBody        *const MirBody
+	blockClosed    bool
+	registeredLocals map[int]bool // locals already owned by a live MIR drop scope
+	curLocalMap    map[int]string // localID -> "%l.<id>" or "%arg.<id>"
+	curLocalIsPtr  map[int]bool   // true if local holds pointer to actual value (by-ref capture or const-ref param)
+	// Arguments of deferred calls, evaluated at the `defer` statement (Go):
+	// expr ID -> entry-block slot holding the value, read when the call runs.
+	deferSnap      map[int]string
+	// Index operands of an assignment's targets, evaluated before its
+	// right-hand side (01 1.2): expression id -> value.
+	preIdx         map[int]string
+	deferArmed     map[int]string
+	// boxCallScoped > 0 while emitting a by-value call argument: a value
+	// boxed into an interface there lives only for the call, so a stack
+	// slot holds it; elsewhere the box may escape and goes to the heap.
+	boxCallScoped int
+	// Per-function state for the MIR range/switch instructions.
+	rangeStates    Vec[RangeState]
+	switchStates   Vec[SwitchState]
+	// Value produced by a MirReturnPrep, consumed by the TermReturn that
+	// follows it in the same block.
+	retVal         string
+	retSID         int // the return statement being emitted, for 17 Z10's check
+	// While true, reads are shallow borrow views: no retain and no zeroing
+	// of the source place (see MirBody.BorrowViews).
+	viewNoOwn      bool
+	// While true, a move out of a place records the place instead of
+	// zeroing it (zeroPendingSlots/Types): a parallel assignment reads every
+	// right-hand value before any source is cleared, so `d[i], d[j] =
+	// d[j], d[i]` with i == j keeps the element.
+	deferZero         bool
+	// lhsTaken: the place being stored to was taken by this statement's
+	// right side (12 T2), so it holds nothing to drop.
+	lhsTaken          bool
+	zeroPendingSlots  Vec[string]
+	zeroPendingTypes  Vec[int]
+	// Temporaries an expression made that live to the end of the statement
+	// (a value read through a field or element of a call's result, a
+	// temporary converted to a view): dropped by flushStmtTemps. Their
+	// entry-block slots start zeroed and are zeroed again after the drop,
+	// so a path that did not make the temporary drops nothing.
+	stmtTemps      Vec[string]
+	stmtTempTypes  Vec[int]
+	// Storage that lives as long as the function (the array behind a
+	// `[]T{...}` literal): dropped before each reuse and at every return.
+	frameTemps     Vec[string]
+	frameTempTypes Vec[int]
+	// Globals and functions placed in a named section (@section): kept in
+	// @llvm.used, as nothing in the module may refer to them (a vector
+	// table, a linker-script entry) and GlobalDCE would delete them.
+	usedSyms       Vec[string]
+	externDecls    strings.Builder // declarations of C symbols @extern names
+	sliceGlobals   int             // backing arrays of package-level slice literals
+	// Async functions (Spec27): the label an await in the current
+	// MIR block branches to when the task is cancelled there (34 AO7), and
+	// the parameter copies a task (future.New) owns, dropped when its frame
+	// is destroyed.
+	curCancel      string
+	asyncDrops     Vec[string]
+	asyncDropTypes Vec[int]
+}
+
+// lines: line tables for the location table goc.pcln (Spec34.2),
+// on every host build; debug: full DWARF (-debug), which includes them.
+func GenerateLLVMIR(chk *Checker, mir *const MirProgram, debug bool, lines bool) string {
+	g := Codegen{
+		chk:            chk,
+		mir:            mir,
+		debug:          debug,
+		dbg:            newDebugInfo(debug, lines),
+		strConsts:      map[string]string{},
+		srcCache:       map[int]string{},
+		emittedDrops:   map[int]bool{},
+		emittedRetains: map[int]bool{},
+		emittedMaps:    map[int]bool{},
+		emittedKeyHash: map[int]bool{},
+		emittedJsonEnc: map[int]bool{},
+		emittedJsonDec: map[int]bool{},
+		emittedVtables: map[string]bool{},
+		vtConcreteOK:   map[int]bool{},
+		emittedAsserts: map[int]bool{},
+		emittedThunks:  map[int]bool{},
+		cWrappers:      map[int]bool{},
+		emittedEnvDrops: map[int]bool{},
+		emittedVtThunks: map[int]bool{},
+		rawLValue:       -1,
+		emittedExterns: map[string]bool{},
+		cppConvBusy:    -1,
+		curFunc:        -1,
+		curClosure:     -1,
+		registeredLocals: map[int]bool{},
+		curLocalMap:    map[int]string{},
+		curLocalIsPtr:  map[int]bool{},
+		deferSnap:      map[int]string{},
+		preIdx:         map[int]string{},
+	}
+	ir := g.emitModule()
+	if strings.HasPrefix(chk.Prog.Target, "wasm") {
+		ir = addWasmAttrs(ir, chk)
+	}
+	return ir
+}
+
+func (g *Codegen) nextTmp() string {
+	g.tmpCounter++
+	return "%t" + strconv.Itoa(g.tmpCounter)
+}
+
+func (g *Codegen) nextLbl(prefix string) string {
+	g.lblCounter++
+	return prefix + "." + strconv.Itoa(g.lblCounter)
+}
+
+// emptyStructLL reports whether s starts with the LLVM name of a zero-size
+// struct type (`%T.N` with N's size 0), and how long that name is.
+func (g *const Codegen) emptyStructLL(s string) (bool, int) {
+	if !strings.HasPrefix(s, "%T.") {
+		return false, 0
+	}
+	n := 3
+	tid := 0
+	for n < len(s) && s[n] >= '0' && s[n] <= '9' {
+		tid = tid*10 + int(s[n]-'0')
+		n++
+	}
+	if n == 3 || (n < len(s) && s[n] != ' ' && s[n] != ',') || tid >= len(g.chk.TP.Types) {
+		return false, 0
+	}
+	var ti *const TypeInfo = &g.chk.TP.Types[tid]
+	return ti.Kind == TKStruct && ti.Size == 0, n
+}
+
+func (g *Codegen) emit(line string) {
+	// No load or store of a zero-size struct: at -O0 (nothing deletes them)
+	// ASan instruments the 0-byte access, and on a Vec of them, whose buffer
+	// has no bytes, reports it and crashes in its own report. The loaded
+	// value is the type's only one.
+	if strings.HasPrefix(line, "store %T.") {
+		if e, _ := g.emptyStructLL(line[6:]); e {
+			return
+		}
+	} else if i := strings.Index(line, " = load %T."); i > 0 {
+		if e, n := g.emptyStructLL(line[i+8:]); e {
+			line = line[:i] + " = freeze " + line[i+8:i+8+n] + " zeroinitializer"
+		}
+	}
+	if !g.blockClosed {
+		if g.dbg.enabled && g.dbg.curLoc >= 0 && !strings.HasSuffix(line, "[") && line != "]" {
+			g.fnBuf.WriteString("  " + line + ", !dbg !" + strconv.Itoa(g.dbg.curLoc) + "\n")
+		} else {
+			g.fnBuf.WriteString("  " + line + "\n")
+		}
+		g.pinInsertedPtr(line)
+	}
+}
+
+// pinInsertedPtr keeps what a pointer put into an aggregate points to in
+// an async function's coroutine frame. CoroSplit leaves an alloca on the
+// stack of the call that resumes the coroutine unless it sees a use of
+// the alloca after a suspension, or sees it escape; it does not follow a
+// pointer through insertvalue. A slice over a stack array
+// (`range []*T{&a, &b}` with an await in the body, `arr[:]`, the
+// arguments of a variadic call) would then point at a dead stack after
+// the first suspension. Passing the pointer to an empty inline asm is an
+// escape (a store into a local slot is not: CoroSplit sees through it), so
+// the alloca goes to the frame. The asm emits nothing, and it is
+// memory(none), nounwind and willreturn with no result, so optimized
+// builds delete it as dead before CoroSplit (after folding the aggregates
+// it was there for) and before SROA, which it would otherwise stop.
+func (g *Codegen) pinInsertedPtr(line string) {
+	if g.curFunc < 0 || !g.chk.Funcs[g.curFunc].IsAsync || !strings.Contains(line, " = insertvalue ") {
+		return
+	}
+	i := strings.LastIndex(line, ", ptr %")
+	if i < 0 {
+		return
+	}
+	v := line[i+len(", ptr "):]
+	if j := strings.IndexAny(v, ", "); j >= 0 {
+		v = v[:j]
+	}
+	g.fnBuf.WriteString("  call void asm \"\", \"r\"(ptr " + v + ") nounwind willreturn memory(none)\n")
+}
+
+func (g *Codegen) emitLabel(lbl string) {
+	if !g.blockClosed {
+		g.fnBuf.WriteString("  br label %" + lbl + "\n")
+	}
+	g.fnBuf.WriteString(lbl + ":\n")
+	g.blockClosed = false
+}
+
+func (g *const Codegen) typeAlign(tid int) int {
+	if tid < 0 || tid >= len(g.chk.TP.Types) {
+		return 0
+	}
+	u := g.chk.TP.Underlying(tid)
+	a := g.chk.TP.Types[u].Align
+	if a <= 0 {
+		return 0
+	}
+	return a
+}
+
+func (g *Codegen) emitEntryAlloca(name string, llT string) string {
+	g.entryBuf.WriteString("  " + name + " = alloca " + llT + "\n")
+	return name
+}
+
+func (g *Codegen) emitEntryAllocaAlign(name string, llT string, align int) string {
+	if align > 1 {
+		g.entryBuf.WriteString("  " + name + " = alloca " + llT + ", align " + strconv.Itoa(align) + "\n")
+	} else {
+		g.entryBuf.WriteString("  " + name + " = alloca " + llT + "\n")
+	}
+	return name
+}
+
+// allocaAlign is the ", align N" suffix an alloca of type tid needs (an
+// `@align(N)` struct is aligned beyond its LLVM type's natural alignment).
+func (g *const Codegen) allocaAlign(tid int) string {
+	a := g.typeAlign(tid)
+	if a > 1 {
+		return ", align " + strconv.Itoa(a)
+	}
+	return ""
+}
+
+func (g *Codegen) newAlloca(llT string) string {
+	name := g.nextTmp()
+	g.entryBuf.WriteString("  " + name + " = alloca " + llT + "\n")
+	return name
+}
+
+// keepSection reports whether section sec is written as it is: a
+// Mach-O section is named "segment,section", so a bare ELF name
+// (".isr_vector") built for the macOS host is not (sectionName).
+func (g *Codegen) keepSection(sec string) bool {
+	return strings.Contains(sec, ",") || g.chk.Prog.Target != "" || !hostIsDarwin()
+}
+
+// sectionName is the section specifier written for sec. A bare ELF name
+// (".goc_text") built for the macOS host is not a Mach-O specifier, and
+// LLVM aborts on it once the symbol survives (at -O0 nothing removes it):
+// there it names a section of __TEXT (code) or __DATA (variables).
+func (g *Codegen) sectionName(sec string, isFunc bool) string {
+	if g.keepSection(sec) {
+		return sec
+	}
+	if isFunc {
+		return "__TEXT," + sec
+	}
+	return "__DATA," + sec
+}
+
+// alignTail is a trailing zero-size member giving an LLVM struct type an
+// alignment above 8, which no scalar type has: an empty array of a vector
+// as wide as the alignment (vectors are naturally aligned to their size).
+// It adds no bytes and leaves the other members' indexes as they are, so
+// the type is laid out as the type pool's (nested in another struct, in an
+// array or a Vec, or in an alloca). "" for an alignment of 8 or less.
+func alignTail(al int) string {
+	if al <= 8 || al&(al-1) != 0 {
+		return ""
+	}
+	return "[0 x <" + strconv.Itoa(al) + " x i8>]"
+}
+
+// addStmtTemp stores the owned temporary v of type t in a slot dropped at
+// the end of the statement and returns the slot.
+func (g *Codegen) addStmtTemp(v string, t int) string {
+	llT := g.llvmType(t)
+	name := g.nextTmp()
+	g.emitEntryAllocaAlign(name, llT, g.typeAlign(t))
+	g.entryBuf.WriteString("  store " + llT + " zeroinitializer, ptr " + name + "\n")
+	g.emit("store " + llT + " " + v + ", ptr " + name)
+	g.stmtTemps = append(g.stmtTemps, name)
+	g.stmtTempTypes = append(g.stmtTempTypes, t)
+	return name
+}
+
+// dropUnusedResult drops the value v of expression statement eid (a call
+// whose results are ignored, a receive): `w.Write(p)` frees its error.
+func (g *Codegen) dropUnusedResult(eid int, v string) {
+	t := g.resOf(eid).Type
+	if t <= TInvalid || t >= len(g.chk.TP.Types) || t == TVoid || g.blockClosed || !g.yieldsOwned(eid, t) {
+		return
+	}
+	if g.chk.TP.Types[t].Kind == TKTuple {
+		for i := 0; i < len(g.chk.TP.Types[t].Results); i++ {
+			rt := g.chk.TP.Types[t].Results[i]
+			if g.chk.TP.Types[rt].NeedsDrop {
+				ev := g.nextTmp()
+				g.emit(ev + " = extractvalue " + g.llvmType(t) + " " + v + ", " + strconv.Itoa(i))
+				g.addStmtTemp(ev, rt)
+			}
+		}
+		return
+	}
+	if g.chk.TP.Types[t].NeedsDrop {
+		g.addStmtTemp(v, t)
+	}
+}
+
+// newFrameSlot gives a zeroed entry-block slot of type t that owns what is
+// stored in it until the function returns (dropFrameTemps).
+func (g *Codegen) newFrameSlot(t int) string {
+	llT := g.llvmType(t)
+	name := g.nextTmp()
+	g.emitEntryAllocaAlign(name, llT, g.typeAlign(t))
+	g.entryBuf.WriteString("  store " + llT + " zeroinitializer, ptr " + name + "\n")
+	g.frameTemps = append(g.frameTemps, name)
+	g.frameTempTypes = append(g.frameTempTypes, t)
+	return name
+}
+
+// dropFrameTemps drops the function-lifetime slots before a return.
+func (g *Codegen) dropFrameTemps() {
+	for i := len(g.frameTemps) - 1; i >= 0; i-- {
+		g.emitDropSlot(g.frameTemps[i], g.frameTempTypes[i])
+	}
+}
+
+// flushStmtTemps drops the statement's temporaries (addStmtTemp).
+func (g *Codegen) flushStmtTemps() {
+	if len(g.stmtTemps) == 0 {
+		return
+	}
+	for i := len(g.stmtTemps) - 1; i >= 0; i-- {
+		if !g.blockClosed {
+			t := g.stmtTempTypes[i]
+			dropHelper := g.ensureDropHelper(t)
+			g.emit("call void " + dropHelper + "(ptr " + g.stmtTemps[i] + ")")
+			g.emit("store " + g.llvmType(t) + " zeroinitializer, ptr " + g.stmtTemps[i])
+		}
+	}
+	g.stmtTemps = Vec[string]{}
+	g.stmtTempTypes = Vec[int]{}
+}
+
+func (g *Codegen) newAllocaForType(tid int) string {
+	llT := g.llvmType(tid)
+	name := g.nextTmp()
+	return g.emitEntryAllocaAlign(name, llT, g.typeAlign(tid))
+}
+
+func (g *Codegen) internStringConst(s string) string {
+	if sym, ok := g.strConsts[s]; ok {
+		return sym
+	}
+	g.strCount++
+	sym := "@.str." + strconv.Itoa(g.strCount)
+	g.strConsts[s] = sym
+	n := len(s)
+	var esc strings.Builder
+	for i := 0; i < n; i++ {
+		c := s[i]
+		if c >= 32 && c < 127 && c != '"' && c != '\\' {
+			esc.WriteByte(c)
+		} else {
+			esc.WriteByte('\\')
+			hex := "0123456789ABCDEF"
+			esc.WriteByte(hex[c>>4])
+			esc.WriteByte(hex[c&15])
+		}
+	}
+	// Always NUL-terminate in static storage as well (length is n; buffer is n+1)
+	g.constBuf.WriteString(sym + " = private unnamed_addr constant [" + strconv.Itoa(n+1) + " x i8] c\"" + esc.String() + "\\00\", align 1\n")
+	return sym
+}
+
+// iw is the LLVM type of int and uint, of the length and capacity in a
+// string, slice or Vec header, of sizes and indices passed to the runtime
+// and of an error handle: as wide as a pointer (04 1.1, docs/spec 33 1.1).
+func (g *const Codegen) iw() string {
+	if g.chk.TP.IntSize == 4 {
+		return "i32"
+	}
+	return "i64"
+}
+
+// cNarrowInt reports whether a call to sym is a C call (an @extern or an
+// @asm function, not the runtime's other goc_ functions, whose int is
+// goc_int) on a target where int is wider than C's intptr_t and size_t:
+// wasm32 (docs/spec 33 3.3.1, 3.4).
+func (g *const Codegen) cNarrowInt(sym string) bool {
+	return g.chk.TP.IntSize > g.chk.TP.PtrSize && (!strings.HasPrefix(sym, "goc_") || strings.HasPrefix(sym, asmSymPrefix))
+}
+
+// isIntOrUint: int or uint, or a type defined from one.
+func (g *const Codegen) isIntOrUint(t int) bool {
+	u := g.chk.TP.Underlying(t)
+	return u == TInt || u == TUint
+}
+
+// loadTypeID loads the type id at the head of a vtable (pointer-wide) as
+// the i64 the type switches and assertions compare.
+func (g *Codegen) loadTypeID(p string) string {
+	v := g.nextTmp()
+	g.emit(v + " = load " + g.pw() + ", ptr " + p)
+	if g.pw() == "i64" {
+		return v
+	}
+	w := g.nextTmp()
+	g.emit(w + " = sext " + g.pw() + " " + v + " to i64")
+	return w
+}
+
+// pw is the LLVM integer type as wide as a pointer: a vtable's type id
+// (so slot k is at k pointers) and C's intptr_t.
+func (g *const Codegen) pw() string {
+	if g.chk.TP.PtrSize == 4 {
+		return "i32"
+	}
+	return "i64"
+}
+
+// iwAlign is iw's alignment in bytes.
+func (g *const Codegen) iwAlign() string {
+	if g.chk.TP.IntSize == 4 {
+		return "4"
+	}
+	return "8"
+}
+
+func (g *const Codegen) llvmType(tid int) string {
+	if tid < 0 || tid >= len(g.chk.TP.Types) {
+		return "i64"
+	}
+	u := g.chk.TP.Underlying(tid)
+	var ti *const TypeInfo = &g.chk.TP.Types[u]
+	switch ti.Kind {
+	case TKBuiltin:
+		switch u {
+		case TVoid, TInvalid:
+			return "void"
+		case TBool, TInt8, TUint8:
+			return "i8"
+		case TInt16, TUint16:
+			return "i16"
+		case TInt32, TUint32:
+			return "i32"
+		case TInt, TUint, TUntypedInt:
+			return g.iw()
+		case TUintptr:
+			if g.chk.TP.UintptrSize == 4 {
+				return "i32"
+			}
+			return "i64"
+		case TInt64, TUint64:
+			return "i64"
+		case TFloat32:
+			return "float"
+		case TFloat64, TUntypedFloat:
+			return "double"
+		case TString, TUntypedString:
+			return "%GocString"
+		case TError:
+			return g.iw()
+		case TUntypedBool:
+			return "i8"
+		default:
+			return "i64"
+		}
+	case TKPtr:
+		if g.chk.TP.isFatPtrElem(ti.Elem) {
+			return "%GocIface"
+		}
+		return "ptr"
+	case TKUnsafePtr, TKMap, TKMutex, TKRc, TKWeak:
+		return "ptr"
+	case TKSlice:
+		return "%GocSlice"
+	case TKVec:
+		return "%GocVec"
+	case TKArray:
+		return "[" + strconv.Itoa(ti.ArrayLen) + " x " + g.llvmType(ti.Elem) + "]"
+	case TKOpt:
+		if ti.IsNicheOpt {
+			return "ptr"
+		}
+		return "{ i8, " + g.llvmType(ti.Elem) + " }"
+	case TKBox:
+		ek := g.chk.TP.Types[g.chk.TP.Underlying(ti.Elem)].Kind
+		if ek == TKIface || ek == TKFunc {
+			return "%GocIface"
+		}
+		return "ptr"
+	case TKIface, TKFunc:
+		return "%GocIface"
+	case TKCell:
+		return g.llvmType(ti.Elem)
+	case TKRefCell:
+		return "{ i64, ptr, " + g.llvmType(ti.Elem) + " }" // Spec34.4.6: state, holder, value
+	case TKRefGuard, TKRefMutGuard, TKList, TKArena, TKRc, TKWeak, TKMutex:
+		return "ptr"
+	case TKHandle:
+		return "{ i64, i64 }"
+	case TKStruct:
+		return "%T." + strconv.Itoa(u)
+	case TKEnum:
+		if ti.PayloadSize == 0 {
+			return "i8"
+		}
+		return "%T." + strconv.Itoa(u)
+	case TKTuple:
+		s := "{ "
+		for i, r := range ti.Results {
+			if i > 0 {
+				s += ", "
+			}
+			s += g.llvmType(r)
+		}
+		return s + " }"
+	case TKOpaque:
+		if ti.Name == "strings.Builder" {
+			return "%GocVec"
+		}
+		if ti.CppSize > 0 {
+			return g.cppClassLLVM(u)
+		}
+		return "ptr"
+	}
+	return "i64"
+}
+
+func (g *Codegen) emitModule() string {
+	g.initDebugCU()
+	// 1. Header and core runtime ABI struct definitions
+	g.typeBuf.WriteString("; Generated by goc (self-hosted goc 0.5)\n")
+	// C wrapper bitcode from goc-clang; the LLVM bridge links it in before
+	// optimizing (once per file, in file order, for determinism).
+	seenBC := map[string]bool{}
+	for fi := 0; fi < len(g.chk.Prog.Tree.Files); fi++ {
+		for _, d := range g.chk.Prog.Tree.Files[fi].Directives {
+			if strings.HasPrefix(d, "bitcode ") && !seenBC[d] {
+				seenBC[d] = true
+				g.typeBuf.WriteString("; goc-link-bitcode: " + d[len("bitcode "):] + "\n")
+			}
+		}
+	}
+	g.typeBuf.WriteString("%GocString = type { ptr, ptr, " + g.iw() + " }\n")
+	g.typeBuf.WriteString("%GocSlice = type { ptr, " + g.iw() + " }\n")
+	g.typeBuf.WriteString("%GocVec = type { ptr, " + g.iw() + ", " + g.iw() + " }\n")
+	g.typeBuf.WriteString("%GocIface = type { ptr, ptr }\n")
+	g.typeBuf.WriteString("%GocStaticError = type { ptr, " + g.iw() + " }\n")
+	g.typeBuf.WriteString("%GocMapDesc = type { i64, i64, i64, i64, ptr, ptr, ptr, ptr, ptr }\n")
+	// { data, len, cap or pos, error }: as runtime/cabi/rt_json.cpp.
+	g.typeBuf.WriteString("%GocJsonBuf = type { ptr, " + g.iw() + ", " + g.iw() + ", " + g.iw() + " }\n")
+	g.typeBuf.WriteString("%GocJsonReader = type { ptr, " + g.iw() + ", " + g.iw() + ", " + g.iw() + " }\n\n")
+
+	// 2. Named struct, enum, and closure env LLVM type definitions
+	for tid := 0; tid < len(g.chk.TP.Types); tid++ {
+		var ti *const TypeInfo = &g.chk.TP.Types[tid]
+		if ti.Kind == TKStruct {
+			if ti.Packed {
+				g.typeBuf.WriteString("%T." + strconv.Itoa(tid) + " = type <{ ")
+			} else {
+				g.typeBuf.WriteString("%T." + strconv.Itoa(tid) + " = type { ")
+			}
+			natOff := 0
+			natMaxAlign := 1
+			for i, f := range ti.Fields {
+				if i > 0 {
+					g.typeBuf.WriteString(", ")
+				}
+				if ti.HasFieldAlign {
+					// `@align(n)` on a field (03 1.2): the bytes before it.
+					g.typeBuf.WriteString("[" + strconv.Itoa(g.fieldPad(tid, i, natOff)) + " x i8], ")
+					natOff = f.Offset
+				}
+				g.typeBuf.WriteString(g.llvmType(f.Type))
+				fu := g.chk.TP.Underlying(f.Type)
+				fSz := g.chk.TP.Types[fu].Size
+				// A nested over-aligned struct (`@align(64)`, an alignas C++
+				// class) carries its alignment in its LLVM type (alignTail).
+				fAl := g.chk.TP.Types[fu].Align
+				if fAl < 1 {
+					fAl = 1
+				}
+				if !ti.Packed {
+					rem := natOff % fAl
+					if rem != 0 {
+						natOff += fAl - rem
+					}
+					if fAl > natMaxAlign {
+						natMaxAlign = fAl
+					}
+				}
+				natOff += fSz
+			}
+			nElems := len(ti.Fields)
+			if ti.UserDrop {
+				// The live byte (22 AD4, TypeInfo.UserDrop).
+				if nElems > 0 {
+					g.typeBuf.WriteString(", ")
+				}
+				if ti.HasFieldAlign {
+					g.typeBuf.WriteString("[" + strconv.Itoa(ti.DropFlagOff-natOff) + " x i8], ")
+					natOff = ti.DropFlagOff
+				}
+				g.typeBuf.WriteString("i8")
+				natOff++
+				nElems++
+			}
+			if !ti.Packed && natMaxAlign > 1 {
+				rem := natOff % natMaxAlign
+				if rem != 0 {
+					natOff += natMaxAlign - rem
+				}
+			}
+			if ti.AlignOverride > 0 && ti.Size > natOff {
+				if nElems > 0 {
+					g.typeBuf.WriteString(", ")
+				}
+				g.typeBuf.WriteString("[" + strconv.Itoa(ti.Size-natOff) + " x i8]")
+				natOff = ti.Size
+			}
+			if !ti.Packed {
+				if tail := alignTail(ti.Align); tail != "" {
+					if nElems > 0 || (ti.AlignOverride > 0 && ti.Size > 0) {
+						g.typeBuf.WriteString(", ")
+					}
+					g.typeBuf.WriteString(tail)
+				}
+			}
+			if ti.Packed {
+				g.typeBuf.WriteString(" }>\n")
+			} else {
+				g.typeBuf.WriteString(" }\n")
+			}
+		} else if ti.Kind == TKEnum && ti.PayloadSize > 0 {
+			al := ti.Align
+			if al <= 1 {
+				g.typeBuf.WriteString("%T." + strconv.Itoa(tid) + " = type { i8, [" + strconv.Itoa(ti.Size-1) + " x i8] }\n")
+			} else if al == 2 {
+				words := (ti.Size - 2) / 2
+				if words < 1 {
+					words = 1
+				}
+				g.typeBuf.WriteString("%T." + strconv.Itoa(tid) + " = type { i8, [" + strconv.Itoa(words) + " x i16] }\n")
+			} else if al == 4 {
+				words := (ti.Size - 4) / 4
+				if words < 1 {
+					words = 1
+				}
+				g.typeBuf.WriteString("%T." + strconv.Itoa(tid) + " = type { i8, [" + strconv.Itoa(words) + " x i32] }\n")
+			} else if al == 8 {
+				words := (ti.Size - 8) / 8
+				if words < 1 {
+					words = 1
+				}
+				g.typeBuf.WriteString("%T." + strconv.Itoa(tid) + " = type { i8, [" + strconv.Itoa(words) + " x i64] }\n")
+			} else {
+				pBytes := ti.Size - ti.PayloadOff
+				if pBytes < 1 {
+					pBytes = 1
+				}
+				g.typeBuf.WriteString("%T." + strconv.Itoa(tid) + " = type <{ [" + strconv.Itoa(ti.PayloadOff) + " x i8], [" + strconv.Itoa(pBytes) + " x i8] }>\n")
+			}
+		}
+	}
+	for clID := 0; clID < len(g.chk.Closures); clID++ {
+		var cl *const ClosureInfo = &g.chk.Closures[clID]
+		g.typeBuf.WriteString("%Env." + strconv.Itoa(clID) + " = type { ")
+		for i, cap := range cl.Captures {
+			if i > 0 {
+				g.typeBuf.WriteString(", ")
+			}
+			if cap.ByRef {
+				g.typeBuf.WriteString("ptr")
+			} else {
+				g.typeBuf.WriteString(g.llvmType(cap.Type))
+			}
+		}
+		g.typeBuf.WriteString(" }\n")
+	}
+	g.typeBuf.WriteString("\n")
+
+	// 3. C-ABI runtime declarations
+	g.emitRuntimeDecls()
+
+	// 4. Package global variables
+	for gid := 0; gid < len(g.chk.Globals); gid++ {
+		gl := g.chk.Globals[gid]
+		if gl.IsStaticErr {
+			ssym := g.internStringConst(gl.StaticErrMsg)
+			g.constBuf.WriteString("@.serr." + strconv.Itoa(gid) + " = private constant %GocStaticError { ptr " + ssym + ", " + g.iw() + " " + strconv.Itoa(len(gl.StaticErrMsg)) + " }, align 8\n")
+		} else {
+			g.buf.WriteString("@" + gl.LinkName + " = internal global " + g.llvmType(gl.Type) + " zeroinitializer")
+			if gl.Section != "" {
+				sectionName := g.sectionName(gl.Section, false)
+				g.buf.WriteString(", section \"" + sectionName + "\"")
+				g.usedSyms = append(g.usedSyms, "@"+gl.LinkName)
+			}
+			if al := g.typeAlign(gl.Type); al > 1 {
+				g.buf.WriteString(", align " + strconv.Itoa(al))
+			}
+			g.buf.WriteString("\n")
+		}
+	}
+	g.buf.WriteString("\n")
+
+	// The runtime functions declared above; an @extern of any other C
+	// symbol gets its declaration from its goc signature.
+	for _, line := range strings.Split(g.buf.String(), "\n") {
+		if strings.HasPrefix(line, "declare ") {
+			if at := strings.Index(line, "@"); at >= 0 {
+				rest := line[at+1:]
+				if lp := strings.Index(rest, "("); lp >= 0 {
+					g.emittedExterns[rest[:lp]] = true
+				}
+			}
+		}
+	}
+
+	// 4.5. Pre-assign wrapper LinkNames for all @extern functions BEFORE emitting any bodies!
+	nF := len(g.chk.Funcs)
+	// An @extern of a symbol this build exports (21 AC4) calls the
+	// definition: no declaration of it.
+	for fid := 0; fid < nF; fid++ {
+		if sym := g.chk.Funcs[fid].ExportSym; sym != "" && g.chk.Funcs[fid].Body != NoNode {
+			g.emittedExterns[sym] = true
+			if g.hasViewParam(fid) {
+				// C passes a view as a pointer and a length (31 1.4): the
+				// exported symbol is a wrapper that rebuilds it.
+				g.chk.Funcs[fid].LinkName = "goc_xp_" + sym
+				g.exportWrappers = append(g.exportWrappers, fid)
+			}
+		}
+	}
+	for fid := 0; fid < nF; fid++ {
+		var fn *const FuncInfo = &g.chk.Funcs[fid]
+		if !fn.IsGeneric && fn.ExternSym != "" && !strings.HasPrefix(fn.LinkName, "goc_cpp_") {
+			// C imports and contracts keep their goc_cpp_ names, so a goc
+			// function of the same name does not collide.
+			wrapName := "goc_" + g.chk.pkgPrefix(fn.PkgID) + "__" + fn.Name
+			if fn.RecvBaseType != TInvalid {
+				wrapName = "goc_" + g.chk.pkgPrefix(fn.PkgID) + "__" + g.chk.TP.Types[fn.RecvBaseType].Name + "_" + fn.Name
+			}
+			g.chk.Funcs[fid].LinkName = wrapName
+		}
+	}
+
+	// 5. Emit all non-generic functions, methods, and monomorphized functions
+	for fid := 0; fid < nF; fid++ {
+		var fn *const FuncInfo = &g.chk.Funcs[fid]
+		if fn.IsGeneric {
+			continue
+		}
+		if fn.ExternSym != "" {
+			g.emitExternWrapper(fid)
+			continue
+		}
+		if fn.Body == NoNode {
+			continue
+		}
+		// Closures are emitted with env pointer
+		clID := g.findClosureByFunc(fid)
+		g.emitFunc(fid, clID)
+	}
+
+	// 6. Emit global init function + C `main(argc, argv)` entry
+	g.emitGlobalInitAndMain()
+
+	// 6.5. Interface assertion functions (they queue vtables).
+	g.emitAssertFns()
+
+	// 7. Emit queued helper functions (json, drop, map descriptors, vtables)
+	// Loop until fixpoint because json/drop helpers may enqueue each other.
+	for len(g.jsonEncQueue) > 0 || len(g.jsonDecQueue) > 0 ||
+		len(g.dropQueue) > 0 || len(g.retainQueue) > 0 || len(g.mapQueue) > 0 || len(g.vtableQueue) > 0 {
+		g.emitQueuedJsonHelpers()
+		g.emitQueuedDrops()
+		g.emitQueuedRetains()
+		g.emitQueuedMapDescs()
+		g.emitQueuedVtables()
+	}
+
+	// 7.4. Interface == compares the values behind two interfaces.
+	if g.ifaceEqUsed {
+		g.emitIfaceEq()
+		for len(g.jsonEncQueue) > 0 || len(g.jsonDecQueue) > 0 ||
+			len(g.dropQueue) > 0 || len(g.retainQueue) > 0 || len(g.mapQueue) > 0 || len(g.vtableQueue) > 0 {
+			g.emitQueuedJsonHelpers()
+			g.emitQueuedDrops()
+			g.emitQueuedRetains()
+			g.emitQueuedMapDescs()
+			g.emitQueuedVtables()
+		}
+	}
+
+	for wi := 0; wi < len(g.exportWrappers); wi++ {
+		fid := g.exportWrappers[wi]
+		g.ensureCWrapper(fid, g.chk.Funcs[fid].ExportSym, true)
+	}
+	// 7.5. Thunks that turn a plain function into a function value with the
+	// closure calling convention (leading environment pointer).
+	g.buf.WriteString(g.thunkBuf.String())
+
+	if len(g.usedSyms) > 0 {
+		g.buf.WriteString("@llvm.used = appending global [" + strconv.Itoa(len(g.usedSyms)) + " x ptr] [ptr " + strings.Join(g.usedSyms, ", ptr ") + "], section \"llvm.metadata\"\n\n")
+	}
+
+	// 8. Metadata (branch weights for cold bounds-check failure paths -> IRCE!)
+	g.buf.WriteString("!0 = !{!\"branch_weights\", i32 1, i32 100000}\n")
+	if g.hasAsyncFuncs() {
+		// An await's suspension (34): resuming is the common case. Without
+		// it every await halves the block frequency, and LLVM's frame
+		// elision (CoroAnnotationElide) skips the later awaits as cold.
+		g.buf.WriteString("!999999001 = !{!\"branch_weights\", i32 1, i32 1000, i32 1}\n")
+		g.buf.WriteString("!999999002 = !{!\"branch_weights\", i32 1, i32 1000}\n")
+	}
+	g.finishDebugModule()
+
+	// Assemble final module: types + constants + body
+	return g.typeBuf.String() + g.constBuf.String() + "\n" + g.buf.String() + g.externDecls.String()
+}
+
+func (g *const Codegen) findClosureByFunc(fid int) int {
+	for i := 0; i < len(g.chk.Closures); i++ {
+		if g.chk.Closures[i].FuncID == fid {
+			return i
+		}
+	}
+	return -1
+}
+
+func (g *Codegen) emitRuntimeDecls() {
+	if g.hasAsyncFuncs() {
+		// LLVM's switched-resume coroutines (34). Declared only when some
+		// function is async: the bridge runs the coroutine passes even
+		// unoptimized when the module has llvm.coro.id.
+		g.buf.WriteString("declare token @llvm.coro.id(i32, ptr, ptr, ptr)\n")
+		g.buf.WriteString("declare i64 @llvm.coro.size.i64()\n")
+		g.buf.WriteString("declare i1 @llvm.coro.alloc(token)\n")
+		g.buf.WriteString("declare ptr @llvm.coro.begin(token, ptr)\n")
+		g.buf.WriteString("declare i8 @llvm.coro.suspend(token, i1)\n")
+		g.buf.WriteString("declare ptr @llvm.coro.free(token, ptr)\n")
+		g.buf.WriteString("declare void @llvm.coro.end(ptr, i1, token)\n")
+		g.buf.WriteString("declare i1 @llvm.coro.done(ptr)\n")
+		g.buf.WriteString("declare void @llvm.coro.resume(ptr)\n")
+		g.buf.WriteString("declare void @llvm.coro.destroy(ptr)\n")
+		g.buf.WriteString("declare ptr @goc_coro_alloc(i64)\n")
+		g.buf.WriteString("declare void @goc_coro_free(ptr)\n")
+		g.buf.WriteString("declare ptr @goc_future_cx_get()\n")
+		g.buf.WriteString("declare ptr @goc_coro_slot_alloc(i64)\n")
+	}
+	g.buf.WriteString("declare ptr @goc_alloc(" + g.iw() + ", " + g.iw() + ")\n")
+	g.buf.WriteString("declare ptr @goc_zalloc(" + g.iw() + ", " + g.iw() + ")\n")
+	g.buf.WriteString("declare void @goc_free(ptr)\n")
+	g.buf.WriteString("declare void @goc_vec_grow(ptr, " + g.iw() + ", " + g.iw() + ", " + g.iw() + ")\n")
+	g.buf.WriteString("declare void @goc_vec_append_n(ptr, " + g.iw() + ", " + g.iw() + ", ptr, " + g.iw() + ")\n")
+	g.buf.WriteString("declare i32 @goc_utf8_decode(ptr, " + g.iw() + ", " + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare void @goc_vec_make(ptr, " + g.iw() + ", " + g.iw() + ", " + g.iw() + ", " + g.iw() + ")\n")
+	// nomerge: two panic sites must never become one call with no position
+	// (LLVM folds identical calls and merges their locations), or a report
+	// names the wrong line (Spec34.1.1).
+	g.buf.WriteString("declare void @goc_panic(ptr, " + g.iw() + ") noreturn nomerge\n")
+	g.buf.WriteString("declare void @goc_bounds_fail(" + g.iw() + ", " + g.iw() + ") noreturn cold noinline nomerge\n")
+	g.buf.WriteString("declare void @goc_slice_fail(" + g.iw() + ", " + g.iw() + ", " + g.iw() + ") noreturn cold noinline nomerge\n")
+	g.buf.WriteString("declare void @goc_divzero_fail() noreturn cold noinline nomerge\n")
+	g.buf.WriteString("declare void @goc_shift_fail() noreturn cold noinline nomerge\n")
+	g.buf.WriteString("declare void @goc_nil_unwrap_fail() noreturn cold noinline nomerge\n")
+	g.buf.WriteString("declare void @goc_refcell_fail(ptr, ptr) noreturn cold noinline nomerge\n")
+	// @track_caller (Spec34.7): a failure names the call site; errors
+	// remember where they were made.
+	g.buf.WriteString("declare void @goc_set_caller(ptr)\n")
+	g.buf.WriteString("declare void @goc_panic_err(" + g.iw() + ") noreturn nomerge\n")
+	g.buf.WriteString("declare void @goc_err_set_loc(" + g.iw() + ", ptr)\n")
+	// The same checks with the values they saw (Spec34.4.5).
+	g.buf.WriteString("declare void @goc_bounds_fail_v(" + g.iw() + ", " + g.iw() + ", ptr, ptr) noreturn cold noinline nomerge\n")
+	g.buf.WriteString("declare void @goc_slice_fail_v(" + g.iw() + ", " + g.iw() + ", " + g.iw() + ", ptr, ptr) noreturn cold noinline nomerge\n")
+	g.buf.WriteString("declare void @goc_divzero_fail_v(ptr, ptr) noreturn cold noinline nomerge\n")
+	g.buf.WriteString("declare void @goc_shift_fail_v(ptr, ptr) noreturn cold noinline nomerge\n")
+	g.buf.WriteString("declare void @goc_str_from_bytes(ptr, " + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare ptr @goc_cstr_from_str(ptr)\n")
+	g.buf.WriteString("declare void @goc_cstr_check(ptr, " + g.iw() + ")\n")
+	g.buf.WriteString("declare void @goc_cstr_free(ptr)\n")
+	g.buf.WriteString("declare void @goc_str_from_cstr(ptr, ptr)\n")
+	g.buf.WriteString("declare void @goc_str_retain(ptr)\n")
+	g.buf.WriteString("declare ptr @goc_closure_new(" + g.iw() + ", " + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare void @goc_closure_retain(ptr)\n")
+	g.buf.WriteString("declare void @goc_closure_release(ptr)\n")
+	g.buf.WriteString("declare void @goc_str_release(ptr)\n")
+	g.buf.WriteString("declare void @goc_str_concat(ptr, ptr, ptr)\n")
+	g.buf.WriteString("declare i1 @goc_str_eq(ptr, ptr)\n")
+	g.buf.WriteString("declare i64 @goc_str_cmp(ptr, ptr)\n")
+	g.buf.WriteString("declare void @goc_str_slice(ptr, " + g.iw() + ", " + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare void @goc_str_from_rune(i64, ptr)\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_err_new_basic(ptr)\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_err_new_wrapped(ptr, " + g.iw() + ")\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_err_new_custom(i64, ptr, ptr, i64, ptr)\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_err_new_custom_aligned(i64, ptr, ptr, i64, i64, ptr)\n")
+	g.buf.WriteString("declare void @goc_err_retain(" + g.iw() + ")\n")
+	g.buf.WriteString("declare void @goc_err_release(" + g.iw() + ")\n")
+	// Inline checks around the counted handles' runtime calls: a static
+	// string (no owner), a nil or static error needs no call.
+	g.buf.WriteString("define internal void @goc_str_retain_i(ptr %s) alwaysinline {\n  %o = load ptr, ptr %s\n  %z = icmp eq ptr %o, null\n  br i1 %z, label %done, label %call\ncall:\n  call void @goc_str_retain(ptr %s)\n  br label %done\ndone:\n  ret void\n}\n")
+	g.buf.WriteString("define internal void @goc_str_release_i(ptr %s) alwaysinline {\n  %o = load ptr, ptr %s\n  %z = icmp eq ptr %o, null\n  br i1 %z, label %done, label %call\ncall:\n  call void @goc_str_release(ptr %s)\n  br label %done\ndone:\n  ret void\n}\n")
+	g.buf.WriteString(strings.ReplaceAll("define internal void @goc_err_retain_i(IW %e) alwaysinline {\n  %b = and IW %e, 1\n  %n = icmp eq IW %e, 0\n  %s = icmp ne IW %b, 0\n  %k = or i1 %n, %s\n  br i1 %k, label %done, label %call\ncall:\n  call void @goc_err_retain(IW %e)\n  br label %done\ndone:\n  ret void\n}\n", "IW", g.iw()))
+	g.buf.WriteString(strings.ReplaceAll("define internal void @goc_err_release_i(IW %e) alwaysinline {\n  %b = and IW %e, 1\n  %n = icmp eq IW %e, 0\n  %s = icmp ne IW %b, 0\n  %k = or i1 %n, %s\n  br i1 %k, label %done, label %call\ncall:\n  call void @goc_err_release(IW %e)\n  br label %done\ndone:\n  ret void\n}\n", "IW", g.iw()))
+	g.buf.WriteString("declare void @goc_err_message(" + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_err_unwrap(" + g.iw() + ")\n")
+	g.buf.WriteString("declare i1 @goc_err_is(" + g.iw() + ", " + g.iw() + ")\n")
+	g.buf.WriteString("declare ptr @goc_err_as(" + g.iw() + ", i64)\n")
+	g.buf.WriteString("declare ptr @goc_map_get(ptr, ptr, ptr)\n")
+	g.buf.WriteString("declare ptr @goc_map_get_or_insert(ptr, ptr, ptr)\n")
+	g.buf.WriteString("declare void @goc_map_delete(ptr, ptr, ptr)\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_map_len(ptr)\n")
+	g.buf.WriteString("declare void @goc_map_drop(ptr, ptr)\n")
+	g.buf.WriteString("declare i1 @goc_map_iter_next(ptr, ptr, ptr, ptr)\n")
+	g.buf.WriteString("declare i64 @goc_hash_bytes(ptr, " + g.iw() + ")\n")
+	g.buf.WriteString("declare i32 @memcmp(ptr, ptr, " + g.iw() + ")\n")
+	g.buf.WriteString("declare i64 @goc_hash_i8(ptr)\n")
+	g.buf.WriteString("declare i1 @goc_eq_i8(ptr, ptr)\n")
+	g.buf.WriteString("declare i64 @goc_hash_i16(ptr)\n")
+	g.buf.WriteString("declare i1 @goc_eq_i16(ptr, ptr)\n")
+	g.buf.WriteString("declare i64 @goc_hash_i32(ptr)\n")
+	g.buf.WriteString("declare i1 @goc_eq_i32(ptr, ptr)\n")
+	g.buf.WriteString("declare i64 @goc_hash_i64(ptr)\n")
+	g.buf.WriteString("declare i1 @goc_eq_i64(ptr, ptr)\n")
+	g.buf.WriteString("declare i64 @goc_hash_str(ptr)\n")
+	g.buf.WriteString("declare i1 @goc_eq_str(ptr, ptr)\n")
+	g.buf.WriteString("declare void @goc_copy_str(ptr, ptr)\n")
+	g.buf.WriteString("declare void @goc_drop_str(ptr)\n")
+	g.buf.WriteString("declare void @goc_write_stdout(ptr, " + g.iw() + ")\n")
+	g.buf.WriteString("declare void @goc_write_stderr(ptr, " + g.iw() + ")\n")
+	g.buf.WriteString("declare void @goc_fmt_int(i64, i32, i1, ptr)\n")
+	g.buf.WriteString("declare void @goc_fmt_uint(i64, i32, i1, ptr)\n")
+	g.buf.WriteString("declare void @goc_fmt_float(double, i32, i32, ptr)\n")
+	g.buf.WriteString("declare void @goc_fmt_float32(double, i32, i32, ptr)\n")
+	g.buf.WriteString("declare void @goc_fmt_quote(ptr, ptr)\n")
+	g.buf.WriteString("declare double @goc_math_abs(double)\n")
+	g.buf.WriteString("declare double @goc_math_sqrt(double)\n")
+	g.buf.WriteString("declare double @goc_math_floor(double)\n")
+	g.buf.WriteString("declare double @goc_math_ceil(double)\n")
+	g.buf.WriteString("declare double @goc_math_sin(double)\n")
+	g.buf.WriteString("declare double @goc_math_cos(double)\n")
+	g.buf.WriteString("declare double @goc_math_exp(double)\n")
+	g.buf.WriteString("declare double @goc_math_log(double)\n")
+	g.buf.WriteString("declare double @goc_math_pow(double, double)\n")
+	g.buf.WriteString("declare double @goc_math_fma(double, double, double)\n")
+	g.buf.WriteString("declare i1 @goc_math_isnan(double)\n")
+	g.buf.WriteString("declare i1 @goc_math_isinf(double, i64)\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_time_sleep(i64)\n")
+	g.buf.WriteString("declare i64 @goc_time_now_ns()\n")
+	g.buf.WriteString("declare i64 @goc_net_listen(ptr, ptr)\n")
+	g.buf.WriteString("declare void @goc_net_listener_addr(i64, ptr)\n")
+	g.buf.WriteString("declare i64 @goc_net_listener_accept(i64, ptr)\n")
+	g.buf.WriteString("declare i64 @goc_net_dial(ptr, ptr)\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_net_read(i64, ptr, " + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_net_write(i64, ptr, " + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare void @goc_net_close(i64)\n")
+	g.buf.WriteString("declare void @goc_os_init_args(i32, ptr)\n")
+	g.buf.WriteString("declare i64 @goc_os_argc()\n")
+	g.buf.WriteString("declare void @goc_os_argv(i64, ptr)\n")
+	g.buf.WriteString("declare void @goc_os_getenv(ptr, ptr)\n")
+	g.buf.WriteString("declare void @goc_os_exit(" + g.iw() + ")\n")
+	g.buf.WriteString("declare void @goc_os_read_file(ptr, ptr, ptr)\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_os_write_file(ptr, ptr, " + g.iw() + ", i64)\n")
+	g.buf.WriteString("declare i64 @goc_os_create(ptr, ptr)\n")
+	g.buf.WriteString("declare i64 @goc_os_open(ptr, ptr)\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_os_file_read(i64, ptr, " + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_os_file_write(i64, ptr, " + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare void @goc_os_file_close(i64)\n")
+	g.buf.WriteString("declare ptr @goc_prof_start_cpu(ptr)\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_prof_stop_cpu(ptr, ptr)\n")
+	g.buf.WriteString("declare void @goc_prof_set_heap_rate(" + g.iw() + ")\n")
+	g.buf.WriteString("declare void @goc_prof_write_heap(ptr)\n")
+	g.buf.WriteString("declare void @goc_json_buf_append(ptr, ptr, " + g.iw() + ")\n")
+	g.buf.WriteString("declare void @goc_json_buf_byte(ptr, i8)\n")
+	g.buf.WriteString("declare ptr @goc_vec_insert_gap(ptr, " + g.iw() + ", " + g.iw() + ", " + g.iw() + ")\n")
+	g.buf.WriteString("declare void @goc_vec_remove_at(ptr, " + g.iw() + ", " + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare i8 @goc_vec_pop(ptr, " + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare void @goc_vec_truncate(ptr, " + g.iw() + ", " + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare i8 @goc_map_take(ptr, ptr, ptr, ptr)\n")
+	g.buf.WriteString("declare void @goc_map_clear(ptr, ptr)\n")
+	g.buf.WriteString("declare void @goc_json_encode_str(ptr, ptr)\n")
+	g.buf.WriteString("declare void @goc_json_encode_int(ptr, i64)\n")
+	g.buf.WriteString("declare void @goc_json_encode_float(ptr, double)\n")
+	g.buf.WriteString("declare void @goc_json_encode_bool(ptr, i1)\n")
+	g.buf.WriteString("declare void @goc_json_encode_null(ptr)\n")
+	g.buf.WriteString("declare i32 @goc_json_peek(ptr)\n")
+	g.buf.WriteString("declare i1 @goc_json_consume_byte(ptr, i8)\n")
+	g.buf.WriteString("declare i1 @goc_json_consume_null(ptr)\n")
+	g.buf.WriteString("declare void @goc_json_read_str(ptr, ptr)\n")
+	g.buf.WriteString("declare i64 @goc_json_read_int(ptr)\n")
+	g.buf.WriteString("declare double @goc_json_read_float(ptr)\n")
+	g.buf.WriteString("declare i1 @goc_json_read_bool(ptr)\n")
+	g.buf.WriteString("declare void @goc_json_skip_value(ptr)\n")
+	g.buf.WriteString("declare i64 @goc_atomic_i64_load(ptr)\n")
+	g.buf.WriteString("declare void @goc_atomic_i64_store(ptr, i64)\n")
+	g.buf.WriteString("declare i64 @goc_atomic_i64_add(ptr, i64)\n")
+	g.buf.WriteString("declare i64 @goc_atomic_i64_swap(ptr, i64)\n")
+	g.buf.WriteString("declare i1 @goc_atomic_i64_cas(ptr, i64, i64)\n")
+	g.buf.WriteString("declare void @goc_list_push_back(ptr, ptr, " + g.iw() + ")\n")
+	g.buf.WriteString("declare void @goc_list_push_front(ptr, ptr, " + g.iw() + ")\n")
+	g.buf.WriteString("declare i1 @goc_list_pop_front(ptr, ptr, " + g.iw() + ")\n")
+	g.buf.WriteString("declare i1 @goc_list_pop_back(ptr, ptr, " + g.iw() + ")\n")
+	g.buf.WriteString("declare ptr @goc_list_at(ptr, " + g.iw() + ", " + g.iw() + ")\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_list_len(ptr)\n")
+	g.buf.WriteString("declare void @goc_list_drop(ptr, " + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare ptr @goc_rc_new(ptr, " + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare void @goc_rc_retain(ptr)\n")
+	g.buf.WriteString("declare void @goc_rc_release(ptr)\n")
+	g.buf.WriteString("declare ptr @goc_rc_data(ptr)\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_rc_strong_count(ptr)\n")
+	g.buf.WriteString("declare ptr @goc_rc_downgrade(ptr)\n")
+	g.buf.WriteString("declare void @goc_weak_retain(ptr)\n")
+	g.buf.WriteString("declare void @goc_weak_release(ptr)\n")
+	g.buf.WriteString("declare ptr @goc_weak_upgrade(ptr)\n")
+	g.buf.WriteString("declare ptr @goc_mutex_new(ptr, " + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare void @goc_mutex_set_site(ptr, ptr)\n")
+	g.buf.WriteString("declare void @goc_mutex_retain(ptr)\n")
+	g.buf.WriteString("declare void @goc_mutex_release(ptr)\n")
+	g.buf.WriteString("declare ptr @goc_mutex_lock(ptr)\n")
+	g.buf.WriteString("declare void @goc_mutex_unlock(ptr)\n")
+	g.buf.WriteString("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n")
+	g.buf.WriteString("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n")
+	g.buf.WriteString("declare double @llvm.minimum.f64(double, double)\n")
+	g.buf.WriteString("declare double @llvm.maximum.f64(double, double)\n")
+	g.buf.WriteString("declare float @llvm.minimum.f32(float, float)\n")
+	g.buf.WriteString("declare float @llvm.maximum.f32(float, float)\n")
+	for _, op := range []string{"fptosi", "fptoui"} {
+		for _, it := range []string{"i8", "i16", "i32", "i64"} {
+			g.buf.WriteString("declare " + it + " @llvm." + op + ".sat." + it + ".f64(double)\n")
+			g.buf.WriteString("declare " + it + " @llvm." + op + ".sat." + it + ".f32(float)\n")
+		}
+	}
+	g.buf.WriteString("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n")
+	if g.iw() != "i64" {
+		g.buf.WriteString("declare void @llvm.memcpy.p0.p0." + g.iw() + "(ptr, ptr, " + g.iw() + ", i1)\n")
+		g.buf.WriteString("declare void @llvm.memmove.p0.p0." + g.iw() + "(ptr, ptr, " + g.iw() + ", i1)\n")
+	}
+	g.buf.WriteString("\n")
+}
+
+func (g *const Codegen) funcReturnLLVM(fid int) string {
+	nR := len(g.chk.Funcs[fid].ResultTypes)
+	if nR == 0 {
+		return "void"
+	}
+	if nR == 1 {
+		return g.llvmType(g.chk.Funcs[fid].ResultTypes[0])
+	}
+	s := "{ "
+	for i := 0; i < nR; i++ {
+		if i > 0 {
+			s += ", "
+		}
+		s += g.llvmType(g.chk.Funcs[fid].ResultTypes[i])
+	}
+	return s + " }"
+}
+
+// Wraps an `@extern("c_sym")` declaration in `std/*.goc` with a goc-ABI
+// wrapper function `@goc_<pkg>__<name>` that marshals `string` (ptr), `[]byte`
+// (ptr, i64), and `(T, error)` out-parameters automatically!
+func (g *Codegen) emitExternWrapper(fid int) {
+	wrapName := "goc_" + g.chk.pkgPrefix(g.chk.Funcs[fid].PkgID) + "__" + g.chk.Funcs[fid].Name
+	if g.chk.Funcs[fid].RecvBaseType != TInvalid {
+		wrapName = "goc_" + g.chk.pkgPrefix(g.chk.Funcs[fid].PkgID) + "__" + g.chk.TP.Types[g.chk.Funcs[fid].RecvBaseType].Name + "_" + g.chk.Funcs[fid].Name
+	}
+	if strings.HasPrefix(g.chk.Funcs[fid].LinkName, "goc_cpp_") {
+		wrapName = g.chk.Funcs[fid].LinkName
+	}
+	// Update LinkName on wrapper calls? We emit the wrapper under wrapName and keep ExternSym for the C call!
+	g.chk.Funcs[fid].LinkName = wrapName
+	cSym := g.chk.Funcs[fid].ExternSym
+	retLL := g.funcReturnLLVM(fid)
+
+	// Build parameter list of wrapper
+	var sig strings.Builder
+	sig.WriteString("define internal " + retLL + " @" + wrapName + "(")
+	argIdx := 0
+	if g.chk.Funcs[fid].RecvType != TInvalid {
+		sig.WriteString(g.llvmType(g.chk.Funcs[fid].RecvType) + " %a0")
+		argIdx = 1
+	}
+	for i := 0; i < len(g.chk.Funcs[fid].ParamTypes); i++ {
+		if argIdx > 0 {
+			sig.WriteString(", ")
+		}
+		sig.WriteString(g.llvmType(g.chk.Funcs[fid].ParamTypes[i]) + " %a" + strconv.Itoa(argIdx))
+		argIdx++
+	}
+	if g.chk.Funcs[fid].TrackCaller {
+		// Passed on to the runtime after the declared parameters (7.4).
+		if argIdx > 0 {
+			sig.WriteString(", ")
+		}
+		sig.WriteString("ptr %goc.caller")
+	}
+	sig.WriteString(") {\nentry:\n")
+
+	// Special cases for prof.StartCPU / prof.StopCPU
+	if cSym == "goc_prof_start_cpu" {
+		iw := g.iw()
+		sig.WriteString("  %ep = alloca " + iw + "\n  store " + iw + " 0, ptr %ep\n")
+		sig.WriteString("  %h = call ptr @goc_prof_start_cpu(ptr %ep)\n")
+		sig.WriteString("  %hi = ptrtoint ptr %h to i64\n  %ev = load " + iw + ", ptr %ep\n")
+		sig.WriteString("  %r0 = insertvalue { i64, " + iw + " } undef, i64 %hi, 0\n  %r1 = insertvalue { i64, " + iw + " } %r0, " + iw + " %ev, 1\n  ret { i64, " + iw + " } %r1\n}\n\n")
+		g.buf.WriteString(sig.String())
+		return
+	}
+	if cSym == "goc_prof_stop_cpu" {
+		iw := g.iw()
+		sig.WriteString("  %hp = inttoptr i64 %a0 to ptr\n  %sp = alloca %GocString\n  store %GocString zeroinitializer, ptr %sp\n")
+		sig.WriteString("  %ev = call " + iw + " @goc_prof_stop_cpu(ptr %hp, ptr %sp)\n  %sv = load %GocString, ptr %sp\n")
+		sig.WriteString("  %r0 = insertvalue { %GocString, " + iw + " } undef, %GocString %sv, 0\n  %r1 = insertvalue { %GocString, " + iw + " } %r0, " + iw + " %ev, 1\n  ret { %GocString, " + iw + " } %r1\n}\n\n")
+		g.buf.WriteString(sig.String())
+		return
+	}
+
+	// A checked entry of the toolchain's list (32 2.4): <ctype.h> takes EOF
+	// or an unsigned char, anything else is undefined behavior in C.
+	if k := g.chk.Funcs[fid].CppTrustKey; strings.HasPrefix(k, "F:") && g.chk.CppSystem[k[2:]] && cppStdListed(k[2:]) == 2 && len(g.chk.Funcs[fid].ParamTypes) == 1 {
+		g.declareRaw("goc_cctype_check", "declare void @goc_cctype_check(i64)")
+		pl := g.llvmType(g.chk.Funcs[fid].ParamTypes[0])
+		if pl == "i64" {
+			sig.WriteString("  call void @goc_cctype_check(i64 %a0)\n")
+		} else {
+			sig.WriteString("  %ck0 = sext " + pl + " %a0 to i64\n  call void @goc_cctype_check(i64 %ck0)\n")
+		}
+	}
+
+	// General C-ABI marshaling
+	cArgs := Vec[string]{}
+	aPos := 0
+	if g.chk.Funcs[fid].RecvType != TInvalid {
+		cArgs = append(cArgs, g.llvmType(g.chk.Funcs[fid].RecvType)+" %a0")
+		aPos = 1
+	}
+	cstrTemps := Vec[string]{}
+	cstrOwned := Vec[string]{}
+	for i := 0; i < len(g.chk.Funcs[fid].ParamTypes); i++ {
+		pt := g.chk.Funcs[fid].ParamTypes[i]
+		an := "%a" + strconv.Itoa(aPos)
+		aPos++
+		if i < len(g.chk.Funcs[fid].ParamCStr) && g.chk.Funcs[fid].ParamCStr[i] == 1 {
+			slot := "%sp" + strconv.Itoa(i)
+			cp := "%cp" + strconv.Itoa(i)
+			own := "%own" + strconv.Itoa(i)
+			lblChk := g.nextLbl("cstr.chk")
+			lblCopy := g.nextLbl("cstr.copy")
+			lblBorrow := g.nextLbl("cstr.borrow")
+			lblDone := g.nextLbl("cstr.done")
+			sig.WriteString("  " + slot + " = alloca %GocString\n  store %GocString " + an + ", ptr " + slot + "\n")
+			sig.WriteString("  " + cp + " = alloca ptr\n  " + own + " = alloca i1\n  store i1 0, ptr " + own + "\n")
+			sig.WriteString("  %cdp" + strconv.Itoa(i) + " = extractvalue %GocString " + an + ", 1\n")
+			sig.WriteString("  %cln" + strconv.Itoa(i) + " = extractvalue %GocString " + an + ", 2\n")
+			sig.WriteString("  %cnull" + strconv.Itoa(i) + " = icmp eq ptr %cdp" + strconv.Itoa(i) + ", null\n")
+			sig.WriteString("  br i1 %cnull" + strconv.Itoa(i) + ", label %" + lblCopy + ", label %" + lblChk + "\n")
+			// 32 2.12: a NUL inside the string panics; C would see less.
+			sig.WriteString(lblChk + ":\n  call void @goc_cstr_check(ptr %cdp" + strconv.Itoa(i) + ", " + g.iw() + " %cln" + strconv.Itoa(i) + ")\n")
+			sig.WriteString("  %cend" + strconv.Itoa(i) + " = getelementptr i8, ptr %cdp" + strconv.Itoa(i) + ", " + g.iw() + " %cln" + strconv.Itoa(i) + "\n")
+			sig.WriteString("  %cbyte" + strconv.Itoa(i) + " = load i8, ptr %cend" + strconv.Itoa(i) + "\n")
+			sig.WriteString("  %cnul" + strconv.Itoa(i) + " = icmp eq i8 %cbyte" + strconv.Itoa(i) + ", 0\n")
+			sig.WriteString("  br i1 %cnul" + strconv.Itoa(i) + ", label %" + lblBorrow + ", label %" + lblCopy + "\n")
+			sig.WriteString(lblCopy + ":\n  %ctmp" + strconv.Itoa(i) + " = call ptr @goc_cstr_from_str(ptr " + slot + ")\n")
+			sig.WriteString("  store ptr %ctmp" + strconv.Itoa(i) + ", ptr " + cp + "\n  store i1 1, ptr " + own + "\n  br label %" + lblDone + "\n")
+			sig.WriteString(lblBorrow + ":\n  store ptr %cdp" + strconv.Itoa(i) + ", ptr " + cp + "\n  br label %" + lblDone + "\n")
+			sig.WriteString(lblDone + ":\n  %cv" + strconv.Itoa(i) + " = load ptr, ptr " + cp + "\n")
+			cArgs = append(cArgs, "ptr %cv"+strconv.Itoa(i))
+			cstrTemps = append(cstrTemps, cp)
+			cstrOwned = append(cstrOwned, own)
+		} else if pt == TString {
+			slot := "%sp" + strconv.Itoa(i)
+			sig.WriteString("  " + slot + " = alloca %GocString\n  store %GocString " + an + ", ptr " + slot + "\n")
+			cArgs = append(cArgs, "ptr "+slot)
+		} else if g.chk.TP.Types[pt].Kind == TKSlice {
+			dp := "%dp" + strconv.Itoa(i)
+			ln := "%ln" + strconv.Itoa(i)
+			sig.WriteString("  " + dp + " = extractvalue %GocSlice " + an + ", 0\n")
+			sig.WriteString("  " + ln + " = extractvalue %GocSlice " + an + ", 1\n")
+			cArgs = append(cArgs, "ptr "+dp)
+			if i < len(g.chk.Funcs[fid].ParamLenBits) && g.chk.Funcs[fid].ParamLenBits[i] == 32 && g.iw() != "i32" {
+				ln32 := "%ln32_" + strconv.Itoa(i)
+				sig.WriteString("  " + ln32 + " = trunc i64 " + ln + " to i32\n")
+				cArgs = append(cArgs, "i32 "+ln32)
+			} else if g.cNarrowInt(cSym) {
+				// C's size_t is 32 bits, int 64 (docs/spec 33 3.4).
+				ln32 := "%ln32_" + strconv.Itoa(i)
+				sig.WriteString("  " + ln32 + " = trunc i64 " + ln + " to i32\n")
+				cArgs = append(cArgs, "i32 "+ln32)
+			} else {
+				// A slice's length: C's size_t (30 3.2).
+				cArgs = append(cArgs, g.iw()+" "+ln)
+			}
+		} else if pt == TBool {
+			b1 := "%b1_" + strconv.Itoa(i)
+			sig.WriteString("  " + b1 + " = icmp ne i8 " + an + ", 0\n")
+			cArgs = append(cArgs, "i1 "+b1)
+		} else if g.cNarrowInt(cSym) && g.isIntOrUint(pt) {
+			// int and uint are C's intptr_t and size_t (30 3.2): 32 bits
+			// on wasm32, where int is 64 (docs/spec 33 3.4).
+			n32 := "%n32_" + strconv.Itoa(i)
+			sig.WriteString("  " + n32 + " = trunc i64 " + an + " to i32\n")
+			cArgs = append(cArgs, "i32 "+n32)
+		} else {
+			cArgs = append(cArgs, g.llvmType(pt)+" "+an)
+		}
+	}
+
+	if g.chk.Funcs[fid].TrackCaller {
+		cArgs = append(cArgs, "ptr %goc.caller")
+	}
+	nR := len(g.chk.Funcs[fid].ResultTypes)
+	if g.chk.Funcs[fid].CppCtor {
+		// C++ constructor: placement-new into the result, then mark it live.
+		rt := g.chk.Funcs[fid].ResultTypes[0]
+		rll := g.llvmType(rt)
+		sig.WriteString("  %out = alloca " + rll + ", align " + strconv.Itoa(g.typeAlign(rt)) + "\n  store " + rll + " zeroinitializer, ptr %out\n")
+		all := Vec[string]{"ptr %out"}
+		tys := Vec[string]{"ptr"}
+		for ai := 0; ai < len(cArgs); ai++ {
+			all.push(cArgs[ai])
+			sp := strings.Index(cArgs[ai], " ")
+			tys.push(cArgs[ai][:sp])
+		}
+		g.declareRaw(cSym, "declare void @"+cSym+"("+strings.Join(tys, ", ")+")")
+		sig.WriteString("  call void @" + cSym + "(" + strings.Join(all, ", ") + ")\n")
+		sig.WriteString(g.cstrFreeCode(cstrTemps, cstrOwned))
+		if !g.chk.TP.Types[g.chk.TP.Underlying(rt)].CppTrivial {
+			sig.WriteString("  %lp = getelementptr " + rll + ", ptr %out, i32 0, i32 1\n  store i8 1, ptr %lp\n")
+		}
+		sig.WriteString("  %rv = load " + rll + ", ptr %out\n  ret " + rll + " %rv\n}\n\n")
+		g.buf.WriteString(sig.String())
+		return
+	}
+	g.declareExtern(cSym, fid, cArgs)
+	if nR == 0 {
+		sig.WriteString("  call void @" + cSym + "(" + strings.Join(cArgs, ", ") + ")\n")
+		sig.WriteString(g.cstrFreeCode(cstrTemps, cstrOwned))
+		sig.WriteString("  ret void\n}\n\n")
+	} else if nR == 1 && g.chk.Funcs[fid].ResultCStr {
+		sig.WriteString("  %rv = call ptr @" + cSym + "(" + strings.Join(cArgs, ", ") + ")\n")
+		sig.WriteString("  %out = alloca %GocString\n  call void @goc_str_from_cstr(ptr %rv, ptr %out)\n  %v = load %GocString, ptr %out\n")
+		sig.WriteString(g.cstrFreeCode(cstrTemps, cstrOwned))
+		sig.WriteString("  ret %GocString %v\n}\n\n")
+	} else if nR == 1 && g.chk.Funcs[fid].ResultTypes[0] == TString {
+		sig.WriteString("  %out = alloca %GocString\n")
+		cArgs = append(cArgs, "ptr %out")
+		sig.WriteString("  call void @" + cSym + "(" + strings.Join(cArgs, ", ") + ")\n")
+		sig.WriteString(g.cstrFreeCode(cstrTemps, cstrOwned))
+		sig.WriteString("  %rv = load %GocString, ptr %out\n  ret %GocString %rv\n}\n\n")
+	} else if nR == 1 && g.chk.Funcs[fid].ResultTypes[0] == TBool {
+		sig.WriteString("  %b = call i1 @" + cSym + "(" + strings.Join(cArgs, ", ") + ")\n")
+		sig.WriteString(g.cstrFreeCode(cstrTemps, cstrOwned))
+		sig.WriteString("  %b8 = zext i1 %b to i8\n  ret i8 %b8\n}\n\n")
+	} else if nR == 1 && g.cNarrowInt(cSym) && g.isIntOrUint(g.chk.Funcs[fid].ResultTypes[0]) {
+		// An intptr_t or size_t result widened to int (docs/spec 33 3.4).
+		ext := "sext"
+		if g.chk.TP.Underlying(g.chk.Funcs[fid].ResultTypes[0]) == TUint {
+			ext = "zext"
+		}
+		sig.WriteString("  %rv32 = call i32 @" + cSym + "(" + strings.Join(cArgs, ", ") + ")\n")
+		sig.WriteString(g.cstrFreeCode(cstrTemps, cstrOwned))
+		sig.WriteString("  %rv = " + ext + " i32 %rv32 to i64\n  ret " + retLL + " %rv\n}\n\n")
+	} else if nR == 1 {
+		sig.WriteString("  %rv = call " + retLL + " @" + cSym + "(" + strings.Join(cArgs, ", ") + ")\n")
+		sig.WriteString(g.cstrFreeCode(cstrTemps, cstrOwned))
+		sig.WriteString("  ret " + retLL + " %rv\n}\n\n")
+	} else if nR == 2 && g.chk.Funcs[fid].ResultTypes[1] == TError {
+		r0T := g.chk.Funcs[fid].ResultTypes[0]
+		if r0T == TString {
+			iw := g.iw()
+			sig.WriteString("  %out = alloca %GocString\n  %ep = alloca " + iw + "\n  store " + iw + " 0, ptr %ep\n")
+			cArgs = append(cArgs, "ptr %out")
+			cArgs = append(cArgs, "ptr %ep")
+			sig.WriteString("  call void @" + cSym + "(" + strings.Join(cArgs, ", ") + ")\n")
+			sig.WriteString(g.cstrFreeCode(cstrTemps, cstrOwned))
+			sig.WriteString("  %v0 = load %GocString, ptr %out\n  %v1 = load " + iw + ", ptr %ep\n")
+			sig.WriteString("  %r0 = insertvalue " + retLL + " undef, %GocString %v0, 0\n  %r1 = insertvalue " + retLL + " %r0, " + iw + " %v1, 1\n  ret " + retLL + " %r1\n}\n\n")
+		} else {
+			r0LL := g.llvmType(r0T)
+			iw := g.iw()
+			sig.WriteString("  %ep = alloca " + iw + "\n  store " + iw + " 0, ptr %ep\n")
+			cArgs = append(cArgs, "ptr %ep")
+			sig.WriteString("  %v0 = call " + r0LL + " @" + cSym + "(" + strings.Join(cArgs, ", ") + ")\n")
+			sig.WriteString(g.cstrFreeCode(cstrTemps, cstrOwned))
+			sig.WriteString("  %v1 = load " + iw + ", ptr %ep\n")
+			sig.WriteString("  %r0 = insertvalue " + retLL + " undef, " + r0LL + " %v0, 0\n  %r1 = insertvalue " + retLL + " %r0, " + iw + " %v1, 1\n  ret " + retLL + " %r1\n}\n\n")
+		}
+	} else {
+		// Several results, the last not an error: the C function returns
+		// the first and writes the others through trailing pointers (all
+		// of them when the first is a string), as for (T, error).
+		first := 1
+		r0LL := g.llvmType(g.chk.Funcs[fid].ResultTypes[0])
+		if g.chk.Funcs[fid].ResultTypes[0] == TString {
+			first = 0
+		}
+		for i := first; i < nR; i++ {
+			rl := g.llvmType(g.chk.Funcs[fid].ResultTypes[i])
+			sig.WriteString("  %o" + strconv.Itoa(i) + " = alloca " + rl + "\n  store " + rl + " zeroinitializer, ptr %o" + strconv.Itoa(i) + "\n")
+			cArgs = append(cArgs, "ptr %o"+strconv.Itoa(i))
+		}
+		if first == 1 {
+			sig.WriteString("  %v0 = call " + r0LL + " @" + cSym + "(" + strings.Join(cArgs, ", ") + ")\n")
+		} else {
+			sig.WriteString("  call void @" + cSym + "(" + strings.Join(cArgs, ", ") + ")\n")
+		}
+		sig.WriteString(g.cstrFreeCode(cstrTemps, cstrOwned))
+		cur := "undef"
+		for i := 0; i < nR; i++ {
+			rl := g.llvmType(g.chk.Funcs[fid].ResultTypes[i])
+			v := "%v0"
+			if i >= first {
+				v = "%v" + strconv.Itoa(i)
+				sig.WriteString("  " + v + " = load " + rl + ", ptr %o" + strconv.Itoa(i) + "\n")
+			}
+			nx := "%r" + strconv.Itoa(i)
+			sig.WriteString("  " + nx + " = insertvalue " + retLL + " " + cur + ", " + rl + " " + v + ", " + strconv.Itoa(i) + "\n")
+			cur = nx
+		}
+		sig.WriteString("  ret " + retLL + " " + cur + "\n}\n\n")
+	}
+	g.buf.WriteString(sig.String())
+}
+
+func (g *Codegen) cstrFreeCode(temps Vec[string], owned Vec[string]) string {
+	var b strings.Builder
+	for i := 0; i < len(temps); i++ {
+		cp := "%fc" + strconv.Itoa(i)
+		b.WriteString("  " + cp + " = load ptr, ptr " + temps[i] + "\n")
+		if i < len(owned) {
+			own := "%fo" + strconv.Itoa(i)
+			freeLbl := g.nextLbl("cstr.free")
+			skipLbl := g.nextLbl("cstr.skip")
+			b.WriteString("  " + own + " = load i1, ptr " + owned[i] + "\n")
+			b.WriteString("  br i1 " + own + ", label %" + freeLbl + ", label %" + skipLbl + "\n")
+			b.WriteString(freeLbl + ":\n  call void @goc_cstr_free(ptr " + cp + ")\n  br label %" + skipLbl + "\n")
+			b.WriteString(skipLbl + ":\n")
+		}
+	}
+	return b.String()
+}
+
+// declareExtern declares C symbol `cSym` for an @extern wrapper, unless it is
+// declared already: its parameters are the marshaled `cArgs` plus the out
+// pointers the result shape adds, as emitExternWrapper calls it.
+func (g *Codegen) declareExtern(cSym string, fid int, cArgs Vec[string]) {
+	if g.emittedExterns[cSym] {
+		return
+	}
+	g.emittedExterns[cSym] = true
+	var fn *const FuncInfo = &g.chk.Funcs[fid]
+	types := Vec[string]{}
+	for _, a := range cArgs {
+		sp := strings.Index(a, " ")
+		if sp < 0 {
+			types = append(types, a)
+		} else {
+			types = append(types, a[:sp])
+		}
+	}
+	ret := "void"
+	nR := len(fn.ResultTypes)
+	if nR == 1 && fn.ResultCStr {
+		ret = "ptr"
+	} else if nR == 1 && fn.ResultTypes[0] == TString {
+		types = append(types, "ptr")
+	} else if nR == 1 && fn.ResultTypes[0] == TBool {
+		ret = "i1"
+	} else if nR == 1 && g.cNarrowInt(cSym) && g.isIntOrUint(fn.ResultTypes[0]) {
+		ret = "i32"
+	} else if nR == 1 {
+		ret = g.llvmType(fn.ResultTypes[0])
+	} else if nR == 2 && fn.ResultTypes[1] == TError {
+		if fn.ResultTypes[0] == TString {
+			types = append(types, "ptr", "ptr")
+		} else {
+			ret = g.llvmType(fn.ResultTypes[0])
+			types = append(types, "ptr")
+		}
+	} else if nR >= 2 {
+		// As emitExternWrapper: the first result returned (unless a
+		// string), the others through pointers.
+		first := 1
+		if fn.ResultTypes[0] == TString {
+			first = 0
+		} else {
+			ret = g.llvmType(fn.ResultTypes[0])
+		}
+		for i := first; i < nR; i++ {
+			types = append(types, "ptr")
+		}
+	}
+	g.externDecls.WriteString("declare " + ret + " @" + cSym + "(" + strings.Join(types, ", ") + ")\n")
+}
+
+func newBuilder() strings.Builder {
+	var b strings.Builder
+	return b
+}
+
+// hasAsyncFuncs reports whether the program has an async function with a
+// body to emit.
+func (g *const Codegen) hasAsyncFuncs() bool {
+	for fid := 0; fid < len(g.chk.Funcs); fid++ {
+		var f *const FuncInfo = &g.chk.Funcs[fid]
+		if f.IsAsync && !f.IsGeneric && f.Body != NoNode {
+			return true
+		}
+	}
+	return false
+}
+
+// emitRet returns v (of LLVM type retLL) from the current function. An
+// async function stores it in its result slot and goes to its final
+// suspension point (34).
+func (g *Codegen) emitRet(retLL string, v string) {
+	if g.curFunc >= 0 && g.chk.Funcs[g.curFunc].IsAsync {
+		if retLL != "void" {
+			g.emit("store " + retLL + " " + v + ", ptr %arg.ret")
+		}
+		g.emit("br label %coro.final")
+	} else if retLL == "void" {
+		g.emit("ret void")
+	} else {
+		g.emit("ret " + retLL + " " + v)
+	}
+	g.blockClosed = true
+}
+
+func (g *Codegen) emitFunc(fid int, clID int) {
+	var sum *const MirFuncSummary = &g.mir.Funcs[fid]
+	g.curFunc = fid
+	g.curClosure = clID
+	g.tmpCounter = 0
+	g.lblCounter = 0
+	g.blockClosed = false
+	g.entryBuf = newBuilder()
+	g.fnBuf = newBuilder()
+	g.curBody = &g.mir.Bodies[fid]
+	g.registeredLocals = map[int]bool{}
+	g.curLocalMap = map[int]string{}
+	g.curLocalIsPtr = map[int]bool{}
+	g.deferSnap = map[int]string{}
+	g.deferArmed = map[int]string{}
+	g.boxCallScoped = 0
+	g.stmtTemps = Vec[string]{}
+	g.stmtTempTypes = Vec[int]{}
+	g.frameTemps = Vec[string]{}
+	g.frameTempTypes = Vec[int]{}
+	g.rangeStates = Vec[RangeState]{}
+	g.switchStates = Vec[SwitchState]{}
+	g.retVal = ""
+	g.curCancel = ""
+	g.asyncDrops = Vec[string]{}
+	g.asyncDropTypes = Vec[int]{}
+	isAsync := g.chk.Funcs[fid].IsAsync
+
+	spID := g.beginDebugFunc(fid)
+	retLL := g.funcReturnLLVM(fid)
+	if isAsync {
+		// The ramp (34): `ptr @f(ptr ret, i1 lazy, args...)` returns the
+		// coroutine's handle. lazy: a task (future.New) — suspend before
+		// the body, and own the arguments.
+		retLL = "ptr"
+		// coro.alloc is false when LLVM put this frame in the caller's
+		// (elision): then nothing is allocated, and coro.free gives null.
+		// The promise: where the coroutine is suspended and the coroutine
+		// it awaits, so a suspended task's logical stack can be read
+		// (Spec34.8.1). In the switch lowering it lies right after the
+		// resume and destroy pointers: handle+16.
+		g.fnBuf.WriteString("  %goc.prom = alloca { ptr, ptr }, align 8\n")
+		g.fnBuf.WriteString("  %coro.id = call token @llvm.coro.id(i32 8, ptr %goc.prom, ptr null, ptr null)\n")
+		g.fnBuf.WriteString("  %coro.need = call i1 @llvm.coro.alloc(token %coro.id)\n")
+		g.fnBuf.WriteString("  br i1 %coro.need, label %coro.alloc, label %coro.begin\n")
+		g.fnBuf.WriteString("coro.alloc:\n")
+		g.fnBuf.WriteString("  %coro.sz = call i64 @llvm.coro.size.i64()\n")
+		g.fnBuf.WriteString("  %coro.dyn = call ptr @goc_coro_alloc(i64 %coro.sz)\n")
+		g.fnBuf.WriteString("  br label %coro.begin\n")
+		g.fnBuf.WriteString("coro.begin:\n")
+		g.fnBuf.WriteString("  %coro.mem = phi ptr [ null, %entry ], [ %coro.dyn, %coro.alloc ]\n")
+		g.fnBuf.WriteString("  %coro.h = call ptr @llvm.coro.begin(token %coro.id, ptr %coro.mem)\n")
+		// Not suspended anywhere yet (a task before its first poll).
+		g.fnBuf.WriteString("  store { ptr, ptr } zeroinitializer, ptr %goc.prom\n")
+	}
+	var hdr strings.Builder
+	if g.chk.Funcs[fid].IsInterrupt || g.chk.Funcs[fid].ExportSym != "" {
+		hdr.WriteString("define " + retLL + " @" + g.chk.Funcs[fid].LinkName + "(")
+	} else {
+		hdr.WriteString("define internal " + retLL + " @" + g.chk.Funcs[fid].LinkName + "(")
+	}
+	argPos := 0
+	if clID >= 0 {
+		hdr.WriteString("ptr %arg.env")
+		argPos++
+	}
+	if isAsync {
+		if argPos > 0 {
+			hdr.WriteString(", ")
+		}
+		hdr.WriteString("ptr %arg.ret, i1 %arg.lazy")
+		argPos += 2
+	}
+	for lid := 0; lid < len(sum.Locals); lid++ {
+		ml := sum.Locals[lid]
+		if !ml.IsParam {
+			continue
+		}
+		if argPos > 0 {
+			hdr.WriteString(", ")
+		}
+		an := "%arg." + strconv.Itoa(lid)
+		if ml.IsConstRef {
+			var ti *const TypeInfo = &g.chk.TP.Types[ml.Type]
+			// noalias only where the caller passes a fresh copy (copyable
+			// types): a move-only or plain argument is passed in place and
+			// may be the receiver too (`m.Mul(m, x)`), written by the callee.
+			na := ""
+			if ti.NeedsCopy {
+				na = "noalias "
+			}
+			hdr.WriteString("ptr " + na + "readonly align " + strconv.Itoa(ti.Align) + " dereferenceable(" + strconv.Itoa(ti.Size) + ") " + an)
+			g.curLocalMap[lid] = an
+			g.curLocalIsPtr[lid] = false
+			if isAsync {
+				g.asyncRefParam(lid, an)
+			}
+		} else if ml.IsBorrowRef {
+			hdr.WriteString("ptr " + an)
+			g.curLocalMap[lid] = an
+			g.curLocalIsPtr[lid] = false
+			if isAsync {
+				g.asyncRefParam(lid, an)
+			}
+		} else {
+			llT := g.llvmType(ml.Type)
+			hdr.WriteString(llT + " " + an)
+			slot := "%l." + strconv.Itoa(lid)
+			g.emitEntryAllocaAlign(slot, llT, g.typeAlign(ml.Type))
+			g.fnBuf.WriteString("  store " + llT + " " + an + ", ptr " + slot + "\n")
+			g.curLocalMap[lid] = slot
+			g.curLocalIsPtr[lid] = false
+			if isAsync && !ml.IsVarParam && g.chk.TP.Types[ml.Type].NeedsDrop {
+				// A task owns its arguments: the value passed, dropped when
+				// the frame is destroyed (the body only borrows it, or
+				// works on its own copy).
+				lc := "%lc." + strconv.Itoa(lid)
+				g.emitEntryAllocaAlign(lc, llT, g.typeAlign(ml.Type))
+				g.fnBuf.WriteString("  store " + llT + " " + an + ", ptr " + lc + "\n")
+				g.asyncDrops = append(g.asyncDrops, lc)
+				g.asyncDropTypes = append(g.asyncDropTypes, ml.Type)
+			}
+		}
+		argPos++
+	}
+	if g.chk.Funcs[fid].TrackCaller {
+		// The call site its caller passes (Spec34.7.1).
+		if argPos > 0 {
+			hdr.WriteString(", ")
+		}
+		hdr.WriteString("ptr %goc.caller")
+		argPos++
+	}
+	// LLVM wants the section before the !dbg attachment.
+	hdr.WriteString(")")
+	if isAsync {
+		hdr.WriteString(" presplitcoroutine")
+	}
+	if spID >= 0 && g.chk.Funcs[fid].LinkName == "goc_main" {
+		// Kept out of the C main, which has no debug info: inlined there,
+		// main.main would lose its lines in goc.pcln (Spec34.2).
+		hdr.WriteString(" noinline")
+	}
+	if g.chk.Funcs[fid].Section != "" {
+		hdr.WriteString(" section \"" + g.sectionName(g.chk.Funcs[fid].Section, true) + "\"")
+		g.usedSyms = append(g.usedSyms, "@"+g.chk.Funcs[fid].LinkName)
+	}
+	if spID >= 0 {
+		hdr.WriteString(" !dbg !" + strconv.Itoa(spID))
+	}
+	hdr.WriteString(" {\nentry:\n")
+
+	// Emit debug local declarations for parameters
+	if spID >= 0 {
+		for lid := 0; lid < len(sum.Locals); lid++ {
+			ml := sum.Locals[lid]
+			if ml.IsParam {
+				if slot, ok := g.curLocalMap[lid]; ok {
+					g.emitDebugLocalVar(lid, slot, ml, g.chk.Funcs[fid].FileID)
+				}
+			}
+		}
+	}
+
+	// A parameter passed by pointer is used through a zero-offset GEP, not
+	// %arg.N itself. With -sanitize=address at -O0 (no mem2reg), ASan takes
+	// any entry-block store of an argument into an alloca it does not
+	// instrument for that alloca's initializer and moves it to the top of
+	// the function, ahead of the zero-initialization below: `p := &data`
+	// (data a *const parameter) then left p nil. A GEP is not an argument,
+	// so the store stays where it is; -O1 folds the GEP away.
+	if !isAsync {
+		for lid := 0; lid < len(sum.Locals); lid++ {
+			ml := sum.Locals[lid]
+			if ml.IsParam && (ml.IsConstRef || ml.IsBorrowRef) {
+				ap := "%argp." + strconv.Itoa(lid)
+				g.fnBuf.WriteString("  " + ap + " = getelementptr i8, ptr %arg." + strconv.Itoa(lid) + ", i64 0\n")
+				g.curLocalMap[lid] = ap
+			}
+		}
+	}
+
+	// Allocate all non-param locals in entry block (zero-initialized!)
+	nCaps := 0
+	for lid := 0; lid < len(sum.Locals); lid++ {
+		ml := sum.Locals[lid]
+		if ml.IsParam {
+			continue
+		}
+		slot := "%l." + strconv.Itoa(lid)
+		// Check if this local is a closure capture!
+		if clID >= 0 {
+			// The closure's captures are its first locals marked
+			// IsCapture, in the order of cl.Captures; a variable of the
+			// closure with the same name is its own.
+			capIdx := -1
+			if lid < len(g.chk.Funcs[fid].Locals) && g.chk.Funcs[fid].Locals[lid].IsCapture {
+				capIdx = nCaps
+				nCaps++
+			}
+			if capIdx >= 0 && capIdx < len(g.chk.Closures[clID].Captures) {
+				cap := g.chk.Closures[clID].Captures[capIdx]
+				envT := "%Env." + strconv.Itoa(clID)
+				if cap.ByRef {
+					// Load outer variable pointer from env struct
+					ep := g.nextTmp()
+					g.fnBuf.WriteString("  " + ep + " = getelementptr " + envT + ", ptr %arg.env, i32 0, i32 " + strconv.Itoa(capIdx) + "\n")
+					g.fnBuf.WriteString("  " + slot + " = load ptr, ptr " + ep + "\n")
+					g.curLocalMap[lid] = slot
+					g.curLocalIsPtr[lid] = false
+				} else {
+					ep := g.nextTmp()
+					g.fnBuf.WriteString("  " + ep + " = getelementptr " + envT + ", ptr %arg.env, i32 0, i32 " + strconv.Itoa(capIdx) + "\n")
+					g.curLocalMap[lid] = ep
+					g.curLocalIsPtr[lid] = false
+				}
+				continue
+			}
+		}
+		llT := g.llvmType(ml.Type)
+		if llT != "void" {
+			g.emitEntryAllocaAlign(slot, llT, g.typeAlign(ml.Type))
+			g.fnBuf.WriteString("  store " + llT + " zeroinitializer, ptr " + slot + "\n")
+			g.curLocalMap[lid] = slot
+			if spID >= 0 {
+				g.emitDebugLocalVar(lid, slot, ml, g.chk.Funcs[fid].FileID)
+			}
+		}
+	}
+
+	// A changed by-value parameter becomes the callee's own copy.
+	for lid := 0; lid < len(sum.Locals); lid++ {
+		if sum.Locals[lid].IsParam && sum.Locals[lid].IsVarParam && sum.Locals[lid].NeedsDrop {
+			g.registeredLocals[lid] = true
+		}
+		if sum.Locals[lid].OwnCopy {
+			if slot, ok := g.curLocalMap[lid]; ok {
+				g.emitCopyRetain(slot, sum.Locals[lid].Type)
+				g.registeredLocals[lid] = true
+			}
+		}
+	}
+
+	if isAsync {
+		// A task suspends before its body; cancelled there, it runs the
+		// root scope's cleanup (its owned parameters, 34 AO8).
+		initCancel := "coro.cleanup"
+		if g.curBody.InitCancel > 0 {
+			initCancel = g.mirLabel(g.curBody.InitCancel - 1)
+		}
+		g.fnBuf.WriteString("  br i1 %arg.lazy, label %coro.init, label %coro.body, !prof !999999002\n")
+		g.fnBuf.WriteString("coro.init:\n")
+		g.fnBuf.WriteString("  %coro.s0 = call i8 @llvm.coro.suspend(token none, i1 false)\n")
+		g.fnBuf.WriteString("  switch i8 %coro.s0, label %coro.ret [ i8 0, label %coro.body i8 1, label %" + initCancel + " ]\n")
+		g.fnBuf.WriteString("coro.body:\n")
+	}
+
+	// Code generation now consumes the explicit MIR CFG: labels, statements,
+	// branches and scope-exit cleanup all come from compiler/mir.goc.
+	g.emitMirBody()
+
+	if isAsync {
+		g.emitAsyncEpilogue()
+	}
+
+	g.buf.WriteString(hdr.String())
+	g.buf.WriteString(g.entryBuf.String())
+	g.buf.WriteString(g.fnBuf.String())
+	g.buf.WriteString("}\n\n")
+	g.curFunc = -1
+	g.curClosure = -1
+	g.dbg.curSP = -1
+	g.dbg.curLoc = -1
+}
+
+// asyncRefParam: a parameter of an async function passed by
+// pointer. Awaited directly, the pointer stays good (the caller waits in the
+// call); a task (lazy) outlives the caller's temporary, so the ramp copies
+// the value into the frame and the task owns it.
+func (g *Codegen) asyncRefParam(lid int, an string) {
+	ml := g.mir.Funcs[g.curFunc].Locals[lid]
+	llT := g.llvmType(ml.Type)
+	lcv := "%lcv." + strconv.Itoa(lid)
+	g.emitEntryAllocaAlign(lcv, llT, g.typeAlign(ml.Type))
+	cp := g.nextLbl("coro.cp")
+	cpd := g.nextLbl("coro.cpd")
+	v := g.nextTmp()
+	g.fnBuf.WriteString("  br i1 %arg.lazy, label %" + cp + ", label %" + cpd + "\n")
+	g.fnBuf.WriteString(cp + ":\n  " + v + " = load " + llT + ", ptr " + an + "\n")
+	g.fnBuf.WriteString("  store " + llT + " " + v + ", ptr " + lcv + "\n  br label %" + cpd + "\n")
+	ref := "%ref." + strconv.Itoa(lid)
+	g.fnBuf.WriteString(cpd + ":\n  " + ref + " = select i1 %arg.lazy, ptr " + lcv + ", ptr " + an + "\n")
+	g.curLocalMap[lid] = ref
+	if g.chk.TP.Types[ml.Type].NeedsDrop {
+		g.asyncDrops = append(g.asyncDrops, lcv)
+		g.asyncDropTypes = append(g.asyncDropTypes, ml.Type)
+	}
+}
+
+// emitAsyncEpilogue ends an async function: the final suspension point
+// (the result is in its slot; the awaiting caller or the executor reads it
+// and destroys the frame), the cleanup a destroyed frame runs, and the
+// return to whoever resumed it.
+func (g *Codegen) emitAsyncEpilogue() {
+	g.fnBuf.WriteString("coro.final:\n")
+	g.fnBuf.WriteString("  %coro.sf = call i8 @llvm.coro.suspend(token none, i1 true)\n")
+	g.fnBuf.WriteString("  switch i8 %coro.sf, label %coro.ret [ i8 0, label %coro.unreach i8 1, label %coro.cleanup ]\n")
+	g.fnBuf.WriteString("coro.unreach:\n  unreachable\n")
+	g.fnBuf.WriteString("coro.cleanup:\n")
+	if len(g.asyncDrops) > 0 {
+		g.fnBuf.WriteString("  br i1 %arg.lazy, label %coro.owned, label %coro.dealloc\n")
+		g.fnBuf.WriteString("coro.owned:\n")
+		for i := len(g.asyncDrops) - 1; i >= 0; i-- {
+			h := g.ensureDropHelper(g.asyncDropTypes[i])
+			g.fnBuf.WriteString("  call void " + h + "(ptr " + g.asyncDrops[i] + ")\n")
+		}
+	}
+	g.fnBuf.WriteString("  br label %coro.dealloc\n")
+	g.fnBuf.WriteString("coro.dealloc:\n")
+	g.fnBuf.WriteString("  %coro.fm = call ptr @llvm.coro.free(token %coro.id, ptr %coro.h)\n")
+	g.fnBuf.WriteString("  call void @goc_coro_free(ptr %coro.fm)\n")
+	g.fnBuf.WriteString("  br label %coro.ret\n")
+	g.fnBuf.WriteString("coro.ret:\n")
+	g.fnBuf.WriteString("  call void @llvm.coro.end(ptr %coro.h, i1 false, token none)\n")
+	g.fnBuf.WriteString("  ret ptr %coro.h\n")
+}
+
+// cancelLabel is where an await in the current block goes when the task
+// is cancelled there (34 AO7). Without one (an await MIR gave no cancel
+// block) the frame is freed without running the cleanup: a leak, not an
+// error (22 AD2).
+func (g *const Codegen) cancelLabel() string {
+	if g.curCancel != "" {
+		return g.curCancel
+	}
+	return "coro.cleanup"
+}
+
+// emitAwaitHandle waits for the coroutine h, started by its ramp (34): while
+// it is not at its final suspension point, suspend this function and resume
+// h when resumed. Cancelled meanwhile, h is destroyed (it returns where it
+// is suspended), then onCancel runs and this function is cancelled too.
+// At the end h is destroyed (its result is in its slot).
+// noteSuspension: before a suspension, the promise records the await's
+// position and the coroutine awaited (null for a leaf) (Spec34.8.1).
+func (g *Codegen) noteSuspension(site string, child string) {
+	g.emit("store ptr " + site + ", ptr %goc.prom")
+	cp := g.nextTmp()
+	g.emit(cp + " = getelementptr { ptr, ptr }, ptr %goc.prom, i32 0, i32 1")
+	g.emit("store ptr " + child + ", ptr " + cp)
+}
+
+// awaitSiteSym: the static record of the await being emitted.
+func (g *Codegen) awaitSiteSym(eid int) string {
+	if eid < 0 || eid >= len(g.chk.Prog.Tree.Exprs) {
+		return "null"
+	}
+	return g.callerLocArg(eid)
+}
+
+func (g *Codegen) emitAwaitHandle(h string, onCancel Vec[string]) {
+	loop := g.nextLbl("aw.loop")
+	susp := g.nextLbl("aw.susp")
+	res := g.nextLbl("aw.res")
+	cnl := g.nextLbl("aw.cancel")
+	fin := g.nextLbl("aw.fin")
+	g.emitLabel(loop)
+	d := g.nextTmp()
+	g.emit(d + " = call i1 @llvm.coro.done(ptr " + h + ")")
+	g.emit("br i1 " + d + ", label %" + fin + ", label %" + susp)
+	g.blockClosed = true
+	g.emitLabel(susp)
+	site := g.awaitSite
+	if site == "" {
+		site = "null"
+	}
+	g.noteSuspension(site, h)
+	s := g.nextTmp()
+	g.emit(s + " = call i8 @llvm.coro.suspend(token none, i1 false)")
+	g.emit("switch i8 " + s + ", label %coro.ret [ i8 0, label %" + res + " i8 1, label %" + cnl + " ], !prof !999999001")
+	g.blockClosed = true
+	g.emitLabel(res)
+	g.emit("call void @llvm.coro.resume(ptr " + h + ")")
+	g.emit("br label %" + loop)
+	g.blockClosed = true
+	g.emitLabel(cnl)
+	g.emit("call void @llvm.coro.destroy(ptr " + h + ")")
+	for _, line := range onCancel {
+		g.emit(line)
+	}
+	g.emitCancelTemps()
+	g.emit("br label %" + g.cancelLabel())
+	g.blockClosed = true
+	g.emitLabel(fin)
+	g.emit("call void @llvm.coro.destroy(ptr " + h + ")")
+}
+
+// emitAwaitLeaf: `await e` where e's result is a leaf (34 AO9). The value
+// lives in the frame until the await completes or is cancelled; its Poll
+// method is called with the polled task's Context until Ready.
+func (g *Codegen) emitAwaitLeaf(eid int) (string, int) {
+	res := g.resOf(eid)
+	pollFn := res.TargetID
+	leafT := res.ExtraID
+	rT := res.Type
+	x := g.chk.stripParens(g.chk.Prog.Tree.Exprs[eid].X)
+	lv := g.emitExpr(x, leafT)
+	leafLL := g.llvmType(leafT)
+	slot := g.newAlloca(leafLL)
+	g.emit("store " + leafLL + " " + lv + ", ptr " + slot)
+	pollT := g.chk.Funcs[pollFn].ResultTypes[0]
+	pollLL := g.llvmType(pollT)
+	pslot := g.newAlloca(pollLL)
+	loop := g.nextLbl("leaf.loop")
+	susp := g.nextLbl("leaf.susp")
+	cnl := g.nextLbl("leaf.cancel")
+	fin := g.nextLbl("leaf.fin")
+	g.emitLabel(loop)
+	cx := g.nextTmp()
+	g.emit(cx + " = call ptr @goc_future_cx_get()")
+	pv := g.nextTmp()
+	g.emit(pv + " = call " + pollLL + " @" + g.chk.Funcs[pollFn].LinkName + "(ptr " + slot + ", ptr " + cx + ")")
+	g.emit("store " + pollLL + " " + pv + ", ptr " + pslot)
+	tp := g.nextTmp()
+	g.emit(tp + " = getelementptr " + pollLL + ", ptr " + pslot + ", i32 0, i32 0")
+	tag := g.nextTmp()
+	g.emit(tag + " = load i8, ptr " + tp)
+	isReady := g.nextTmp()
+	g.emit(isReady + " = icmp eq i8 " + tag + ", 0")
+	g.emit("br i1 " + isReady + ", label %" + fin + ", label %" + susp)
+	g.blockClosed = true
+	g.emitLabel(susp)
+	leafSite := g.awaitSiteSym(eid)
+	g.noteSuspension(leafSite, "null")
+	s := g.nextTmp()
+	g.emit(s + " = call i8 @llvm.coro.suspend(token none, i1 false)")
+	g.emit("switch i8 " + s + ", label %coro.ret [ i8 0, label %" + loop + " i8 1, label %" + cnl + " ], !prof !999999001")
+	g.blockClosed = true
+	g.emitLabel(cnl)
+	if g.chk.TP.Types[leafT].NeedsDrop {
+		dropHelper2 := g.ensureDropHelper(leafT)
+		g.emit("call void " + dropHelper2 + "(ptr " + slot + ")")
+	}
+	g.emitCancelTemps()
+	g.emit("br label %" + g.cancelLabel())
+	g.blockClosed = true
+	g.emitLabel(fin)
+	if g.chk.TP.Types[leafT].NeedsDrop {
+		dropHelper := g.ensureDropHelper(leafT)
+		g.emit("call void " + dropHelper + "(ptr " + slot + ")")
+	}
+	rLL := g.llvmType(rT)
+	if rLL == "void" || rT == TVoid {
+		return "0", TVoid
+	}
+	pp := g.nextTmp()
+	g.emit(pp + " = getelementptr " + pollLL + ", ptr " + pslot + ", i32 0, i32 1")
+	rv := g.nextTmp()
+	g.emit(rv + " = load " + rLL + ", ptr " + pp)
+	return rv, rT
+}
+
+// deferArgs lists the argument expressions of the deferred call `eid`.
+func (g *const Codegen) deferArgs(eid int) Vec[int] {
+	out := Vec[int]{}
+	for eid != NoNode && g.chk.Prog.Tree.Exprs[eid].Kind == ExParen {
+		eid = g.chk.Prog.Tree.Exprs[eid].X
+	}
+	if eid == NoNode || g.chk.Prog.Tree.Exprs[eid].Kind != ExCall {
+		return out
+	}
+	// The function value or the method's receiver is evaluated at the
+	// defer statement too (Go): `defer f(x)` calls the f of that moment.
+	funID := g.chk.Prog.Tree.Exprs[eid].X
+	fres := g.resOf(funID)
+	cres := g.resOf(eid)
+	if fres.Kind == ResMethod || fres.Kind == ResIfaceMethod {
+		recv := g.chk.Prog.Tree.Exprs[funID].X
+		rt := g.resOf(recv).Type
+		intMut := rt > TInvalid && rt < len(g.chk.TP.Types) && g.chk.TP.Types[rt].HasIntMut
+		if !intMut && (fres.Kind == ResIfaceMethod || fres.AutoDeref || !g.chk.Funcs[fres.TargetID].RecvIsPtr) {
+			out = append(out, recv)
+		}
+	} else if cres.Kind != ResBuiltin && cres.Kind != ResTypeConv && cres.Kind != ResEnumVariant && cres.Kind != ResConst &&
+		fres.Kind != ResFunc && fres.Kind != ResBuiltin {
+		ft := fres.Type
+		if ft > TInvalid && ft < len(g.chk.TP.Types) && g.chk.TP.Types[g.chk.TP.Underlying(ft)].Kind == TKFunc {
+			out = append(out, funID)
+		}
+	}
+	for _, a := range g.chk.Prog.Tree.Exprs[eid].Args {
+		out = append(out, a)
+	}
+	return out
+}
+
+// snapshotDeferArgs evaluates the arguments of a deferred call now, as Go
+// does, into entry-block slots that the call reads when it runs at scope
+// exit. Constants need no snapshot; values that own a resource (a Vec, a
+// map) are not copied and are read when the call runs, as the borrow they
+// pass keeps them unchanged until then.
+func (g *Codegen) snapshotDeferArgs(eid int) {
+	// The cleanup at scope exit runs this call only if the defer statement
+	// ran: a goto can jump past it (to a label later in the same block).
+	deferArmedSlot := g.deferArmedSlot(eid)
+	g.emit("store i1 1, ptr " + deferArmedSlot)
+	for _, a := range g.deferArgs(eid) {
+		ak := g.chk.Prog.Tree.Exprs[a].Kind
+		if ak == ExIntLit || ak == ExFloatLit || ak == ExStringLit || ak == ExRuneLit || ak == ExFuncLit {
+			continue
+		}
+		res := g.resOf(a)
+		at := res.Type
+		if res.Kind == ResConst || at == TInvalid || at == TVoid || g.chk.TP.IsUntyped(at) {
+			continue
+		}
+		if g.chk.TP.OwnsResource(at) {
+			continue
+		}
+		// A move-only value (`func() & Owned`, context.CancelFunc) cannot
+		// be copied into a snapshot either: read it when the call runs.
+		if ut := g.chk.TP.Underlying(at); g.chk.TP.Types[ut].NeedsDrop && !g.chk.TP.Types[ut].NeedsCopy && ut != TString {
+			continue
+		}
+		llT := g.llvmType(at)
+		if llT == "void" {
+			continue
+		}
+		// emitExpr already gives a reference of its own (or a new value),
+		// which emitRunDefer drops after the call.
+		v := g.emitExpr(a, at)
+		slot := g.newAllocaForType(at)
+		g.emit("store " + llT + " " + v + ", ptr " + slot)
+		g.deferSnap[a] = slot
+	}
+}
+
+// packageInitOrder lists the package IDs so that each comes after the
+// packages it imports.
+func (g *const Codegen) packageInitOrder() Vec[int] {
+	order := Vec[int]{}
+	state := map[int]int{} // 1 visiting, 2 done
+	for pid := 0; pid < len(g.chk.Prog.Packages); pid++ {
+		g.visitPackage(pid, &order, &state)
+	}
+	return order
+}
+
+func (g *const Codegen) visitPackage(pid int, order *Vec[int], state *map[int]int) {
+	if (*state)[pid] != 0 {
+		return
+	}
+	(*state)[pid] = 1
+	var imps *const Vec[string] = &g.chk.Prog.Packages[pid].Imports
+	for i := 0; i < len(imps); i++ {
+		dep, ok := g.chk.Prog.ByPath[imps[i]]
+		if ok {
+			g.visitPackage(dep, order, state)
+		}
+	}
+	(*state)[pid] = 2
+	*order = append(*order, pid)
+}
+
+// emitCppCtorsIn runs the default constructors of the C++ objects held in
+// the zeroed value at slot (type tid): itself, the fields of a struct, the
+// elements of an array, and marks each live (a C++ object in a
+// struct, an array or a global was once left unconstructed).
+func (g *Codegen) emitCppCtorsIn(slot string, tid int) {
+	if !g.chk.cppNeedsCtor(tid, 0) {
+		return
+	}
+	u := g.chk.TP.Underlying(tid)
+	if sym := g.chk.cppDefaultCtor(u); sym != "" {
+		g.declareRaw(sym, "declare void @"+sym+"(ptr)")
+		g.emit("call void @" + sym + "(ptr " + slot + ")")
+		if !g.chk.TP.Types[u].CppTrivial {
+			lp := g.nextTmp()
+			g.emit(lp + " = getelementptr " + g.llvmType(u) + ", ptr " + slot + ", i32 0, i32 1")
+			g.emit("store i8 1, ptr " + lp)
+		}
+		return
+	}
+	switch g.chk.TP.Types[u].Kind {
+	case TKStruct:
+		for fi := 0; fi < len(g.chk.TP.Types[u].Fields); fi++ {
+			if g.chk.cppNeedsCtor(g.chk.TP.Types[u].Fields[fi].Type, 0) {
+				fp := g.nextTmp()
+				g.emit(fp + " = getelementptr " + g.llvmType(u) + ", ptr " + slot + ", i32 0, i32 " + strconv.Itoa(g.fieldIdx(u, fi)))
+				g.emitCppCtorsIn(fp, g.chk.TP.Types[u].Fields[fi].Type)
+			}
+		}
+	case TKArray:
+		for ei := 0; ei < g.chk.TP.Types[u].ArrayLen; ei++ {
+			ep := g.nextTmp()
+			g.emit(ep + " = getelementptr " + g.llvmType(u) + ", ptr " + slot + ", i32 0, i64 " + strconv.Itoa(ei))
+			g.emitCppCtorsIn(ep, g.chk.TP.Types[u].Elem)
+		}
+	}
+}
+
+func (g *Codegen) emitGlobalInitAndMain() {
+	g.buf.WriteString("define internal void @goc_global_init() {\nentry:\n")
+	// Initialize non-static-error package globals
+	g.curFunc = -1
+	g.curClosure = -1
+	g.tmpCounter = 0
+	g.lblCounter = 0
+	g.blockClosed = false
+	g.entryBuf = newBuilder()
+	g.fnBuf = newBuilder()
+	// Packages initialize in dependency order (imports first), as in Go:
+	// a package's variables each after those it uses (sema's
+	// GlobalInitOrder), then its init functions.
+	order := g.packageInitOrder()
+	for oi := 0; oi < len(order); oi++ {
+		pid := order[oi]
+		for gi := 0; gi < len(g.chk.GlobalInitOrder); gi++ {
+			gid := g.chk.GlobalInitOrder[gi]
+			gl := g.chk.Globals[gid]
+			if gl.PkgID != pid || gl.IsStaticErr || gl.InitExpr == NoNode {
+				continue
+			}
+			v := g.emitExpr(gl.InitExpr, gl.Type)
+			g.emit("store " + g.llvmType(gl.Type) + " " + v + ", ptr @" + gl.LinkName)
+			g.flushStmtTemps()
+		}
+		// `var g Cpp.T` (or a struct holding one): its constructors run
+		// with the package's initialization.
+		for gid := 0; gid < len(g.chk.Globals); gid++ {
+			gl := g.chk.Globals[gid]
+			if gl.PkgID == pid && !gl.IsStaticErr && gl.InitExpr == NoNode && g.chk.cppNeedsCtor(gl.Type, 0) {
+				g.emitCppCtorsIn("@"+gl.LinkName, gl.Type)
+			}
+		}
+		for fid := 0; fid < len(g.chk.Funcs); fid++ {
+			var fn *const FuncInfo = &g.chk.Funcs[fid]
+			if fn.PkgID != pid || fn.Name != "init" || fn.RecvType != TInvalid || fn.IsGeneric || fn.Body == NoNode || len(fn.ParamTypes) != 0 {
+				continue
+			}
+			g.emit("call void @" + fn.LinkName + "()")
+		}
+	}
+	g.buf.WriteString(g.entryBuf.String())
+	g.buf.WriteString(g.fnBuf.String())
+	g.buf.WriteString("  ret void\n}\n\n")
+
+	// WebAssembly's C ABI names main(argc, argv) `__main_argc_argv`: wasi-libc's
+	// start code (and the core runtime's _start) call it (docs/spec 33 2.3).
+	entry := "main"
+	if strings.HasPrefix(g.chk.Prog.Target, "wasm") {
+		entry = "__main_argc_argv"
+	}
+	// GOCCRASH reports name the compiler that built the program (Spec34.6.2).
+	g.buf.WriteString("@goc_compiler_version = constant [" + strconv.Itoa(len(gocVersion)+1) + " x i8] c\"" + gocVersion + "\\00\"\n")
+	g.buf.WriteString("define i32 @" + entry + "(i32 %argc, ptr %argv) {\nentry:\n")
+	g.buf.WriteString("  call void @goc_os_init_args(i32 %argc, ptr %argv)\n")
+	g.buf.WriteString("  call void @goc_global_init()\n")
+	g.buf.WriteString("  call void @goc_main()\n")
+	// main returned: the same ending as os.Exit(0) (32 AL7).
+	g.buf.WriteString("  call void @goc_os_exit(" + g.iw() + " 0)\n")
+	g.buf.WriteString("  ret i32 0\n}\n\n")
+}
+
+// ---- Drop helpers, Map descriptors, Interface vtables -----------------------
+
+func (g *Codegen) ensureDropHelper(tid int) string {
+	fn := "@goc_drop_" + strconv.Itoa(tid)
+	if g.emittedDrops[tid] {
+		return fn
+	}
+	g.emittedDrops[tid] = true
+	g.dropQueue = append(g.dropQueue, tid)
+	return fn
+}
+
+func (g *Codegen) emitQueuedDrops() {
+	for qi := 0; qi < len(g.dropQueue); qi++ {
+		tid := g.dropQueue[qi]
+		g.emitDropHelper(tid)
+	}
+	g.dropQueue = Vec[int]{}
+}
+
+func (g *Codegen) emitDropHelper(tid int) {
+	u := g.chk.TP.Underlying(tid)
+	llT := g.llvmType(tid)
+	g.buf.WriteString("define internal void @goc_drop_" + strconv.Itoa(tid) + "(ptr %p) {\nentry:\n")
+	if u == TString {
+		g.buf.WriteString("  call void @goc_str_release_i(ptr %p)\n  ret void\n}\n\n")
+		return
+	}
+	if u == TError {
+		g.buf.WriteString("  %e = load " + g.iw() + ", ptr %p\n  call void @goc_err_release_i(" + g.iw() + " %e)\n  ret void\n}\n\n")
+		return
+	}
+	if g.emitCppDrop(tid) {
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKVec {
+		elemT := g.chk.TP.Types[u].Elem
+		elemLL := g.llvmType(elemT)
+		g.buf.WriteString("  %v = load %GocVec, ptr %p\n  %dp = extractvalue %GocVec %v, 0\n  %n = extractvalue %GocVec %v, 1\n")
+		g.buf.WriteString("  %isnil = icmp eq ptr %dp, null\n  br i1 %isnil, label %done, label %freeb\n")
+		g.buf.WriteString("freeb:\n")
+		if g.chk.TP.Types[elemT].NeedsDrop {
+			elemDrop := g.ensureDropHelper(elemT)
+			iw := g.iw()
+			g.buf.WriteString("  %ip = alloca " + iw + "\n  store " + iw + " 0, ptr %ip\n  br label %loop\n")
+			g.buf.WriteString("loop:\n  %i = load " + iw + ", ptr %ip\n  %c = icmp slt " + iw + " %i, %n\n  br i1 %c, label %body, label %dofree\n")
+			g.buf.WriteString("body:\n  %ep = getelementptr " + elemLL + ", ptr %dp, " + iw + " %i\n  call void " + elemDrop + "(ptr %ep)\n")
+			g.buf.WriteString("  %ni = add " + iw + " %i, 1\n  store " + iw + " %ni, ptr %ip\n  br label %loop\n")
+			g.buf.WriteString("dofree:\n")
+		}
+		g.buf.WriteString("  call void @goc_free(ptr %dp)\n  br label %done\ndone:\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKMap {
+		descSym := g.ensureMapDesc(tid)
+		g.buf.WriteString("  %m = load ptr, ptr %p\n  call void @goc_map_drop(ptr %m, ptr " + descSym + ")\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKFunc {
+		g.buf.WriteString("  %e = load ptr, ptr %p\n  call void @goc_closure_release(ptr %e)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKMutex {
+		g.buf.WriteString("  %m = load ptr, ptr %p\n  call void @goc_mutex_release(ptr %m)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKRc {
+		g.buf.WriteString("  %r = load ptr, ptr %p\n  call void @goc_rc_release(ptr %r)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKWeak {
+		g.buf.WriteString("  %w = load ptr, ptr %p\n  call void @goc_weak_release(ptr %w)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKList {
+		elemT := g.chk.TP.Types[u].Elem
+		g.chk.TP.ComputeLayout(elemT)
+		dropSym := "null"
+		if g.chk.TP.Types[elemT].NeedsDrop {
+			dropSym = g.ensureDropHelper(elemT)
+		}
+		g.buf.WriteString("  %l = load ptr, ptr %p\n  call void @goc_list_drop(ptr %l, " + g.iw() + " " + strconv.Itoa(g.chk.TP.Types[elemT].Size) + ", ptr " + dropSym + ")\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKBox {
+		ek := g.chk.TP.Types[g.chk.TP.Underlying(g.chk.TP.Types[u].Elem)].Kind
+		if ek == TKIface {
+			g.buf.WriteString("  %bx = load %GocIface, ptr %p\n  %dp = extractvalue %GocIface %bx, 0\n  %vt = extractvalue %GocIface %bx, 1\n")
+			g.buf.WriteString("  %isnil = icmp eq ptr %dp, null\n  br i1 %isnil, label %done, label %dodrop\n")
+			g.buf.WriteString("dodrop:\n  %dfp = getelementptr { " + g.pw() + ", ptr }, ptr %vt, i32 0, i32 1\n  %df = load ptr, ptr %dfp\n")
+			g.buf.WriteString("  %hasdf = icmp ne ptr %df, null\n  br i1 %hasdf, label %calldf, label %dofree\n")
+			g.buf.WriteString("calldf:\n  call void %df(ptr %dp)\n  br label %dofree\n")
+			g.buf.WriteString("dofree:\n  call void @goc_free(ptr %dp)\n  br label %done\ndone:\n  ret void\n}\n\n")
+		} else if ek == TKFunc {
+			g.buf.WriteString("  %bx = load %GocIface, ptr %p\n  %dp = extractvalue %GocIface %bx, 0\n")
+			g.buf.WriteString("  call void @goc_closure_release(ptr %dp)\n  ret void\n}\n\n")
+		} else {
+			g.buf.WriteString("  %dp = load ptr, ptr %p\n  %isnil = icmp eq ptr %dp, null\n  br i1 %isnil, label %done, label %dodrop\n")
+			g.buf.WriteString("dodrop:\n")
+			if g.chk.TP.Types[g.chk.TP.Types[u].Elem].NeedsDrop {
+				ed := g.ensureDropHelper(g.chk.TP.Types[u].Elem)
+				g.buf.WriteString("  call void " + ed + "(ptr %dp)\n")
+			}
+			g.buf.WriteString("  call void @goc_free(ptr %dp)\n  br label %done\ndone:\n  ret void\n}\n\n")
+		}
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKRefGuard {
+		g.buf.WriteString("  %rp = load ptr, ptr %p\n  %isnil = icmp eq ptr %rp, null\n  br i1 %isnil, label %done, label %dec\n")
+		g.buf.WriteString("dec:\n  %st = load i64, ptr %rp\n  %nst = sub i64 %st, 1\n  store i64 %nst, ptr %rp\n  br label %done\ndone:\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKRefMutGuard {
+		g.buf.WriteString("  %rp = load ptr, ptr %p\n  %isnil = icmp eq ptr %rp, null\n  br i1 %isnil, label %done, label %clr\n")
+		g.buf.WriteString("clr:\n  store i64 0, ptr %rp\n  br label %done\ndone:\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKCell {
+		// The same layout as its value.
+		if g.chk.TP.Types[g.chk.TP.Types[u].Elem].NeedsDrop {
+			ed := g.ensureDropHelper(g.chk.TP.Types[u].Elem)
+			g.buf.WriteString("  call void " + ed + "(ptr %p)\n")
+		}
+		g.buf.WriteString("  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKRefCell {
+		if g.chk.TP.Types[g.chk.TP.Types[u].Elem].NeedsDrop {
+			ed := g.ensureDropHelper(g.chk.TP.Types[u].Elem)
+			g.buf.WriteString("  %vp = getelementptr " + llT + ", ptr %p, i32 0, i32 2\n  call void " + ed + "(ptr %vp)\n")
+		}
+		g.buf.WriteString("  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKStruct && g.chk.TP.Types[u].UserDrop {
+		// 22 AD4: a live value runs its drop, then its fields are dropped.
+		// A moved-out value was zeroed, live byte included.
+		g.buf.WriteString("  %lp = getelementptr " + llT + ", ptr %p, i32 0, i32 " + strconv.Itoa(g.fieldIdx(u, len(g.chk.TP.Types[u].Fields))) + "\n  %live = load i8, ptr %lp\n")
+		g.buf.WriteString("  %isl = icmp ne i8 %live, 0\n  br i1 %isl, label %run, label %done\nrun:\n  store i8 0, ptr %lp\n")
+		if fnID, ok := g.chk.Methods[strconv.Itoa(u)+":$drop"]; ok {
+			g.buf.WriteString("  call void @" + g.chk.Funcs[fnID].LinkName + "(ptr %p)\n")
+		}
+		for i := len(g.chk.TP.Types[u].Fields) - 1; i >= 0; i-- {
+			ft := g.chk.TP.Types[u].Fields[i].Type
+			if g.chk.TP.Types[ft].NeedsDrop {
+				fd := g.ensureDropHelper(ft)
+				g.buf.WriteString("  %fp" + strconv.Itoa(i) + " = getelementptr " + llT + ", ptr %p, i32 0, i32 " + strconv.Itoa(g.fieldIdx(u, i)) + "\n")
+				g.buf.WriteString("  call void " + fd + "(ptr %fp" + strconv.Itoa(i) + ")\n")
+			}
+		}
+		g.buf.WriteString("  br label %done\ndone:\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKStruct {
+		for i := len(g.chk.TP.Types[u].Fields) - 1; i >= 0; i-- {
+			ft := g.chk.TP.Types[u].Fields[i].Type
+			if g.chk.TP.Types[ft].NeedsDrop {
+				fd := g.ensureDropHelper(ft)
+				g.buf.WriteString("  %fp" + strconv.Itoa(i) + " = getelementptr " + llT + ", ptr %p, i32 0, i32 " + strconv.Itoa(g.fieldIdx(u, i)) + "\n")
+				g.buf.WriteString("  call void " + fd + "(ptr %fp" + strconv.Itoa(i) + ")\n")
+			}
+		}
+		g.buf.WriteString("  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKOpt && g.chk.TP.Types[g.chk.TP.Types[u].Elem].NeedsDrop {
+		ed := g.ensureDropHelper(g.chk.TP.Types[u].Elem)
+		if g.chk.TP.Types[u].IsNicheOpt {
+			g.buf.WriteString("  %v = load ptr, ptr %p\n  %ok = icmp ne ptr %v, null\n  br i1 %ok, label %dr, label %done\n")
+			g.buf.WriteString("dr:\n  call void " + ed + "(ptr %p)\n  br label %done\ndone:\n  ret void\n}\n\n")
+		} else {
+			g.buf.WriteString("  %tp = getelementptr " + llT + ", ptr %p, i32 0, i32 0\n  %t = load i8, ptr %tp\n  %ok = icmp ne i8 %t, 0\n  br i1 %ok, label %dr, label %done\n")
+			g.buf.WriteString("dr:\n  %vp = getelementptr " + llT + ", ptr %p, i32 0, i32 1\n  call void " + ed + "(ptr %vp)\n  br label %done\ndone:\n  ret void\n}\n\n")
+		}
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKArray && g.chk.TP.Types[g.chk.TP.Types[u].Elem].NeedsDrop {
+		ed := g.ensureDropHelper(g.chk.TP.Types[u].Elem)
+		g.buf.WriteString("  %ip = alloca i64\n  store i64 0, ptr %ip\n  br label %loop\nloop:\n  %i = load i64, ptr %ip\n  %c = icmp slt i64 %i, " + strconv.Itoa(g.chk.TP.Types[u].ArrayLen) + "\n  br i1 %c, label %body, label %done\n")
+		g.buf.WriteString("body:\n  %ep = getelementptr " + g.llvmType(g.chk.TP.Types[u].Elem) + ", ptr %p, i64 %i\n  call void " + ed + "(ptr %ep)\n  %ni = add i64 %i, 1\n  store i64 %ni, ptr %ip\n  br label %loop\ndone:\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKEnum && g.chk.TP.Types[u].PayloadSize > 0 {
+		if g.chk.TP.Types[u].UserDrop {
+			// 22 AD4: a live value runs its drop, then its payload is
+			// dropped. A moved-out value was zeroed, live byte included.
+			g.buf.WriteString("  %lp = getelementptr i8, ptr %p, i64 " + strconv.Itoa(g.chk.TP.Types[u].DropFlagOff) + "\n  %live = load i8, ptr %lp\n")
+			g.buf.WriteString("  %isl = icmp ne i8 %live, 0\n  br i1 %isl, label %run, label %done\nrun:\n  store i8 0, ptr %lp\n")
+			if fnID, ok := g.chk.Methods[strconv.Itoa(u)+":$drop"]; ok {
+				g.buf.WriteString("  call void @" + g.chk.Funcs[fnID].LinkName + "(ptr %p)\n")
+			}
+		}
+		g.buf.WriteString("  %tp = getelementptr " + llT + ", ptr %p, i32 0, i32 0\n  %tag = load i8, ptr %tp\n  switch i8 %tag, label %done [\n")
+		for i := 0; i < len(g.chk.TP.Types[u].Variants); i++ {
+			pt := g.chk.TP.Types[u].Variants[i].Payload
+			if pt != TInvalid && pt != TVoid && g.chk.TP.Types[pt].NeedsDrop {
+				g.buf.WriteString("    i8 " + strconv.Itoa(i) + ", label %v" + strconv.Itoa(i) + "\n")
+			}
+		}
+		g.buf.WriteString("  ]\n")
+		for i := 0; i < len(g.chk.TP.Types[u].Variants); i++ {
+			pt := g.chk.TP.Types[u].Variants[i].Payload
+			if pt != TInvalid && pt != TVoid && g.chk.TP.Types[pt].NeedsDrop {
+				pd := g.ensureDropHelper(pt)
+				g.buf.WriteString("v" + strconv.Itoa(i) + ":\n  %pp" + strconv.Itoa(i) + " = getelementptr " + llT + ", ptr %p, i32 0, i32 1\n")
+				g.buf.WriteString("  call void " + pd + "(ptr %pp" + strconv.Itoa(i) + ")\n  br label %done\n")
+			}
+		}
+		g.buf.WriteString("done:\n  ret void\n}\n\n")
+		return
+	}
+	g.buf.WriteString("  ret void\n}\n\n")
+}
+
+func (g *Codegen) emitCopyRetain(slot string, tid int) {
+	if g.viewNoOwn {
+		return
+	}
+	u := g.chk.TP.Underlying(tid)
+	var ti *const TypeInfo = &g.chk.TP.Types[u]
+	if !ti.NeedsDrop || !ti.NeedsCopy {
+		return
+	}
+	if u == TString {
+		g.emit("call void @goc_str_retain_i(ptr " + slot + ")")
+		return
+	}
+	if u == TError {
+		v := g.nextTmp()
+		g.emit(v + " = load " + g.iw() + ", ptr " + slot)
+		g.emit("call void @goc_err_retain_i(" + g.iw() + " " + v + ")")
+		return
+	}
+	if ti.Kind == TKFunc {
+		v := g.nextTmp()
+		g.emit(v + " = load ptr, ptr " + slot)
+		g.emit("call void @goc_closure_retain(ptr " + v + ")")
+		return
+	}
+	if ti.Kind == TKCell {
+		g.emitCopyRetain(slot, ti.Elem) // the same layout as its value
+		return
+	}
+	if ti.Kind == TKMutex {
+		v := g.nextTmp()
+		g.emit(v + " = load ptr, ptr " + slot)
+		g.emit("call void @goc_mutex_retain(ptr " + v + ")")
+		return
+	}
+	if ti.Kind == TKRc {
+		v := g.nextTmp()
+		g.emit(v + " = load ptr, ptr " + slot)
+		g.emit("call void @goc_rc_retain(ptr " + v + ")")
+		return
+	}
+	if ti.Kind == TKWeak {
+		v := g.nextTmp()
+		g.emit(v + " = load ptr, ptr " + slot)
+		g.emit("call void @goc_weak_retain(ptr " + v + ")")
+		return
+	}
+	rh := g.ensureRetainHelper(u)
+	g.emit("call void " + rh + "(ptr " + slot + ")")
+}
+
+func (g *Codegen) ensureRetainHelper(tid int) string {
+	sym := "@goc_retain_" + strconv.Itoa(tid)
+	if g.emittedRetains[tid] {
+		return sym
+	}
+	g.emittedRetains[tid] = true
+	g.retainQueue = append(g.retainQueue, tid)
+	return sym
+}
+
+func (g *Codegen) emitQueuedRetains() {
+	for i := 0; i < len(g.retainQueue); i++ {
+		g.emitRetainHelper(g.retainQueue[i])
+	}
+	g.retainQueue = Vec[int]{}
+}
+
+func (g *Codegen) emitRetainHelper(tid int) {
+	u := g.chk.TP.Underlying(tid)
+	llT := g.llvmType(u)
+	g.buf.WriteString("define internal void @goc_retain_" + strconv.Itoa(tid) + "(ptr %p) {\nentry:\n")
+	if u == TString {
+		g.buf.WriteString("  call void @goc_str_retain_i(ptr %p)\n  ret void\n}\n\n")
+		return
+	}
+	if u == TError {
+		g.buf.WriteString("  %v = load " + g.iw() + ", ptr %p\n  call void @goc_err_retain_i(" + g.iw() + " %v)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKFunc {
+		g.buf.WriteString("  %v = load ptr, ptr %p\n  call void @goc_closure_retain(ptr %v)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKMutex {
+		g.buf.WriteString("  %v = load ptr, ptr %p\n  call void @goc_mutex_retain(ptr %v)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKRc {
+		g.buf.WriteString("  %v = load ptr, ptr %p\n  call void @goc_rc_retain(ptr %v)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKWeak {
+		g.buf.WriteString("  %v = load ptr, ptr %p\n  call void @goc_weak_retain(ptr %v)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKStruct {
+		for i := 0; i < len(g.chk.TP.Types[u].Fields); i++ {
+			ft := g.chk.TP.Types[u].Fields[i].Type
+			if g.chk.TP.Types[ft].NeedsDrop && g.chk.TP.Types[ft].NeedsCopy {
+				rf := g.ensureRetainHelper(ft)
+				g.buf.WriteString("  %fp" + strconv.Itoa(i) + " = getelementptr " + llT + ", ptr %p, i32 0, i32 " + strconv.Itoa(g.fieldIdx(u, i)) + "\n")
+				g.buf.WriteString("  call void " + rf + "(ptr %fp" + strconv.Itoa(i) + ")\n")
+			}
+		}
+		g.buf.WriteString("  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKOpt && g.chk.TP.Types[g.chk.TP.Types[u].Elem].NeedsDrop && g.chk.TP.Types[g.chk.TP.Types[u].Elem].NeedsCopy {
+		rf := g.ensureRetainHelper(g.chk.TP.Types[u].Elem)
+		if g.chk.TP.Types[u].IsNicheOpt {
+			g.buf.WriteString("  %v = load ptr, ptr %p\n  %ok = icmp ne ptr %v, null\n  br i1 %ok, label %rt, label %done\n")
+			g.buf.WriteString("rt:\n  call void " + rf + "(ptr %p)\n  br label %done\ndone:\n  ret void\n}\n\n")
+		} else {
+			g.buf.WriteString("  %tp = getelementptr " + llT + ", ptr %p, i32 0, i32 0\n  %t = load i8, ptr %tp\n  %ok = icmp ne i8 %t, 0\n  br i1 %ok, label %rt, label %done\n")
+			g.buf.WriteString("rt:\n  %vp = getelementptr " + llT + ", ptr %p, i32 0, i32 1\n  call void " + rf + "(ptr %vp)\n  br label %done\ndone:\n  ret void\n}\n\n")
+		}
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKEnum && g.chk.TP.Types[u].PayloadSize > 0 {
+		g.buf.WriteString("  %tp = getelementptr " + llT + ", ptr %p, i32 0, i32 0\n  %tag = load i8, ptr %tp\n  switch i8 %tag, label %done [\n")
+		for i := 0; i < len(g.chk.TP.Types[u].Variants); i++ {
+			pt := g.chk.TP.Types[u].Variants[i].Payload
+			if pt != TInvalid && pt != TVoid && g.chk.TP.Types[pt].NeedsDrop && g.chk.TP.Types[pt].NeedsCopy {
+				g.buf.WriteString("    i8 " + strconv.Itoa(i) + ", label %v" + strconv.Itoa(i) + "\n")
+			}
+		}
+		g.buf.WriteString("  ]\n")
+		for i := 0; i < len(g.chk.TP.Types[u].Variants); i++ {
+			pt := g.chk.TP.Types[u].Variants[i].Payload
+			if pt != TInvalid && pt != TVoid && g.chk.TP.Types[pt].NeedsDrop && g.chk.TP.Types[pt].NeedsCopy {
+				rf := g.ensureRetainHelper(pt)
+				g.buf.WriteString("v" + strconv.Itoa(i) + ":\n  %pp" + strconv.Itoa(i) + " = getelementptr " + llT + ", ptr %p, i32 0, i32 1\n")
+				g.buf.WriteString("  call void " + rf + "(ptr %pp" + strconv.Itoa(i) + ")\n  br label %done\n")
+			}
+		}
+		g.buf.WriteString("done:\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKArray && g.chk.TP.Types[g.chk.TP.Types[u].Elem].NeedsDrop && g.chk.TP.Types[g.chk.TP.Types[u].Elem].NeedsCopy {
+		rf := g.ensureRetainHelper(g.chk.TP.Types[u].Elem)
+		g.buf.WriteString("  %ip = alloca i64\n  store i64 0, ptr %ip\n  br label %loop\nloop:\n  %i = load i64, ptr %ip\n  %c = icmp slt i64 %i, " + strconv.Itoa(g.chk.TP.Types[u].ArrayLen) + "\n  br i1 %c, label %body, label %done\n")
+		g.buf.WriteString("body:\n  %ep = getelementptr " + g.llvmType(g.chk.TP.Types[u].Elem) + ", ptr %p, i64 %i\n  call void " + rf + "(ptr %ep)\n  %ni = add i64 %i, 1\n  store i64 %ni, ptr %ip\n  br label %loop\ndone:\n  ret void\n}\n\n")
+		return
+	}
+	g.buf.WriteString("  ret void\n}\n\n")
+}
+
+func (g *Codegen) ensureMapDesc(mapTID int) string {
+	mapTID = g.chk.TP.Underlying(mapTID)
+	sym := "@goc_map_desc_" + strconv.Itoa(mapTID)
+	if g.emittedMaps[mapTID] {
+		return sym
+	}
+	g.emittedMaps[mapTID] = true
+	g.mapQueue = append(g.mapQueue, mapTID)
+	return sym
+}
+
+func (g *Codegen) emitQueuedMapDescs() {
+	for qi := 0; qi < len(g.mapQueue); qi++ {
+		tid := g.mapQueue[qi]
+		var ti *const TypeInfo = &g.chk.TP.Types[tid]
+		kt := ti.Key
+		vt := ti.Elem
+		g.chk.TP.ComputeLayout(kt)
+		g.chk.TP.ComputeLayout(vt)
+		kInfo := typeLayoutOf(&g.chk.TP.Types[kt])
+		vInfo := typeLayoutOf(&g.chk.TP.Types[vt])
+
+		hashFn := "@goc_hash_i64"
+		eqFn := "@goc_eq_i64"
+		copyKeyFn := "null"
+		dropKeyFn := "null"
+		uk := g.chk.TP.Underlying(kt)
+		ukK := g.chk.TP.Types[uk].Kind
+		if uk == TString {
+			hashFn = "@goc_hash_str"
+			eqFn = "@goc_eq_str"
+			copyKeyFn = "@goc_copy_str"
+			dropKeyFn = "@goc_drop_str"
+		} else if ukK == TKStruct || ukK == TKArray || g.chk.TP.IsFloat(uk) || ukK == TKIface {
+			// Composite (or float) keys: hashed and compared by value, as
+			// Go's == compares them (strings by content, -0 == +0, no
+			// padding bytes); a key holding references is retained when
+			// the map stores it and dropped when the entry goes.
+			hashFn, eqFn = g.emitKeyHashEq(kt)
+			if kInfo.NeedsDrop {
+				copyKeyFn = "@goc_kcopy_" + strconv.Itoa(kt)
+				llK := g.llvmType(kt)
+				retainHelper := g.ensureRetainHelper(kt)
+				g.buf.WriteString("define internal void " + copyKeyFn + "(ptr %d, ptr %s) {\nentry:\n  %v = load " + llK + ", ptr %s\n  store " + llK + " %v, ptr %d\n  call void " + retainHelper + "(ptr %d)\n  ret void\n}\n\n")
+				dropKeyFn = g.ensureDropHelper(kt)
+			}
+		} else if kInfo.Size == 1 {
+			hashFn = "@goc_hash_i8"
+			eqFn = "@goc_eq_i8"
+		} else if kInfo.Size == 2 {
+			hashFn = "@goc_hash_i16"
+			eqFn = "@goc_eq_i16"
+		} else if kInfo.Size == 4 {
+			hashFn = "@goc_hash_i32"
+			eqFn = "@goc_eq_i32"
+		} else if kInfo.Size == 8 {
+			hashFn = "@goc_hash_i64"
+			eqFn = "@goc_eq_i64"
+		} else {
+			sz := kInfo.Size
+			if sz < 1 {
+				sz = 1
+			}
+			hashFn = "@goc_hash_sz_" + strconv.Itoa(sz)
+			eqFn = "@goc_eq_sz_" + strconv.Itoa(sz)
+			if !g.emittedKeyHash[sz] {
+				g.emittedKeyHash[sz] = true
+				szS := strconv.Itoa(sz)
+				g.buf.WriteString("define internal i64 @goc_hash_sz_" + szS + "(ptr %p) {\nentry:\n  %h = call i64 @goc_hash_bytes(ptr %p, " + g.iw() + " " + szS + ")\n  ret i64 %h\n}\n\n")
+				g.buf.WriteString("define internal i1 @goc_eq_sz_" + szS + "(ptr %a, ptr %b) {\nentry:\n  %c = call i32 @memcmp(ptr %a, ptr %b, " + g.iw() + " " + szS + ")\n  %ok = icmp eq i32 %c, 0\n  ret i1 %ok\n}\n\n")
+			}
+		}
+		dropValFn := "null"
+		if vInfo.NeedsDrop {
+			dropValFn = g.ensureDropHelper(vt)
+		}
+		g.constBuf.WriteString("@goc_map_desc_" + strconv.Itoa(tid) + " = private constant %GocMapDesc { i64 " +
+			strconv.Itoa(kInfo.Size) + ", i64 " + strconv.Itoa(kInfo.Align) + ", i64 " +
+			strconv.Itoa(vInfo.Size) + ", i64 " + strconv.Itoa(vInfo.Align) + ", ptr " +
+			hashFn + ", ptr " + eqFn + ", ptr " + copyKeyFn + ", ptr " + dropKeyFn + ", ptr " + dropValFn + " }\n")
+	}
+	g.mapQueue = Vec[int]{}
+}
+
+// emitKeyHashEq writes the hash and equality functions of a map key type
+// compared by value, and returns their names.
+// hasPtrRecvMethod: a type with a pointer-receiver method sits in an
+// interface only as a pointer (Go's method sets), which == compares by
+// identity.
+func (g *const Codegen) hasPtrRecvMethod(ct int) bool {
+	prefix := strconv.Itoa(ct) + ":"
+	for key, fid := range g.chk.Methods {
+		if strings.HasPrefix(key, prefix) && fid >= 0 && fid < len(g.chk.Funcs) && g.chk.Funcs[fid].RecvIsPtr {
+			return true
+		}
+	}
+	return false
+}
+
+// emitIfaceEq defines @goc_iface_eq(objA, vtA, objB, vtB): Go's == on two
+// interface values. Equal when both are nil or hold the same object;
+// otherwise the dynamic types must match and, for a comparable value type,
+// the values must be equal (a pointer type compares by identity).
+func (g *Codegen) emitIfaceEq() {
+	cases := Vec[int]{}
+	for _, ct := range g.vtConcrete {
+		u := g.chk.TP.Underlying(ct)
+		k := g.chk.TP.Types[u].Kind
+		if k == TKPtr || k == TKBox || k == TKIface || k == TKFunc || !g.chk.isComparableType(ct, 0) || g.hasPtrRecvMethod(ct) {
+			continue
+		}
+		cases = append(cases, ct)
+	}
+	// Each value type's equality, written like a map key's.
+	savedTmp, savedLbl, savedClosed, savedLoc := g.tmpCounter, g.lblCounter, g.blockClosed, g.dbg.curLoc
+	savedView := g.viewNoOwn
+	for _, ct := range cases {
+		g.fnBuf = newBuilder()
+		g.entryBuf = newBuilder()
+		g.tmpCounter, g.lblCounter, g.blockClosed, g.dbg.curLoc = 0, 0, false, -1
+		g.viewNoOwn = false
+		llT := g.llvmType(ct)
+		a := g.nextTmp()
+		b := g.nextTmp()
+		g.emit(a + " = load " + llT + ", ptr %a")
+		g.emit(b + " = load " + llT + ", ptr %b")
+		r := g.emitEqualI1(a, b, ct)
+		g.emit("ret i1 " + r)
+		g.buf.WriteString("define internal i1 @goc_veq_" + strconv.Itoa(ct) + "(ptr %a, ptr %b) {\nentry:\n" + g.entryBuf.String() + g.fnBuf.String() + "}\n\n")
+	}
+	g.fnBuf = newBuilder()
+	g.entryBuf = newBuilder()
+	g.tmpCounter, g.lblCounter, g.blockClosed, g.dbg.curLoc = savedTmp, savedLbl, savedClosed, savedLoc
+	g.viewNoOwn = savedView
+	var sb strings.Builder
+	sb.WriteString("define internal i1 @goc_iface_eq(ptr %oa, ptr %va, ptr %ob, ptr %vb) {\nentry:\n")
+	sb.WriteString("  %sameo = icmp eq ptr %oa, %ob\n  %samev = icmp eq ptr %va, %vb\n  %both = and i1 %sameo, %samev\n  br i1 %both, label %yes, label %chk\n")
+	sb.WriteString("chk:\n  %na = icmp eq ptr %va, null\n  %nb = icmp eq ptr %vb, null\n  %anyn = or i1 %na, %nb\n  br i1 %anyn, label %no, label %tids\n")
+	sb.WriteString("tids:\n  %ta = load i64, ptr %va\n  %tb = load i64, ptr %vb\n  %st = icmp eq i64 %ta, %tb\n  br i1 %st, label %sw, label %no\n")
+	sb.WriteString("sw:\n  switch i64 %ta, label %ident [")
+	for _, ct := range cases {
+		sb.WriteString(" i64 " + strconv.Itoa(ct) + ", label %c" + strconv.Itoa(ct))
+	}
+	sb.WriteString(" ]\n")
+	for _, ct := range cases {
+		cs := strconv.Itoa(ct)
+		sb.WriteString("c" + cs + ":\n  %r" + cs + " = call i1 @goc_veq_" + cs + "(ptr %oa, ptr %ob)\n  ret i1 %r" + cs + "\n")
+	}
+	sb.WriteString("ident:\n  ret i1 %sameo\nyes:\n  ret i1 1\nno:\n  ret i1 0\n}\n\n")
+	g.buf.WriteString(sb.String())
+}
+
+func (g *Codegen) emitKeyHashEq(kt int) (string, string) {
+	ks := strconv.Itoa(kt)
+	hashFn := "@goc_khash_" + ks
+	eqFn := "@goc_keq_" + ks
+	llK := g.llvmType(kt)
+
+	// Map descriptors are written after every function (GenerateLLVMIR
+	// step 7): the function buffers are free to use here.
+	savedTmp, savedLbl, savedClosed, savedLoc := g.tmpCounter, g.lblCounter, g.blockClosed, g.dbg.curLoc
+	savedView := g.viewNoOwn
+
+	g.fnBuf = newBuilder()
+	g.entryBuf = newBuilder()
+	g.tmpCounter, g.lblCounter, g.blockClosed, g.dbg.curLoc = 0, 0, false, -1
+	g.viewNoOwn = false
+	a := g.nextTmp()
+	b := g.nextTmp()
+	g.emit(a + " = load " + llK + ", ptr %a")
+	g.emit(b + " = load " + llK + ", ptr %b")
+	r := g.emitEqualI1(a, b, kt)
+	g.emit("ret i1 " + r)
+	g.buf.WriteString("define internal i1 " + eqFn + "(ptr %a, ptr %b) {\nentry:\n" + g.entryBuf.String() + g.fnBuf.String() + "}\n\n")
+
+	g.fnBuf = newBuilder()
+	g.entryBuf = newBuilder()
+	g.tmpCounter, g.lblCounter, g.blockClosed = 0, 0, false
+	h := g.emitKeyHash("%p", kt, "1469598103934665603")
+	g.emit("ret i64 " + h)
+	g.buf.WriteString("define internal i64 " + hashFn + "(ptr %p) {\nentry:\n" + g.entryBuf.String() + g.fnBuf.String() + "}\n\n")
+
+	g.fnBuf = newBuilder()
+	g.entryBuf = newBuilder()
+	g.tmpCounter, g.lblCounter, g.blockClosed, g.dbg.curLoc = savedTmp, savedLbl, savedClosed, savedLoc
+	g.viewNoOwn = savedView
+	return hashFn, eqFn
+}
+
+// emitKeyHash mixes the value of type t at p into the hash h: equal values
+// (by Go's ==) hash equally.
+func (g *Codegen) emitKeyHash(p string, t int, h string) string {
+	u := g.chk.TP.Underlying(t)
+	var part string
+	if u == TString || u == TUntypedString {
+		part = g.nextTmp()
+		g.emit(part + " = call i64 @goc_hash_str(ptr " + p + ")")
+	} else if g.chk.TP.Types[u].Kind == TKStruct {
+		for i := 0; i < len(g.chk.TP.Types[u].Fields); i++ {
+			if g.chk.TP.Types[u].Fields[i].Name == "_" {
+				continue
+			}
+			fp := g.nextTmp()
+			g.emit(fp + " = getelementptr " + g.llvmType(u) + ", ptr " + p + ", i32 0, i32 " + strconv.Itoa(g.fieldIdx(u, i)))
+			h = g.emitKeyHash(fp, g.chk.TP.Types[u].Fields[i].Type, h)
+		}
+		return h
+	} else if g.chk.TP.Types[u].Kind == TKArray {
+		for i := 0; i < g.chk.TP.Types[u].ArrayLen; i++ {
+			ep := g.nextTmp()
+			g.emit(ep + " = getelementptr " + g.llvmType(g.chk.TP.Types[u].Elem) + ", ptr " + p + ", i64 " + strconv.Itoa(i))
+			h = g.emitKeyHash(ep, g.chk.TP.Types[u].Elem, h)
+		}
+		return h
+	} else if g.chk.TP.IsFloat(u) {
+		// +0.0 for -0.0, which is equal to it
+		llF := g.llvmType(u)
+		v := g.nextTmp()
+		g.emit(v + " = load " + llF + ", ptr " + p)
+		z := g.nextTmp()
+		g.emit(z + " = fadd " + llF + " " + v + ", 0.0")
+		if llF == "double" {
+			part = g.nextTmp()
+			g.emit(part + " = bitcast double " + z + " to i64")
+		} else {
+			bi := g.nextTmp()
+			g.emit(bi + " = bitcast " + llF + " " + z + " to i32")
+			part = g.nextTmp()
+			g.emit(part + " = zext i32 " + bi + " to i64")
+		}
+	} else if g.chk.TP.Types[u].Kind == TKIface || u == TError || g.chk.TP.Types[u].Kind == TKFunc || g.chk.TP.Types[u].Size > 8 || g.chk.TP.Types[u].Size < 1 {
+		// Compared through a vtable or by parts: equal values share no
+		// bits to hash; equality decides.
+		return h
+	} else {
+		ll := g.llvmType(u)
+		v := g.nextTmp()
+		g.emit(v + " = load " + ll + ", ptr " + p)
+		if ll == "ptr" {
+			part = g.nextTmp()
+			g.emit(part + " = ptrtoint ptr " + v + " to i64")
+		} else if ll == "i64" {
+			part = v
+		} else if strings.HasPrefix(ll, "i") {
+			part = g.nextTmp()
+			g.emit(part + " = zext " + ll + " " + v + " to i64")
+		} else {
+			return h
+		}
+	}
+	x := g.nextTmp()
+	g.emit(x + " = xor i64 " + h + ", " + part)
+	m := g.nextTmp()
+	g.emit(m + " = mul i64 " + x + ", 1099511628211")
+	return m
+}
+
+func (g *Codegen) ensureVtable(concreteT int, ifaceT int) string {
+	key := strconv.Itoa(concreteT) + "_as_" + strconv.Itoa(ifaceT)
+	sym := "@goc_vt_" + key
+	if g.emittedVtables[key] {
+		return sym
+	}
+	g.emittedVtables[key] = true
+	if !g.vtConcreteOK[concreteT] {
+		g.vtConcreteOK[concreteT] = true
+		g.vtConcrete = append(g.vtConcrete, concreteT)
+	}
+	g.vtableQueue = append(g.vtableQueue, VtableRequest{ConcreteType: concreteT, IfaceType: ifaceT, Key: key})
+	return sym
+}
+
+func (g *Codegen) emitQueuedVtables() {
+	for qi := 0; qi < len(g.vtableQueue); qi++ {
+		req := g.vtableQueue[qi]
+		dropSym := "null"
+		if g.chk.TP.Types[req.ConcreteType].NeedsDrop {
+			dropSym = g.ensureDropHelper(req.ConcreteType)
+		}
+		// Build constant struct { pw type_id, ptr drop_fn, ptr m0, ..., ptr emb0, ... }:
+		// the type id is pointer-wide, so slot k is at k pointers on every
+		// target (docs/spec 33 1.1).
+		var typesS strings.Builder
+		var valsS strings.Builder
+		typesS.WriteString("{ " + g.pw() + ", ptr")
+		valsS.WriteString("{ " + g.pw() + " " + strconv.Itoa(req.ConcreteType) + ", ptr " + dropSym)
+		for mi := 0; mi < len(g.chk.TP.Types[req.IfaceType].Methods); mi++ {
+			mname := g.chk.TP.Types[req.IfaceType].Methods[mi].Name
+			typesS.WriteString(", ptr")
+			if fnID, ok := g.chk.Methods[strconv.Itoa(req.ConcreteType)+":"+mname]; ok {
+				valsS.WriteString(", ptr " + g.ensureVtThunk(fnID))
+			} else {
+				valsS.WriteString(", ptr null")
+			}
+		}
+		for ei := 0; ei < len(g.chk.TP.Types[req.IfaceType].EmbeddedIfaces); ei++ {
+			embIface := g.chk.TP.Types[req.IfaceType].EmbeddedIfaces[ei]
+			subVt := g.ensureVtable(req.ConcreteType, embIface)
+			typesS.WriteString(", ptr")
+			valsS.WriteString(", ptr " + subVt)
+		}
+		typesS.WriteString(" }")
+		valsS.WriteString(" }")
+		g.constBuf.WriteString("@goc_vt_" + req.Key + " = private constant " + typesS.String() + " " + valsS.String() + "\n")
+	}
+	g.vtableQueue = Vec[VtableRequest]{}
+}
+
+// vtArg is how a vtable thunk passes one argument on.
+type vtArg struct {
+	ll    string
+	al    string // ", align N" for a spill slot, or ""
+	load  bool // receiver passed by value: load it from the object
+	byRef bool // parameter passed by reference: spill it
+}
+
+// ensureVtThunk gives the function a vtable slot points to for method
+// fnID. Interface calls pass the object as a pointer and every argument by
+// value; a method that takes its receiver by value, or a parameter by
+// reference (read-only aggregates), gets a thunk that adapts the call.
+func (g *Codegen) ensureVtThunk(fnID int) string {
+	var fn *const FuncInfo = &g.chk.Funcs[fnID]
+	var sum *const MirFuncSummary = &g.mir.Funcs[fnID]
+	args := Vec[vtArg]{}
+	need := false
+	first := true
+	for lid := 0; lid < len(sum.Locals); lid++ {
+		ml := sum.Locals[lid]
+		if !ml.IsParam {
+			continue
+		}
+		ll := g.llvmType(ml.Type)
+		a := vtArg{ll: ll, al: g.allocaAlign(ml.Type)}
+		if first {
+			first = false
+			// The vtable passes a pointer to the boxed object: a value
+			// receiver taken by value is loaded from it, even when its
+			// own representation is a pointer (map, chan, Rc, ...).
+			if !fn.RecvIsPtr && !ml.IsConstRef && !ml.IsBorrowRef {
+				a.load = true
+				need = true
+			}
+		} else if ml.IsConstRef || ml.IsBorrowRef {
+			a.byRef = true
+			need = true
+		}
+		args = append(args, a)
+	}
+	if !need {
+		return "@" + fn.LinkName
+	}
+	sym := "@goc_vtthunk_" + strconv.Itoa(fnID)
+	if g.emittedVtThunks[fnID] {
+		return sym
+	}
+	g.emittedVtThunks[fnID] = true
+	ret := g.funcReturnLLVM(fnID)
+	params := Vec[string]{"ptr %obj"}
+	call := Vec[string]{}
+	var body strings.Builder
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if i == 0 {
+			if e, _ := g.emptyStructLL(a.ll); e && a.load {
+				// No 0-byte load (see emit).
+				body.WriteString("  %recv = freeze " + a.ll + " zeroinitializer\n")
+				call = append(call, a.ll+" %recv")
+			} else if a.load {
+				body.WriteString("  %recv = load " + a.ll + ", ptr %obj\n")
+				call = append(call, a.ll+" %recv")
+			} else {
+				call = append(call, "ptr %obj")
+			}
+			continue
+		}
+		pn := "%a" + strconv.Itoa(i)
+		params = append(params, a.ll+" "+pn)
+		if a.byRef {
+			sp := "%s" + strconv.Itoa(i)
+			body.WriteString("  " + sp + " = alloca " + a.ll + a.al + "\n  store " + a.ll + " " + pn + ", ptr " + sp + "\n")
+			call = append(call, "ptr "+sp)
+		} else {
+			call = append(call, a.ll+" "+pn)
+		}
+	}
+	g.thunkBuf.WriteString("define internal " + ret + " " + sym + "(" + strings.Join(params, ", ") + ") {\nentry:\n")
+	g.thunkBuf.WriteString(body.String())
+	if ret == "void" {
+		g.thunkBuf.WriteString("  call void @" + fn.LinkName + "(" + strings.Join(call, ", ") + ")\n  ret void\n}\n\n")
+	} else {
+		g.thunkBuf.WriteString("  %r = call " + ret + " @" + fn.LinkName + "(" + strings.Join(call, ", ") + ")\n  ret " + ret + " %r\n}\n\n")
+	}
+	return sym
+}
+
+// ---- Statement Codegen ------------------------------------------------------
+
+func (g *const Codegen) resOf(eid int) ExprResolution {
+	return g.chk.getResIn(g.curFunc, eid)
+}
+
+func (g *Codegen) emitLocalDecl(did int) {
+	if did == NoNode || g.chk.Prog.Tree.Decls[did].Kind != DcVar {
+		return
+	}
+	nN := len(g.chk.Prog.Tree.Decls[did].Names)
+	for i := 0; i < nN; i++ {
+		nm := g.chk.Prog.Tree.Decls[did].Names[i]
+		lid := -1
+		if exact, ok := g.chk.DeclLocal[g.chk.subKey(g.curFunc, did, i)]; ok {
+			lid = exact
+		} else {
+			lid = g.findLocalByNameInFunc(nm)
+		}
+		if lid < 0 {
+			continue
+		}
+		lt := g.mir.Funcs[g.curFunc].Locals[lid].Type
+		slot := g.curLocalMap[lid]
+		if i < len(g.chk.Prog.Tree.Decls[did].Values) {
+			g.viewNoOwn = g.isBorrowView(lid)
+			var v string
+			if g.viewNoOwn {
+				v = g.emitExpr(g.chk.Prog.Tree.Decls[did].Values[i], lt)
+			} else {
+				v = g.emitExprMove(g.chk.Prog.Tree.Decls[did].Values[i], lt)
+			}
+			g.viewNoOwn = false
+			g.emit("store " + g.llvmType(lt) + " " + v + ", ptr " + slot)
+		} else {
+			g.emit("store " + g.llvmType(lt) + " zeroinitializer, ptr " + slot)
+			g.emitCppCtorsIn(slot, lt)
+		}
+		g.registeredLocals[lid] = true
+	}
+}
+
+func (g *const Codegen) findLocalByNameInFunc(name string) int {
+	for i := len(g.mir.Funcs[g.curFunc].Locals) - 1; i >= 0; i-- {
+		if g.mir.Funcs[g.curFunc].Locals[i].Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func (g *Codegen) storeResultLocal(i int, v string) {
+	lid := g.chk.Funcs[g.curFunc].ResultLocals[i]
+	rt := g.chk.Funcs[g.curFunc].ResultTypes[i]
+	slot := g.curLocalMap[lid]
+	if g.chk.TP.Types[rt].NeedsDrop {
+		dropHelper := g.ensureDropHelper(rt)
+		g.emit("call void " + dropHelper + "(ptr " + slot + ")")
+	}
+	g.emit("store " + g.llvmType(rt) + " " + v + ", ptr " + slot)
+}
+
+// emitNamedReturn: `return a, b` first sets the named results; deferred
+// calls run and may change them; then their values are returned (Go).
+func (g *Codegen) emitLoadNamedResults() {
+	retLL := g.funcReturnLLVM(g.curFunc)
+	nR := len(g.chk.Funcs[g.curFunc].ResultTypes)
+	cur := "undef"
+	for i := 0; i < nR; i++ {
+		rt := g.chk.Funcs[g.curFunc].ResultTypes[i]
+		v := g.nextTmp()
+		g.emit(v + " = load " + g.llvmType(rt) + ", ptr " + g.curLocalMap[g.chk.Funcs[g.curFunc].ResultLocals[i]])
+		if nR == 1 {
+			cur = v
+			break
+		}
+		if i == nR-1 && g.retSID != NoNode && g.chk.OmitCheck[g.retSID] {
+			g.emitOmittedCheck(v)
+		}
+		nxt := g.nextTmp()
+		g.emit(nxt + " = insertvalue " + retLL + " " + cur + ", " + g.llvmType(rt) + " " + v + ", " + strconv.Itoa(i))
+		cur = nxt
+	}
+	g.dropFrameTemps()
+	g.emitRet(retLL, cur)
+}
+
+func (g *Codegen) emitAssignStmt(sid int) {
+	op := g.chk.Prog.Tree.Stmts[sid].Op
+	nL := len(g.chk.Prog.Tree.Stmts[sid].LHS)
+	nR := len(g.chk.Prog.Tree.Stmts[sid].RHS)
+
+	// 1. Comma-ok map lookup: `v, ok := m[k]`
+	if nL == 2 && nR == 1 && g.chk.Prog.Tree.Exprs[g.chk.Prog.Tree.Stmts[sid].RHS[0]].Kind == ExIndex {
+		rhsID := g.chk.Prog.Tree.Stmts[sid].RHS[0]
+		baseID := g.chk.Prog.Tree.Exprs[rhsID].X
+		keyID := g.chk.Prog.Tree.Exprs[rhsID].Y
+		mt := g.chk.TP.Underlying(g.resOf(baseID).Type)
+		if g.chk.TP.Types[mt].Kind == TKPtr {
+			mt = g.chk.TP.Underlying(g.chk.TP.Types[mt].Elem)
+		}
+		if g.chk.TP.Types[mt].Kind == TKMap {
+			kt := g.chk.TP.Types[mt].Key
+			vt := g.chk.TP.Types[mt].Elem
+			mptr := g.emitExpr(baseID, mt)
+			kslot, kDrop := g.emitMapKey(keyID, kt)
+			desc := g.ensureMapDesc(mt)
+			vp := g.nextTmp()
+			g.emit(vp + " = call ptr @goc_map_get(ptr " + mptr + ", ptr " + desc + ", ptr " + kslot + ")")
+			g.emitDropSlot(kDrop, kt)
+			ok1 := g.nextTmp()
+			g.emit(ok1 + " = icmp ne ptr " + vp + ", null")
+			ok8 := g.nextTmp()
+			g.emit(ok8 + " = zext i1 " + ok1 + " to i8")
+			lhs0 := g.chk.Prog.Tree.Stmts[sid].LHS[0]
+			if g.chk.Prog.Tree.Exprs[lhs0].Kind == ExIdent && g.chk.Prog.Tree.Exprs[lhs0].Text == "_" {
+				// `_, ok := m[k]` only tests: the value stays in the map.
+				g.storeToLHS(g.chk.Prog.Tree.Stmts[sid].LHS[1], ok8, TBool, op == TokDefine)
+				return
+			}
+
+			vslot := g.newAlloca(g.llvmType(vt))
+			g.emit("store " + g.llvmType(vt) + " zeroinitializer, ptr " + vslot)
+			hitBB := g.nextLbl("mhit")
+			doneBB := g.nextLbl("mdone")
+			g.emit("br i1 " + ok1 + ", label %" + hitBB + ", label %" + doneBB)
+			g.blockClosed = true
+			g.emitLabel(hitBB)
+			lv := g.nextTmp()
+			g.emit(lv + " = load " + g.llvmType(vt) + ", ptr " + vp)
+			lhsRes := g.resOf(lhs0)
+			isView := lhsRes.Kind == ResLocal && g.isBorrowView(lhsRes.TargetID)
+			if isView {
+				// A view of the map's value (MirBody.BorrowViews): the entry
+				// keeps it, nothing is retained or zeroed.
+			} else if g.chk.TP.Types[vt].NeedsDrop && g.chk.TP.Types[vt].NeedsCopy {
+				g.emitCopyRetain(vp, vt)
+			} else if g.chk.TP.Types[vt].NeedsDrop && !g.chk.TP.Types[vt].NeedsCopy {
+				g.emitZeroMovedSlot(vp, vt)
+			}
+			g.emit("store " + g.llvmType(vt) + " " + lv + ", ptr " + vslot)
+			g.emitLabel(doneBB)
+			finalV := g.nextTmp()
+			g.emit(finalV + " = load " + g.llvmType(vt) + ", ptr " + vslot)
+			g.storeToLHS(g.chk.Prog.Tree.Stmts[sid].LHS[0], finalV, vt, op == TokDefine)
+			g.storeToLHS(g.chk.Prog.Tree.Stmts[sid].LHS[1], ok8, TBool, op == TokDefine)
+			return
+		}
+	}
+
+	// 2. Single multi-return call: `a, b := f(...)`
+	if nL > 1 && nR == 1 {
+		rhsID := g.chk.Prog.Tree.Stmts[sid].RHS[0]
+		rt := g.resOf(rhsID).Type
+		tupVal := g.emitExpr(rhsID, rt)
+		tupLL := g.llvmType(rt)
+		for i := 0; i < nL; i++ {
+			et := g.chk.TP.Types[rt].Results[i]
+			ev := g.nextTmp()
+			g.emit(ev + " = extractvalue " + tupLL + " " + tupVal + ", " + strconv.Itoa(i))
+			g.storeToLHS(g.chk.Prog.Tree.Stmts[sid].LHS[i], ev, et, op == TokDefine)
+		}
+		return
+	}
+
+	// 3. Compound assignment `x += y`, etc.
+	if op != TokAssign && op != TokDefine {
+		lhsID := g.chk.Prog.Tree.Stmts[sid].LHS[0]
+		rhsID := g.chk.Prog.Tree.Stmts[sid].RHS[0]
+		lt := g.resOf(lhsID).Type
+		llT := g.llvmType(lt)
+		addr := g.emitLValue(lhsID)
+		cur := g.nextTmp()
+		g.emit(cur + " = load " + llT + ", ptr " + addr)
+		if op == TokShlEq || op == TokShrEq {
+			ct := g.resOf(rhsID).Type
+			if g.chk.TP.IsUntyped(ct) || !g.chk.TP.IsInt(g.chk.TP.Underlying(ct)) {
+				ct = TUint
+			}
+			cv := g.emitExpr(rhsID, ct)
+			cnt := g.emitCountToI64(cv, ct, g.chk.TP.IsSignedInt(g.chk.TP.Underlying(ct)))
+			nv := g.emitShift(compoundToBinaryOp(op), lt, cur, cnt)
+			g.emit("store " + llT + " " + nv + ", ptr " + addr)
+			return
+		}
+		rv, rDrop := g.emitReadOperand(rhsID, lt)
+		binOp := compoundToBinaryOp(op)
+		nv := g.emitBinaryOp(binOp, lt, cur, rv)
+		g.emitDropSlot(rDrop, lt)
+		if g.chk.TP.Underlying(lt) == TString {
+			g.emit("call void @goc_str_release_i(ptr " + addr + ")")
+		}
+		g.emit("store " + llT + " " + nv + ", ptr " + addr)
+		return
+	}
+
+	// 4. Parallel assignment `a, b = b, a`.  Go evaluates the left-hand
+	// operands (including map keys and index expressions) before the
+	// right-hand values; a map key must survive a later move of the value it
+	// was read from (`m[k] = v` where `k` is a field of moved `v`), so capture
+	// map keys first.
+	preMap := Vec[int]{}
+	preMapSlot := Vec[string]{}
+	preKeySlot := Vec[string]{}
+	preMapDesc := Vec[string]{}
+	preMapVT := Vec[int]{}
+	preKeyDrop := Vec[int]{}
+	for i := 0; i < nL; i++ {
+		preMap = append(preMap, 0)
+		preMapSlot = append(preMapSlot, "")
+		preKeySlot = append(preKeySlot, "")
+		preMapDesc = append(preMapDesc, "")
+		preMapVT = append(preMapVT, TInvalid)
+		preKeyDrop = append(preKeyDrop, TInvalid)
+		lhsID := g.chk.Prog.Tree.Stmts[sid].LHS[i]
+		if g.chk.Prog.Tree.Exprs[lhsID].Kind != ExIndex {
+			continue
+		}
+		baseID := g.chk.Prog.Tree.Exprs[lhsID].X
+		keyID := g.chk.Prog.Tree.Exprs[lhsID].Y
+		// A named map type (`type Index map[K]V`) is a map too (04 #22).
+		mt := g.chk.TP.Underlying(g.resOf(baseID).Type)
+		isPtr := false
+		if g.chk.TP.Types[mt].Kind == TKPtr {
+			isPtr = true
+			mt = g.chk.TP.Underlying(g.chk.TP.Types[mt].Elem)
+		}
+		if g.chk.TP.Types[mt].Kind != TKMap {
+			continue
+		}
+		kt := g.chk.TP.Types[mt].Key
+		var mapSlot string
+		if isPtr {
+			mapSlot = g.emitExpr(baseID, TInvalid)
+		} else {
+			mapSlot = g.emitLValue(baseID)
+		}
+		// The key is a reference of its own (it must outlive a move of
+		// the value it was read from); the map copies it, so it is
+		// dropped after the insert.
+		kv := g.emitExpr(keyID, kt)
+		kslot := g.newAlloca(g.llvmType(kt))
+		g.emit("store " + g.llvmType(kt) + " " + kv + ", ptr " + kslot)
+		if g.chk.TP.Types[kt].NeedsCopy {
+			preKeyDrop[i] = kt
+		}
+		preMap[i] = 1
+		preMapSlot[i] = mapSlot
+		preKeySlot[i] = kslot
+		preMapDesc[i] = g.ensureMapDesc(mt)
+		preMapVT[i] = g.chk.TP.Types[mt].Elem
+	}
+	// The other index operands of the targets are evaluated now too,
+	// before the right-hand side (01 1.2): `a[idx()] = val()` calls idx
+	// first. The indexing itself (bounds check, address) waits for the
+	// store, as the right-hand side may move the element storage.
+	preDone := Vec[int]{}
+	if op == TokAssign {
+		for i := 0; i < nL; i++ {
+			if preMap[i] == 1 {
+				continue
+			}
+			g.preEvalIndexes(g.chk.Prog.Tree.Stmts[sid].LHS[i], &preDone)
+		}
+	}
+	vals := Vec[string]{}
+	valTypes := Vec[int]{}
+	for i := 0; i < nL; i++ {
+		lhsID := g.chk.Prog.Tree.Stmts[sid].LHS[i]
+		lt := g.resOf(lhsID).Type
+		rhsID := g.chk.Prog.Tree.Stmts[sid].RHS[i]
+		if g.isBlank(lhsID) {
+			// `_ = x` reads x and keeps nothing: a temporary is dropped,
+			// a variable is left as it is.
+			rt := g.resOf(rhsID).Type
+			if rt <= TInvalid || rt >= len(g.chk.TP.Types) || rt == TVoid || g.chk.TP.IsUntyped(rt) {
+				g.emitExpr(rhsID, TInvalid)
+			} else {
+				_, d := g.emitReadOperand(rhsID, rt)
+				g.emitDropSlot(d, rt)
+			}
+			vals = append(vals, "")
+			valTypes = append(valTypes, lt)
+			continue
+		}
+		view := false
+		if op == TokDefine {
+			r := g.resOf(lhsID)
+			if r.Kind == ResLocal && g.isBorrowView(r.TargetID) {
+				view = true
+			}
+		}
+		g.viewNoOwn = view
+		var v string
+		if view {
+			// A view reads the place in place: nothing moves out of it
+			// (`q := *p` keeps *p, as `h := p.h` does).
+			v = g.emitExpr(rhsID, lt)
+		} else {
+			g.deferZero = nL > 1 && g.isPlaceExpr(rhsID)
+			v = g.emitExprMove(rhsID, lt)
+			g.deferZero = false
+		}
+		g.viewNoOwn = false
+		vals = append(vals, v)
+		valTypes = append(valTypes, lt)
+	}
+	// Every right-hand value is read: now clear the places moved from.
+	for i := 0; i < len(g.zeroPendingSlots); i++ {
+		g.emitZeroMovedSlot(g.zeroPendingSlots[i], g.zeroPendingTypes[i])
+	}
+	g.zeroPendingSlots = Vec[string]{}
+	g.zeroPendingTypes = Vec[int]{}
+	for i := 0; i < nL; i++ {
+		if preMap[i] == 1 {
+			vp := g.nextTmp()
+			g.emit(vp + " = call ptr @goc_map_get_or_insert(ptr " + preMapSlot[i] + ", ptr " + preMapDesc[i] + ", ptr " + preKeySlot[i] + ")")
+			if preKeyDrop[i] != TInvalid {
+				g.emitDropSlot(preKeySlot[i], preKeyDrop[i])
+			}
+			vt := preMapVT[i]
+			if g.chk.TP.Types[vt].NeedsDrop {
+				dropHelper := g.ensureDropHelper(vt)
+				g.emit("call void " + dropHelper + "(ptr " + vp + ")")
+			}
+			g.emit("store " + g.llvmType(vt) + " " + vals[i] + ", ptr " + vp)
+		} else {
+			lhsID := g.chk.Prog.Tree.Stmts[sid].LHS[i]
+			// 12 T2: a place the right side took (`v[i], v[j] = v[j],
+			// v[i]`) is empty: storing drops nothing, which also keeps
+			// i == j from freeing the value the first store put there.
+			taken := false
+			if nL > 1 && op != TokDefine && g.chk.TP.Types[valTypes[i]].NeedsDrop && !g.chk.TP.Types[valTypes[i]].NeedsCopy {
+				for ri := 0; ri < len(g.chk.Prog.Tree.Stmts[sid].RHS); ri++ {
+					if g.sameExprText(lhsID, g.chk.Prog.Tree.Stmts[sid].RHS[ri]) {
+						taken = true
+					}
+				}
+			}
+			g.lhsTaken = taken
+			g.storeToLHS(lhsID, vals[i], valTypes[i], op == TokDefine)
+			g.lhsTaken = false
+		}
+	}
+	for i := 0; i < len(preDone); i++ {
+		delete(g.preIdx, preDone[i])
+	}
+}
+
+// prePointer evaluates the pointer operand x of a target `*x` or `x.f`
+// into g.preIdx (01 1.2), unless it is an rc.Rc (read in place).
+func (g *Codegen) prePointer(x int, done *Vec[int]) {
+	t := g.resOf(x).Type
+	if t <= TInvalid || g.chk.TP.Types[g.chk.TP.Underlying(t)].Kind != TKPtr {
+		return
+	}
+	if _, ok := g.preIdx[x]; !ok {
+		g.preIdx[x] = g.emitExpr(x, TInvalid)
+		*done = append(*done, x)
+	}
+}
+
+// preEvalIndexes evaluates the index operands along target place eid
+// (`a[i].f[j]`) that are not constants, into g.preIdx (01 1.2). Map keys
+// are handled by the caller.
+func (g *Codegen) preEvalIndexes(eid int, done *Vec[int]) {
+	for depth := 0; eid != NoNode && depth < 64; depth++ {
+		k := g.chk.Prog.Tree.Exprs[eid].Kind
+		if k == ExParen {
+			eid = g.chk.Prog.Tree.Exprs[eid].X
+			continue
+		}
+		if k == ExSelector {
+			// `getp().x = v`: the pointer operand, before the right side.
+			if r := g.resOf(eid); r.AutoDeref && (r.Kind == ResField || r.Kind == ResCppField) {
+				g.prePointer(g.chk.Prog.Tree.Exprs[eid].X, done)
+				return
+			}
+			eid = g.chk.Prog.Tree.Exprs[eid].X
+			continue
+		}
+		if k == ExUnary && g.chk.Prog.Tree.Exprs[eid].Op == TokStar {
+			g.prePointer(g.chk.Prog.Tree.Exprs[eid].X, done)
+			return
+		}
+		if k != ExIndex {
+			return
+		}
+		baseID := g.chk.Prog.Tree.Exprs[eid].X
+		idxID := g.chk.Prog.Tree.Exprs[eid].Y
+		bt := g.chk.TP.Underlying(g.resOf(baseID).Type)
+		if bt > TInvalid && g.chk.TP.Types[bt].Kind == TKPtr {
+			bt = g.chk.TP.Underlying(g.chk.TP.Types[bt].Elem)
+		}
+		ik := g.chk.Prog.Tree.Exprs[idxID].Kind
+		if bt > TInvalid && g.chk.TP.Types[bt].Kind != TKMap && ik != ExIntLit && ik != ExRuneLit {
+			if _, ok := g.preIdx[idxID]; !ok {
+				g.preIdx[idxID] = g.emitExpr(idxID, TInt)
+				*done = append(*done, idxID)
+			}
+		}
+		eid = baseID
+	}
+}
+
+// sameExprText: two place expressions written the same way (names,
+// fields, `*`, indexes by names and constants), as 12 T2 compares them.
+func (g *const Codegen) sameExprText(a int, b int) bool {
+	var ea *const ExprNode = &g.chk.Prog.Tree.Exprs[a]
+	var eb *const ExprNode = &g.chk.Prog.Tree.Exprs[b]
+	if ea.Kind == ExParen {
+		return g.sameExprText(ea.X, b)
+	}
+	if eb.Kind == ExParen {
+		return g.sameExprText(a, eb.X)
+	}
+	if ea.Kind != eb.Kind {
+		return false
+	}
+	switch ea.Kind {
+	case ExIdent, ExIntLit, ExStringLit, ExRuneLit:
+		return ea.Text == eb.Text
+	case ExSelector:
+		return ea.Text == eb.Text && g.sameExprText(ea.X, eb.X)
+	case ExIndex:
+		return g.sameExprText(ea.X, eb.X) && g.sameExprText(ea.Y, eb.Y)
+	case ExUnary:
+		return ea.Op == eb.Op && g.sameExprText(ea.X, eb.X)
+	case ExBinary:
+		return ea.Op == eb.Op && g.sameExprText(ea.X, eb.X) && g.sameExprText(ea.Y, eb.Y)
+	}
+	return false
+}
+
+// isPlaceExpr: eid names a place (a variable, field, element or `*p`), so
+// moving out of it is a load and a zeroing and nothing else runs.
+func (g *const Codegen) isPlaceExpr(eid int) bool {
+	switch g.chk.Prog.Tree.Exprs[eid].Kind {
+	case ExParen:
+		return g.isPlaceExpr(g.chk.Prog.Tree.Exprs[eid].X)
+	case ExIdent, ExSelector, ExIndex:
+		return true
+	case ExUnary:
+		return g.chk.Prog.Tree.Exprs[eid].Op == TokStar
+	}
+	return false
+}
+
+func compoundToBinaryOp(op int) int {
+	switch op {
+	case TokPlusEq:
+		return TokPlus
+	case TokMinusEq:
+		return TokMinus
+	case TokStarEq:
+		return TokStar
+	case TokSlashEq:
+		return TokSlash
+	case TokPercentEq:
+		return TokPercent
+	case TokAmpEq:
+		return TokAmp
+	case TokPipeEq:
+		return TokPipe
+	case TokCaretEq:
+		return TokCaret
+	case TokShlEq:
+		return TokShl
+	case TokShrEq:
+		return TokShr
+	case TokAmpCaretEq:
+		return TokAmpCaret
+	}
+	return TokPlus
+}
+
+// storeToLHS stores a defined or assigned value. `x, y := ...` may reuse an
+// existing `x` in the same scope (Go's := rule), which is an assignment, not
+// a fresh declaration: its old value is dropped before the store. The MIR
+// drop plan decides when the local is eventually dropped.
+func (g *const Codegen) isBlank(lhsID int) bool {
+	return g.chk.Prog.Tree.Exprs[lhsID].Kind == ExIdent && g.chk.Prog.Tree.Exprs[lhsID].Text == "_"
+}
+
+func (g *Codegen) storeToLHS(lhsID int, val string, ty int, isDefine bool) {
+	if g.isBlank(lhsID) {
+		// A discarded result (`_, err := f()`) is owned here: drop it.
+		if val != "" && ty > TInvalid && ty < len(g.chk.TP.Types) && g.chk.TP.Types[ty].NeedsDrop {
+			g.addStmtTemp(val, ty)
+		}
+		return
+	}
+	llT := g.llvmType(ty)
+	if isDefine && g.resOf(lhsID).Kind == ResLocal {
+		lid := g.resOf(lhsID).TargetID
+		slot := g.curLocalMap[lid]
+		if g.isBorrowView(lid) {
+			g.emit("store " + llT + " " + val + ", ptr " + slot)
+			return
+		}
+		if g.registeredLocals[lid] {
+			// Redeclared in the same scope: drop the old value before storing.
+			if g.chk.TP.Types[ty].NeedsDrop {
+				dropHelper := g.ensureDropHelper(ty)
+				g.emit("call void " + dropHelper + "(ptr " + slot + ")")
+			}
+			g.emit("store " + llT + " " + val + ", ptr " + slot)
+			return
+		}
+		g.emit("store " + llT + " " + val + ", ptr " + slot)
+		g.registeredLocals[lid] = true
+		return
+	}
+	addr := g.emitLValue(lhsID)
+	if g.chk.TP.Types[ty].NeedsDrop && !g.lhsTaken {
+		// Drop previous value before overwriting
+		df := g.ensureDropHelper(ty)
+		g.emit("call void " + df + "(ptr " + addr + ")")
+	}
+	if g.cppFieldVolatile(lhsID) {
+		g.emit("store volatile " + llT + " " + val + ", ptr " + addr)
+		return
+	}
+	g.emit("store " + llT + " " + val + ", ptr " + addr)
+}
+
+// cppFieldVolatile: eid is a `volatile` C++ data member (32 2.2): its
+// loads and stores are volatile.
+func (g *Codegen) cppFieldVolatile(eid int) bool {
+	eid = g.chk.unparenExpr(eid)
+	r := g.resOf(eid)
+	if r.Kind != ResCppField || r.ExtraID <= TInvalid {
+		return false
+	}
+	cci := g.chk.TP.Types[r.ExtraID].CppClass
+	if cci <= 0 {
+		return false
+	}
+	name := g.chk.Prog.Tree.Exprs[eid].Text
+	for fi := 0; fi < len(g.chk.CppClasses[cci-1].Fields); fi++ {
+		if g.chk.CppClasses[cci-1].Fields[fi].Name == name && g.chk.CppClasses[cci-1].Fields[fi].Offset == r.TargetID {
+			return g.chk.CppClasses[cci-1].Fields[fi].IsVolatile
+		}
+	}
+	return false
+}
+
+// ---- MIR-driven statement codegen -----------------------------------------
+
+// RangeState is the per-loop state of a MIR range instruction sequence.
+type RangeState struct {
+	SID       int
+	CondBB    int
+	XType     int
+	XKind     int
+	XV        string
+	ElemT     int
+	ElemSz    int
+	DataPtr   string
+	LenVal    string
+	Cur       string
+	KPP       string
+	VPP       string
+	IP        string
+	IV        string
+	KeyEx     int
+	ValEx     int
+	IsDef     bool
+	IsStr     bool   // range over a string: runes, IP advances by WP
+	WP        string // width of the rune at IP
+	XDrop     string // slot of the ranged-over value the loop owns (MirRangeEnd drops it)
+	// Address of the Vec ranged over: the body may push to it, so the data
+	// pointer and length are read again on every iteration (the loop
+	// still stops at the length it started with, as in Go).
+	VecPtr    string
+	XDropT    int
+	// IT: the LLVM type of the index (IP, IV, LenVal): int's, or for a
+	// range over a 64-bit integer on a 32-bit target, i64.
+	IT string
+}
+
+type SwitchState struct {
+	SID       int
+	IsType    bool
+	TagT      int
+	TagVal    string
+	BaseTagT  int
+	EnumPtr   string
+	TagByte   string
+	ObjPtr    string
+	VtPtr     string
+	ActualTID string
+}
+
+func (g *const Codegen) isBorrowView(lid int) bool {
+	for i := 0; i < len(g.curBody.BorrowViews); i++ {
+		if g.curBody.BorrowViews[i] == lid {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *const Codegen) mirLabel(id int) string {
+	if id >= 0 && id < len(g.curBody.Blocks) {
+		return g.curBody.Blocks[id].Label
+	}
+	return "bb.bad"
+}
+
+func (g *Codegen) enterMirSpan(sp Span) {
+	if g.dbg.enabled && g.dbg.curSP >= 0 {
+		if sp.Line > 0 && sp.Line != g.dbg.lastLine {
+			g.dbg.lastLine = sp.Line
+			g.dbg.curLoc = g.makeDebugLoc(sp.Line, sp.Col)
+		}
+	}
+}
+
+// emitMirBody emits the current function's body (g.curBody).
+func (g *Codegen) emitMirBody() {
+	for i := 0; i < len(g.curBody.Order); i++ {
+		id := g.curBody.Order[i]
+		if id >= 0 && id < len(g.curBody.Blocks) {
+			g.emitMirBlock(g.curBody.Blocks[id])
+		}
+	}
+}
+
+func (g *Codegen) emitMirBlock(blk MirBlock) {
+	if blk.ID != g.curBody.Entry {
+		g.fnBuf.WriteString(blk.Label + ":\n")
+	}
+	g.blockClosed = false
+	g.curCancel = ""
+	if blk.Term.Cancel > 0 {
+		g.curCancel = g.mirLabel(blk.Term.Cancel - 1)
+	}
+	for i := 0; i < len(blk.Stmts); i++ {
+		g.emitMirStmt(blk.Stmts[i])
+	}
+	g.emitMirTerm(blk.Term)
+}
+
+func (g *Codegen) emitMirStmt(ms MirStmt) {
+	g.enterMirSpan(ms.Span)
+	g.valTrail = Vec[CheckVal]{}
+	switch ms.Kind {
+	case MirEval:
+		v := g.emitExpr(ms.SID, TVoid)
+		g.dropUnusedResult(ms.SID, v)
+	case MirAssign:
+		g.emitAssignStmt(ms.SID)
+	case MirIncDec:
+		g.emitIncDecStmt(ms.SID)
+	case MirDecl:
+		g.emitLocalDecl(ms.SID)
+	case MirDefer:
+		g.snapshotDeferArgs(ms.SID)
+	case MirRunDefer:
+		g.emitRunDefer(ms.SID)
+	case MirDropLocal:
+		g.emitDropLocal(ms.SID)
+	case MirReturnPrep:
+		g.emitReturnPrep(ms.SID)
+	case MirRangeInit:
+		g.emitRangeInit(ms)
+	case MirRangeBind:
+		g.emitRangeBind(ms)
+	case MirRangePost:
+		g.emitRangePost(ms)
+	case MirRangeEnd:
+		if ms.Aux >= 0 && ms.Aux < len(g.rangeStates) && g.rangeStates[ms.Aux].XDrop != "" {
+			rs := g.rangeStates[ms.Aux]
+			g.emitDropSlot(rs.XDrop, rs.XDropT)
+			if !g.blockClosed {
+				g.emit("store " + g.llvmType(rs.XDropT) + " zeroinitializer, ptr " + rs.XDrop)
+			}
+		}
+	case MirSwitchInit:
+		g.emitSwitchInit(ms)
+	case MirSwitchBind:
+		g.emitSwitchBind(ms)
+	}
+	g.flushStmtTemps()
+}
+
+func (g *Codegen) emitMirTerm(t MirTerm) {
+	g.enterMirSpan(t.Span)
+	g.valTrail = Vec[CheckVal]{}
+	switch t.Kind {
+	case TermGoto:
+		g.emit("br label %" + g.mirLabel(t.Target))
+		g.blockClosed = true
+	case TermBranch:
+		cv := g.emitExpr(t.Cond, TBool)
+		c1 := g.nextTmp()
+		g.emit(c1 + " = icmp ne i8 " + cv + ", 0")
+		g.flushStmtTemps()
+		g.emit("br i1 " + c1 + ", label %" + g.mirLabel(t.True) + ", label %" + g.mirLabel(t.False))
+		g.blockClosed = true
+	case TermReturn:
+		g.emitReturnTerm(t.SID)
+	case TermSwitch:
+		g.emitSwitchTerm(t)
+	case TermRangeNext:
+		g.emitRangeNext(t)
+	case TermUnreachable:
+		g.emit("unreachable")
+		g.blockClosed = true
+	case TermCancel:
+		// 34 AO7: the scopes' cleanup has run; free the frame.
+		g.dropFrameTemps()
+		g.emit("br label %coro.cleanup")
+		g.blockClosed = true
+	}
+}
+
+func (g *Codegen) emitIncDecStmt(sid int) {
+	xid := g.chk.Prog.Tree.Stmts[sid].X
+	op := g.chk.Prog.Tree.Stmts[sid].Op
+	xt := g.resOf(xid).Type
+	llT := g.llvmType(xt)
+	addr := g.emitLValue(xid)
+	cur := g.nextTmp()
+	g.emit(cur + " = load " + llT + ", ptr " + addr)
+	nxt := g.nextTmp()
+	if g.chk.TP.IsFloat(xt) {
+		if op == TokInc {
+			g.emit(nxt + " = fadd " + llT + " " + cur + ", 1.0")
+		} else {
+			g.emit(nxt + " = fsub " + llT + " " + cur + ", 1.0")
+		}
+	} else {
+		if op == TokInc {
+			g.emit(nxt + " = add " + llT + " " + cur + ", 1")
+		} else {
+			g.emit(nxt + " = sub " + llT + " " + cur + ", 1")
+		}
+	}
+	g.emit("store " + llT + " " + nxt + ", ptr " + addr)
+}
+
+// emitRunDefer runs one scheduled deferred call and releases the argument
+// snapshots that were taken when the `defer` statement executed.
+func (g *Codegen) emitRunDefer(eid int) {
+	armed := g.deferArmedSlot(eid)
+	av := g.nextTmp()
+	g.emit(av + " = load i1, ptr " + armed)
+	runBB := g.nextLbl("defer.run")
+	skipBB := g.nextLbl("defer.skip")
+	g.emit("br i1 " + av + ", label %" + runBB + ", label %" + skipBB)
+	g.blockClosed = true
+	g.emitLabel(runBB)
+	g.emit("store i1 0, ptr " + armed)
+	rv := g.emitExpr(eid, TVoid)
+	g.dropUnusedResult(eid, rv)
+	g.flushStmtTemps()
+	for _, aEID := range g.deferArgs(eid) {
+		if slot, ok := g.deferSnap[aEID]; ok {
+			at := g.resOf(aEID).Type
+			if g.chk.TP.Types[at].NeedsDrop {
+				dropHelper := g.ensureDropHelper(at)
+				g.emit("call void " + dropHelper + "(ptr " + slot + ")")
+			}
+		}
+	}
+	if !g.blockClosed {
+		g.emit("br label %" + skipBB)
+		g.blockClosed = true
+	}
+	g.emitLabel(skipBB)
+}
+
+// deferArmedSlot is the entry-block flag recording that the defer
+// statement eid has run and its call is pending.
+func (g *Codegen) deferArmedSlot(eid int) string {
+	if slot, ok := g.deferArmed[eid]; ok {
+		return slot
+	}
+	slot := g.nextTmp()
+	g.entryBuf.WriteString("  " + slot + " = alloca i1\n  store i1 0, ptr " + slot + "\n")
+	g.deferArmed[eid] = slot
+	return slot
+}
+
+func (g *Codegen) emitDropLocal(lid int) {
+	if lid < 0 || lid >= len(g.mir.Funcs[g.curFunc].Locals) || g.isBorrowView(lid) {
+		return
+	}
+	lt := g.mir.Funcs[g.curFunc].Locals[lid].Type
+	if !g.chk.TP.Types[lt].NeedsDrop {
+		return
+	}
+	if slot, ok := g.curLocalMap[lid]; ok {
+		dropHelper := g.ensureDropHelper(lt)
+		g.emit("call void " + dropHelper + "(ptr " + slot + ")")
+	}
+}
+
+// emitReturnPrep evaluates return values and stores named results. Cleanup
+// (defer calls and drops) is a separate MIR instruction sequence; the final
+// TermReturn loads named results or uses the prepared value.
+func (g *Codegen) emitReturnPrep(sid int) {
+	fnID := g.curFunc
+	nE := len(g.chk.Prog.Tree.Stmts[sid].Exprs)
+	nR := len(g.chk.Funcs[fnID].ResultTypes)
+	if len(g.chk.Funcs[fnID].ResultLocals) > 0 {
+		if nE == 1 && nR > 1 {
+			tv := g.emitExpr(g.chk.Prog.Tree.Stmts[sid].Exprs[0], TInvalid)
+			retLL := g.funcReturnLLVM(g.curFunc)
+			for i := 0; i < nR; i++ {
+				ev := g.nextTmp()
+				g.emit(ev + " = extractvalue " + retLL + " " + tv + ", " + strconv.Itoa(i))
+				g.storeResultLocal(i, ev)
+			}
+		} else if nE > 0 {
+			vals := Vec[string]{}
+			for i := 0; i < nE && i < nR; i++ {
+				vals = append(vals, g.emitExprMove(g.chk.Prog.Tree.Stmts[sid].Exprs[i], g.chk.Funcs[fnID].ResultTypes[i]))
+			}
+			for i := 0; i < len(vals); i++ {
+				g.storeResultLocal(i, vals[i])
+			}
+		}
+		return
+	}
+	if nR == 0 {
+		g.retVal = ""
+		return
+	}
+	if nR == 1 {
+		v := "zeroinitializer"
+		if nE >= 1 {
+			v = g.emitExprMove(g.chk.Prog.Tree.Stmts[sid].Exprs[0], g.chk.Funcs[fnID].ResultTypes[0])
+		}
+		g.retVal = v
+		return
+	}
+	if nE == 1 {
+		g.retVal = g.emitExpr(g.chk.Prog.Tree.Stmts[sid].Exprs[0], TInvalid)
+		return
+	}
+	cur := "undef"
+	retLL := g.funcReturnLLVM(g.curFunc)
+	for i := 0; i < nR; i++ {
+		ev := "zeroinitializer"
+		if i < nE {
+			ev = g.emitExprMove(g.chk.Prog.Tree.Stmts[sid].Exprs[i], g.chk.Funcs[fnID].ResultTypes[i])
+		}
+		nxt := g.nextTmp()
+		g.emit(nxt + " = insertvalue " + retLL + " " + cur + ", " + g.llvmType(g.chk.Funcs[fnID].ResultTypes[i]) + " " + ev + ", " + strconv.Itoa(i))
+		cur = nxt
+	}
+	g.retVal = cur
+}
+
+func (g *Codegen) emitReturnTerm(sid int) {
+	if len(g.chk.Funcs[g.curFunc].ResultLocals) > 0 {
+		g.retSID = sid
+		g.emitLoadNamedResults()
+		g.retSID = NoNode
+		return
+	}
+	retLL := g.funcReturnLLVM(g.curFunc)
+	g.dropFrameTemps()
+	if len(g.chk.Funcs[g.curFunc].ResultTypes) == 0 {
+		g.emitRet("void", "")
+		return
+	}
+	v := g.retVal
+	if sid == NoNode || v == "" {
+		v = "zeroinitializer"
+	} else if g.chk.OmitCheck[sid] {
+		ev := g.nextTmp()
+		g.emit(ev + " = extractvalue " + retLL + " " + v + ", " + strconv.Itoa(len(g.chk.Funcs[g.curFunc].ResultTypes)-1))
+		g.emitOmittedCheck(ev)
+	}
+	g.emitRet(retLL, v)
+}
+
+func (g *Codegen) ensureRangeState(idx int) {
+	for len(g.rangeStates) <= idx {
+		g.rangeStates = append(g.rangeStates, RangeState{KeyEx: NoNode, ValEx: NoNode, CondBB: -1, ElemT: TUint8})
+	}
+}
+
+func (g *Codegen) ensureSwitchState(idx int) {
+	for len(g.switchStates) <= idx {
+		g.switchStates = append(g.switchStates, SwitchState{})
+	}
+}
+
+func (g *Codegen) emitRangeInit(ms MirStmt) {
+	sid := ms.SID
+	xt := g.resOf(g.chk.Prog.Tree.Stmts[sid].X).Type
+	if xt == TUntypedString {
+		xt = TString
+	} else if xt == TUntypedInt {
+		xt = TInt
+	}
+	xv := g.emitExpr(g.chk.Prog.Tree.Stmts[sid].X, xt)
+	xDrop := ""
+	if xt > TInvalid && g.chk.TP.Types[xt].NeedsDrop && (g.chk.TP.Types[xt].NeedsCopy || (!g.isReadPlace(g.chk.Prog.Tree.Stmts[sid].X) && g.yieldsOwned(g.chk.Prog.Tree.Stmts[sid].X, xt))) {
+		// The loop holds a reference to the string or channel, or owns the
+		// temporary (`range makeVec()`), until it ends.
+		llX := g.llvmType(xt)
+		xDrop = g.nextTmp()
+		g.emitEntryAllocaAlign(xDrop, llX, g.typeAlign(xt))
+		g.entryBuf.WriteString("  store " + llX + " zeroinitializer, ptr " + xDrop + "\n")
+		g.emit("store " + llX + " " + xv + ", ptr " + xDrop)
+	}
+	xDropT := xt
+	xt = g.chk.TP.Underlying(xt)
+	vecPtr := ""
+	if g.chk.TP.Types[xt].Kind == TKVec {
+		if xDrop != "" {
+			vecPtr = xDrop
+		} else if g.isReadPlace(g.chk.Prog.Tree.Stmts[sid].X) {
+			vecPtr = g.emitLValue(g.chk.Prog.Tree.Stmts[sid].X)
+		}
+	}
+	if g.chk.TP.Types[xt].Kind == TKPtr {
+		xt = g.chk.TP.Underlying(g.chk.TP.Types[xt].Elem)
+		if g.chk.TP.Types[xt].Kind == TKVec {
+			vecPtr = xv
+		}
+		lv := g.nextTmp()
+		g.emit(lv + " = load " + g.llvmType(xt) + ", ptr " + xv)
+		xv = lv
+	}
+	xk := g.chk.TP.Types[xt].Kind
+	rs := RangeState{
+		SID: sid, CondBB: ms.Aux2, XType: xt, XKind: xk, XV: xv,
+		KeyEx: g.chk.Prog.Tree.Stmts[sid].Key, ValEx: g.chk.Prog.Tree.Stmts[sid].Val, IsDef: g.chk.Prog.Tree.Stmts[sid].IsDefine, ElemT: TUint8,
+		XDrop: xDrop, XDropT: xDropT, VecPtr: vecPtr, IT: g.iw(),
+	}
+	if xk == TKMap {
+		rs.ElemT = g.chk.TP.Types[xt].Elem
+		rs.Cur = g.newAlloca("i64")
+		g.emit("store i64 0, ptr " + rs.Cur)
+		rs.KPP = g.newAlloca("ptr")
+		rs.VPP = g.newAlloca("ptr")
+	} else if xk == TKList {
+		rs.ElemT = g.chk.TP.Types[xt].Elem
+		g.chk.TP.ComputeLayout(rs.ElemT)
+		rs.ElemSz = g.chk.TP.Types[rs.ElemT].Size
+		rs.LenVal = g.nextTmp()
+		g.emit(rs.LenVal + " = call " + rs.IT + " @goc_list_len(ptr " + xv + ")")
+		rs.IP = g.newAlloca(rs.IT)
+		g.emit("store " + rs.IT + " 0, ptr " + rs.IP)
+	} else {
+		if xk == TKVec {
+			rs.ElemT = g.chk.TP.Types[xt].Elem
+			rs.DataPtr = g.nextTmp()
+			rs.LenVal = g.nextTmp()
+			g.emit(rs.DataPtr + " = extractvalue %GocVec " + xv + ", 0")
+			g.emit(rs.LenVal + " = extractvalue %GocVec " + xv + ", 1")
+		} else if xk == TKSlice {
+			rs.ElemT = g.chk.TP.Types[xt].Elem
+			rs.DataPtr = g.nextTmp()
+			rs.LenVal = g.nextTmp()
+			g.emit(rs.DataPtr + " = extractvalue %GocSlice " + xv + ", 0")
+			g.emit(rs.LenVal + " = extractvalue %GocSlice " + xv + ", 1")
+		} else if xt == TString {
+			rs.ElemT = TInt32
+			rs.IsStr = true
+			rs.WP = g.newAlloca(rs.IT)
+			g.emit("store " + rs.IT + " 1, ptr " + rs.WP)
+			rs.DataPtr = g.nextTmp()
+			rs.LenVal = g.nextTmp()
+			g.emit(rs.DataPtr + " = extractvalue %GocString " + xv + ", 1")
+			g.emit(rs.LenVal + " = extractvalue %GocString " + xv + ", 2")
+		} else if g.chk.TP.IsInt(xt) {
+			// range over an integer: 0..n-1 (n read once).
+			rs.ElemT = xt
+			rs.LenVal = xv
+			if g.llvmType(xt) == "i64" {
+				rs.IT = "i64"
+			}
+			if g.llvmType(xt) != rs.IT {
+				rs.LenVal = g.nextTmp()
+				if g.chk.TP.IsSignedInt(xt) {
+					g.emit(rs.LenVal + " = sext " + g.llvmType(xt) + " " + xv + " to " + rs.IT)
+				} else {
+					g.emit(rs.LenVal + " = zext " + g.llvmType(xt) + " " + xv + " to " + rs.IT)
+				}
+			}
+		} else if xk == TKArray {
+			rs.ElemT = g.chk.TP.Types[xt].Elem
+			aslot := g.newAlloca(g.llvmType(xt))
+			g.emit("store " + g.llvmType(xt) + " " + xv + ", ptr " + aslot)
+			rs.DataPtr = aslot
+			rs.LenVal = strconv.Itoa(g.chk.TP.Types[xt].ArrayLen)
+		}
+		rs.IP = g.newAlloca(rs.IT)
+		g.emit("store " + rs.IT + " 0, ptr " + rs.IP)
+	}
+	g.ensureRangeState(ms.Aux)
+	g.rangeStates[ms.Aux] = rs
+}
+
+func (g *Codegen) emitRangeNext(t MirTerm) {
+	rs := g.rangeStates[t.State]
+	bodyL := g.mirLabel(t.True)
+	endL := g.mirLabel(t.False)
+	if rs.XKind == TKMap {
+		ok1 := g.nextTmp()
+		g.emit(ok1 + " = call i1 @goc_map_iter_next(ptr " + rs.XV + ", ptr " + rs.Cur + ", ptr " + rs.KPP + ", ptr " + rs.VPP + ")")
+		g.emit("br i1 " + ok1 + ", label %" + bodyL + ", label %" + endL)
+	} else {
+		it := rs.IT
+		rs.IV = g.nextTmp()
+		g.emit(rs.IV + " = load " + it + ", ptr " + rs.IP)
+		lim := rs.LenVal
+		if rs.XKind == TKVec && rs.VecPtr != "" {
+			// min(length at the start, current length)
+			lp := g.nextTmp()
+			g.emit(lp + " = getelementptr %GocVec, ptr " + rs.VecPtr + ", i32 0, i32 1")
+			cl := g.nextTmp()
+			g.emit(cl + " = load " + it + ", ptr " + lp)
+			lt := g.nextTmp()
+			g.emit(lt + " = icmp slt " + it + " " + cl + ", " + rs.LenVal)
+			lim = g.nextTmp()
+			g.emit(lim + " = select i1 " + lt + ", " + it + " " + cl + ", " + it + " " + rs.LenVal)
+		}
+		cmp := g.nextTmp()
+		g.emit(cmp + " = icmp slt " + it + " " + rs.IV + ", " + lim)
+		g.emit("br i1 " + cmp + ", label %" + bodyL + ", label %" + endL)
+	}
+	g.rangeStates[t.State] = rs
+	g.blockClosed = true
+}
+
+func (g *Codegen) emitRangeBind(ms MirStmt) {
+	rs := g.rangeStates[ms.Aux]
+	if rs.XKind == TKMap {
+		keyT := g.chk.TP.Types[rs.XType].Key
+		valT := g.chk.TP.Types[rs.XType].Elem
+		for pass := 0; pass < 2; pass++ {
+			ex := rs.KeyEx
+			et := keyT
+			pp := rs.KPP
+			if pass == 1 {
+				ex, et, pp = rs.ValEx, valT, rs.VPP
+			}
+			if ex == NoNode || (g.chk.Prog.Tree.Exprs[ex].Kind == ExIdent && g.chk.Prog.Tree.Exprs[ex].Text == "_") {
+				continue
+			}
+			ep := g.nextTmp()
+			g.emit(ep + " = load ptr, ptr " + pp)
+			ev := g.nextTmp()
+			g.emit(ev + " = load " + g.llvmType(et) + ", ptr " + ep)
+			g.rangeTakeElem(ep, et, rs.IsDef)
+			if rs.IsDef && g.resOf(ex).Kind == ResLocal && g.chk.TP.Types[et].NeedsDrop && !g.chk.TP.Types[et].NeedsCopy {
+				lid := g.resOf(ex).TargetID
+				g.emit("store " + g.llvmType(et) + " " + ev + ", ptr " + g.curLocalMap[lid])
+			} else {
+				g.storeToLHS(ex, ev, et, rs.IsDef)
+			}
+		}
+		return
+	}
+	if rs.XKind == TKList {
+		if rs.KeyEx != NoNode {
+			g.storeToLHS(rs.KeyEx, rs.IV, TInt, rs.IsDef)
+		}
+		if rs.ValEx != NoNode && !g.isBlank(rs.ValEx) {
+			ep := g.nextTmp()
+			g.emit(ep + " = call ptr @goc_list_at(ptr " + rs.XV + ", " + rs.IT + " " + rs.IV + ", " + rs.IT + " " + strconv.Itoa(rs.ElemSz) + ")")
+			ev := g.nextTmp()
+			g.emit(ev + " = load " + g.llvmType(rs.ElemT) + ", ptr " + ep)
+			g.rangeTakeElem(ep, rs.ElemT, rs.IsDef)
+			if rs.IsDef && g.resOf(rs.ValEx).Kind == ResLocal && g.chk.TP.Types[rs.ElemT].NeedsDrop && !g.chk.TP.Types[rs.ElemT].NeedsCopy {
+				lid := g.resOf(rs.ValEx).TargetID
+				g.emit("store " + g.llvmType(rs.ElemT) + " " + ev + ", ptr " + g.curLocalMap[lid])
+			} else {
+				g.storeToLHS(rs.ValEx, ev, rs.ElemT, rs.IsDef)
+			}
+		}
+		return
+	}
+	if rs.IsStr {
+		// Decode the rune at IP; its width advances IP in emitRangePost.
+		r := g.nextTmp()
+		g.emit(r + " = call i32 @goc_utf8_decode(ptr " + rs.DataPtr + ", " + rs.IT + " " + rs.LenVal + ", " + rs.IT + " " + rs.IV + ", ptr " + rs.WP + ")")
+		if rs.KeyEx != NoNode {
+			g.storeToLHS(rs.KeyEx, rs.IV, TInt, rs.IsDef)
+		}
+		if rs.ValEx != NoNode {
+			g.storeToLHS(rs.ValEx, r, TInt32, rs.IsDef)
+		}
+		return
+	}
+	if g.chk.TP.IsInt(rs.XType) {
+		if rs.KeyEx != NoNode {
+			iv := rs.IV
+			if g.llvmType(rs.XType) != rs.IT {
+				iv = g.nextTmp()
+				g.emit(iv + " = trunc " + rs.IT + " " + rs.IV + " to " + g.llvmType(rs.XType))
+			}
+			g.storeToLHS(rs.KeyEx, iv, rs.XType, rs.IsDef)
+		}
+		return
+	}
+	// Indexed range over Vec / Slice / Array.
+	if rs.KeyEx != NoNode {
+		g.storeToLHS(rs.KeyEx, rs.IV, TInt, rs.IsDef)
+	}
+	if rs.ValEx != NoNode && !g.isBlank(rs.ValEx) {
+		dataPtr := rs.DataPtr
+		if rs.XKind == TKVec && rs.VecPtr != "" {
+			dpp := g.nextTmp()
+			g.emit(dpp + " = getelementptr %GocVec, ptr " + rs.VecPtr + ", i32 0, i32 0")
+			dataPtr = g.nextTmp()
+			g.emit(dataPtr + " = load ptr, ptr " + dpp)
+		}
+		ep := g.nextTmp()
+		g.emit(ep + " = getelementptr " + g.llvmType(rs.ElemT) + ", ptr " + dataPtr + ", " + rs.IT + " " + rs.IV)
+		ev := g.nextTmp()
+		g.emit(ev + " = load " + g.llvmType(rs.ElemT) + ", ptr " + ep)
+		g.rangeTakeElem(ep, rs.ElemT, rs.IsDef)
+		if rs.IsDef && g.resOf(rs.ValEx).Kind == ResLocal && g.chk.TP.Types[rs.ElemT].NeedsDrop && !g.chk.TP.Types[rs.ElemT].NeedsCopy {
+			lid := g.resOf(rs.ValEx).TargetID
+			g.emit("store " + g.llvmType(rs.ElemT) + " " + ev + ", ptr " + g.curLocalMap[lid])
+		} else {
+			g.storeToLHS(rs.ValEx, ev, rs.ElemT, rs.IsDef)
+		}
+	}
+}
+
+// rangeTakeElem makes the element at ep, just loaded for a range variable,
+// the variable's own: a reference-counted value is retained; a move-only
+// one bound with `:=` is a borrowed view (MIR does not drop it), but
+// assigned with `=` to an existing owned variable it is moved out of the
+// container (which then holds zero), as the variable drops what it holds.
+func (g *Codegen) rangeTakeElem(ep string, et int, isDef bool) {
+	var ti *const TypeInfo = &g.chk.TP.Types[et]
+	if !isDef && ti.NeedsDrop && !ti.NeedsCopy {
+		g.emitZeroMovedSlot(ep, et)
+		return
+	}
+	g.emitCopyRetain(ep, et)
+}
+
+func (g *Codegen) emitRangePost(ms MirStmt) {
+	rs := g.rangeStates[ms.Aux]
+	if rs.XKind == TKList || rs.XKind != TKMap {
+		iv2 := g.nextTmp()
+		g.emit(iv2 + " = load " + rs.IT + ", ptr " + rs.IP)
+		step := "1"
+		if rs.IsStr {
+			step = g.nextTmp()
+			g.emit(step + " = load " + rs.IT + ", ptr " + rs.WP)
+		}
+		ni := g.nextTmp()
+		g.emit(ni + " = add " + rs.IT + " " + iv2 + ", " + step)
+		g.emit("store " + rs.IT + " " + ni + ", ptr " + rs.IP)
+	}
+	g.emit("br label %" + g.mirLabel(rs.CondBB))
+	g.blockClosed = true
+}
+
+func (g *Codegen) emitSwitchInit(ms MirStmt) {
+	var st *const StmtNode = &g.chk.Prog.Tree.Stmts[ms.SID]
+	ss := SwitchState{SID: ms.SID, IsType: st.IsTypeSwitch}
+	tagID := st.X
+	if st.IsTypeSwitch {
+		tagT := g.resOf(tagID).Type
+		// As for a value switch's tag (below): read a place as a view, keep
+		// a computed value until the function returns.
+		var tagVal string
+		if g.chk.Prog.Tree.Exprs[g.chk.stripParens(tagID)].MoveExpr {
+			// `(move e).(type)` (06 J9): the binding takes the payload.
+			tagVal = g.emitExpr(tagID, tagT)
+		} else if g.isReadPlace(tagID) {
+			saved := g.viewNoOwn
+			g.viewNoOwn = true
+			tagVal = g.emitExpr(tagID, tagT)
+			g.viewNoOwn = saved
+		} else {
+			tagVal = g.emitExpr(tagID, tagT)
+			if g.chk.TP.Types[tagT].NeedsDrop && g.yieldsOwned(tagID, tagT) {
+				g.keepForFrame(tagVal, tagT)
+			}
+		}
+		baseTagT := tagT
+		if g.chk.TP.Types[baseTagT].Kind == TKPtr {
+			baseTagT = g.chk.TP.Types[baseTagT].Elem
+		}
+		ss.TagT = tagT
+		ss.TagVal = tagVal
+		ss.BaseTagT = baseTagT
+		if g.chk.TP.Types[baseTagT].Kind == TKEnum {
+			if g.chk.TP.Types[tagT].Kind == TKPtr {
+				ss.EnumPtr = tagVal
+			} else {
+				ss.EnumPtr = g.newAlloca(g.llvmType(baseTagT))
+				g.emit("store " + g.llvmType(baseTagT) + " " + tagVal + ", ptr " + ss.EnumPtr)
+			}
+			if g.chk.TP.Types[baseTagT].PayloadSize == 0 {
+				ss.TagByte = g.nextTmp()
+				g.emit(ss.TagByte + " = load i8, ptr " + ss.EnumPtr)
+			} else {
+				tp := g.nextTmp()
+				g.emit(tp + " = getelementptr " + g.llvmType(baseTagT) + ", ptr " + ss.EnumPtr + ", i32 0, i32 0")
+				ss.TagByte = g.nextTmp()
+				g.emit(ss.TagByte + " = load i8, ptr " + tp)
+			}
+		} else {
+			ss.ObjPtr = g.nextTmp()
+			ss.VtPtr = g.nextTmp()
+			g.emit(ss.ObjPtr + " = extractvalue %GocIface " + tagVal + ", 0")
+			g.emit(ss.VtPtr + " = extractvalue %GocIface " + tagVal + ", 1")
+			// A nil interface has no vtable: its type id is -1, so only
+			// `default` (or `case nil`) matches.
+			vtNil := g.nextTmp()
+			g.emit(vtNil + " = icmp eq ptr " + ss.VtPtr + ", null")
+			tidSlot := g.newAlloca("i64")
+			g.emit("store i64 -1, ptr " + tidSlot)
+			haveBB := g.nextLbl("isw.have")
+			tidBB := g.nextLbl("isw.tid")
+			g.emit("br i1 " + vtNil + ", label %" + tidBB + ", label %" + haveBB)
+			g.blockClosed = true
+			g.emitLabel(haveBB)
+			tidPtr := g.nextTmp()
+			g.emit(tidPtr + " = getelementptr { " + g.pw() + ", ptr }, ptr " + ss.VtPtr + ", i32 0, i32 0")
+			tv := g.loadTypeID(tidPtr)
+			g.emit("store i64 " + tv + ", ptr " + tidSlot)
+			g.emit("br label %" + tidBB)
+			g.blockClosed = true
+			g.emitLabel(tidBB)
+			ss.ActualTID = g.nextTmp()
+			g.emit(ss.ActualTID + " = load i64, ptr " + tidSlot)
+		}
+	} else {
+		ss.TagT = TBool
+		ss.TagVal = "1"
+		if tagID != NoNode {
+			ss.TagT = g.resOf(tagID).Type
+			// The tag is only compared: a variable or field is read as a
+			// view (no reference taken, nothing to drop); a computed value
+			// lives until the function returns. (Taking a reference here
+			// and never dropping it leaked one string per switch.)
+			if g.isReadPlace(tagID) {
+				saved := g.viewNoOwn
+				g.viewNoOwn = true
+				ss.TagVal = g.emitExpr(tagID, ss.TagT)
+				g.viewNoOwn = saved
+			} else {
+				ss.TagVal = g.emitExpr(tagID, ss.TagT)
+				if g.chk.TP.Types[ss.TagT].NeedsDrop && g.yieldsOwned(tagID, ss.TagT) {
+					g.keepForFrame(ss.TagVal, ss.TagT)
+				}
+			}
+		}
+	}
+	g.ensureSwitchState(ms.Aux)
+	g.switchStates[ms.Aux] = ss
+}
+
+func (g *Codegen) emitSwitchTerm(t MirTerm) {
+	ss := g.switchStates[t.State]
+	if !ss.IsType {
+		// A value switch on an enum compares variants only (06 J6): the
+		// payload is not read, so it need not be comparable.
+		enumTag := ""
+		if tu := g.chk.TP.Underlying(ss.TagT); ss.TagT > TInvalid && g.chk.TP.Types[tu].Kind == TKEnum {
+			ll := g.llvmType(tu)
+			slot := g.newAlloca(ll)
+			g.emit("store " + ll + " " + ss.TagVal + ", ptr " + slot)
+			enumTag = g.nextTmp()
+			g.emit(enumTag + " = load i8, ptr " + slot)
+		}
+		for ci := 0; ci < len(g.chk.Prog.Tree.Stmts[t.SID].Cases); ci++ {
+			if g.chk.Prog.Tree.Stmts[t.SID].Cases[ci].IsDefault {
+				continue
+			}
+			hitL := g.mirLabel(t.Targets[ci])
+			nxtBB := g.nextLbl("sw.nxt")
+			anyCond := ""
+			for ei := 0; ei < len(g.chk.Prog.Tree.Stmts[t.SID].Cases[ci].Exprs); ei++ {
+				ce := g.chk.Prog.Tree.Stmts[t.SID].Cases[ci].Exprs[ei]
+				eq1 := g.nextTmp()
+				if cr := g.resOf(ce); enumTag != "" && cr.Kind == ResEnumVariant && cr.TargetID >= 0 {
+					g.emit(eq1 + " = icmp eq i8 " + enumTag + ", " + strconv.Itoa(cr.TargetID))
+				} else {
+					cv, cDrop := g.emitReadOperand(ce, ss.TagT)
+					eq8 := g.emitBinaryOp(TokEqEq, ss.TagT, ss.TagVal, cv)
+					g.emitDropSlot(cDrop, ss.TagT)
+					g.emit(eq1 + " = icmp ne i8 " + eq8 + ", 0")
+				}
+				if ei == 0 {
+					anyCond = eq1
+				} else {
+					orv := g.nextTmp()
+					g.emit(orv + " = or i1 " + anyCond + ", " + eq1)
+					anyCond = orv
+				}
+			}
+			g.emit("br i1 " + anyCond + ", label %" + hitL + ", label %" + nxtBB)
+			g.blockClosed = true
+			g.emitLabel(nxtBB)
+		}
+		g.emit("br label %" + g.mirLabel(t.Default))
+		g.blockClosed = true
+		return
+	}
+	if g.chk.TP.Types[ss.BaseTagT].Kind == TKEnum {
+		g.emit("switch i8 " + ss.TagByte + ", label %" + g.mirLabel(t.Default) + " [")
+		for ci := 0; ci < len(g.chk.Prog.Tree.Stmts[t.SID].Cases); ci++ {
+			if g.chk.Prog.Tree.Stmts[t.SID].Cases[ci].IsDefault {
+				continue
+			}
+			for ei := 0; ei < len(g.chk.Prog.Tree.Stmts[t.SID].Cases[ci].Exprs); ei++ {
+				ce := g.chk.Prog.Tree.Stmts[t.SID].Cases[ci].Exprs[ei]
+				vIdx := g.resOf(ce).TargetID
+				g.fnBuf.WriteString("    i8 " + strconv.Itoa(vIdx) + ", label %" + g.mirLabel(t.Targets[ci]) + "\n")
+			}
+		}
+		g.fnBuf.WriteString("  ]\n")
+		g.blockClosed = true
+		return
+	}
+	// Interface type switch: compare vtable->type_id, one test block per case.
+	for ci := 0; ci < len(g.chk.Prog.Tree.Stmts[t.SID].Cases); ci++ {
+		if g.chk.Prog.Tree.Stmts[t.SID].Cases[ci].IsDefault {
+			continue
+		}
+		// `case A, B:` matches any of its types; `case *T` and
+		// `case Box[T]` match the concrete type T.
+		cmp := ""
+		for ei := 0; ei < len(g.chk.Prog.Tree.Stmts[t.SID].Cases[ci].Exprs); ei++ {
+			ce := g.chk.Prog.Tree.Stmts[t.SID].Cases[ci].Exprs[ei]
+			c1 := g.nextTmp()
+			if g.resOf(ce).Type == TUntypedNil {
+				g.emit(c1 + " = icmp eq i64 " + ss.ActualTID + ", -1")
+			} else {
+				wantBase := g.resOf(ce).Type
+				isVal := true
+				if g.chk.TP.Types[wantBase].Kind == TKPtr || g.chk.TP.Types[wantBase].Kind == TKBox {
+					wantBase = g.chk.TP.Types[wantBase].Elem
+					isVal = false
+				}
+				if g.chk.TP.Types[g.chk.TP.Underlying(wantBase)].Kind == TKIface {
+					// `case J:` matches every concrete type that implements J.
+					wantI := g.chk.TP.Underlying(wantBase)
+					if len(g.chk.TP.Types[wantI].Methods) == 0 {
+						g.emit(c1 + " = icmp ne i64 " + ss.ActualTID + ", -1")
+					} else {
+						nvt := g.nextTmp()
+						assertFn := g.ensureAssertFn(wantI)
+						g.emit(nvt + " = call ptr " + assertFn + "(i64 " + ss.ActualTID + ")")
+						g.emit(c1 + " = icmp ne ptr " + nvt + ", null")
+					}
+				} else if isVal {
+					// A typed-nil pointer boxed into the interface carries the
+					// type's vtable but no object: a value case cannot load it.
+					eq := g.nextTmp()
+					g.emit(eq + " = icmp eq i64 " + ss.ActualTID + ", " + strconv.Itoa(wantBase))
+					nn := g.nextTmp()
+					g.emit(nn + " = icmp ne ptr " + ss.ObjPtr + ", null")
+					g.emit(c1 + " = and i1 " + eq + ", " + nn)
+				} else {
+					g.emit(c1 + " = icmp eq i64 " + ss.ActualTID + ", " + strconv.Itoa(wantBase))
+				}
+			}
+			if cmp == "" {
+				cmp = c1
+			} else {
+				c2 := g.nextTmp()
+				g.emit(c2 + " = or i1 " + cmp + ", " + c1)
+				cmp = c2
+			}
+		}
+		hitBB := g.nextLbl("isw.hit")
+		nxtBB := g.nextLbl("isw.nxt")
+		g.emit("br i1 " + cmp + ", label %" + hitBB + ", label %" + nxtBB)
+		g.blockClosed = true
+		g.emitLabel(hitBB)
+		g.emit("br label %" + g.mirLabel(t.Targets[ci]))
+		g.blockClosed = true
+		g.emitLabel(nxtBB)
+	}
+	g.emit("br label %" + g.mirLabel(t.Default))
+	g.blockClosed = true
+}
+
+func (g *Codegen) emitSwitchBind(ms MirStmt) {
+	ci := ms.Aux2
+	if wt, whole := g.chk.CaseBindWhole[g.chk.subKey(g.curFunc, ms.SID, ci)]; whole {
+		// `default:` or `case A, B:`: v is the switched interface itself.
+		if lid, ok := g.chk.CaseBindLocal[g.chk.subKey(g.curFunc, ms.SID, ci)]; ok {
+			ss := g.switchStates[ms.Aux]
+			f0 := g.nextTmp()
+			g.emit(f0 + " = insertvalue %GocIface undef, ptr " + ss.ObjPtr + ", 0")
+			f1 := g.nextTmp()
+			g.emit(f1 + " = insertvalue %GocIface " + f0 + ", ptr " + ss.VtPtr + ", 1")
+			g.emit("store " + g.llvmType(wt) + " " + f1 + ", ptr " + g.curLocalMap[lid])
+		}
+		return
+	}
+	if ci < 0 || ci >= len(g.chk.Prog.Tree.Stmts[ms.SID].Cases) || g.chk.Prog.Tree.Stmts[ms.SID].Cases[ci].IsDefault {
+		return
+	}
+	if !g.chk.Prog.Tree.Stmts[ms.SID].IsTypeSwitch || g.chk.Prog.Tree.Stmts[ms.SID].BindName == "" || g.chk.Prog.Tree.Stmts[ms.SID].BindName == "_" || len(g.chk.Prog.Tree.Stmts[ms.SID].Cases[ci].Exprs) != 1 {
+		return
+	}
+	ce := g.chk.Prog.Tree.Stmts[ms.SID].Cases[ci].Exprs[0]
+	pt := g.resOf(ce).Type
+	if pt == TInvalid || pt == TVoid {
+		return
+	}
+	lid := -1
+	if exact, ok := g.chk.CaseBindLocal[g.chk.subKey(g.curFunc, ms.SID, ci)]; ok {
+		lid = exact
+	} else {
+		lid = g.findLocalByNameInFunc(g.chk.Prog.Tree.Stmts[ms.SID].BindName)
+	}
+	if lid < 0 {
+		return
+	}
+	ss := g.switchStates[ms.Aux]
+	if g.chk.TP.Types[ss.BaseTagT].Kind == TKEnum {
+		pp := g.nextTmp()
+		g.emit(pp + " = getelementptr " + g.llvmType(ss.BaseTagT) + ", ptr " + ss.EnumPtr + ", i32 0, i32 1")
+		if lt := g.chk.Funcs[g.curFunc].Locals[lid].Type; lt != pt && g.chk.TP.Types[lt].Kind == TKPtr {
+			// `switch v := p.(type)` on a *E: v points at the payload (06 J9).
+			g.emit("store ptr " + pp + ", ptr " + g.curLocalMap[lid])
+			return
+		}
+		pv := g.nextTmp()
+		g.emit(pv + " = load " + g.llvmType(pt) + ", ptr " + pp)
+		g.emitCopyRetain(pp, pt)
+		g.emit("store " + g.llvmType(pt) + " " + pv + ", ptr " + g.curLocalMap[lid])
+	} else {
+		ifT := pt
+		if g.chk.TP.Types[pt].Kind == TKPtr && g.chk.TP.Types[g.chk.TP.Underlying(g.chk.TP.Types[pt].Elem)].Kind == TKIface {
+			ifT = g.chk.TP.Types[pt].Elem // `case *const J:` is the same fat pair (02 C8)
+		}
+		if g.chk.TP.Types[g.chk.TP.Underlying(ifT)].Kind == TKIface {
+			// `case J:` binds the same object viewed through J's vtable.
+			wantI := g.chk.TP.Underlying(ifT)
+			nvt := ss.VtPtr
+			if len(g.chk.TP.Types[wantI].Methods) > 0 {
+				nvt = g.nextTmp()
+				assertFn := g.ensureAssertFn(wantI)
+				g.emit(nvt + " = call ptr " + assertFn + "(i64 " + ss.ActualTID + ")")
+			}
+			f0 := g.nextTmp()
+			g.emit(f0 + " = insertvalue %GocIface undef, ptr " + ss.ObjPtr + ", 0")
+			f1 := g.nextTmp()
+			g.emit(f1 + " = insertvalue %GocIface " + f0 + ", ptr " + nvt + ", 1")
+			g.emit("store %GocIface " + f1 + ", ptr " + g.curLocalMap[lid])
+		} else if g.chk.TP.Types[pt].Kind == TKPtr {
+			g.emit("store ptr " + ss.ObjPtr + ", ptr " + g.curLocalMap[lid])
+		} else if g.chk.TP.Types[pt].Kind == TKBox {
+			// `case Box[T]:` moves the box out of the switched variable
+			// v owns the object, the variable is left empty.
+			g.emit("store ptr " + ss.ObjPtr + ", ptr " + g.curLocalMap[lid])
+			tagID := g.chk.Prog.Tree.Stmts[ms.SID].X
+			k := g.chk.Prog.Tree.Exprs[tagID].Kind
+			if k == ExIdent || k == ExSelector || k == ExIndex {
+				tp := g.emitLValue(tagID)
+				g.emit("store %GocIface zeroinitializer, ptr " + tp)
+			}
+		} else {
+			lv := g.nextTmp()
+			g.emit(lv + " = load " + g.llvmType(pt) + ", ptr " + ss.ObjPtr)
+			g.emitCopyRetain(ss.ObjPtr, pt)
+			g.emit("store " + g.llvmType(pt) + " " + lv + ", ptr " + g.curLocalMap[lid])
+		}
+	}
+}
+
+// typeLayout is the part of a TypeInfo a map descriptor needs, copied out
+// so it does not borrow the type pool while code is emitted.
+type typeLayout struct {
+	Size      int
+	Align     int
+	NeedsDrop bool
+}
+
+func typeLayoutOf(t *const TypeInfo) typeLayout {
+	return typeLayout{Size: t.Size, Align: t.Align, NeedsDrop: t.NeedsDrop}
+}
+
+// emitOmittedCheck: `return _, err` left a result without a value, so err
+// must not be nil when the function really returns (17 Z10).
+func (g *Codegen) emitOmittedCheck(errV string) {
+	c1 := g.nextTmp()
+	g.emit(c1 + " = icmp ne " + g.iw() + " " + errV + ", 0")
+	okBB := g.nextLbl("omit.ok")
+	badBB := g.nextLbl("omit.bad")
+	g.emit("br i1 " + c1 + ", label %" + okBB + ", label %" + badBB + ", !prof !0")
+	g.blockClosed = true
+	g.emitLabel(badBB)
+	msg := "result omitted but error is nil"
+	msym := g.internStringConst(msg)
+	g.emit("call void @goc_panic(ptr " + msym + ", " + g.iw() + " " + strconv.Itoa(len(msg)) + ")")
+	g.emit("unreachable")
+	g.blockClosed = true
+	g.emitLabel(okBB)
+}
+
+// fieldIdx is the LLVM element index of field i of struct type t (i ==
+// len(Fields) is the live byte of a struct with a drop): 2i+1 when a field
+// carries `@align(n)` (03 1.2), whose LLVM type puts padding before each.
+func (g *const Codegen) fieldIdx(t int, i int) int {
+	u := g.chk.TP.Underlying(t)
+	if u > TInvalid && g.chk.TP.Types[u].HasFieldAlign {
+		return 2*i + 1
+	}
+	return i
+}
+
+// fieldPad is the padding before field i of struct tid, whose previous
+// field ends at natOff, in a struct with a field under `@align(n)`.
+func (g *const Codegen) fieldPad(tid int, i int, natOff int) int {
+	pad := g.chk.TP.Types[tid].Fields[i].Offset - natOff
+	if pad < 0 {
+		pad = 0
+	}
+	return pad
+}

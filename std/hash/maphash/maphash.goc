@@ -1,0 +1,423 @@
+// Package maphash provides hash functions on byte sequences and comparable
+// values. These hash functions are intended to be used to implement hash
+// tables or other data structures that need to map arbitrary strings or byte
+// sequences to a uniform distribution on unsigned 64-bit integers. Each
+// different instance of a hash table or data structure should use its own
+// Seed.
+//
+// The hash functions are not cryptographically secure.
+//
+// Ported from Go's hash/maphash (BSD license). The API and the
+// buffering are Go's; the hash function itself is a wyhash-style mix in
+// goc (Go uses the runtime's map hash), so values differ from Go's, which
+// are random per process anyway. Comparable and WriteComparable walk the
+// value with compile-time reflection: of a struct from another package they
+// see only the exported fields (still consistent with ==).
+package maphash
+
+import (
+	"cell"
+	"hash"
+	"sync/atomic"
+)
+
+// A Seed is a random value that selects the specific hash function computed
+// by a Hash. If two Hashes use the same Seeds, they will compute the same
+// hash values for any given input. If two Hashes use different Seeds, they
+// are very likely to compute distinct hash values for any given input.
+//
+// A Seed must be initialized by calling MakeSeed. The zero seed is
+// uninitialized and not valid for use with Hash's SetSeed method.
+//
+// Each Seed value is local to a single process and cannot be serialized or
+// otherwise recreated in a different process.
+type Seed struct {
+	s uint64
+}
+
+// Bytes returns the hash of b with the given seed.
+//
+// Bytes is equivalent to, but more convenient and efficient than:
+//
+//	var h Hash
+//	h.SetSeed(seed)
+//	h.Write(b)
+//	return h.Sum64()
+func Bytes(seed Seed, b []const byte) uint64 {
+	state := seed.s
+	if state == 0 {
+		panic("maphash: use of uninitialized Seed")
+	}
+	for len(b) > bufSize {
+		state = rthash(b[:bufSize], state)
+		b = b[bufSize:]
+	}
+	return rthash(b, state)
+}
+
+// String returns the hash of s with the given seed.
+//
+// String is equivalent to, but more convenient and efficient than:
+//
+//	var h Hash
+//	h.SetSeed(seed)
+//	h.WriteString(s)
+//	return h.Sum64()
+func String(seed Seed, s string) uint64 {
+	return Bytes(seed, []const byte(s))
+}
+
+// A Hash computes a seeded hash of a byte sequence.
+//
+// The zero Hash is a valid Hash ready to use. A zero Hash chooses a random
+// seed for itself during the first call to a Reset, Write, Seed, Clone, or
+// Sum64 method. For control over the seed, use SetSeed.
+//
+// The computed hash values depend only on the initial seed and the sequence
+// of bytes provided to the Hash object, not on the way in which the bytes
+// are provided.
+//
+// A Hash is not safe for concurrent use by multiple goroutines, but a Seed
+// is. If multiple goroutines must compute the same seeded hash, each can
+// declare its own Hash and call SetSeed with a common Seed.
+//
+// (goc: seed and state are cells because the read-only methods of
+// hash.Hash64, Sum64 and Sum, choose the seed of a Hash that has none yet.
+// The cells make a Hash not Shareable: two threads cannot do that at once.)
+type Hash struct {
+	seed  cell.Cell[Seed] // initial seed used for this hash
+	state cell.Cell[Seed] // current hash of all flushed bytes
+	buf   [bufSize]byte // unflushed byte buffer
+	n     int           // number of unflushed bytes
+}
+
+// bufSize is the size of the Hash write buffer. The buffer ensures that
+// writes depend only on the sequence of bytes, not the sequence of WriteByte
+// / Write / WriteString calls, by always calling rthash with a full buffer
+// (except for the tail).
+const bufSize = 128
+
+// initSeed seeds the hash if necessary.
+func (h *const Hash) initSeed() {
+	if h.seed.Get().s == 0 {
+		seed := MakeSeed()
+		h.seed.Set(seed)
+		h.state.Set(seed)
+	}
+}
+
+// WriteByte adds b to the sequence of bytes hashed by h. It never fails;
+// the error result is for implementing io.ByteWriter.
+func (h *Hash) WriteByte(b byte) error {
+	if h.n == bufSize {
+		h.flush()
+	}
+	h.buf[h.n] = b
+	h.n++
+	return nil
+}
+
+// Write adds b to the sequence of bytes hashed by h. It always writes all of
+// b and never fails; the count and error result are for implementing
+// io.Writer.
+func (h *Hash) Write(b []const byte) (int, error) {
+	size := len(b)
+	// Deal with bytes left over in h.buf. h.n <= bufSize is always true.
+	// Checking it here allows the compiler to eliminate a bounds check below.
+	if h.n > 0 && h.n <= bufSize {
+		k := 0
+		for k < len(b) && h.n+k < bufSize {
+			h.buf[h.n+k] = b[k]
+			k++
+		}
+		h.n += k
+		if h.n < bufSize {
+			// Copied the entirety of b to h.buf.
+			return size, nil
+		}
+		b = b[k:]
+		h.flush()
+		// No need to set h.n = 0 here; it happens just before exit.
+	}
+	// Process as many full buffers as possible, without copying, and
+	// calling initSeed only once.
+	if len(b) > bufSize {
+		h.initSeed()
+		for len(b) > bufSize {
+			h.state.Set(Seed{s: rthash(b[:bufSize], h.state.Get().s)})
+			b = b[bufSize:]
+		}
+	}
+	// Copy the tail.
+	for i := 0; i < len(b); i++ {
+		h.buf[i] = b[i]
+	}
+	h.n = len(b)
+	return size, nil
+}
+
+// WriteString adds the bytes of s to the sequence of bytes hashed by h. It
+// always writes all of s and never fails; the count and error result are for
+// implementing io.StringWriter.
+func (h *Hash) WriteString(s string) (int, error) {
+	return h.Write([]const byte(s))
+}
+
+// Seed returns h's seed value.
+func (h *Hash) Seed() Seed {
+	h.initSeed()
+	return h.seed.Get()
+}
+
+// SetSeed sets h to use seed, which must have been returned by MakeSeed or
+// by another Hash's Seed method. Two Hash objects with the same seed behave
+// identically. Two Hash objects with different seeds will very likely
+// behave differently. Any bytes added to h before this call will be
+// discarded.
+func (h *Hash) SetSeed(seed Seed) {
+	if seed.s == 0 {
+		panic("maphash: use of uninitialized Seed")
+	}
+	h.seed.Set(seed)
+	h.state.Set(seed)
+	h.n = 0
+}
+
+// Reset discards all bytes added to h. (The seed remains the same.)
+func (h *Hash) Reset() {
+	h.initSeed()
+	h.state.Set(h.seed.Get())
+	h.n = 0
+}
+
+// precondition: buffer is full.
+func (h *Hash) flush() {
+	if h.n != bufSize {
+		panic("maphash: flush of partially full buffer")
+	}
+	h.initSeed()
+	h.state.Set(Seed{s: rthash(h.buf[:h.n], h.state.Get().s)})
+	h.n = 0
+}
+
+// Sum64 returns h's current 64-bit value, which depends on h's seed and the
+// sequence of bytes added to h since the last call to Reset or SetSeed.
+//
+// All bits of the Sum64 result are close to uniformly and independently
+// distributed, so it can be safely reduced by using bit masking, shifting,
+// or modular arithmetic.
+func (h *const Hash) Sum64() uint64 {
+	h.initSeed()
+	return rthash(h.buf[:h.n], h.state.Get().s)
+}
+
+@runtime("goc_time_now_ns")
+func nowNano() int64
+
+var seedCounter atomic.Int64
+
+// MakeSeed returns a new random seed.
+func MakeSeed() Seed {
+	var s uint64
+	for {
+		s = randUint64()
+		if s != 0 {
+			break
+		}
+	}
+	return Seed{s: s}
+}
+
+// randUint64 mixes the clock with a process-wide counter (splitmix64); no
+// runtime random source is exposed to goc code yet.
+func randUint64() uint64 {
+	c := uint64(seedCounter.Add(1))
+	x := uint64(nowNano()) + c*0x9e3779b97f4a7c15
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return x
+}
+
+// Sum appends the hash's current 64-bit value to b. It exists for
+// implementing hash.Hash. For direct calls, it is more efficient to use
+// Sum64.
+func (h *const Hash) Sum(move b Vec[byte]) Vec[byte] {
+	x := h.Sum64()
+	for i := 0; i < 8; i++ {
+		b = append(b, byte(x>>uint64(8*i)))
+	}
+	return b
+}
+
+// Size returns h's hash value size, 8 bytes.
+func (h *const Hash) Size() int { return 8 }
+
+// BlockSize returns h's block size.
+func (h *const Hash) BlockSize() int { return bufSize }
+
+// Clone implements hash.Cloner.
+func (h *const Hash) Clone() (Box[hash.Cloner], error) {
+	h.initSeed()
+	r := Hash{buf: h.buf, n: h.n}
+	r.seed.Set(h.seed.Get())
+	r.state.Set(h.state.Get())
+	return new(move r), nil
+}
+
+// ---- The hash function ------------------------------------------------------
+
+const (
+	wyp0 = 0xa0761d6478bd642f
+	wyp1 = 0xe7037ed1a0b428db
+	wyp2 = 0x8ebc6af09c88c6e3
+	wyp3 = 0x589965cc75374cc3
+	wyp4 = 0x1d8e4e27c47d124f
+)
+
+// mix is the xor of the halves of the 128-bit product of a and b.
+func mix(a, b uint64) uint64 {
+	const mask32 = 1<<32 - 1
+	a0 := a & mask32
+	a1 := a >> 32
+	b0 := b & mask32
+	b1 := b >> 32
+	w0 := a0 * b0
+	t := a1*b0 + w0>>32
+	w1 := t & mask32
+	w2 := t >> 32
+	w1 += a0 * b1
+	hi := a1*b1 + w2 + w1>>32
+	lo := a * b
+	return hi ^ lo
+}
+
+func r8(p []const byte, i int) uint64 {
+	return uint64(p[i]) | uint64(p[i+1])<<8 | uint64(p[i+2])<<16 | uint64(p[i+3])<<24 |
+		uint64(p[i+4])<<32 | uint64(p[i+5])<<40 | uint64(p[i+6])<<48 | uint64(p[i+7])<<56
+}
+
+func r4(p []const byte, i int) uint64 {
+	return uint64(p[i]) | uint64(p[i+1])<<8 | uint64(p[i+2])<<16 | uint64(p[i+3])<<24
+}
+
+// rthash hashes buf with seed (wyhash-style); the empty buffer hashes to
+// the seed, as in Go.
+func rthash(p []const byte, seed uint64) uint64 {
+	n := len(p)
+	if n == 0 {
+		return seed
+	}
+	s := seed ^ wyp0
+	var a uint64
+	var b uint64
+	if n <= 16 {
+		if n >= 4 {
+			a = r4(p, 0)<<32 | r4(p, ((n>>3)<<2))
+			b = r4(p, n-4)<<32 | r4(p, n-4-((n>>3)<<2))
+		} else {
+			a = uint64(p[0])<<16 | uint64(p[n>>1])<<8 | uint64(p[n-1])
+		}
+	} else {
+		i := 0
+		rem := n
+		for rem > 48 {
+			s1 := mix(r8(p, i)^wyp1, r8(p, i+8)^s)
+			s2 := mix(r8(p, i+16)^wyp2, r8(p, i+24)^s)
+			s3 := mix(r8(p, i+32)^wyp3, r8(p, i+40)^s)
+			s = s1 ^ s2 ^ s3
+			i += 48
+			rem -= 48
+		}
+		for rem > 16 {
+			s = mix(r8(p, i)^wyp1, r8(p, i+8)^s)
+			i += 16
+			rem -= 16
+		}
+		a = r8(p, n-16)
+		b = r8(p, n-8)
+	}
+	return mix(wyp1^uint64(n), mix(a^wyp1, b^s))
+}
+
+// ---- Comparable values ----------------------------------------------------
+
+// Comparable returns the hash of comparable value v with the given seed such
+// that Comparable(s, v1) == Comparable(s, v2) if v1 == v2. If v != v, then
+// the resulting hash is randomly distributed.
+func Comparable[T comparable](seed Seed, v T) uint64 {
+	var h Hash
+	h.SetSeed(seed)
+	var p *const T = &v
+	writeValue(&h, p)
+	return h.Sum64()
+}
+
+// WriteComparable adds x to the data hashed by h.
+func WriteComparable[T comparable](h *Hash, x T) {
+	var p *const T = &x
+	writeValue(h, p)
+}
+
+func writeUint64(h *Hash, x uint64) {
+	for i := 0; i < 8; i++ {
+		h.WriteByte(byte(x >> uint64(8*i)))
+	}
+}
+
+// writeValue feeds the bytes of *v that == compares into h.
+func writeValue[T any](h *Hash, v *const T) {
+	const switch meta.Kind[T]() {
+	case meta.Bool:
+		if *v {
+			h.WriteByte(1)
+		} else {
+			h.WriteByte(0)
+		}
+	case meta.Int:
+		writeUint64(h, uint64(int64(*v)))
+	case meta.Uint:
+		writeUint64(h, uint64(*v))
+	case meta.Float:
+		f := float64(*v)
+		if f != f {
+			// NaN != NaN: hash randomly.
+			writeUint64(h, randUint64())
+		} else if f == 0 {
+			// +0 == -0.
+			writeUint64(h, 0)
+		} else {
+			writeUint64(h, unsafe(unsafe.Cast[uint64](unsafe.Of(&f)).Load()))
+		}
+	case meta.String:
+		s := string(*v)
+		h.WriteString(s)
+		writeUint64(h, uint64(len(s)))
+	case meta.Array:
+		for i := 0; i < len(*v); i++ {
+			writeValue(h, &(*v)[i])
+		}
+	case meta.Optional:
+		writeOpt(h, v)
+	case meta.Struct:
+		const for _, f := range meta.Fields[T]() {
+			writeValue(h, f.Of(v))
+		}
+	default:
+		// Pointers, interfaces, errors, channels: equal values must
+		// hash equally, and without their address this is all we can
+		// do.
+		h.WriteByte(0xa5)
+	}
+}
+
+func writeOpt[E any](h *Hash, v *const ?E) {
+	if *v == nil {
+		h.WriteByte(0)
+		return
+	}
+	h.WriteByte(1)
+	writeValue(h, &*v)
+}

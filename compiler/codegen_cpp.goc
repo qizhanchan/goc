@@ -1,0 +1,511 @@
+// Code generation for C++ classes imported through goc-clang:
+// class values, their destructors, `@implements`
+// subclasses, and argument conversions at C++ calls.
+package main
+
+import (
+	"strconv"
+	"strings"
+)
+
+// cppClassLLVM is the LLVM type of a C++ object held by value: storage of
+// its size and alignment, then the byte that says it is constructed. An
+// alignment above 16 (`alignas(64)`) has no LLVM element type: the tail
+// padding makes the size the type pool's (a multiple of that alignment),
+// so array and Vec strides agree, and allocas carry the alignment.
+func (g *const Codegen) cppClassLLVM(tid int) string {
+	var ti *const TypeInfo = &g.chk.TP.Types[tid]
+	a := ti.CppAlign
+	el := "i8"
+	if a == 2 {
+		el = "i16"
+	} else if a == 4 {
+		el = "i32"
+	} else if a == 8 {
+		el = "i64"
+	} else if a >= 16 {
+		el = "i128"
+		a = 16
+	} else {
+		a = 1
+	}
+	if ti.CppTrivial {
+		// No live byte: the object is all of it (32 2.10).
+		s := "{ [" + strconv.Itoa(ti.CppSize/a) + " x " + el + "]"
+		if ti.CppAlign > 16 {
+			if tail := alignTail(ti.CppAlign); tail != "" {
+				s += ", " + tail
+			}
+		}
+		return s + " }"
+	}
+	s := "{ [" + strconv.Itoa(ti.CppSize/a) + " x " + el + "], i8"
+	if ti.CppAlign > 16 {
+		full := (ti.CppSize + 1 + ti.CppAlign - 1) / ti.CppAlign * ti.CppAlign
+		if pad := full - ti.CppSize - 1; pad > 0 {
+			s += ", [" + strconv.Itoa(pad) + " x i8]"
+		}
+		if tail := alignTail(ti.CppAlign); tail != "" {
+			s += ", " + tail
+		}
+	}
+	return s + " }"
+}
+
+// declareRaw adds an LLVM declaration for a C symbol once.
+func (g *Codegen) declareRaw(sym string, decl string) {
+	if g.emittedExterns[sym] {
+		return
+	}
+	g.emittedExterns[sym] = true
+	g.externDecls.WriteString(decl + "\n")
+}
+
+// emitCppDrop writes the body of a drop helper for a C++ object or a
+// `Cpp.goc.CStrs` array; false when tid is neither.
+func (g *Codegen) emitCppDrop(tid int) bool {
+	u := g.chk.TP.Underlying(tid)
+	if g.chk.TP.Types[u].Kind != TKOpaque {
+		return false
+	}
+	if g.chk.TP.Types[u].Name == "Cpp.goc.CStrs" {
+		g.declareRaw("goc_cstrs_free", "declare void @goc_cstrs_free(ptr)")
+		g.buf.WriteString("  %a = load ptr, ptr %p\n  call void @goc_cstrs_free(ptr %a)\n  store ptr null, ptr %p\n  ret void\n}\n\n")
+		return true
+	}
+	if g.chk.TP.Types[u].CppSize <= 0 || g.chk.TP.Types[u].CppDtor == "" {
+		return false
+	}
+	llT := g.llvmType(u)
+	g.declareRaw(g.chk.TP.Types[u].CppDtor, "declare void @"+g.chk.TP.Types[u].CppDtor+"(ptr)")
+	// Collect what the body needs before writing it: a drop helper for the
+	// value an owned object holds is written to the same buffer.
+	inner := ""
+	if g.chk.TP.Types[u].CppClass < 0 && g.chk.TP.Types[g.chk.TP.Types[u].Elem].NeedsDrop {
+		inner = g.ensureDropHelper(g.chk.TP.Types[u].Elem)
+	}
+	var b strings.Builder
+	b.WriteString("  %lp = getelementptr " + llT + ", ptr %p, i32 0, i32 1\n  %live = load i8, ptr %lp\n")
+	b.WriteString("  %ok = icmp ne i8 %live, 0\n  br i1 %ok, label %dtor, label %done\n")
+	b.WriteString("dtor:\n  call void @" + g.chk.TP.Types[u].CppDtor + "(ptr %p)\n  store i8 0, ptr %lp\n")
+	if inner != "" {
+		// An owned `Cpp.goc.Object`: then the goc value inside it.
+		b.WriteString("  %vp = getelementptr i8, ptr %p, i64 " + strconv.Itoa(g.chk.TP.Types[u].ArrayLen) + "\n  call void " + inner + "(ptr %vp)\n")
+	}
+	b.WriteString("  br label %done\ndone:\n  ret void\n}\n\n")
+	g.buf.WriteString(b.String())
+	return true
+}
+
+// cppCType is the LLVM type a C/C++ manifest type has at the C ABI.
+func (g *Codegen) cppCType(ct string) string {
+	if ct == "void" {
+		return "void"
+	}
+	if ct == "bool" {
+		return "i1"
+	}
+	if ct == "cstr" {
+		return "ptr" // `const char*`, not the goc string it maps to
+	}
+	t := g.chk.cppType(ct)
+	if t < 0 {
+		return "ptr"
+	}
+	return g.llvmType(t)
+}
+
+// cppVtable returns the vtable global for struct st implementing C++ class
+// ci: one thunk per virtual method the struct implements, null for the
+// ones it leaves to the C++ base.
+func (g *Codegen) cppVtable(st int, ci int) string {
+	name := "@goc_cppvt." + strconv.Itoa(st) + "." + strconv.Itoa(ci)
+	if g.emittedVtables["cpp:"+name] {
+		return name
+	}
+	g.emittedVtables["cpp:"+name] = true
+	entries := Vec[string]{}
+	for vi := 0; vi < len(g.chk.CppClasses[ci].Virtuals); vi++ {
+		var v *const CppVirtual = &g.chk.CppClasses[ci].Virtuals[vi]
+		fid, ok := g.chk.Methods[strconv.Itoa(st)+":"+v.Name]
+		if !ok {
+			entries.push("ptr null")
+			continue
+		}
+		entries.push("ptr " + g.cppThunk(st, ci, vi, fid))
+	}
+	g.buf.WriteString(name + " = internal constant [" + strconv.Itoa(len(entries)) + " x ptr] [" + strings.Join(entries, ", ") + "]\n\n")
+	return name
+}
+
+// cppThunk is the C-ABI function a C++ override calls: it takes the
+// goc value's address and the C arguments, and calls the goc method
+// with its own calling convention (a read-only aggregate by pointer).
+func (g *Codegen) cppThunk(st int, ci int, vi int, fid int) string {
+	name := "@goc_cppthunk." + strconv.Itoa(st) + "." + strconv.Itoa(ci) + "." + strconv.Itoa(vi)
+	cret := g.cppCType(g.chk.CppClasses[ci].Virtuals[vi].Ret)
+	var b strings.Builder
+	b.WriteString("define internal " + cret + " " + name + "(ptr %self")
+	for i := 0; i < len(g.chk.CppClasses[ci].Virtuals[vi].Params); i++ {
+		b.WriteString(", " + g.cppCType(g.chk.CppClasses[ci].Virtuals[vi].Params[i]) + " %c" + strconv.Itoa(i))
+	}
+	b.WriteString(") {\nentry:\n")
+	args := Vec[string]{}
+	if g.chk.Funcs[fid].RecvIsPtr || g.mirByRef(fid, 0) {
+		args.push("ptr %self")
+	} else {
+		rll := g.llvmType(g.chk.Funcs[fid].RecvType)
+		b.WriteString("  %recv = load " + rll + ", ptr %self\n")
+		args.push(rll + " %recv")
+	}
+	after := Vec[string]{} // releases once the goc method returns
+	for i := 0; i < len(g.chk.Funcs[fid].ParamTypes); i++ {
+		pt := g.chk.Funcs[fid].ParamTypes[i]
+		pll := g.llvmType(pt)
+		val := "%c" + strconv.Itoa(i)
+		if g.chk.TP.Types[pt].CppClass > 0 {
+			// C++ passed `const T&`: the goc method sees a copy of the
+			// object's bytes (sema allows that only for a class memcpy can
+			// move) that is not live, so it is never destroyed here. The C++
+			// object is CppSize bytes: the goc value is that and the live
+			// byte, so it is never handed over as is (dereferenceable(Size)
+			// would read past it).
+			slot := "%s" + strconv.Itoa(i)
+			sz := strconv.Itoa(g.chk.TP.Types[pt].CppSize)
+			al := g.typeAlign(pt)
+			if al < 1 {
+				al = 1
+			}
+			b.WriteString("  " + slot + " = alloca " + pll + ", align " + strconv.Itoa(al) + "\n  store " + pll + " zeroinitializer, ptr " + slot + "\n")
+			b.WriteString("  call void @llvm.memcpy.p0.p0.i64(ptr " + slot + ", ptr " + val + ", i64 " + sz + ", i1 false)\n")
+			if g.mirByRef(fid, i+1) {
+				args.push("ptr " + slot)
+			} else {
+				b.WriteString("  %v" + strconv.Itoa(i) + " = load " + pll + ", ptr " + slot + "\n")
+				args.push(pll + " %v" + strconv.Itoa(i))
+			}
+			continue
+		}
+		if i < len(g.chk.CppClasses[ci].Virtuals[vi].Params) && g.chk.CppClasses[ci].Virtuals[vi].Params[i] == "cstr" {
+			// C++ passed `const char*`: the goc method takes a string (a
+			// copy; null is ""). A `var` parameter is the method's to drop;
+			// otherwise it is released here after the call.
+			slot := "%s" + strconv.Itoa(i)
+			b.WriteString("  " + slot + " = alloca %GocString\n  store %GocString zeroinitializer, ptr " + slot + "\n")
+			b.WriteString("  " + slot + "n = icmp eq ptr " + val + ", null\n")
+			b.WriteString("  br i1 " + slot + "n, label %cs" + strconv.Itoa(i) + ".done, label %cs" + strconv.Itoa(i) + ".mk\n")
+			b.WriteString("cs" + strconv.Itoa(i) + ".mk:\n  call void @goc_str_from_cstr(ptr " + val + ", ptr " + slot + ")\n")
+			b.WriteString("  br label %cs" + strconv.Itoa(i) + ".done\ncs" + strconv.Itoa(i) + ".done:\n")
+			isVar := i < len(g.chk.Funcs[fid].ParamIsVar) && g.chk.Funcs[fid].ParamIsVar[i] == 1
+			if g.mirByRef(fid, i+1) {
+				args.push("ptr " + slot)
+			} else {
+				b.WriteString("  %v" + strconv.Itoa(i) + " = load %GocString, ptr " + slot + "\n")
+				args.push("%GocString %v" + strconv.Itoa(i))
+			}
+			if !isVar {
+				after.push("  call void @goc_str_release_i(ptr " + slot + ")\n")
+			}
+			continue
+		}
+		if pt == TBool {
+			b.WriteString("  %b" + strconv.Itoa(i) + " = zext i1 " + val + " to i8\n")
+			val = "%b" + strconv.Itoa(i)
+		}
+		if g.mirByRef(fid, i+1) {
+			slot := "%s" + strconv.Itoa(i)
+			b.WriteString("  " + slot + " = alloca " + pll + "\n  store " + pll + " " + val + ", ptr " + slot + "\n")
+			args.push("ptr " + slot)
+		} else {
+			args.push(pll + " " + val)
+		}
+	}
+	gret := g.funcReturnLLVM(fid)
+	call := "call " + gret + " @" + g.chk.Funcs[fid].LinkName + "(" + strings.Join(args, ", ") + ")"
+	rel := strings.Join(after, "")
+	if gret == "void" {
+		b.WriteString("  " + call + "\n" + rel + "  ret void\n}\n\n")
+	} else if cret == "i1" {
+		b.WriteString("  %r = " + call + "\n" + rel + "  %r1 = trunc i8 %r to i1\n  ret i1 %r1\n}\n\n")
+	} else {
+		b.WriteString("  %r = " + call + "\n" + rel + "  ret " + cret + " %r\n}\n\n")
+	}
+	g.buf.WriteString(b.String())
+	return name
+}
+
+// emitCppArg emits an argument that reaches its C++ parameter through a
+// conversion (Checker.CppArgConvs) and returns the pointer to pass; cleanup
+// gets the calls to make after the C++ call returns.
+func (g *Codegen) emitCppArg(argEx int, conv CppArgConv, cleanup *Vec[string]) string {
+	at := g.resOf(argEx).Type
+	if conv.Kind == 3 {
+		v := g.emitExpr(argEx, at)
+		if g.isOwnedTemp(argEx) {
+			// `Cpp.f(Cpp.goc.cstrs(xs))`: the array is this call's.
+			g.declareRaw("goc_cstrs_free", "declare void @goc_cstrs_free(ptr)")
+			cleanup.push("call void @goc_cstrs_free(ptr " + v + ")")
+		}
+		return v
+	}
+	if conv.Kind == 4 {
+		return g.emitCppStringTemp(argEx, conv, cleanup)
+	}
+	if conv.Kind == 5 || conv.Kind == 6 {
+		return g.emitCppUpcast(argEx, conv)
+	}
+	addr := ""
+	if conv.ArgPtr {
+		addr = g.emitExpr(argEx, at)
+	} else if g.cppAddressable(argEx) {
+		addr = g.emitLValue(argEx)
+	} else {
+		// A value: read in place when it is one (no reference taken), held
+		// and dropped after the call when it is a new temporary.
+		v, slot := g.emitReadOperand(argEx, at)
+		if slot != "" {
+			addr = slot
+		} else {
+			addr = g.newAllocaForType(at)
+			g.emit("store " + g.llvmType(at) + " " + v + ", ptr " + addr)
+		}
+		if g.chk.TP.Types[at].NeedsDrop && (slot != "" || !g.isReadPlace(argEx)) {
+			cleanup.push("call void " + g.ensureDropHelper(at) + "(ptr " + addr + ")")
+		}
+	}
+	if conv.Kind == 1 {
+		g.declareRaw(conv.Sym, "declare ptr @"+conv.Sym+"(ptr)")
+		r := g.nextTmp()
+		g.emit(r + " = call ptr @" + conv.Sym + "(ptr " + addr + ")")
+		return r
+	}
+	clID := conv.Class
+	obj := g.nextTmp()
+	g.emitEntryAllocaAlign(obj, "["+strconv.Itoa(g.chk.CppClasses[clID].ImplSize)+" x i8]", g.chk.CppClasses[clID].ImplAlign)
+	vt := g.cppVtable(conv.Struct, conv.Class)
+	g.declareRaw(g.chk.CppClasses[clID].ImplInit, "declare void @"+g.chk.CppClasses[clID].ImplInit+"(ptr, ptr, ptr, i64)")
+	g.declareRaw(g.chk.CppClasses[clID].ImplFini, "declare void @"+g.chk.CppClasses[clID].ImplFini+"(ptr)")
+	g.emit("call void @" + g.chk.CppClasses[clID].ImplInit + "(ptr " + obj + ", ptr " + addr + ", ptr " + vt + ", i64 0)")
+	cleanup.push("call void @" + g.chk.CppClasses[clID].ImplFini + "(ptr " + obj + ")")
+	return obj
+}
+
+// mirByRef reports whether function fid takes local lid (a parameter) by
+// pointer: a read-only aggregate or a borrowed view.
+func (g *const Codegen) mirByRef(fid int, lid int) bool {
+	if fid >= len(g.mir.Funcs) || lid >= len(g.mir.Funcs[fid].Locals) {
+		return false
+	}
+	return g.mir.Funcs[fid].Locals[lid].IsConstRef || g.mir.Funcs[fid].Locals[lid].IsBorrowRef
+}
+
+// cppAddressable reports whether emitLValue gives eid's own storage, so a
+// C++ call can read it in place. Not a map element (emitLValue would insert
+// a zero entry: a read must not change the map), a constant, or a field of
+// a call's result (those are values: emitted into a temporary that is
+// dropped after the call).
+func (g *const Codegen) cppAddressable(eid int) bool {
+	k := g.chk.Prog.Tree.Exprs[eid].Kind
+	if k == ExParen {
+		return g.cppAddressable(g.chk.Prog.Tree.Exprs[eid].X)
+	}
+	if k == ExIdent {
+		r := g.resOf(eid)
+		return r.Kind == ResLocal || r.Kind == ResGlobal
+	}
+	if k == ExUnary {
+		return g.chk.Prog.Tree.Exprs[eid].Op == TokStar
+	}
+	if k == ExSelector {
+		r := g.resOf(eid)
+		if r.Kind == ResGlobal {
+			return true
+		}
+		if r.Kind != ResField && r.Kind != ResCppField {
+			return false
+		}
+		return r.AutoDeref || g.cppAddressable(g.chk.Prog.Tree.Exprs[eid].X)
+	}
+	if k == ExIndex {
+		base := g.chk.Prog.Tree.Exprs[eid].X
+		bt := g.chk.TP.Underlying(g.resOf(base).Type)
+		isPtr := false
+		if bt > TInvalid && g.chk.TP.Types[bt].Kind == TKPtr {
+			isPtr = true
+			bt = g.chk.TP.Underlying(g.chk.TP.Types[bt].Elem)
+		}
+		if bt <= TInvalid {
+			return false
+		}
+		bk := g.chk.TP.Types[bt].Kind
+		if bk == TKSlice {
+			return true
+		}
+		if bk == TKVec || bk == TKArray {
+			return isPtr || g.cppAddressable(base)
+		}
+	}
+	return false
+}
+
+// emitCStrs builds the `const char* const*` array of `Cpp.goc.cstrs(xs)`.
+func (g *Codegen) emitCStrs(eid int) string {
+	argEx := g.chk.Prog.Tree.Exprs[eid].Args[0]
+	at := g.resOf(argEx).Type
+	sl := g.chk.TP.Slice(TString, true)
+	v := g.emitExpr(argEx, sl)
+	_ = at
+	dp := g.nextTmp()
+	ln := g.nextTmp()
+	g.emit(dp + " = extractvalue %GocSlice " + v + ", 0")
+	g.emit(ln + " = extractvalue %GocSlice " + v + ", 1")
+	g.declareRaw("goc_cstrs", "declare ptr @goc_cstrs(ptr, " + g.iw() + ")")
+	r := g.nextTmp()
+	g.emit(r + " = call ptr @goc_cstrs(ptr " + dp + ", " + g.iw() + " " + ln + ")")
+	return r
+}
+
+// emitCppStringTemp builds a temporary C++ object from a goc string with
+// the class's (pointer, length) constructor (`const Slice&`,
+// `const std::string&`) and returns its address; it is destroyed after the
+// call, and so is the string if the argument made one.
+func (g *Codegen) emitCppStringTemp(argEx int, conv CppArgConv, cleanup *Vec[string]) string {
+	var sv string
+	if g.cppAddressable(argEx) {
+		sp := g.emitLValue(argEx)
+		sv = g.nextTmp()
+		g.emit(sv + " = load %GocString, ptr " + sp)
+	} else if g.isReadPlace(argEx) {
+		// A place that is not plain storage (a map element): read it
+		// without inserting into the map or taking a reference.
+		v, _ := g.emitReadOperand(argEx, TString)
+		sv = v
+	} else {
+		sv = g.emitExpr(argEx, TString)
+		if g.chk.Prog.Tree.Exprs[argEx].Kind != ExStringLit {
+			slot := g.newAlloca("%GocString")
+			g.emit("store %GocString " + sv + ", ptr " + slot)
+			cleanup.push("call void @goc_str_release_i(ptr " + slot + ")")
+		}
+	}
+	dp0 := g.nextTmp()
+	ln := g.nextTmp()
+	g.emit(dp0 + " = extractvalue %GocString " + sv + ", 1")
+	g.emit(ln + " = extractvalue %GocString " + sv + ", 2")
+	// The empty string's data is null, and `std::string(nullptr, 0)` (or any
+	// (pointer, length) constructor) must not get null.
+	g.declareRaw("goc_cpp_empty", "@goc_cpp_empty = linkonce_odr constant [1 x i8] zeroinitializer")
+	isNull := g.nextTmp()
+	dp := g.nextTmp()
+	g.emit(isNull + " = icmp eq ptr " + dp0 + ", null")
+	g.emit(dp + " = select i1 " + isNull + ", ptr @goc_cpp_empty, ptr " + dp0)
+	ct := g.chk.cppClassType(conv.Class)
+	obj := g.newAllocaForType(ct)
+	g.declareRaw(conv.Sym, "declare void @"+conv.Sym+"(ptr, ptr, i64)")
+	g.emit("call void @" + conv.Sym + "(ptr " + obj + ", ptr " + dp + ", i64 " + ln + ")")
+	if d := g.chk.TP.Types[ct].CppDtor; d != "" {
+		g.declareRaw(d, "declare void @"+d+"(ptr)")
+		cleanup.push("call void @" + d + "(ptr " + obj + ")")
+	}
+	return obj
+}
+
+// emitCppUpcast converts a pointer to a C++ class (or to an owned object,
+// whose class is at offset 0) to a pointer to a public base.
+func (g *Codegen) emitCppUpcast(argEx int, conv CppArgConv) string {
+	saved := g.cppConvBusy
+	g.cppConvBusy = argEx
+	p := g.emitExpr(argEx, g.resOf(argEx).Type)
+	g.cppConvBusy = saved
+	if conv.Sym == "" {
+		return p
+	}
+	syms := strings.Split(conv.Sym, ",")
+	for i := 0; i < len(syms); i++ {
+		g.declareRaw(syms[i], "declare ptr @"+syms[i]+"(ptr)")
+		r := g.nextTmp()
+		g.emit(r + " = call ptr @" + syms[i] + "(ptr " + p + ")")
+		p = r
+	}
+	return p
+}
+
+// emitCppObject builds `Cpp.goc.Object(v)`: the C++ subclass object at
+// offset 0, initialized to find the goc value at its own offset, then
+// the value moved in, then the live byte.
+func (g *Codegen) emitCppObject(eid int, cls int) string {
+	t := g.resOf(eid).Type
+	ll := g.llvmType(t)
+	argEx := g.chk.Prog.Tree.Exprs[eid].Args[0]
+	st := g.chk.TP.Types[t].Elem
+	off := g.chk.TP.Types[t].ArrayLen
+	slot := g.newAllocaForType(t)
+	g.emit("store " + ll + " zeroinitializer, ptr " + slot)
+	v := g.emitExprMove(argEx, st)
+	vp := g.nextTmp()
+	g.emit(vp + " = getelementptr i8, ptr " + slot + ", i64 " + strconv.Itoa(off))
+	g.emit("store " + g.llvmType(st) + " " + v + ", ptr " + vp)
+	vt := g.cppVtable(st, cls)
+	g.declareRaw(g.chk.CppClasses[cls].ImplInit, "declare void @"+g.chk.CppClasses[cls].ImplInit+"(ptr, ptr, ptr, i64)")
+	g.emit("call void @" + g.chk.CppClasses[cls].ImplInit + "(ptr " + slot + ", ptr null, ptr " + vt + ", i64 " + strconv.Itoa(off) + ")")
+	lp := g.nextTmp()
+	g.emit(lp + " = getelementptr " + ll + ", ptr " + slot + ", i32 0, i32 1")
+	g.emit("store i8 1, ptr " + lp)
+	r := g.nextTmp()
+	g.emit(r + " = load " + ll + ", ptr " + slot)
+	return r
+}
+
+// emitCppDelete is `Cpp.goc.Delete(p)`.
+func (g *Codegen) emitCppDelete(eid int, cls int) {
+	argEx := g.chk.Prog.Tree.Exprs[eid].Args[0]
+	p := g.emitExpr(argEx, g.resOf(argEx).Type)
+	sym := g.chk.CppClasses[cls].Delete
+	g.declareRaw(sym, "declare void @"+sym+"(ptr)")
+	g.emit("call void @" + sym + "(ptr " + p + ")")
+}
+
+// emitStdStringToString is `string(s)` for a C++ std::string (or a
+// pointer to one): a goc copy of its bytes.
+func (g *Codegen) emitStdStringToString(argEx int) string {
+	at := g.resOf(argEx).Type
+	var p string
+	tempDrop := ""
+	if g.chk.TP.Types[at].Kind == TKPtr {
+		p = g.emitExpr(argEx, at)
+		at = g.chk.TP.Types[at].Elem
+	} else if g.cppAddressable(argEx) {
+		p = g.emitLValue(argEx)
+	} else {
+		v := g.emitExpr(argEx, at)
+		p = g.newAllocaForType(at)
+		g.emit("store " + g.llvmType(at) + " " + v + ", ptr " + p)
+		tempDrop = "call void " + g.ensureDropHelper(at) + "(ptr " + p + ")"
+	}
+	ci := g.chk.TP.Types[at].CppClass - 1
+	dataSym := ""
+	sizeSym := ""
+	n := len(g.chk.CppClasses[ci].Methods)
+	for k := 0; k < n; k++ {
+		if g.chk.CppClasses[ci].Methods[k].Name == "data" {
+			dataSym = g.chk.CppClasses[ci].Methods[k].CSym
+		} else if g.chk.CppClasses[ci].Methods[k].Name == "size" {
+			sizeSym = g.chk.CppClasses[ci].Methods[k].CSym
+		}
+	}
+	g.declareRaw(dataSym, "declare ptr @"+dataSym+"(ptr)")
+	g.declareRaw(sizeSym, "declare i64 @"+sizeSym+"(ptr)")
+	d := g.nextTmp()
+	n2 := g.nextTmp()
+	g.emit(d + " = call ptr @" + dataSym + "(ptr " + p + ")")
+	g.emit(n2 + " = call i64 @" + sizeSym + "(ptr " + p + ")")
+	out := g.newAlloca("%GocString")
+	g.emit("store %GocString zeroinitializer, ptr " + out)
+	g.emit("call void @goc_str_from_bytes(ptr " + d + ", i64 " + n2 + ", ptr " + out + ")")
+	r := g.nextTmp()
+	g.emit(r + " = load %GocString, ptr " + out)
+	if tempDrop != "" {
+		g.emit(tempDrop)
+	}
+	return r
+}

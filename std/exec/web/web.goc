@@ -1,0 +1,441 @@
+// Package web is a small HTTP/1.1 server for std/exec (Spec27): each
+// connection is a task, requests on it are served one after another
+// (keep-alive), and the handler is an async method.
+//
+//	type App struct{ db DB; … }
+//	async func (a *const App) Serve(req *web.Request, w *web.Response) { … }
+//	…
+//	ex.Spawn(future.New(web.Serve[App](ex, move ln, move app)))
+//
+// The handler is shared by the connections' tasks (behind an rc.Rc), so it
+// may own its state (a sql.DB, a redis.Client): it is not copied.
+//
+// It covers what an API server needs: the request line, headers, a body
+// with Content-Length (no chunked request bodies), and responses with a
+// status, a content type and a body. Limits: 16 KiB of headers, 1 MiB of
+// body; larger requests get 431 or 413 and the connection is closed.
+package web
+
+import (
+	"encoding/json"
+	"exec"
+	"future"
+	"rc"
+	"strconv"
+)
+
+const (
+	maxHeader = 16 << 10
+	maxBody   = 1 << 20
+)
+
+// A Request is one parsed request. Header names are matched without case.
+type Request struct {
+	Method    string
+	Path      string // without the query
+	Query     string // after '?', not decoded
+	Body      Vec[byte]
+	KeepAlive bool
+	head      Vec[byte] // the header lines, for Header
+}
+
+// A Response is what a handler fills in. Status 0 means 200.
+type Response struct {
+	Status      int
+	ContentType string
+	Body        Vec[byte]
+	headers     Vec[string] // name, value, name, value…
+}
+
+// SetHeader adds a response header. It refuses (false) a name or value
+// with a CR, LF or NUL, which could split the response.
+func (w *Response) SetHeader(name string, value string) bool {
+	for _, s := range [2]string{name, value} {
+		for i := 0; i < len(s); i++ {
+			if s[i] == '\r' || s[i] == '\n' || s[i] == 0 {
+				return false
+			}
+		}
+	}
+	if name == "" {
+		return false
+	}
+	w.headers = append(w.headers, name)
+	w.headers = append(w.headers, value)
+	return true
+}
+
+// A Handler serves requests. One value serves all the connections of an
+// executor (Serve shares it among their tasks).
+type Handler interface {
+	async Serve(req *Request, w *Response)
+}
+
+// Serve accepts connections on ln until accepting fails, serving each on
+// its own task; the tasks share h. (No result: exec runs tasks of
+// Task[struct{}] only.)
+async func Serve[H Handler & Owned](ex exec.Rt, move ln exec.Listener, move h H) {
+	hr := rc.New[H](move h)
+	for {
+		c, err := await ln.Accept()
+		if err != nil {
+			return
+		}
+		ex.Spawn(future.New(serveConn[H](hr, move c)))
+	}
+}
+
+func lower(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + 32
+	}
+	return b
+}
+
+func eqFold(a []const byte, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if lower(a[i]) != lower(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func trim(b []const byte) []const byte {
+	lo, hi := 0, len(b)
+	for lo < hi && (b[lo] == ' ' || b[lo] == '\t') {
+		lo++
+	}
+	for hi > lo && (b[hi-1] == ' ' || b[hi-1] == '\t') {
+		hi--
+	}
+	return b[lo:hi]
+}
+
+// Header returns the value of the first header named name, or "".
+func (r *const Request) Header(name string) string {
+	h := r.head[:]
+	i := 0
+	for i < len(h) {
+		j := i
+		for j < len(h) && h[j] != '\n' {
+			j++
+		}
+		line := h[i:j]
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		for k := 0; k < len(line); k++ {
+			if line[k] == ':' {
+				if eqFold(trim(line[:k]), name) {
+					return string(trim(line[k+1:]))
+				}
+				break
+			}
+		}
+		i = j + 1
+	}
+	return ""
+}
+
+// QueryValue returns the (undecoded) value of key in the query, or "".
+func (r *const Request) QueryValue(key string) string {
+	q := r.Query
+	i := 0
+	for i <= len(q) {
+		j := i
+		for j < len(q) && q[j] != '&' {
+			j++
+		}
+		kv := q[i:j]
+		eq := -1
+		for k := 0; k < len(kv); k++ {
+			if kv[k] == '=' {
+				eq = k
+				break
+			}
+		}
+		if eq >= 0 && kv[:eq] == key {
+			return kv[eq+1:]
+		}
+		if eq < 0 && kv == key {
+			return ""
+		}
+		i = j + 1
+	}
+	return ""
+}
+
+// Tail reports whether path is prefix followed by one non-empty segment,
+// and returns the segment: Tail("/products/7", "/products/") is "7", true.
+func Tail(path string, prefix string) (string, bool) {
+	if len(path) <= len(prefix) || path[:len(prefix)] != prefix {
+		return "", false
+	}
+	rest := path[len(prefix):]
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == '/' {
+			return "", false
+		}
+	}
+	return rest, true
+}
+
+// Text sets a plain-text response.
+func (w *Response) Text(status int, s string) {
+	w.Status = status
+	w.ContentType = "text/plain; charset=utf-8"
+	w.Body.Clear()
+	w.Body = append(w.Body, []const byte(s)...)
+}
+
+// Raw sets a response whose body is b, already encoded as contentType.
+func (w *Response) Raw(status int, contentType string, b []const byte) {
+	w.Status = status
+	w.ContentType = contentType
+	w.Body.Clear()
+	w.Body = append(w.Body, b...)
+}
+
+type errorBody struct {
+	Error string `json:"error"`
+}
+
+// Error sets the response {"error": msg}.
+func (w *Response) Error(status int, msg string) {
+	e := errorBody{Error: msg}
+	b, err := json.Marshal(&e)
+	if err != nil {
+		w.Text(500, "internal error")
+		return
+	}
+	w.Raw(status, "application/json", b[:])
+}
+
+// JSON sets the response to v encoded as JSON.
+func JSON[T any](w *Response, status int, v *const T) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		w.Error(500, "encoding the response failed")
+		return
+	}
+	w.Raw(status, "application/json", b[:])
+}
+
+func statusText(s int) string {
+	switch s {
+	case 200:
+		return "OK"
+	case 201:
+		return "Created"
+	case 204:
+		return "No Content"
+	case 400:
+		return "Bad Request"
+	case 404:
+		return "Not Found"
+	case 405:
+		return "Method Not Allowed"
+	case 409:
+		return "Conflict"
+	case 413:
+		return "Payload Too Large"
+	case 422:
+		return "Unprocessable Entity"
+	case 431:
+		return "Request Header Fields Too Large"
+	case 500:
+		return "Internal Server Error"
+	case 503:
+		return "Service Unavailable"
+	}
+	return "Status"
+}
+
+func appendStr(out *Vec[byte], s string) {
+	*out = append(*out, []const byte(s)...)
+}
+
+func appendResponse(out *Vec[byte], w *const Response, keepAlive bool) {
+	st := w.Status
+	if st == 0 {
+		st = 200
+	}
+	appendStr(out, "HTTP/1.1 ")
+	appendStr(out, strconv.Itoa(st))
+	appendStr(out, " ")
+	appendStr(out, statusText(st))
+	appendStr(out, "\r\n")
+	if len(w.Body) > 0 || st != 204 {
+		ct := w.ContentType
+		if ct == "" {
+			ct = "text/plain; charset=utf-8"
+		}
+		appendStr(out, "Content-Type: ")
+		appendStr(out, ct)
+		appendStr(out, "\r\nContent-Length: ")
+		appendStr(out, strconv.Itoa(len(w.Body)))
+		appendStr(out, "\r\n")
+	}
+	for i := 0; i+1 < len(w.headers); i += 2 {
+		appendStr(out, w.headers[i])
+		appendStr(out, ": ")
+		appendStr(out, w.headers[i+1])
+		appendStr(out, "\r\n")
+	}
+	if !keepAlive {
+		appendStr(out, "Connection: close\r\n")
+	}
+	appendStr(out, "\r\n")
+	*out = append(*out, w.Body[:]...)
+}
+
+// headerEnd returns the length of the request head including the blank
+// line, or -1 if it is not complete.
+func headerEnd(b []const byte) int {
+	for i := 3; i < len(b); i++ {
+		if b[i] == '\n' && b[i-1] == '\r' && b[i-2] == '\n' && b[i-3] == '\r' {
+			return i + 1
+		}
+	}
+	return -1
+}
+
+// parseHead fills req from the head; it returns the body's length, or -1
+// for a malformed request.
+func parseHead(h []const byte, req *Request) int {
+	i := 0
+	for i < len(h) && h[i] != '\r' {
+		i++
+	}
+	line := h[:i]
+	sp1 := -1
+	sp2 := -1
+	for k := 0; k < len(line); k++ {
+		if line[k] == ' ' {
+			if sp1 < 0 {
+				sp1 = k
+			} else if sp2 < 0 {
+				sp2 = k
+			}
+		}
+	}
+	if sp1 <= 0 || sp2 <= sp1+1 {
+		return -1
+	}
+	req.Method = string(line[:sp1])
+	target := line[sp1+1 : sp2]
+	proto := line[sp2+1:]
+	if target[0] != '/' {
+		return -1
+	}
+	q := -1
+	for k := 0; k < len(target); k++ {
+		if target[k] == '?' {
+			q = k
+			break
+		}
+	}
+	if q >= 0 {
+		req.Path = string(target[:q])
+		req.Query = string(target[q+1:])
+	} else {
+		req.Path = string(target)
+		req.Query = ""
+	}
+	req.head.Clear()
+	if i+2 <= len(h) {
+		req.head = append(req.head, h[i+2:]...)
+	}
+	req.KeepAlive = eqFold(proto, "HTTP/1.1")
+	conn := req.Header("Connection")
+	if eqFold([]const byte(conn), "close") {
+		req.KeepAlive = false
+	} else if eqFold([]const byte(conn), "keep-alive") {
+		req.KeepAlive = true
+	}
+	if req.Header("Transfer-Encoding") != "" {
+		return -1 // chunked request bodies are not supported
+	}
+	cl := req.Header("Content-Length")
+	if cl == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(cl)
+	if err != nil || n < 0 {
+		return -1
+	}
+	return n
+}
+
+async func reply(c *const exec.Conn, status int, msg string) {
+	var w Response
+	w.Error(status, msg)
+	out := Vec[byte]{}
+	appendResponse(&out, &w, false)
+	_ = await c.WriteAll(out[:])
+}
+
+async func serveConn[H Handler & Owned](hr rc.Rc[H], move c exec.Conn) {
+	defer c.Close()
+	// The handler, borrowed from hr (in this frame) for the task's lifetime.
+	h := &*hr
+	buf := make(Vec[byte], 4096)
+	n := 0
+	out := Vec[byte]{}
+	for {
+		end := headerEnd(buf[:n])
+		if end < 0 {
+			if n >= maxHeader {
+				await reply(&c, 431, "request header too large")
+				return
+			}
+			if n == len(buf) {
+				buf = append(buf, make(Vec[byte], len(buf))...)
+			}
+			r, err := await c.Read(buf[n:])
+			if err != nil || r == 0 {
+				return
+			}
+			n += r
+			continue
+		}
+		var req Request
+		bodyLen := parseHead(buf[:end], &req)
+		if bodyLen < 0 {
+			await reply(&c, 400, "malformed request")
+			return
+		}
+		if bodyLen > maxBody {
+			await reply(&c, 413, "request body too large")
+			return
+		}
+		total := end + bodyLen
+		for n < total {
+			if len(buf) < total {
+				buf = append(buf, make(Vec[byte], total-len(buf))...)
+			}
+			r, err := await c.Read(buf[n:total])
+			if err != nil || r == 0 {
+				return
+			}
+			n += r
+		}
+		req.Body = append(req.Body, buf[end:total]...)
+		var w Response
+		await h.Serve(&req, &w)
+		out.Clear()
+		appendResponse(&out, &w, req.KeepAlive)
+		if err := await c.WriteAll(out[:]); err != nil {
+			return
+		}
+		if !req.KeepAlive {
+			return
+		}
+		copy(buf[:], buf[total:n])
+		n -= total
+	}
+}

@@ -1,0 +1,1125 @@
+// Package flate implements the DEFLATE compressed data format, described in
+// RFC 1951.  The [compress/gzip] and [compress/zlib] packages implement access
+// to DEFLATE-based file formats.
+//
+// Ported from Go's compress/flate (BSD license), including the Go 1.26
+// level 1-6 encoders; compressed output is byte-for-byte Go's. Adapted to
+// goc:
+//   - NewReader/NewReaderDict return a *Decompressor* value (Go: an
+//     io.ReadCloser whose type is unexported) that borrows its source and
+//     always buffers it (Go skips the buffering when the source has
+//     ReadByte; there is no interface-to-interface assertion here).
+//     Decompressor.Source exposes the buffered source and ResetState restarts
+//     decoding on it, for compress/gzip and compress/zlib.
+//   - NewWriter returns a Writer value borrowing its destination;
+//     Writer.RawWrite writes unframed bytes to that destination.
+package flate
+
+import (
+	"io"
+	"math/bits"
+	"strconv"
+)
+
+const (
+	maxCodeLen = 16 // max length of Huffman code
+	// The next three numbers come from the RFC section 3.2.7, with the
+	// additional proviso in section 3.2.5 which implies that distance codes
+	// 30 and 31 should never occur in compressed data.
+	maxNumLit  = 286
+	maxNumDist = 30
+	numCodes   = 19 // number of codes in Huffman meta-code
+)
+
+// A CorruptInputError reports the presence of corrupt input at a given offset.
+type CorruptInputError int64
+
+func (e CorruptInputError) Error() string {
+	return "flate: corrupt input before offset " + strconv.FormatInt(int64(e), 10)
+}
+
+// An InternalError reports an error in the flate code itself.
+type InternalError string
+
+func (e InternalError) Error() string { return "flate: internal error: " + string(e) }
+
+// A ReadError reports an error encountered while reading input.
+//
+// Deprecated: No longer returned.
+type ReadError struct {
+	Offset int64 // byte offset where error occurred
+	Err    error // error returned by underlying Read
+}
+
+func (e *ReadError) Error() string {
+	return "flate: read error at offset " + strconv.FormatInt(e.Offset, 10) + ": " + e.Err.Error()
+}
+
+// A WriteError reports an error encountered while writing output.
+//
+// Deprecated: No longer returned.
+type WriteError struct {
+	Offset int64 // byte offset where error occurred
+	Err    error // error returned by underlying Write
+}
+
+func (e *WriteError) Error() string {
+	return "flate: write error at offset " + strconv.FormatInt(e.Offset, 10) + ": " + e.Err.Error()
+}
+
+// Resetter resets a ReadCloser returned by [NewReader] or [NewReaderDict]
+// to switch to a new underlying [Reader]. This permits reusing a ReadCloser
+// instead of allocating a new one.
+type Resetter interface {
+	// Reset discards any buffered data and resets the Resetter as if it was
+	// newly initialized with the given reader.
+	*Reset(move r *io.Reader, dict []const byte) error
+}
+
+// The actual read interface needed by [NewReader].
+// If the passed in [io.Reader] does not also have ReadByte,
+// the [NewReader] will introduce its own buffering.
+type Reader interface {
+	*Read(p []byte) (int, error)
+	*ReadByte() (byte, error)
+}
+
+const (
+	huffmanChunkBits  = 9
+	huffmanNumChunks  = 1 << huffmanChunkBits
+	huffmanCountMask  = 15
+	huffmanValueShift = 4
+)
+
+// The data structure for decoding Huffman tables is based on that of
+// zlib. There is a lookup table of a fixed bit width (huffmanChunkBits),
+// For codes smaller than the table width, there are multiple entries
+// (each combination of trailing bits has the same value). For codes
+// larger than the table width, the table contains a link to an overflow
+// table. The width of each entry in the link table is the maximum code
+// size minus the chunk width.
+//
+// chunk & 15 is number of bits
+// chunk >> 4 is value, including table link
+type huffmanDecoder struct {
+	min      int                      // the minimum code length
+	chunks   [huffmanNumChunks]uint32 // chunks as described above
+	links    Vec[Vec[uint32]]         // overflow links
+	linkMask uint32                   // mask the width of the link table
+}
+
+// Initialize Huffman decoding tables from array of code lengths.
+// Following this function, h is guaranteed to be initialized into a complete
+// tree (i.e., neither over-subscribed nor under-subscribed). The exception is a
+// degenerate case where the tree has only a single symbol with length 1. Empty
+// trees are permitted.
+func (h *huffmanDecoder) init(lengths []const int) bool {
+	if h.min != 0 {
+		h.min = 0
+		for i := 0; i < huffmanNumChunks; i++ {
+			h.chunks[i] = 0
+		}
+		h.links = Vec[Vec[uint32]]{}
+		h.linkMask = 0
+	}
+
+	// Count number of codes of each length,
+	// compute min and max length.
+	var count [maxCodeLen]int
+	mn := 0
+	mx := 0
+	for _, n := range lengths {
+		if n == 0 {
+			continue
+		}
+		if mn == 0 || n < mn {
+			mn = n
+		}
+		if n > mx {
+			mx = n
+		}
+		count[n]++
+	}
+
+	// Empty tree. The decompressor.huffSym function will fail later if the tree
+	// is used.
+	if mx == 0 {
+		return true
+	}
+
+	code := 0
+	var nextcode [maxCodeLen]int
+	for i := mn; i <= mx; i++ {
+		code <<= 1
+		nextcode[i] = code
+		code += count[i]
+	}
+
+	// Check that the coding is complete (i.e., that we've
+	// assigned all 2-to-the-max possible bit sequences).
+	// Exception: To be compatible with zlib, we also need to
+	// accept degenerate single-code codings.
+	if code != 1<<uint(mx) && !(code == 1 && mx == 1) {
+		return false
+	}
+
+	h.min = mn
+	if mx > huffmanChunkBits {
+		numLinks := 1 << (uint(mx) - huffmanChunkBits)
+		h.linkMask = uint32(numLinks - 1)
+
+		// create link tables
+		link := nextcode[huffmanChunkBits+1] >> 1
+		h.links = make(Vec[Vec[uint32]], huffmanNumChunks-link)
+		for j := uint(link); j < huffmanNumChunks; j++ {
+			reverse := int(bits.Reverse16(uint16(j)))
+			reverse >>= uint(16 - huffmanChunkBits)
+			off := j - uint(link)
+			h.chunks[reverse] = uint32(off<<huffmanValueShift | (huffmanChunkBits + 1))
+			h.links[int(off)] = make(Vec[uint32], numLinks)
+		}
+	}
+
+	for i, n := range lengths {
+		if n == 0 {
+			continue
+		}
+		code := nextcode[n]
+		nextcode[n]++
+		chunk := uint32(i<<huffmanValueShift | n)
+		reverse := int(bits.Reverse16(uint16(code)))
+		reverse >>= uint(16 - n)
+		if n <= huffmanChunkBits {
+			for off := reverse; off < huffmanNumChunks; off += 1 << uint(n) {
+				h.chunks[off] = chunk
+			}
+		} else {
+			j := reverse & (huffmanNumChunks - 1)
+			value := int(h.chunks[j] >> huffmanValueShift)
+			reverse >>= huffmanChunkBits
+			for off := reverse; off < len(h.links[value]); off += 1 << uint(n-huffmanChunkBits) {
+				h.links[value][off] = chunk
+			}
+		}
+	}
+	return true
+}
+
+// ByteSource is the buffered input of a Decompressor: it reads from a
+// borrowed io.Reader through its own buffer (Go wraps the source in a
+// bufio.Reader), or from a section of a borrowed io.ReaderAt (see
+// NewReaderAt). It is a flate.Reader. Not part of Go's API.
+type ByteSource struct {
+	r     ?*io.Reader
+	ra    ?*const io.ReaderAt
+	raOff int64 // next offset to read in ra
+	raEnd int64 // end of the section in ra
+	buf   Vec[byte]
+	pos   int
+	end   int
+	err   error
+}
+
+func newByteSource(r *io.Reader) ByteSource {
+	return ByteSource{r: r, buf: make(Vec[byte], 4096)}
+}
+
+func (s *ByteSource) reset(move r *io.Reader) {
+	s.r = r
+	s.ra = nil
+	s.pos = 0
+	s.end = 0
+	s.err = nil
+}
+
+// readSrc reads from the underlying reader or section into p.
+func (s *ByteSource) readSrc(p []byte) (int, error) {
+	return readSrcFrom(s.r, s.ra, &s.raOff, s.raEnd, p)
+}
+
+// readSrcFrom reads from the source fields of a ByteSource into p; taking
+// them one by one lets fill read into the source's own buffer.
+func readSrcFrom(r ?*io.Reader, ra ?*const io.ReaderAt, raOff *int64, raEnd int64, p []byte) (int, error) {
+	if ra != nil {
+		if *raOff >= raEnd {
+			return 0, io.EOF
+		}
+		max := raEnd - *raOff
+		q := p
+		if int64(len(q)) > max {
+			q = p[:int(max)]
+		}
+		n, err := ra.ReadAt(q, *raOff)
+		*raOff += int64(n)
+		if err == io.EOF && n > 0 {
+			err = nil
+		}
+		return n, err
+	}
+	if r != nil {
+		return r.Read(p)
+	}
+	return 0, io.EOF
+}
+
+// fill reads more data into the empty buffer; it returns false at an error.
+func (s *ByteSource) fill() bool {
+	s.pos = 0
+	s.end = 0
+	for i := 0; i < 100; i++ {
+		if s.err != nil {
+			return false
+		}
+		n, err := readSrcFrom(s.r, s.ra, &s.raOff, s.raEnd, s.buf[:])
+		s.end = n
+		if err != nil {
+			s.err = err
+		}
+		if n > 0 {
+			return true
+		}
+		if err == nil && i == 99 {
+			s.err = io.ErrNoProgress
+		}
+	}
+	return false
+}
+
+// ReadByte reads and returns the next byte from the source.
+func (s *ByteSource) ReadByte() (byte, error) {
+	if s.pos == s.end {
+		if !s.fill() {
+			err := s.err
+			s.err = nil
+			return 0, err
+		}
+	}
+	c := s.buf[s.pos]
+	s.pos++
+	return c, nil
+}
+
+// Read reads up to len(p) bytes from the source (as bufio.Reader.Read).
+func (s *ByteSource) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		if s.pos < s.end {
+			return 0, nil
+		}
+		err := s.err
+		s.err = nil
+		return 0, err
+	}
+	if s.pos == s.end {
+		if len(p) >= len(s.buf) && s.err == nil {
+			// Large read, empty buffer: read directly.
+			return s.readSrc(p)
+		}
+		if !s.fill() {
+			err := s.err
+			s.err = nil
+			return 0, err
+		}
+	}
+	n := copy(p, s.buf[s.pos:s.end])
+	s.pos += n
+	return n, nil
+}
+
+// readFull reads exactly len(p) bytes (io.ReadFull).
+func (s *ByteSource) readFull(p []byte) (int, error) {
+	n := 0
+	for n < len(p) {
+		nn, err := s.Read(p[n:])
+		n += nn
+		if err != nil {
+			if n >= len(p) {
+				return n, nil
+			}
+			if err == io.EOF && n > 0 {
+				return n, io.ErrUnexpectedEOF
+			}
+			return n, err
+		}
+		if nn == 0 && err == nil {
+			// keep trying (fill guards against no progress)
+		}
+	}
+	return n, nil
+}
+
+// dictDecoder implements the LZ77 sliding dictionary as used in decompression.
+// LZ77 decompresses data through sequences of two forms of commands:
+//
+//   - Literal insertions: Runs of one or more symbols are inserted into the data
+//     stream as is. This is accomplished through the writeByte method for a
+//     single symbol, or combinations of writeSlice/writeMark for multiple symbols.
+//     Any valid stream must start with a literal insertion if no preset dictionary
+//     is used.
+//
+//   - Backward copies: Runs of one or more symbols are copied from previously
+//     emitted data. Backward copies come as the tuple (dist, length) where dist
+//     determines how far back in the stream to copy from and length determines how
+//     many bytes to copy. Note that it is valid for the length to be greater than
+//     the distance. Since LZ77 uses forward copies, that situation is used to
+//     perform a form of run-length encoding on repeated runs of symbols.
+//     The writeCopy and tryWriteCopy are used to implement this command.
+//
+// For performance reasons, this implementation performs little to no sanity
+// checks about the arguments. As such, the invariants documented for each
+// method call must be respected.
+type dictDecoder struct {
+	hist Vec[byte] // Sliding window history
+
+	wrPos int  // Current output position in buffer
+	rdPos int  // Have emitted hist[:rdPos] already
+	full  bool // Has a full window length been written yet?
+}
+
+// init initializes dictDecoder to have a sliding window dictionary of the given
+// size. If a preset dict is provided, it will initialize the dictionary with
+// the contents of dict.
+func (dd *dictDecoder) init(size int, dict0 []const byte) {
+	dict := dict0 // rebound below; not kept (15 2.2)
+	dd.wrPos = 0
+	dd.rdPos = 0
+	dd.full = false
+	if len(dd.hist) != size {
+		dd.hist = make(Vec[byte], size)
+	}
+
+	if len(dict) > len(dd.hist) {
+		dict = dict[len(dict)-len(dd.hist):]
+	}
+	dd.wrPos = copy(dd.hist[:], dict)
+	if dd.wrPos == len(dd.hist) {
+		dd.wrPos = 0
+		dd.full = true
+	}
+	dd.rdPos = dd.wrPos
+}
+
+// histSize reports the total amount of historical data in the dictionary.
+func (dd *dictDecoder) histSize() int {
+	if dd.full {
+		return len(dd.hist)
+	}
+	return dd.wrPos
+}
+
+// availRead reports the number of bytes that can be flushed by readFlush.
+func (dd *dictDecoder) availRead() int {
+	return dd.wrPos - dd.rdPos
+}
+
+// availWrite reports the available amount of output buffer space.
+func (dd *dictDecoder) availWrite() int {
+	return len(dd.hist) - dd.wrPos
+}
+
+// writeByte writes a single byte to the dictionary.
+//
+// This invariant must be kept: 0 < dd.availWrite()
+func (dd *dictDecoder) writeByte(c byte) {
+	dd.hist[dd.wrPos] = c
+	dd.wrPos++
+}
+
+// forwardCopy copies hist[src:src+n] to hist[dst:] one byte at a time
+// (overlapping copies repeat the pattern, as LZ77 requires).
+func forwardCopy(h []byte, dst int, src int, n int) {
+	for i := 0; i < n; i++ {
+		h[dst+i] = h[src+i]
+	}
+}
+
+// writeCopy copies a string at a given (dist, length) to the output.
+// This returns the number of bytes copied and may be less than the requested
+// length if the available space in the output buffer is too small.
+//
+// This invariant must be kept: 0 < dist <= histSize()
+func (dd *dictDecoder) writeCopy(dist int, length int) int {
+	dstBase := dd.wrPos
+	dstPos := dstBase
+	srcPos := dstPos - dist
+	endPos := min(dstPos+length, len(dd.hist))
+
+	if srcPos < 0 {
+		srcPos += len(dd.hist)
+		n := min(endPos-dstPos, len(dd.hist)-srcPos)
+		forwardCopy(dd.hist[:], dstPos, srcPos, n)
+		dstPos += n
+		srcPos = 0
+	}
+
+	forwardCopy(dd.hist[:], dstPos, srcPos, endPos-dstPos)
+	dstPos = endPos
+
+	dd.wrPos = dstPos
+	return dstPos - dstBase
+}
+
+// tryWriteCopy tries to copy a string at a given (distance, length) to the
+// output. This specialized version is optimized for short distances.
+//
+// This method is designed to be inlined for performance reasons.
+//
+// This invariant must be kept: 0 < dist <= histSize()
+func (dd *dictDecoder) tryWriteCopy(dist int, length int) int {
+	dstPos := dd.wrPos
+	endPos := dstPos + length
+	if dstPos < dist || endPos > len(dd.hist) {
+		return 0
+	}
+	forwardCopy(dd.hist[:], dstPos, dstPos-dist, length)
+	dd.wrPos = endPos
+	return length
+}
+
+// readFlush marks hist[rdPos:wrPos] as read and returns its bounds (Go
+// returns the slice). The data stays valid until the next write.
+func (dd *dictDecoder) readFlush() (int, int) {
+	lo := dd.rdPos
+	hi := dd.wrPos
+	dd.rdPos = dd.wrPos
+	if dd.wrPos == len(dd.hist) {
+		dd.wrPos = 0
+		dd.rdPos = 0
+		dd.full = true
+	}
+	return lo, hi
+}
+
+// Next steps of decompression (Go stores a method value).
+const (
+	stepNextBlock = iota
+	stepHuffman
+	stepCopyData
+)
+
+// Which Huffman decoder decodes literals/lengths and distances.
+const (
+	hlFixed = iota
+	hlDynamic
+)
+
+// Decompressor is the decompression state returned by NewReader (Go:
+// the unexported decompressor behind an io.ReadCloser). It implements
+// io.ReadCloser and Resetter.
+type Decompressor struct {
+	// Input source.
+	src     ByteSource
+	roffset int64
+
+	// Input bits, in top of b.
+	b  uint32
+	nb uint
+
+	// Huffman decoders for literal/length, distance.
+	h1, h2 huffmanDecoder
+
+	// Length arrays used to define Huffman codes.
+	bits     [maxNumLit + maxNumDist]int
+	codebits [numCodes]int
+
+	// Output history, buffer.
+	dict dictDecoder
+
+	// Temporary buffer (avoids repeated allocation).
+	buf [4]byte
+
+	// Next step in the decompression,
+	// and decompression state.
+	step       int
+	stepState  int
+	final      bool
+	err        error
+	toReadLo   int // unread output is dict.hist[toReadLo:toReadHi]
+	toReadHi   int
+	hl         int
+	hdFixed    bool
+	copyLen    int
+	copyDist   int
+}
+
+func (f *Decompressor) setToRead(lo int, hi int) {
+	f.toReadLo = lo
+	f.toReadHi = hi
+}
+
+func (f *Decompressor) nextBlock() {
+	for f.nb < 1+2 {
+		f.err = f.moreBits()
+		if f.err != nil {
+			return
+		}
+	}
+	f.final = f.b&1 == 1
+	f.b >>= 1
+	typ := f.b & 3
+	f.b >>= 2
+	f.nb -= 1 + 2
+	switch typ {
+	case 0:
+		f.dataBlock()
+	case 1:
+		// compressed, fixed Huffman tables
+		f.hl = hlFixed
+		f.hdFixed = true
+		f.huffmanBlock()
+	case 2:
+		// compressed, dynamic Huffman tables
+		f.err = f.readHuffman()
+		if f.err != nil {
+			break
+		}
+		f.hl = hlDynamic
+		f.hdFixed = false
+		f.huffmanBlock()
+	default:
+		// 3 is reserved.
+		f.err = new(CorruptInputError(f.roffset))
+	}
+}
+
+func (f *Decompressor) doStep() {
+	switch f.step {
+	case stepNextBlock:
+		f.nextBlock()
+	case stepHuffman:
+		f.huffmanBlock()
+	default:
+		f.copyData()
+	}
+}
+
+// Read reads decompressed data into b.
+func (f *Decompressor) Read(b []byte) (int, error) {
+	for {
+		if f.toReadLo < f.toReadHi {
+			n := copy(b, f.dict.hist[f.toReadLo:f.toReadHi])
+			f.toReadLo += n
+			if f.toReadLo == f.toReadHi {
+				return n, f.err
+			}
+			return n, nil
+		}
+		if f.err != nil {
+			return 0, f.err
+		}
+		f.doStep()
+		if f.err != nil && f.toReadLo == f.toReadHi {
+			lo, hi := f.dict.readFlush() // Flush what's left in case of error
+			f.setToRead(lo, hi)
+		}
+	}
+}
+
+// Close closes the decompressor; it returns the stream's error, if any.
+func (f *Decompressor) Close() error {
+	if f.err == io.EOF {
+		return nil
+	}
+	return f.err
+}
+
+// RFC 1951 section 3.2.7.
+// Compression with dynamic Huffman codes
+
+var codeOrder = [19]int{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}
+
+func (f *Decompressor) readHuffman() error {
+	// HLIT[5], HDIST[5], HCLEN[4].
+	for f.nb < 5+5+4 {
+		err := f.moreBits()
+		if err != nil {
+			return err
+		}
+	}
+	nlit := int(f.b&0x1F) + 257
+	if nlit > maxNumLit {
+		return new(CorruptInputError(f.roffset))
+	}
+	f.b >>= 5
+	ndist := int(f.b&0x1F) + 1
+	if ndist > maxNumDist {
+		return new(CorruptInputError(f.roffset))
+	}
+	f.b >>= 5
+	nclen := int(f.b&0xF) + 4
+	// numCodes is 19, so nclen is always valid.
+	f.b >>= 4
+	f.nb -= 5 + 5 + 4
+
+	// (HCLEN+4)*3 bits: code lengths in the magic codeOrder order.
+	for i := 0; i < nclen; i++ {
+		for f.nb < 3 {
+			err := f.moreBits()
+			if err != nil {
+				return err
+			}
+		}
+		f.codebits[codeOrder[i]] = int(f.b & 0x7)
+		f.b >>= 3
+		f.nb -= 3
+	}
+	for i := nclen; i < len(codeOrder); i++ {
+		f.codebits[codeOrder[i]] = 0
+	}
+	if !f.h1.init(f.codebits[0:]) {
+		return new(CorruptInputError(f.roffset))
+	}
+
+	// HLIT + 257 code lengths, HDIST + 1 code lengths,
+	// using the code length Huffman code.
+	n := nlit + ndist
+	for i := 0; i < n; {
+		x, err := f.huffSym(hlDynamic)
+		if err != nil {
+			return err
+		}
+		if x < 16 {
+			// Actual length.
+			f.bits[i] = x
+			i++
+			continue
+		}
+		// Repeat previous length or zero.
+		var rep int
+		var nb uint
+		var b int
+		switch x {
+		case 16:
+			rep = 3
+			nb = 2
+			if i == 0 {
+				return new(CorruptInputError(f.roffset))
+			}
+			b = f.bits[i-1]
+		case 17:
+			rep = 3
+			nb = 3
+			b = 0
+		case 18:
+			rep = 11
+			nb = 7
+			b = 0
+		default:
+			return new(InternalError("unexpected length code"))
+		}
+		for f.nb < nb {
+			err := f.moreBits()
+			if err != nil {
+				return err
+			}
+		}
+		rep += int(f.b & uint32(1<<nb-1))
+		f.b >>= nb
+		f.nb -= nb
+		if i+rep > n {
+			return new(CorruptInputError(f.roffset))
+		}
+		for j := 0; j < rep; j++ {
+			f.bits[i] = b
+			i++
+		}
+	}
+
+	if !f.h1.init(f.bits[0:nlit]) || !f.h2.init(f.bits[nlit:nlit+ndist]) {
+		return new(CorruptInputError(f.roffset))
+	}
+
+	// As an optimization, we can initialize the min bits to read at a time
+	// for the HLIT tree to the length of the EOB marker since we know that
+	// every block must terminate with one. This preserves the property that
+	// we never read any extra bytes after the end of the DEFLATE stream.
+	if f.h1.min < f.bits[endBlockMarker] {
+		f.h1.min = f.bits[endBlockMarker]
+	}
+
+	return nil
+}
+
+// lengthFromSym decodes a length symbol (257..285) into the base length and
+// the number of extra bits; ok is false for invalid symbols.
+func lengthFromSym(v int) (int, uint, bool) {
+	switch {
+	case v < 265:
+		return v - (257 - 3), 0, true
+	case v < 269:
+		return v*2 - (265*2 - 11), 1, true
+	case v < 273:
+		return v*4 - (269*4 - 19), 2, true
+	case v < 277:
+		return v*8 - (273*8 - 35), 3, true
+	case v < 281:
+		return v*16 - (277*16 - 67), 4, true
+	case v < 285:
+		return v*32 - (281*32 - 131), 5, true
+	case v < maxNumLit:
+		return 258, 0, true
+	}
+	return 0, 0, false
+}
+
+// Decode a single Huffman block from f.
+// hl and hd are the Huffman states for the lit/length values
+// and the distance values, respectively. If hd == nil, using the
+// fixed distance encoding associated with fixed Huffman blocks.
+func (f *Decompressor) huffmanBlock() {
+	const (
+		stateInit = iota // Zero value must be stateInit
+		stateDict
+	)
+
+	copying := f.stepState == stateDict
+	for {
+		if !copying {
+			// Read literal and/or (length, distance) according to RFC section 3.2.3.
+			v, err := f.huffSym(f.hl)
+			if err != nil {
+				f.err = err
+				return
+			}
+			if v < 256 {
+				f.dict.writeByte(byte(v))
+				if f.dict.availWrite() == 0 {
+					lo, hi := f.dict.readFlush()
+					f.setToRead(lo, hi)
+					f.step = stepHuffman
+					f.stepState = stateInit
+					return
+				}
+				continue
+			}
+			if v == 256 {
+				f.finishBlock()
+				return
+			}
+			// otherwise, reference to older data
+			length, n, ok := lengthFromSym(v)
+			if !ok {
+				f.err = new(CorruptInputError(f.roffset))
+				return
+			}
+			if n > 0 {
+				for f.nb < n {
+					err = f.moreBits()
+					if err != nil {
+						f.err = err
+						return
+					}
+				}
+				length += int(f.b & uint32(1<<n-1))
+				f.b >>= n
+				f.nb -= n
+			}
+
+			var dist int
+			if f.hdFixed {
+				for f.nb < 5 {
+					err = f.moreBits()
+					if err != nil {
+						f.err = err
+						return
+					}
+				}
+				dist = int(bits.Reverse8(uint8(f.b & 0x1F << 3)))
+				f.b >>= 5
+				f.nb -= 5
+			} else {
+				d, err2 := f.huffSym(hlDynamic + 1)
+				if err2 != nil {
+					f.err = err2
+					return
+				}
+				dist = d
+			}
+
+			switch {
+			case dist < 4:
+				dist++
+			case dist < maxNumDist:
+				nb := uint(dist-2) >> 1
+				// have 1 bit in bottom of dist, need nb more.
+				extra := (dist & 1) << nb
+				for f.nb < nb {
+					err = f.moreBits()
+					if err != nil {
+						f.err = err
+						return
+					}
+				}
+				extra |= int(f.b & uint32(1<<nb-1))
+				f.b >>= nb
+				f.nb -= nb
+				dist = 1<<(nb+1) + 1 + extra
+			default:
+				f.err = new(CorruptInputError(f.roffset))
+				return
+			}
+
+			// No check on length; encoding can be prescient.
+			if dist > f.dict.histSize() {
+				f.err = new(CorruptInputError(f.roffset))
+				return
+			}
+
+			f.copyLen = length
+			f.copyDist = dist
+		}
+		copying = false
+
+		// Perform a backwards copy according to RFC section 3.2.3.
+		cnt := f.dict.tryWriteCopy(f.copyDist, f.copyLen)
+		if cnt == 0 {
+			cnt = f.dict.writeCopy(f.copyDist, f.copyLen)
+		}
+		f.copyLen -= cnt
+
+		if f.dict.availWrite() == 0 || f.copyLen > 0 {
+			lo, hi := f.dict.readFlush()
+			f.setToRead(lo, hi)
+			f.step = stepHuffman // We need to continue this work
+			f.stepState = stateDict
+			return
+		}
+	}
+}
+
+// Copy a single uncompressed data block from input to output.
+func (f *Decompressor) dataBlock() {
+	// Uncompressed.
+	// Discard current half-byte.
+	f.nb = 0
+	f.b = 0
+
+	// Length then ones-complement of length.
+	nr, err := f.src.readFull(f.buf[0:4])
+	f.roffset += int64(nr)
+	if err != nil {
+		f.err = noEOF(err)
+		return
+	}
+	n := int(f.buf[0]) | int(f.buf[1])<<8
+	nn := int(f.buf[2]) | int(f.buf[3])<<8
+	if uint16(nn) != uint16(^n) {
+		f.err = new(CorruptInputError(f.roffset))
+		return
+	}
+
+	if n == 0 {
+		lo, hi := f.dict.readFlush()
+		f.setToRead(lo, hi)
+		f.finishBlock()
+		return
+	}
+
+	f.copyLen = n
+	f.copyData()
+}
+
+// copyData copies f.copyLen bytes from the underlying reader into f.hist.
+// It pauses for reads when f.hist is full.
+func (f *Decompressor) copyData() {
+	lo := f.dict.wrPos
+	hi := len(f.dict.hist)
+	if hi-lo > f.copyLen {
+		hi = lo + f.copyLen
+	}
+
+	cnt, err := f.src.readFull(f.dict.hist[lo:hi])
+	f.roffset += int64(cnt)
+	f.copyLen -= cnt
+	f.dict.wrPos += cnt
+	if err != nil {
+		f.err = noEOF(err)
+		return
+	}
+
+	if f.dict.availWrite() == 0 || f.copyLen > 0 {
+		rlo, rhi := f.dict.readFlush()
+		f.setToRead(rlo, rhi)
+		f.step = stepCopyData
+		return
+	}
+	f.finishBlock()
+}
+
+func (f *Decompressor) finishBlock() {
+	if f.final {
+		if f.dict.availRead() > 0 {
+			lo, hi := f.dict.readFlush()
+			f.setToRead(lo, hi)
+		}
+		f.err = io.EOF
+	}
+	f.step = stepNextBlock
+}
+
+// noEOF returns err, unless err == io.EOF, in which case it returns io.ErrUnexpectedEOF.
+func noEOF(e error) error {
+	if e == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return e
+}
+
+func (f *Decompressor) moreBits() error {
+	c, err := f.src.ReadByte()
+	if err != nil {
+		return noEOF(err)
+	}
+	f.roffset++
+	f.b |= uint32(c) << f.nb
+	f.nb += 8
+	return nil
+}
+
+// Read the next Huffman-encoded symbol from f according to the decoder
+// which (hlFixed: the fixed decoder, hlDynamic: h1, hlDynamic+1: h2).
+func (f *Decompressor) huffSym(which int) (int, error) {
+	if which == hlFixed {
+		return f.huffSymWith(&fixedHuffmanDecoder)
+	}
+	if which == hlDynamic {
+		return huffSymIn(&f.src, &f.b, &f.nb, &f.roffset, &f.err, &f.h1)
+	}
+	return huffSymIn(&f.src, &f.b, &f.nb, &f.roffset, &f.err, &f.h2)
+}
+
+func (f *Decompressor) huffSymWith(h *const huffmanDecoder) (int, error) {
+	return huffSymIn(&f.src, &f.b, &f.nb, &f.roffset, &f.err, h)
+}
+
+// huffSymIn is Go's decompressor.huffSym over the decompressor's fields.
+func huffSymIn(src *ByteSource, fb *uint32, fnb *uint, roffset *int64, ferr *error, h *const huffmanDecoder) (int, error) {
+	// Since a huffmanDecoder can be empty or be composed of a degenerate tree
+	// with single element, huffSym must error on these two edge cases. In both
+	// cases, the chunks slice will be 0 for the invalid sequence, leading it
+	// satisfy the n == 0 check below.
+	n := uint(h.min)
+	nb := *fnb
+	b := *fb
+	for {
+		for nb < n {
+			c, err := src.ReadByte()
+			if err != nil {
+				*fb = b
+				*fnb = nb
+				return 0, noEOF(err)
+			}
+			*roffset = *roffset + 1
+			b |= uint32(c) << (nb & 31)
+			nb += 8
+		}
+		chunk := h.chunks[b&(huffmanNumChunks-1)]
+		n = uint(chunk & huffmanCountMask)
+		if n > huffmanChunkBits {
+			chunk = h.links[int(chunk>>huffmanValueShift)][int((b>>huffmanChunkBits)&h.linkMask)]
+			n = uint(chunk & huffmanCountMask)
+		}
+		if n <= nb {
+			if n == 0 {
+				*fb = b
+				*fnb = nb
+				var e error = new(CorruptInputError(*roffset))
+				*ferr = e
+				return 0, e
+			}
+			*fb = b >> (n & 31)
+			*fnb = nb - n
+			return int(chunk >> huffmanValueShift), nil
+		}
+	}
+}
+
+func makeFixedHuffmanDecoder() huffmanDecoder {
+	// These come from the RFC section 3.2.6.
+	var bits [288]int
+	for i := 0; i < 144; i++ {
+		bits[i] = 8
+	}
+	for i := 144; i < 256; i++ {
+		bits[i] = 9
+	}
+	for i := 256; i < 280; i++ {
+		bits[i] = 7
+	}
+	for i := 280; i < 288; i++ {
+		bits[i] = 8
+	}
+	var h huffmanDecoder
+	h.init(bits[:])
+	return h
+}
+
+// The fixed Huffman decoder, built at program start (Go: sync.Once).
+var fixedHuffmanDecoder huffmanDecoder = makeFixedHuffmanDecoder()
+
+// ResetState restarts decompression of a new DEFLATE stream on the same
+// buffered source, keeping its buffered data, with the preset dictionary
+// dict. Not part of Go's API (compress/gzip and compress/zlib use it).
+func (f *Decompressor) ResetState(dict []const byte) {
+	f.roffset = 0
+	f.b = 0
+	f.nb = 0
+	f.step = stepNextBlock
+	f.stepState = 0
+	f.final = false
+	f.err = nil
+	f.toReadLo = 0
+	f.toReadHi = 0
+	f.hl = hlFixed
+	f.hdFixed = false
+	f.copyLen = 0
+	f.copyDist = 0
+	f.dict.init(maxMatchOffset, dict)
+}
+
+// Source returns the buffered source the decompressor reads from. Not part
+// of Go's API.
+func (f *Decompressor) Source() *ByteSource {
+	return &f.src
+}
+
+// Reset discards any buffered data and resets the decompressor as if it
+// was newly initialized with the given reader.
+func (f *Decompressor) Reset(move r *io.Reader, dict []const byte) error {
+	f.src.reset(r)
+	f.ResetState(dict)
+	return nil
+}
+
+// NewReader returns a new ReadCloser that can be used
+// to read the uncompressed version of r.
+// The decompressor buffers r and may read more data than necessary from it.
+// The reader returns [io.EOF] after the final block in the DEFLATE stream has
+// been encountered. Any trailing data after the final block is ignored.
+//
+// The Decompressor returned by NewReader also implements [Resetter].
+func NewReader(r *io.Reader) Decompressor {
+	return NewReaderDict(r, []const byte{})
+}
+
+// NewReaderAt returns a Decompressor reading the n bytes of ra starting
+// at offset off (as NewReader of an io.SectionReader, which the
+// Decompressor would otherwise have to borrow). Not part of Go's API;
+// archive/zip uses it.
+func NewReaderAt(ra *const io.ReaderAt, off int64, n int64) Decompressor {
+	f := Decompressor{src: ByteSource{ra: ra, raOff: off, raEnd: off + n, buf: make(Vec[byte], 4096)}}
+	f.dict.init(maxMatchOffset, []const byte{})
+	return f
+}
+
+// NewReaderDict is like [NewReader] but initializes the reader
+// with a preset dictionary. The returned reader behaves as if
+// the uncompressed data stream started with the given dictionary,
+// which has already been read. NewReaderDict is typically used
+// to read data compressed by [NewWriterDict].
+//
+// The Decompressor returned by NewReaderDict also implements [Resetter].
+func NewReaderDict(r *io.Reader, dict []const byte) Decompressor from r, dict {
+	f := Decompressor{src: newByteSource(r)}
+	f.dict.init(maxMatchOffset, dict)
+	return f
+}

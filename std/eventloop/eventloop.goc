@@ -1,0 +1,390 @@
+// Package eventloop is the standard library's event loop: a readiness
+// poller (kqueue on macOS, epoll on Linux), timers, wakers that other
+// threads can trigger, and nonblocking TCP sockets.
+//
+// It is the bottom layer of how servers are written: one
+// loop per core, each on its own thread, sharing nothing with the others.
+// Group starts the loops and hands each of them its share of a listening
+// port's connections. A Loop belongs to the thread that runs it; only a
+// Waker crosses threads.
+//
+// Code on a loop is written as callbacks: Poll returns the events that are
+// ready, each carrying the token the program registered, and the program
+// dispatches on the token (an index into its own table of connections).
+// Registrations are edge-triggered: a descriptor is reported when it
+// becomes ready, and again only after a read or write on it has returned
+// ErrWouldBlock. So after a report, read (or write) until ErrWouldBlock.
+// Two habits keep that cheap (bench/kvproto p4 is within 3% of a
+// hand-written level-triggered loop with them, 12% behind without):
+//
+//   - A TCP read that fills less than the buffer has drained the socket:
+//     stop there instead of making the read that only says ErrWouldBlock.
+//   - Ask for Writable only after a write returned ErrWouldBlock, and drop
+//     it (Reregister) once everything is written: while it is asked for,
+//     each drain of the send buffer is a report.
+//
+//	l, _ := eventloop.New()
+//	ln, _ := eventloop.ListenTCP(netip.MustParseAddrPort("127.0.0.1:8080"), false)
+//	l.Register(ln.Fd(), 0, eventloop.Readable)
+//	var evs Vec[eventloop.Event]
+//	for {
+//		l.Poll(&evs, -1)
+//		for _, ev := range evs { … }
+//	}
+//
+// Async functions (Spec27) run on the same loops: std/exec is an
+// executor built on this package. Sockets here take addresses, not names:
+// resolve names before (net.LookupHost blocks the thread).
+package eventloop
+
+import (
+	"errors"
+	"strconv"
+	"sync"
+	"time"
+)
+
+@runtime("goc_ev_new")
+func evNew() int64
+
+@runtime("goc_ev_close")
+func evClose(p int64)
+
+@runtime("goc_ev_ctl")
+func evCtl(p int64, fd int64, op int64, interest int64, token uint64) int64
+
+@runtime("goc_ev_wait")
+func evWait(p int64, out []uint64, timeoutNs int64) int64
+
+@runtime("goc_ev_waker_new")
+func evWakerNew(p int64, token uint64) int64
+
+@runtime("goc_ev_wake")
+func evWake(p int64, w int64, token uint64) int64
+
+@runtime("goc_ev_waker_close")
+func evWakerClose(p int64, w int64)
+
+@runtime("goc_ev_now_ns")
+func nowNs() int64
+
+// ErrWouldBlock is returned by an operation that cannot proceed without
+// waiting: wait for the descriptor's next report and try again.
+var ErrWouldBlock = errors.New("eventloop: operation would block")
+
+// ErrClosed is returned by an operation on a closed socket or loop.
+var ErrClosed = errors.New("eventloop: use of a closed socket or loop")
+
+// Error is a failed system call: the operation and the cause.
+type Error struct {
+	Op    string
+	class int64
+	errno int64
+}
+
+var classNames = [...]string{
+	"", "system error", "operation would block", "operation in progress",
+	"connection refused", "connection reset by peer", "broken pipe",
+	"address already in use", "timed out", "address not available",
+	"socket is not connected",
+}
+
+func (e Error) Error() string {
+	s := e.Op + ": "
+	if e.class > 0 && e.class < int64(len(classNames)) {
+		s += classNames[e.class]
+	} else {
+		s += "system error"
+	}
+	return s + " (errno " + strconv.Itoa(int(e.errno)) + ")"
+}
+
+// ConnRefused, ConnReset and BrokenPipe say what kind of failure e is.
+func (e Error) ConnRefused() bool { return e.class == 4 }
+func (e Error) ConnReset() bool   { return e.class == 5 }
+func (e Error) BrokenPipe() bool  { return e.class == 6 }
+func (e Error) Timeout() bool     { return e.class == 8 }
+
+// failure turns a runtime result r < 0 into an error.
+func failure(op string, r int64) error {
+	c := (-r) & 0xff
+	if c == 2 {
+		return ErrWouldBlock
+	}
+	return new(Error{Op: op, class: c, errno: (-r) >> 8})
+}
+
+// Interest says which readiness a registration asks for.
+type Interest int
+
+const (
+	Readable Interest = 1
+	Writable Interest = 2
+)
+
+// MaxToken bounds the tokens: a token is below 2^63.
+const MaxToken = uint64(1)<<63 - 1
+
+// An Event is one report of Poll. Token is what was registered (with the
+// descriptor, the timer or the waker). For a descriptor, Readable and
+// Writable say what became ready; Hangup that the peer closed or the
+// socket failed, which the next read or write reports. Timer and Woken
+// mark the other two sources.
+type Event struct {
+	Token    uint64
+	Readable bool
+	Writable bool
+	Hangup   bool
+	Timer    bool
+	Woken    bool
+}
+
+// A Timer identifies a timer of a Loop, for Cancel.
+type Timer struct {
+	id uint64
+}
+
+type timerEntry struct {
+	at    int64 // monotonic ns
+	id    uint64
+	token uint64
+}
+
+// wakeState is what a Loop shares with its Wakers: which kernel object to
+// trigger, and whether the loop is gone.
+type wakeState struct {
+	p      int64
+	w      int64
+	token  uint64
+	closed bool
+}
+
+// A Waker lets any thread make a Loop's Poll return with an Event whose
+// Woken is set and whose Token is the waker's. Copies wake the same loop.
+// Wakes that arrive before the loop looks may be reported once. Waking a
+// closed loop does nothing.
+type Waker struct {
+	m sync.Mutex[wakeState]
+}
+
+// Wake makes the loop report the waker.
+func (w *const Waker) Wake() {
+	w.m.With(func(s *wakeState) {
+		if !s.closed {
+			evWake(s.p, s.w, s.token)
+		}
+	})
+}
+
+// A Loop is one poller with its timers. It belongs to one thread.
+type Loop struct {
+	p       int64
+	raw     Vec[uint64] // Poll's buffer: (token, flags) pairs
+	timers  Vec[timerEntry]
+	live    map[uint64]bool // timers not yet fired or cancelled
+	nextID  uint64
+	wakers  Vec[sync.Mutex[wakeState]]
+	closed  bool
+}
+
+// New returns a Loop. Close releases it.
+func New() (Loop, error) {
+	p := evNew()
+	if p < 0 {
+		return Loop{p: -1, closed: true, live: map[uint64]bool{}}, failure("kqueue/epoll", p)
+	}
+	return Loop{p: p, raw: make(Vec[uint64], 2*256), live: map[uint64]bool{}, nextID: 1}, nil
+}
+
+// Close releases the loop. Its Wakers stop waking anything; the descriptors
+// registered with it are not closed.
+func (l *Loop) Close() {
+	if l.closed {
+		return
+	}
+	l.closed = true
+	for i := 0; i < len(l.wakers); i++ {
+		l.wakers[i].With(func(s *wakeState) {
+			evWakerClose(s.p, s.w)
+			s.closed = true
+		})
+	}
+	l.wakers.Clear()
+	evClose(l.p)
+	l.p = -1
+}
+
+func checkToken(token uint64) {
+	if token > MaxToken {
+		panic("eventloop: token " + strconv.FormatUint(token, 10) + " is not below 2^63")
+	}
+}
+
+// Register asks for reports on fd with the given token.
+func (l *Loop) Register(fd int, token uint64, interest Interest) error {
+	if l.closed {
+		return ErrClosed
+	}
+	checkToken(token)
+	if r := evCtl(l.p, int64(fd), 0, int64(interest), token); r < 0 {
+		return failure("register", r)
+	}
+	return nil
+}
+
+// Reregister changes fd's token or interest.
+func (l *Loop) Reregister(fd int, token uint64, interest Interest) error {
+	if l.closed {
+		return ErrClosed
+	}
+	checkToken(token)
+	if r := evCtl(l.p, int64(fd), 1, int64(interest), token); r < 0 {
+		return failure("reregister", r)
+	}
+	return nil
+}
+
+// Deregister stops reports on fd. Closing fd does it too.
+func (l *Loop) Deregister(fd int) error {
+	if l.closed {
+		return ErrClosed
+	}
+	if r := evCtl(l.p, int64(fd), 2, 0, 0); r < 0 {
+		return failure("deregister", r)
+	}
+	return nil
+}
+
+// NewWaker returns a Waker for the loop, reported with token.
+func (l *Loop) NewWaker(token uint64) (Waker, error) {
+	checkToken(token)
+	if l.closed {
+		return Waker{m: sync.NewMutex[wakeState](wakeState{p: -1, w: -1, closed: true})}, ErrClosed
+	}
+	w := evWakerNew(l.p, token)
+	if w < 0 {
+		return Waker{m: sync.NewMutex[wakeState](wakeState{p: -1, w: -1, closed: true})}, failure("waker", w)
+	}
+	m := sync.NewMutex[wakeState](wakeState{p: l.p, w: w, token: token})
+	l.wakers = append(l.wakers, m)
+	return Waker{m: m}, nil
+}
+
+// After starts a timer that Poll reports with token once d has passed.
+func (l *Loop) After(d time.Duration, token uint64) Timer {
+	checkToken(token)
+	if d < 0 {
+		d = 0
+	}
+	id := l.nextID
+	l.nextID++
+	l.live[id] = true
+	l.timers = append(l.timers, timerEntry{at: nowNs() + int64(d), id: id, token: token})
+	l.up(len(l.timers) - 1)
+	return Timer{id: id}
+}
+
+// Cancel stops t; it reports whether t had not yet fired.
+func (l *Loop) Cancel(t Timer) bool {
+	if l.live[t.id] {
+		delete(l.live, t.id)
+		return true
+	}
+	return false
+}
+
+func (l *Loop) up(i int) {
+	for i > 0 {
+		p := (i - 1) / 2
+		if l.timers[p].at <= l.timers[i].at {
+			return
+		}
+		l.timers[p], l.timers[i] = l.timers[i], l.timers[p]
+		i = p
+	}
+}
+
+func (l *Loop) down(i int) {
+	n := len(l.timers)
+	for {
+		m := i
+		a, b := 2*i+1, 2*i+2
+		if a < n && l.timers[a].at < l.timers[m].at {
+			m = a
+		}
+		if b < n && l.timers[b].at < l.timers[m].at {
+			m = b
+		}
+		if m == i {
+			return
+		}
+		l.timers[m], l.timers[i] = l.timers[i], l.timers[m]
+		i = m
+	}
+}
+
+// popTimer removes the earliest timer.
+func (l *Loop) popTimer() timerEntry {
+	t := l.timers[0]
+	last := len(l.timers) - 1
+	l.timers[0] = l.timers[last]
+	l.timers.Truncate(last)
+	if last > 0 {
+		l.down(0)
+	}
+	return t
+}
+
+// dropCancelled removes cancelled timers from the top of the heap, so the
+// next deadline is a live one.
+func (l *Loop) dropCancelled() {
+	for len(l.timers) > 0 && !l.live[l.timers[0].id] {
+		l.popTimer()
+	}
+}
+
+// Poll waits until something is ready or timeout has passed (timeout < 0:
+// no limit; 0: do not wait), and replaces the contents of events with what
+// is ready: descriptors, timers that are due, wakers.
+func (l *Loop) Poll(events *Vec[Event], timeout time.Duration) error {
+	events.Clear()
+	if l.closed {
+		return ErrClosed
+	}
+	wait := int64(timeout)
+	l.dropCancelled()
+	if len(l.timers) > 0 {
+		d := l.timers[0].at - nowNs()
+		if d < 0 {
+			d = 0
+		}
+		if wait < 0 || d < wait {
+			wait = d
+		}
+	}
+	n := evWait(l.p, l.raw[:], wait)
+	if n < 0 {
+		return failure("poll", n)
+	}
+	for i := 0; i < int(n); i++ {
+		f := l.raw[2*i+1]
+		*events = append(*events, Event{
+			Token:    l.raw[2*i],
+			Readable: f&1 != 0,
+			Writable: f&2 != 0,
+			Hangup:   f&12 != 0,
+			Woken:    f&16 != 0,
+		})
+	}
+	if len(l.timers) > 0 {
+		now := nowNs()
+		for len(l.timers) > 0 && l.timers[0].at <= now {
+			t := l.popTimer()
+			if l.live[t.id] {
+				delete(l.live, t.id)
+				*events = append(*events, Event{Token: t.token, Timer: true})
+			}
+		}
+	}
+	return nil
+}

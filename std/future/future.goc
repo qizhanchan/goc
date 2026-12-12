@@ -1,0 +1,514 @@
+// Package future is the protocol between async functions, the leaves they
+// wait on and the executors that run them (Spec27.3.8, 27.3.9). The
+// language knows these names; everything else about running tasks (which
+// thread, which loop, when to poll) is a library's business.
+//
+//   - future.New(f(args)) — a form the compiler handles — makes a Task:
+//     the frame of an async call, its arguments in it, not yet started.
+//   - task.Start() fixes the task to the current thread and gives a Frame;
+//     fr.Poll(&cx) runs it to its next suspension point or to the end.
+//   - A leaf is any type with a method
+//     `func (x *L) Poll(cx *future.Context) future.Poll[R]`: `await e`
+//     on a call returning an L polls it until it is Ready. Before
+//     returning Pending a leaf keeps a copy of cx.Waker() and calls it
+//     when it can make progress.
+//
+// A Frame never moves its frame: moving the Frame moves a pointer. So an
+// executor is safe code (34 AO8).
+//
+// A Task dropped before it starts, or a Frame dropped before its task
+// finishes, cancels it (22 AD4, 34 AO7). Gap of this version: Task is
+// never Sendable yet.
+package future
+
+import "rc"
+
+@runtime("goc_coro_resume")
+func resumeRaw(h unsafe.Ptr[byte])
+
+@runtime("goc_coro_destroy")
+func destroyRaw(h unsafe.Ptr[byte])
+
+@runtime("goc_coro_done")
+func doneRaw(h unsafe.Ptr[byte]) bool
+
+@runtime("goc_future_cx_swap")
+func cxSwap(cx unsafe.Ptr[byte]) unsafe.Ptr[byte]
+
+@runtime("goc_coro_slot_free")
+func slotFree(p unsafe.Ptr[byte])
+
+// Poll is what a leaf's Poll method returns: Ready with the result, or
+// Pending after arranging for the context's Waker to be called.
+type Poll[R any] enum {
+	Ready R
+	Pending
+}
+
+// Ready returns Poll[R].Ready(r) (a generic enum of another package cannot
+// be named in an expression yet).
+func Ready[R any](move r R) Poll[R] {
+	return Poll[R].Ready(move r)
+}
+
+// Pending returns Poll[R].Pending.
+func Pending[R any]() Poll[R] {
+	return Poll[R].Pending
+}
+
+// A Waker tells an executor that a task can make progress. It is a
+// handle: copies call the same function. It belongs to one thread.
+type Waker struct {
+	f rc.Rc[Box[func() & Owned]]
+}
+
+// NewWaker returns a Waker that calls f.
+func NewWaker(move f Box[func() & Owned]) Waker {
+	return Waker{f: rc.New[Box[func() & Owned]](move f)}
+}
+
+// Wake calls the waker's function.
+func (w *const Waker) Wake() {
+	w.f.With(func(b *const Box[func() & Owned]) {
+		(*b)()
+	})
+}
+
+// A Context is what polling passes down to the leaves: the waker of the
+// task being polled, and a handle on the executor polling it.
+type Context struct {
+	w    Waker
+	h    unsafe.Ptr[byte] // the executor's handle, if hasH (see NewContextOn)
+	hasH bool
+}
+
+// NewContext returns a Context carrying w.
+func NewContext(w Waker) Context {
+	return Context{w: w}
+}
+
+// NewContextOn returns a Context carrying w and h, a handle on the
+// executor that polls the task, which leaves get back with Handle
+// (exec.Current does). What h points to is the executor's business; it
+// must stay valid while tasks are polled with the context.
+func NewContextOn(w Waker, h unsafe.Ptr[byte]) Context {
+	return Context{w: w, h: h, hasH: true}
+}
+
+// Handle returns the executor handle the context carries, and whether it
+// carries one.
+func (cx *const Context) Handle() (unsafe.Ptr[byte], bool) {
+	return cx.h, cx.hasH
+}
+
+// Waker returns a copy of the context's waker.
+func (cx *const Context) Waker() Waker {
+	return cx.w
+}
+
+// A Task is an async call not yet started: its frame holds the arguments.
+// future.New makes one.
+type Task[R any] struct {
+	h    unsafe.Ptr[byte]
+	slot unsafe.Ptr[R]
+	// Task and Frame own the frame: move-only (24 AE1), so a copy cannot
+	// resume or destroy it twice.
+	own unsafe.Cell[byte]
+	// Where future.New was called (a static record; Spec34.8.1).
+	site unsafe.Ptr[byte]
+	// The profile labels it runs with: its creator's (Spec34.9.6).
+	labels unsafe.Ptr[byte]
+}
+
+// A Task dropped without being started is cancelled (22 AD4): its
+// arguments are destroyed.
+drop (t *Task[R]) {
+	t.Cancel()
+}
+
+// Start fixes the task to the current thread.
+func (move t Task[R]) Start() Frame[R] {
+	h := t.h
+	t.h = unsafe.FromAddr[byte](0) // the frame is fr's now
+	reg := unsafe(taskStart(h, t.site, t.labels))
+	return Frame[R]{h: h, slot: t.slot, site: t.site, labels: t.labels, reg: reg}
+}
+
+// Cancel destroys a task that will not be started: its arguments are
+// destroyed.
+func (t *Task[R]) Cancel() {
+	if !t.h.IsNil() {
+		destroyRaw(t.h)
+		slotFree(unsafe(unsafe.Cast[byte](t.slot)))
+		t.h = unsafe.FromAddr[byte](0)
+	}
+}
+
+// A Frame is a started task. Poll runs it on; it never moves its frame.
+type Frame[R any] struct {
+	h    unsafe.Ptr[byte]
+	slot unsafe.Ptr[R]
+	done bool
+	own  unsafe.Cell[byte]
+	site unsafe.Ptr[byte] // Task.site
+	// The task's profile labels between polls; the thread's during one.
+	labels unsafe.Ptr[byte]
+	prev   unsafe.Ptr[byte]
+	// Its entry in the runtime's list of this thread's tasks: a snapshot
+	// and the tasks profile read where it is suspended (Spec34.8.1).
+	reg unsafe.Ptr[byte]
+}
+
+@runtime("goc_task_start")
+unsafe func taskStart(h unsafe.Ptr[byte], site unsafe.Ptr[byte], labels unsafe.Ptr[byte]) unsafe.Ptr[byte]
+
+@runtime("goc_task_end")
+unsafe func taskEnd(reg unsafe.Ptr[byte])
+
+@runtime("goc_task_enter")
+unsafe func taskEnter(site unsafe.Ptr[byte], id int, loop int, labels unsafe.Ptr[byte], reg unsafe.Ptr[byte]) unsafe.Ptr[byte]
+
+@runtime("goc_task_leave")
+unsafe func taskLeave(threadLabels unsafe.Ptr[byte], reg unsafe.Ptr[byte], done bool) unsafe.Ptr[byte]
+
+// Enter tells the runtime that this thread polls the task now: a panic's
+// report names it, its executor and where it was made (Spec34.8.1), and
+// the task's profile labels are the thread's (Spec34.9.6). An executor
+// calls it before Poll, and Leave after.
+func (fr *Frame[R]) Enter(id int, loop int) {
+	fr.prev = unsafe(taskEnter(fr.site, id, loop, fr.labels, fr.reg))
+}
+
+// Leave: the thread no longer polls the task; the labels it set stay the
+// task's.
+func (fr *Frame[R]) Leave() {
+	fr.labels = unsafe(taskLeave(fr.prev, fr.reg, fr.done))
+	if fr.done {
+		fr.reg = unsafe.FromAddr[byte](0) // the runtime ended it
+	}
+}
+
+// A Frame dropped before its task finished cancels it (22 AD4, 34 AO7).
+drop (fr *Frame[R]) {
+	fr.Cancel()
+}
+
+// Poll runs the task to its next suspension point or to its end. After it
+// has returned Ready, polling again panics.
+func (fr *Frame[R]) Poll(cx *Context) Poll[R] {
+	if fr.done || fr.h.IsNil() {
+		panic("future: Poll of a finished or cancelled task")
+	}
+	prev := cxSwap(unsafe(unsafe.Cast[byte](unsafe.Of(cx))))
+	resumeRaw(fr.h)
+	cxSwap(prev)
+	if doneRaw(fr.h) {
+		fr.done = true
+		r := unsafe(fr.slot.Load())
+		destroyRaw(fr.h)
+		slotFree(unsafe(unsafe.Cast[byte](fr.slot)))
+		fr.h = unsafe.FromAddr[byte](0)
+		return Poll[R].Ready(move r)
+	}
+	return Poll[R].Pending
+}
+
+// Done reports whether Poll has returned Ready.
+func (fr *const Frame[R]) Done() bool {
+	return fr.done
+}
+
+// Cancel destroys an unfinished task (34 AO7): it returns at the point where
+// it is suspended, running its deferred calls and destroying its locals.
+// Cancelling a finished or cancelled task does nothing.
+func (fr *Frame[R]) Cancel() {
+	if !fr.reg.IsNil() {
+		unsafe(taskEnd(fr.reg))
+		fr.reg = unsafe.FromAddr[byte](0)
+	}
+	if fr.done || fr.h.IsNil() {
+		return
+	}
+	destroyRaw(fr.h)
+	slotFree(unsafe(unsafe.Cast[byte](fr.slot)))
+	fr.h = unsafe.FromAddr[byte](0)
+	fr.done = true
+}
+
+// ---- Combinators (34 AO13) ----
+//
+// Join and Race run several async callbacks in one task, interleaved: each
+// callback becomes a child frame owned by the combinator's frame, and every
+// time the combinator is polled it polls its unfinished children with the
+// same Context (their leaves keep that waker, so any of them can wake the
+// task). The children borrow the callbacks; the combinator destroys every
+// child before it returns, and when it is cancelled its deferred cleanup
+// destroys them (AO7), so no child outlives what it borrows.
+//
+// A child may be polled when it has nothing to do (another child's wake):
+// a leaf returns Pending again and keeps the waker (AO9).
+
+// child is one branch: a started frame and the slot of its result.
+type child[T Owned] struct {
+	h    unsafe.Ptr[byte]
+	slot unsafe.Ptr[T]
+}
+
+func startChild[T Owned](move t Task[T]) child[T] {
+	h := t.h
+	t.h = unsafe.FromAddr[byte](0) // the frame is c's now
+	return child[T]{h: h, slot: t.slot}
+}
+
+// step resumes the child if it is not finished, and reports whether it is.
+func (c *child[T]) step() bool {
+	if !doneRaw(c.h) {
+		resumeRaw(c.h)
+	}
+	return doneRaw(c.h)
+}
+
+// take returns the result of a finished child and destroys its frame.
+func (c *child[T]) take() T {
+	r := unsafe(c.slot.Load())
+	destroyRaw(c.h)
+	slotFree(unsafe(unsafe.Cast[byte](c.slot)))
+	c.h = unsafe.FromAddr[byte](0)
+	return move r
+}
+
+// cancel destroys a child that is still there: an unfinished one returns at
+// its suspension point (its deferred calls run); a finished one's unread
+// result is destroyed.
+func (c *child[T]) cancel() {
+	if c.h.IsNil() {
+		return
+	}
+	if doneRaw(c.h) {
+		_ = unsafe(c.slot.Load())
+	}
+	destroyRaw(c.h)
+	slotFree(unsafe(unsafe.Cast[byte](c.slot)))
+	c.h = unsafe.FromAddr[byte](0)
+}
+
+type join2[A Owned, B Owned] struct {
+	a child[A]
+	b child[B]
+}
+
+func (s *join2[A, B]) cancel() {
+	s.a.cancel()
+	s.b.cancel()
+}
+
+// join2Leaf is what Join awaits: Ready when both children are finished.
+type join2Leaf[A Owned, B Owned] struct {
+	s unsafe.Ptr[join2[A, B]]
+}
+
+func waitJoin2[A Owned, B Owned](s unsafe.Ptr[join2[A, B]]) join2Leaf[A, B] {
+	return join2Leaf[A, B]{s: s}
+}
+
+func (l *join2Leaf[A, B]) Poll(cx *Context) Poll[bool] {
+	s := unsafe(l.s.Raw())
+	prev := cxSwap(unsafe(unsafe.Cast[byte](unsafe.Of(cx))))
+	da := s.a.step()
+	db := s.b.step()
+	cxSwap(prev)
+	if da && db {
+		return Poll[bool].Ready(true)
+	}
+	return Poll[bool].Pending
+}
+
+// Join runs a and b interleaved in the calling task and returns both
+// results once both have finished. If the task is cancelled, both are
+// cancelled (their deferred calls run).
+async func Join[A Owned, B Owned](a async func() A, b async func() B) (A, B) {
+	s := join2[A, B]{a: startChild(unsafe(New(a()))), b: startChild(unsafe(New(b())))}
+	defer s.cancel()
+	_ = await waitJoin2[A, B](unsafe.Of(&s))
+	ra := s.a.take()
+	rb := s.b.take()
+	return move ra, move rb
+}
+
+// raceN is the state of a Race: its children, and the one to poll first
+// next time. The first child polled turns round from poll to poll, so a
+// child that is always ready does not starve the others (3.13).
+type join3[A Owned, B Owned, C Owned] struct {
+	a child[A]
+	b child[B]
+	c child[C]
+}
+
+func (s *join3[A, B, C]) cancel() {
+	s.a.cancel()
+	s.b.cancel()
+	s.c.cancel()
+}
+
+type join3Leaf[A Owned, B Owned, C Owned] struct {
+	s unsafe.Ptr[join3[A, B, C]]
+}
+
+func waitJoin3[A Owned, B Owned, C Owned](s unsafe.Ptr[join3[A, B, C]]) join3Leaf[A, B, C] {
+	return join3Leaf[A, B, C]{s: s}
+}
+
+func (l *join3Leaf[A, B, C]) Poll(cx *Context) Poll[bool] {
+	s := unsafe(l.s.Raw())
+	prev := cxSwap(unsafe(unsafe.Cast[byte](unsafe.Of(cx))))
+	da := s.a.step()
+	db := s.b.step()
+	dc := s.c.step()
+	cxSwap(prev)
+	if da && db && dc {
+		return Poll[bool].Ready(true)
+	}
+	return Poll[bool].Pending
+}
+
+// Join3 is Join of three.
+async func Join3[A Owned, B Owned, C Owned](a async func() A, b async func() B, c async func() C) (A, B, C) {
+	s := join3[A, B, C]{a: startChild(unsafe(New(a()))), b: startChild(unsafe(New(b()))), c: startChild(unsafe(New(c())))}
+	defer s.cancel()
+	_ = await waitJoin3[A, B, C](unsafe.Of(&s))
+	ra := s.a.take()
+	rb := s.b.take()
+	rc := s.c.take()
+	return move ra, move rb, move rc
+}
+
+type join4[A Owned, B Owned, C Owned, D Owned] struct {
+	a child[A]
+	b child[B]
+	c child[C]
+	d child[D]
+}
+
+func (s *join4[A, B, C, D]) cancel() {
+	s.a.cancel()
+	s.b.cancel()
+	s.c.cancel()
+	s.d.cancel()
+}
+
+type join4Leaf[A Owned, B Owned, C Owned, D Owned] struct {
+	s unsafe.Ptr[join4[A, B, C, D]]
+}
+
+func waitJoin4[A Owned, B Owned, C Owned, D Owned](s unsafe.Ptr[join4[A, B, C, D]]) join4Leaf[A, B, C, D] {
+	return join4Leaf[A, B, C, D]{s: s}
+}
+
+func (l *join4Leaf[A, B, C, D]) Poll(cx *Context) Poll[bool] {
+	s := unsafe(l.s.Raw())
+	prev := cxSwap(unsafe(unsafe.Cast[byte](unsafe.Of(cx))))
+	da := s.a.step()
+	db := s.b.step()
+	dc := s.c.step()
+	dd := s.d.step()
+	cxSwap(prev)
+	if da && db && dc && dd {
+		return Poll[bool].Ready(true)
+	}
+	return Poll[bool].Pending
+}
+
+// Join4 is Join of four.
+async func Join4[A Owned, B Owned, C Owned, D Owned](a async func() A, b async func() B, c async func() C, d async func() D) (A, B, C, D) {
+	s := join4[A, B, C, D]{a: startChild(unsafe(New(a()))), b: startChild(unsafe(New(b()))), c: startChild(unsafe(New(c()))), d: startChild(unsafe(New(d())))}
+	defer s.cancel()
+	_ = await waitJoin4[A, B, C, D](unsafe.Of(&s))
+	ra := s.a.take()
+	rb := s.b.take()
+	rc := s.c.take()
+	rd := s.d.take()
+	return move ra, move rb, move rc, move rd
+}
+
+type raceN[T Owned] struct {
+	cs   Vec[child[T]]
+	next int
+}
+
+func (s *raceN[T]) cancel() {
+	for i := 0; i < len(s.cs); i++ {
+		s.cs[i].cancel()
+	}
+}
+
+// raceLeaf is what Race awaits: Ready with the index of the first child
+// found finished.
+type raceLeaf[T Owned] struct {
+	s unsafe.Ptr[raceN[T]]
+}
+
+func waitRace[T Owned](s unsafe.Ptr[raceN[T]]) raceLeaf[T] {
+	return raceLeaf[T]{s: s}
+}
+
+func (l *raceLeaf[T]) Poll(cx *Context) Poll[int] {
+	s := unsafe(l.s.Raw())
+	prev := cxSwap(unsafe(unsafe.Cast[byte](unsafe.Of(cx))))
+	n := len(s.cs)
+	w := -1
+	for k := 0; k < n && w < 0; k++ {
+		i := (s.next + k) % n
+		if s.cs[i].step() {
+			w = i
+		}
+	}
+	s.next = (s.next + 1) % n
+	cxSwap(prev)
+	if w >= 0 {
+		return Poll[int].Ready(w)
+	}
+	return Poll[int].Pending
+}
+
+// race runs the children of s interleaved and returns the result of the
+// one that finishes first; the others are cancelled in place (3.7: their
+// deferred calls run) before it returns.
+async func race[T Owned](s *raceN[T]) T {
+	w := await waitRace[T](unsafe.Of(s))
+	r := s.cs[w].take()
+	s.cancel()
+	return move r
+}
+
+// Race runs a and b interleaved in the calling task and returns the result
+// of the one that finishes first; the other is cancelled in place (3.7:
+// its deferred calls run) before Race returns. Which of two children that
+// could both finish in the same poll wins turns round from poll to poll.
+async func Race[T Owned](a async func() T, b async func() T) T {
+	var s raceN[T]
+	defer s.cancel()
+	s.cs.push(startChild(unsafe(New(a()))))
+	s.cs.push(startChild(unsafe(New(b()))))
+	return await race(&s)
+}
+
+// Race3 is Race of three.
+async func Race3[T Owned](a async func() T, b async func() T, c async func() T) T {
+	var s raceN[T]
+	defer s.cancel()
+	s.cs.push(startChild(unsafe(New(a()))))
+	s.cs.push(startChild(unsafe(New(b()))))
+	s.cs.push(startChild(unsafe(New(c()))))
+	return await race(&s)
+}
+
+// Race4 is Race of four.
+async func Race4[T Owned](a async func() T, b async func() T, c async func() T, d async func() T) T {
+	var s raceN[T]
+	defer s.cancel()
+	s.cs.push(startChild(unsafe(New(a()))))
+	s.cs.push(startChild(unsafe(New(b()))))
+	s.cs.push(startChild(unsafe(New(c()))))
+	s.cs.push(startChild(unsafe(New(d()))))
+	return await race(&s)
+}

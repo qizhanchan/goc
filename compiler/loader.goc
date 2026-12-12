@@ -1,0 +1,960 @@
+// Multi-file package loader and goc.mod resolver.
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+type ReplaceRule struct {
+	From string
+	To   string
+}
+
+type RequireRule struct {
+	Path    string
+	Version string
+}
+
+type ModInfo struct {
+	Path     string
+	Dir      string
+	Replaces Vec[ReplaceRule]
+	Requires Vec[RequireRule]
+	Selected map[string]string // module path -> highest semver (MVS)
+	ModCache string
+	Errors   Vec[string]
+}
+
+type LoadedPkg struct {
+	ImportPath string
+	Name       string
+	Dir        string
+	FileIDs    Vec[int]
+	Imports    Vec[string]
+	IsStd      bool
+	// The package's assembly files (`.s`, `.S`) that the target's build
+	// tags select, by file name (docs/spec 33 3.2).
+	AsmFiles Vec[string]
+}
+
+type Program struct {
+	Tree     Tree
+	Packages Vec[LoadedPkg]
+	ByPath   map[string]int
+	MainPkg  int
+	Mod      ModInfo
+	StdRoot  string
+	Errors   Vec[string]
+	loading  map[string]bool // packages being loaded: an import of one is a cycle
+	// Editor buffers that replace files on disk (`goc lsp`), by absolute path.
+	Overlay map[string]string
+	// BuildTags: the tags true for this build (15 X6): the OS, the
+	// architecture, unix, and those given with -tags.
+	BuildTags map[string]bool
+	// Target: the canonical target triple, "" for the host (docs/spec 33).
+	Target string
+	// The root package ("main") as the internal rule sees it: its path in
+	// std or its module, and whether it is in std.
+	rootPath string
+	rootStd  bool
+	// AsmFuncs: the `unsafe @asm` functions, which the checker records for
+	// the check before linking (docs/spec 33 3.3.3).
+	AsmFuncs Vec[AsmFunc]
+}
+
+// AsmFunc is one `unsafe @asm` declaration (docs/spec 33 3.3).
+type AsmFunc struct {
+	Pkg  int    // the declaring package
+	Name string // the function's name
+	Sym  string // its symbol (33 3.3.2), without Mach-O's underscore
+	Pos  string // "file:line:col" of the attribute
+}
+
+// asmSymPrefix begins every @asm function's symbol (33 3.3.2).
+const asmSymPrefix = "goc_asm_"
+
+// AsmPkgPath is package pid's path in @asm symbols (33 3.3.2): its import
+// path; for the main package, its path in std or its module, or "main"
+// outside both. A test binary is built from a copy of the package in a
+// .goc-test-* directory inside it: that element is not part of the path, so
+// a package's tests and its importers use the same symbols.
+func (prog *const Program) AsmPkgPath(pid int) string {
+	if pid != prog.MainPkg {
+		return prog.Packages[pid].ImportPath
+	}
+	p := prog.rootPath
+	if i := strings.LastIndex(p, "/"); i >= 0 && strings.HasPrefix(p[i+1:], ".goc-test-") {
+		p = p[:i]
+	} else if strings.HasPrefix(p, ".goc-test-") {
+		p = ""
+	}
+	if p == "" {
+		return "main"
+	}
+	return p
+}
+
+// AsmPkgCode encodes a package path for @asm symbols (33 3.3.2): ASCII
+// letters and digits stay, every other byte is `_` and two upper-case hex
+// digits. Every `_` of the result starts such an escape, so it has no `__`.
+func AsmPkgCode(path string) string {
+	hex := "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(path); i++ {
+		ch := path[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
+			b.WriteByte(ch)
+		} else {
+			b.WriteByte('_')
+			b.WriteByte(hex[ch>>4])
+			b.WriteByte(hex[ch&15])
+		}
+	}
+	return b.String()
+}
+
+// AsmSymbol is the symbol of @asm function name in the package at path
+// (33 3.3.2).
+func AsmSymbol(path string, name string) string {
+	return asmSymPrefix + AsmPkgCode(path) + "__" + name
+}
+
+// validImportPath accepts slash-separated elements of letters, digits and
+// `-._~+`, none empty, "." or "..": the path then stays inside the
+// directory it is joined to (std root, module, replace target, cache).
+func validImportPath(imp string) bool {
+	if imp == "" || strings.HasPrefix(imp, "/") || strings.HasSuffix(imp, "/") {
+		return false
+	}
+	for _, el := range strings.Split(imp, "/") {
+		if el == "" || el == "." || el == ".." {
+			return false
+		}
+		for i := 0; i < len(el); i++ {
+			c := el[i]
+			ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+				c == '-' || c == '.' || c == '_' || c == '~' || c == '+'
+			if !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Packages the compiler provides itself, with no directory in std.
+func isBuiltinPkg(imp string) bool {
+	return imp == "unsafe" || imp == "meta"
+}
+
+func IsStdImport(imp string) bool {
+	if len(imp) == 0 {
+		return false
+	}
+	first := imp
+	if i := strings.Index(imp, "/"); i >= 0 {
+		first = imp[:i]
+	}
+	return strings.Index(first, ".") < 0
+}
+
+func findMod(startDir string) ModInfo {
+	dir := startDir
+	for {
+		cand := filepath.Join(dir, "goc.mod")
+		_, err := os.Stat(cand)
+		if err == nil {
+			return parseModFile(dir, cand)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir || parent == "" {
+			break
+		}
+		dir = parent
+	}
+	return ModInfo{Dir: startDir}
+}
+
+func parseModFile(dir string, file string) ModInfo {
+	m := ModInfo{
+		Dir:      dir,
+		Selected: map[string]string{},
+		ModCache: os.Getenv("GOCMODCACHE"),
+	}
+	text, err := os.ReadFileString(file)
+	if err != nil {
+		return m
+	}
+	block := ""
+	for _, line := range strings.Split(text, "\n") {
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = line[:i]
+		}
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		if block != "" {
+			if f[0] == ")" {
+				block = ""
+				continue
+			}
+			applyModDirective(&m, block, f, dir)
+			continue
+		}
+		if len(f) == 2 && f[1] == "(" {
+			block = f[0]
+			continue
+		}
+		applyModDirective(&m, f[0], f[1:], dir)
+	}
+	// Resolve transitive requirements via MVS
+	resolveMVS(&m)
+	return m
+}
+
+func validModPath(p string) bool {
+	if len(p) == 0 || strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") {
+		return false
+	}
+	if strings.Index(p, "..") >= 0 || strings.Index(p, "\\") >= 0 {
+		return false
+	}
+	hasDot := false
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '/'
+		if !ok {
+			return false
+		}
+		if c == '.' {
+			hasDot = true
+		}
+	}
+	return hasDot
+}
+
+func parseSemver(v string) (int, int, int, bool) {
+	if !strings.HasPrefix(v, "v") {
+		return 0, 0, 0, false
+	}
+	parts := strings.Split(v[1:], ".")
+	if len(parts) != 3 {
+		return 0, 0, 0, false
+	}
+	a, e0 := strconv.Atoi(parts[0])
+	b, e1 := strconv.Atoi(parts[1])
+	c, e2 := strconv.Atoi(parts[2])
+	if e0 != nil || e1 != nil || e2 != nil || a < 0 || b < 0 || c < 0 {
+		return 0, 0, 0, false
+	}
+	return a, b, c, true
+}
+
+func semverGreater(a string, b string) bool {
+	a0, a1, a2, okA := parseSemver(a)
+	b0, b1, b2, okB := parseSemver(b)
+	if !okA || !okB {
+		return false
+	}
+	if a0 != b0 {
+		return a0 > b0
+	}
+	if a1 != b1 {
+		return a1 > b1
+	}
+	return a2 > b2
+}
+
+func resolveMVS(m *ModInfo) {
+	queue := Vec[RequireRule]{}
+	for _, r := range m.Requires {
+		if prev, ok := m.Selected[r.Path]; !ok || semverGreater(r.Version, prev) {
+			m.Selected[r.Path] = r.Version
+			queue = append(queue, r)
+		}
+	}
+	for qi := 0; qi < len(queue); qi++ {
+		req := queue[qi]
+		if m.ModCache == "" {
+			continue
+		}
+		subMod := filepath.Join(m.ModCache, req.Path+"@"+req.Version, "goc.mod")
+		text, err := os.ReadFileString(subMod)
+		if err != nil {
+			continue
+		}
+		block := ""
+		for _, line := range strings.Split(text, "\n") {
+			if i := strings.Index(line, "//"); i >= 0 {
+				line = line[:i]
+			}
+			f := strings.Fields(line)
+			if len(f) == 0 {
+				continue
+			}
+			if block != "" {
+				if f[0] == ")" {
+					block = ""
+					continue
+				}
+				if block == "require" && len(f) == 2 {
+					_, _, _, ok := parseSemver(f[1])
+					if !validModPath(f[0]) || !ok {
+						m.Errors = append(m.Errors, subMod+": invalid require "+f[0]+" "+f[1])
+						continue
+					}
+					if prev, ok := m.Selected[f[0]]; !ok || semverGreater(f[1], prev) {
+						m.Selected[f[0]] = f[1]
+						queue = append(queue, RequireRule{Path: f[0], Version: f[1]})
+					}
+				}
+				continue
+			}
+			if len(f) == 2 && f[1] == "(" {
+				block = f[0]
+				continue
+			}
+			if f[0] == "require" && len(f) == 3 {
+				_, _, _, ok := parseSemver(f[2])
+				if !validModPath(f[1]) || !ok {
+					m.Errors = append(m.Errors, subMod+": invalid require "+f[1]+" "+f[2])
+					continue
+				}
+				if prev, ok := m.Selected[f[1]]; !ok || semverGreater(f[2], prev) {
+					m.Selected[f[1]] = f[2]
+					queue = append(queue, RequireRule{Path: f[1], Version: f[2]})
+				}
+			}
+		}
+	}
+}
+
+func applyModDirective(m *ModInfo, verb string, f []const string, dir string) {
+	if verb == "module" && len(f) == 1 {
+		m.Path = f[0]
+	} else if verb == "replace" && len(f) == 3 && f[1] == "=>" {
+		target := f[2]
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(dir, target)
+		}
+		m.Replaces = append(m.Replaces, ReplaceRule{From: f[0], To: target})
+	} else if verb == "require" {
+		if len(f) != 2 || !validModPath(f[0]) {
+			m.Errors = append(m.Errors, "usage: require path vMAJOR.MINOR.PATCH")
+			return
+		}
+		_, _, _, ok := parseSemver(f[1])
+		if !ok {
+			m.Errors = append(m.Errors, "usage: require path vMAJOR.MINOR.PATCH")
+			return
+		}
+		m.Requires = append(m.Requires, RequireRule{Path: f[0], Version: f[1]})
+	}
+}
+
+func LoadProgram(target string, stdRoot string, includeTests bool) Program {
+	return LoadProgramOverlay(target, stdRoot, includeTests, map[string]string{})
+}
+
+// LoadProgramOverlay loads like LoadProgram, reading the files named in
+// `overlay` from it instead of from disk.
+func LoadProgramOverlay(target string, stdRoot string, includeTests bool, move overlay map[string]string) Program {
+	prog := Program{
+		ByPath:  map[string]int{},
+		loading: map[string]bool{},
+		MainPkg: -1,
+		StdRoot: stdRoot,
+		Overlay: move overlay,
+		BuildTags: hostBuildTags(),
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		absTarget = target
+	}
+	startDir := absTarget
+	if strings.HasSuffix(absTarget, ".goc") {
+		startDir = filepath.Dir(absTarget)
+	}
+	// Cross-compiling (`//goc:target` in the main package, or -target): the
+	// build tags are the target's, not the build machine's (03 2.3, 33 1.2).
+	if triple, msg := resolveTarget(headerTarget(absTarget, &prog.Overlay)); msg != "" {
+		prog.Errors = append(prog.Errors, msg)
+	} else if triple != "" {
+		prog.Target = triple
+		prog.BuildTags = targetBuildTags(triple)
+	}
+	prog.Mod = findMod(startDir)
+	for _, me := range prog.Mod.Errors {
+		prog.Errors = append(prog.Errors, me)
+	}
+
+	rootDir := startDir
+	if absStd, aerr := filepath.Abs(stdRoot); aerr == nil && stdRoot != "" {
+		if rel, rerr := filepath.Rel(absStd, rootDir); rerr == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			prog.rootPath = filepath.ToSlash(rel)
+			prog.rootStd = true
+		}
+	}
+	if !prog.rootStd && prog.Mod.Path != "" && prog.Mod.Dir != "" {
+		if rel, rerr := filepath.Rel(prog.Mod.Dir, rootDir); rerr == nil && !strings.HasPrefix(rel, "..") {
+			prog.rootPath = prog.Mod.Path
+			if rel != "." {
+				prog.rootPath = prog.Mod.Path + "/" + filepath.ToSlash(rel)
+			}
+		}
+	}
+	mainID := loadPackage(&prog, "main", absTarget, false, includeTests)
+	prog.MainPkg = mainID
+	return prog
+}
+
+// collectGuFiles lists a package's files: those on disk, plus the overlay's
+// files in the directory that are not saved yet (an editor's new buffers).
+func collectGuFiles(target string, includeTests bool, overlay *const map[string]string, tags *const map[string]bool) (Vec[string], string, string) {
+	if strings.HasSuffix(target, ".goc") {
+		files := Vec[string]{target}
+		return files, filepath.Dir(target), ""
+	}
+	names := Vec[string]{}
+	seen := map[string]bool{}
+	for p, _ := range *overlay {
+		name := filepath.Base(p)
+		if filepath.Dir(p) != target || !strings.HasSuffix(name, ".goc") {
+			continue
+		}
+		if strings.HasSuffix(name, "_test.goc") && !includeTests {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil && len(names) == 0 {
+		return Vec[string]{}, target, err.Error()
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".goc") || seen[name] {
+			continue
+		}
+		if strings.HasSuffix(name, "_test.goc") && !includeTests {
+			continue
+		}
+		names = append(names, name)
+	}
+	slices.Sort(names[:])
+	files := Vec[string]{}
+	for _, name := range names {
+		full := filepath.Join(target, name)
+		if !fileNameMatches(name, tags) {
+			continue
+		}
+		var src string
+		if s, ok := (*overlay)[full]; ok {
+			src = s
+		} else if data, rerr := os.ReadFile(full); rerr == nil {
+			src = string(data)
+		}
+		if !buildLineMatches(src, tags) {
+			continue
+		}
+		files = append(files, move full)
+	}
+	return files, target, ""
+}
+
+// collectAsmFiles lists a package directory's assembly files, `.s` and
+// `.S` (preprocessed), that the build tags select by file name suffix
+// (docs/spec 33 3.2). A one-file package has none.
+func collectAsmFiles(target string, tags *const map[string]bool) Vec[string] {
+	files := Vec[string]{}
+	if strings.HasSuffix(target, ".goc") {
+		return files
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return files
+	}
+	names := Vec[string]{}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !(strings.HasSuffix(name, ".s") || strings.HasSuffix(name, ".S")) {
+			continue
+		}
+		names = append(names, name)
+	}
+	slices.Sort(names[:])
+	for _, name := range names {
+		base := name[:len(name)-2]
+		if !fileNameMatches(base+".goc", tags) {
+			continue
+		}
+		files = append(files, filepath.Join(target, name))
+	}
+	return files
+}
+
+// buildTagsExtra: the tags given with `-tags a,b` (15 X6).
+var buildTagsExtra string
+
+// SetBuildTags records the -tags flag before a program is loaded.
+func SetBuildTags(t string) {
+	unsafe(buildTagsExtra) = t // set once by main, before loading starts
+}
+
+// hostBuildTags: the predefined tags of the host (15 X6).
+func hostBuildTags() map[string]bool {
+	tags := map[string]bool{}
+	if hostIsDarwin() {
+		tags["darwin"] = true
+	} else {
+		tags["linux"] = true
+	}
+	tags["unix"] = true
+	m := exec.Command("uname", "-m")
+	if out, err := m.OutputString(); err == nil {
+		switch strings.TrimSpace(out) {
+		case "arm64", "aarch64":
+			tags["arm64"] = true
+		case "x86_64", "amd64":
+			tags["amd64"] = true
+		case "riscv64":
+			tags["riscv64"] = true
+		}
+	}
+	for _, t := range strings.Split(buildTagsExtra, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			tags[t] = true
+		}
+	}
+	return tags
+}
+
+// targetBuildTags: the predefined tags of a target triple (03 2.3), with
+// the -tags ones: `thumbv7m-none-eabi` is arm and none, not the host's.
+func targetBuildTags(triple string) map[string]bool {
+	tags := map[string]bool{}
+	parts := strings.Split(triple, "-")
+	arch := parts[0]
+	switch {
+	case arch == "aarch64" || arch == "arm64" || strings.HasPrefix(arch, "arm64"):
+		tags["arm64"] = true
+	case arch == "x86_64" || arch == "amd64":
+		tags["amd64"] = true
+	case strings.HasPrefix(arch, "riscv64"):
+		tags["riscv64"] = true
+	case strings.HasPrefix(arch, "arm") || strings.HasPrefix(arch, "thumb"):
+		tags["arm"] = true
+	case arch == "i386" || arch == "i686" || arch == "x86":
+		tags["386"] = true
+	case strings.HasPrefix(arch, "wasm"):
+		tags["wasm"] = true
+	}
+	os := "none"
+	for i := 1; i < len(parts); i++ {
+		switch {
+		case parts[i] == "linux":
+			os = "linux"
+		case parts[i] == "darwin" || strings.HasPrefix(parts[i], "macos") || parts[i] == "apple":
+			os = "darwin"
+		case parts[i] == "windows":
+			os = "windows"
+		case parts[i] == "wasip1" || parts[i] == "wasip2":
+			os = parts[i]
+		}
+	}
+	tags[os] = true
+	if os == "wasip1" || os == "wasip2" {
+		tags["wasi"] = true // like unix: not a file name suffix (33 1.3)
+	}
+	if os == "darwin" || os == "linux" {
+		tags["unix"] = true
+	}
+	for _, t := range strings.Split(buildTagsExtra, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			tags[t] = true
+		}
+	}
+	return tags
+}
+
+// headerTarget is the triple of a `//goc:target` line in the header of a
+// file of the package at path (a directory or one .goc file), or "".
+func headerTarget(path string, overlay *const map[string]string) string {
+	files := Vec[string]{}
+	if strings.HasSuffix(path, ".goc") {
+		files = append(files, path)
+	} else if entries, err := os.ReadDir(path); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if !e.IsDir() && strings.HasSuffix(name, ".goc") && !strings.HasSuffix(name, "_test.goc") {
+				files = append(files, filepath.Join(path, name))
+			}
+		}
+	}
+	for _, f := range files {
+		var src string
+		if s, ok := (*overlay)[f]; ok {
+			src = s
+		} else if data, rerr := os.ReadFile(f); rerr == nil {
+			src = string(data)
+		}
+		for _, line := range strings.Split(src, "\n") {
+			t := strings.TrimSpace(line)
+			if strings.HasPrefix(t, "package ") {
+				break
+			}
+			if strings.HasPrefix(t, "//goc:target ") {
+				return strings.TrimSpace(t[len("//goc:target "):])
+			}
+		}
+	}
+	return ""
+}
+
+func isKnownOS(s string) bool {
+	return s == "darwin" || s == "linux" || s == "windows" || s == "none" || s == "wasip1" || s == "wasip2"
+}
+
+func isKnownArch(s string) bool {
+	switch s {
+	case "arm64", "amd64", "arm", "riscv64", "386", "wasm":
+		return true
+	}
+	return false
+}
+
+// fileNameMatches: a file named x_OS.goc, x_ARCH.goc or x_OS_ARCH.goc (with
+// an optional _test) takes part only on that platform (15 X6).
+func fileNameMatches(name string, tags *const map[string]bool) bool {
+	base := strings.TrimSuffix(name, ".goc")
+	base = strings.TrimSuffix(base, "_test")
+	parts := strings.Split(base, "_")
+	n := len(parts)
+	if n >= 3 && isKnownOS(parts[n-2]) && isKnownArch(parts[n-1]) {
+		return (*tags)[parts[n-2]] && (*tags)[parts[n-1]]
+	}
+	if n >= 2 && (isKnownOS(parts[n-1]) || isKnownArch(parts[n-1])) {
+		return (*tags)[parts[n-1]]
+	}
+	return true
+}
+
+// buildLineMatches evaluates a file's `//goc:build` line, if it has one
+// before its package clause (15 X6).
+func buildLineMatches(src string, tags *const map[string]bool) bool {
+	for _, line := range strings.Split(src, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "package ") {
+			return true
+		}
+		if strings.HasPrefix(t, "//goc:build ") {
+			p := buildExprParser{src: strings.TrimSpace(t[len("//goc:build "):]), tags: tags}
+			v := p.or()
+			return v && p.ok && p.pos == len(p.src)
+		}
+	}
+	return true
+}
+
+// buildExprParser evaluates `a && (b || !c)` over the build tags.
+type buildExprParser struct {
+	src  string
+	pos  int
+	tags *const map[string]bool
+	ok   bool
+}
+
+func (p *buildExprParser) skip() {
+	for p.pos < len(p.src) && p.src[p.pos] == ' ' {
+		p.pos++
+	}
+}
+
+func (p *buildExprParser) or() bool {
+	p.ok = true
+	v := p.and()
+	for {
+		p.skip()
+		if strings.HasPrefix(p.src[p.pos:], "||") {
+			p.pos += 2
+			r := p.and()
+			v = v || r
+			continue
+		}
+		return v
+	}
+}
+
+func (p *buildExprParser) and() bool {
+	v := p.not()
+	for {
+		p.skip()
+		if strings.HasPrefix(p.src[p.pos:], "&&") {
+			p.pos += 2
+			r := p.not()
+			v = v && r
+			continue
+		}
+		return v
+	}
+}
+
+func (p *buildExprParser) not() bool {
+	p.skip()
+	if p.pos < len(p.src) && p.src[p.pos] == '!' {
+		p.pos++
+		return !p.not()
+	}
+	if p.pos < len(p.src) && p.src[p.pos] == '(' {
+		p.pos++
+		v := p.orInner()
+		p.skip()
+		if p.pos < len(p.src) && p.src[p.pos] == ')' {
+			p.pos++
+		} else {
+			p.ok = false
+		}
+		return v
+	}
+	start := p.pos
+	for p.pos < len(p.src) {
+		ch := p.src[p.pos]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' {
+			p.pos++
+			continue
+		}
+		break
+	}
+	if p.pos == start {
+		p.ok = false
+		return false
+	}
+	return (*p.tags)[p.src[start:p.pos]]
+}
+
+// orInner is or() inside parentheses: it keeps p.ok.
+func (p *buildExprParser) orInner() bool {
+	saved := p.ok
+	v := p.or()
+	p.ok = p.ok && saved
+	return v
+}
+
+func resolveImportDir(prog *Program, imp string) (string, bool) {
+	// A dotless path is the standard library's when std has it; otherwise
+	// it may still be a local module (`module myapp`) or a replace.
+	stdLike := IsStdImport(imp)
+	if stdLike && prog.StdRoot != "" {
+		d := filepath.Join(prog.StdRoot, imp)
+		if _, err := os.Stat(d); err == nil {
+			return d, true
+		}
+	}
+	bestPrefix := ""
+	bestTarget := ""
+	for _, r := range prog.Mod.Replaces {
+		if imp == r.From || strings.HasPrefix(imp, r.From+"/") {
+			if len(r.From) > len(bestPrefix) {
+				bestPrefix = r.From
+				bestTarget = r.To
+			}
+		}
+	}
+	if bestPrefix != "" {
+		rel := strings.TrimPrefix(imp, bestPrefix)
+		rel = strings.TrimPrefix(rel, "/")
+		if rel == "" {
+			return bestTarget, false
+		}
+		return filepath.Join(bestTarget, rel), false
+	}
+	if prog.Mod.Path != "" && (imp == prog.Mod.Path || strings.HasPrefix(imp, prog.Mod.Path+"/")) {
+		rel := strings.TrimPrefix(imp, prog.Mod.Path)
+		rel = strings.TrimPrefix(rel, "/")
+		if rel == "" {
+			return prog.Mod.Dir, false
+		}
+		return filepath.Join(prog.Mod.Dir, rel), false
+	}
+	if prog.Mod.ModCache != "" {
+		// The longest module path that prefixes the import, among every
+		// selected module (direct requires and transitive ones alike), so a
+		// nested module (example.com/org/sub) wins over its parent.
+		bestMod := ""
+		bestVer := ""
+		cand := imp
+		for len(cand) > 0 {
+			if ver, ok := prog.Mod.Selected[cand]; ok {
+				bestMod = cand
+				bestVer = ver
+				break
+			}
+			idx := strings.LastIndex(cand, "/")
+			if idx < 0 {
+				break
+			}
+			cand = cand[:idx]
+		}
+		if bestMod != "" && bestVer != "" {
+			modDir := filepath.Join(prog.Mod.ModCache, bestMod+"@"+bestVer)
+			rel := strings.TrimPrefix(imp, bestMod)
+			rel = strings.TrimPrefix(rel, "/")
+			if rel == "" {
+				return modDir, false
+			}
+			return filepath.Join(modDir, rel), false
+		}
+	}
+	// Not found: a dotless path is reported as missing from std.
+	return "", stdLike
+}
+
+// internalImportOK is Go's internal rule: a package whose path has an
+// element "internal" may be imported only by the packages under the
+// directory that holds that element: "a/b/internal/c" by "a/b" and
+// "a/b/…". The standard library's top-level "internal/…" is for std only.
+func internalImportOK(importer string, importerStd bool, imp string, impStd bool) bool {
+	elems := strings.Split(imp, "/")
+	last := -1
+	for i := 0; i < len(elems); i++ {
+		if elems[i] == "internal" {
+			last = i
+		}
+	}
+	if last < 0 {
+		return true
+	}
+	if impStd && !importerStd {
+		return false
+	}
+	parent := strings.Join(elems[:last], "/")
+	if parent == "" {
+		return true
+	}
+	return importer == parent || strings.HasPrefix(importer, parent+"/")
+}
+
+func loadPackage(prog *Program, impPath string, target string, isStd bool, includeTests bool) int {
+	if existing, ok := prog.ByPath[impPath]; ok {
+		return existing
+	}
+	files, dir, errMsg := collectGuFiles(target, includeTests, &prog.Overlay, &prog.BuildTags)
+	if errMsg != "" {
+		prog.Errors = append(prog.Errors, "load "+impPath+": "+errMsg)
+		return -1
+	}
+	if len(files) == 0 {
+		prog.Errors = append(prog.Errors, "no .goc files in "+target)
+		return -1
+	}
+
+	pkgID := len(prog.Packages)
+	prog.ByPath[impPath] = pkgID
+	prog.loading[impPath] = true
+	prog.Packages = append(prog.Packages, LoadedPkg{
+		ImportPath: impPath,
+		Dir:        dir,
+		IsStd:      isStd,
+		AsmFiles:   collectAsmFiles(target, &prog.BuildTags),
+	})
+
+	fileIDs := Vec[int]{}
+	imports := Vec[string]{}
+	seenImp := map[string]bool{}
+	impPos := map[string]string{} // import path -> "file:line:col" of its first import
+	pkgName := ""
+
+	for _, fpath := range files {
+		src, rerr := os.ReadFileString(fpath)
+		if ov, ok := prog.Overlay[fpath]; ok {
+			src = ov
+			rerr = nil
+		}
+		if rerr != nil {
+			prog.Errors = append(prog.Errors, fpath+": "+rerr.Error())
+			continue
+		}
+		fid, perrs := ParseFile(&prog.Tree, fpath, src)
+		for _, pe := range perrs {
+			prog.Errors = append(prog.Errors, pe)
+		}
+		fileIDs = append(fileIDs, fid)
+		fpkg := prog.Tree.Files[fid].Package
+		if pkgName == "" {
+			pkgName = fpkg
+		} else if fpkg != "" && fpkg != pkgName {
+			prog.Errors = append(prog.Errors, fpath+": found packages "+pkgName+" and "+fpkg+" in "+dir)
+		}
+		for _, did := range prog.Tree.Files[fid].Decls {
+			if prog.Tree.Decls[did].Kind != DcImport {
+				continue
+			}
+			for _, spec := range prog.Tree.Decls[did].Imports {
+				if spec.IsCpp {
+					continue
+				}
+				if !seenImp[spec.Path] {
+					seenImp[spec.Path] = true
+					imports = append(imports, spec.Path)
+					impPos[spec.Path] = fpath + ":" + strconv.Itoa(spec.Span.Line) + ":" + strconv.Itoa(spec.Span.Col)
+				}
+			}
+		}
+	}
+
+	prog.Packages[pkgID].Name = pkgName
+	prog.Packages[pkgID].FileIDs = move fileIDs
+	prog.Packages[pkgID].Imports = move imports
+
+	nImps := len(prog.Packages[pkgID].Imports)
+	for i := 0; i < nImps; i++ {
+		imp := prog.Packages[pkgID].Imports[i]
+		if imp == "unsafe" {
+			// A keyword, not a package (09 M5).
+			prog.Errors = append(prog.Errors, impPos[imp]+": \"unsafe\" is not a package: unsafe(…), unsafe func and unsafe.X need no import (09 M5)")
+			continue
+		}
+		if isBuiltinPkg(imp) {
+			continue
+		}
+		if !validImportPath(imp) {
+			prog.Errors = append(prog.Errors, impPos[imp]+": invalid import path \""+imp+"\"")
+			continue
+		}
+		if prog.loading[imp] {
+			prog.Errors = append(prog.Errors, impPos[imp]+": import cycle not allowed: "+impPath+" imports "+imp)
+			continue
+		}
+		impDir, impIsStd := resolveImportDir(prog, imp)
+		if impDir == "" {
+			if impIsStd {
+				prog.Errors = append(prog.Errors, impPos[imp]+": package "+imp+" is not in std ("+prog.StdRoot+")")
+			} else {
+				prog.Errors = append(prog.Errors, impPos[imp]+": cannot find package "+imp+" (not in the module, a replace, or a required module)")
+			}
+			continue
+		}
+		if _, err := os.Stat(impDir); err != nil {
+			prog.Errors = append(prog.Errors, impPos[imp]+": cannot find package "+imp+" in "+impDir)
+			continue
+		}
+		importer, importerStd := impPath, isStd
+		if importer == "main" {
+			importer, importerStd = prog.rootPath, prog.rootStd
+		}
+		if !internalImportOK(importer, importerStd, imp, impIsStd) {
+			prog.Errors = append(prog.Errors, impPos[imp]+": use of internal package "+imp+" not allowed")
+			continue
+		}
+		loadPackage(prog, imp, impDir, impIsStd, false)
+	}
+	prog.loading[impPath] = false
+	return pkgID
+}

@@ -1,0 +1,443 @@
+// async functions and await (Spec27): the checks the type checker
+// makes, and the facts code generation needs.
+//
+//   - An async call is either the operand of await or of future.New
+//     (AO2); await stands only in async function bodies, its operand is a
+//     call (AO3).
+//   - await of a call whose callee is not async awaits a leaf: the call's
+//     result has a method Poll(cx *future.Context) future.Poll[R] (AO9).
+//   - future.New(f(args)) makes a task (AO8): f is a named async function
+//     or method, its arguments are Owned.
+//   - Direct recursion through await is an error (AO5); so is calling a
+//     @blocking function from an async body (AO11).
+package main
+
+import "strconv"
+
+// stripParens returns eid without the parentheses around it.
+func (c *const Checker) stripParens(eid int) int {
+	for eid != NoNode && c.Prog.Tree.Exprs[eid].Kind == ExParen {
+		eid = c.Prog.Tree.Exprs[eid].X
+	}
+	return eid
+}
+
+// curIsAsync reports whether the body being checked is an async function.
+func (c *const Checker) curIsAsync() bool {
+	return c.curFunc >= 0 && c.Funcs[c.curFunc].IsAsync
+}
+
+// asyncCallee reports whether call eid calls an async function, and which
+// function when it is a direct call (-1 for a callback or boxed function).
+func (c *const Checker) asyncCallee(eid int) (bool, int) {
+	key := c.resKey(c.curFunc, eid)
+	r, ok := c.Res[key]
+	if !ok {
+		return false, -1
+	}
+	if (r.Kind == ResFunc || r.Kind == ResMethod) && r.TargetID >= 0 && r.TargetID < len(c.Funcs) {
+		return c.Funcs[r.TargetID].IsAsync, r.TargetID
+	}
+	fx := c.stripParens(c.Prog.Tree.Exprs[eid].X)
+	fr, ok2 := c.Res[c.resKey(c.curFunc, fx)]
+	if !ok2 || fr.Type <= TInvalid {
+		return false, -1
+	}
+	t := c.TP.Underlying(fr.Type)
+	if c.TP.Types[t].Kind == TKBox {
+		t = c.TP.Underlying(c.TP.Types[t].Elem)
+	}
+	if c.TP.Types[t].Kind == TKFunc && c.TP.Types[t].IsAsync {
+		return true, -1
+	}
+	return false, -1
+}
+
+// checkAsyncCallUse enforces AO2 and AO11 on call eid, once it is checked.
+func (c *Checker) checkAsyncCallUse(eid int) {
+	isAsync, fid := c.asyncCallee(eid)
+	if isAsync && c.awaitOp != eid+1 && c.newOp != eid+1 {
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "a call of an async function must be awaited or made a task with future.New (34 AO2)")
+	}
+	if fid < 0 {
+		if r, ok := c.Res[c.resKey(c.curFunc, eid)]; ok && (r.Kind == ResFunc || r.Kind == ResMethod) {
+			fid = r.TargetID
+		}
+	}
+	if fid >= 0 && fid < len(c.Funcs) && c.Funcs[fid].IsBlocking && c.curIsAsync() {
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, c.Funcs[fid].Name+" blocks the thread (@blocking) and cannot be called in an async function: use its async version, or run it on a blocking pool (34 AO11)")
+	}
+}
+
+// checkAwaitExpr checks `await X` (AO3, AO9).
+func (c *Checker) checkAwaitExpr(eid int, expected int) int {
+	sp := c.Prog.Tree.Exprs[eid].Span
+	if !c.curIsAsync() {
+		c.errorAt(sp, "await outside an async function (34 AO3)")
+	}
+	x := c.stripParens(c.Prog.Tree.Exprs[eid].X)
+	if x == NoNode || c.Prog.Tree.Exprs[x].Kind != ExCall {
+		c.errorAt(sp, "the operand of await must be a call (34 AO3): there are no future values")
+		if x != NoNode {
+			c.checkExpr(x, TInvalid)
+		}
+		c.setRes(eid, ExprResolution{Kind: ResNone, Type: TInvalid, TargetID: -1})
+		return TInvalid
+	}
+	saved := c.awaitOp
+	c.awaitOp = x + 1
+	t := c.checkExpr(x, expected)
+	c.awaitOp = saved
+	if isAsync, fid := c.asyncCallee(x); isAsync {
+		if fid >= 0 && c.curFunc >= 0 {
+			c.Funcs[c.curFunc].AwaitCallees = append(c.Funcs[c.curFunc].AwaitCallees, fid)
+		}
+		c.setRes(eid, ExprResolution{Kind: ResNone, Type: t, TargetID: -1, Name: "await"})
+		return t
+	}
+	pollFn, r := c.leafPoll(t)
+	if pollFn < 0 {
+		c.errorAt(sp, "cannot await a call of a function that is not async: its result "+c.TP.TypeName(t)+" has no method Poll(cx *future.Context) future.Poll[R] (34 AO9)")
+		c.setRes(eid, ExprResolution{Kind: ResNone, Type: TInvalid, TargetID: -1})
+		return TInvalid
+	}
+	c.setRes(eid, ExprResolution{Kind: ResNone, Type: r, TargetID: pollFn, ExtraID: t, Name: "await"})
+	return r
+}
+
+// isFuturePkgType reports whether t is the type `name` (a generic instance
+// when inst) declared in the standard package future.
+func (c *const Checker) isFuturePkgType(t int, name string, inst bool) bool {
+	if t <= TInvalid || t >= len(c.TP.Types) {
+		return false
+	}
+	var ti *const TypeInfo = &c.TP.Types[t]
+	if ti.PkgID < 0 || ti.PkgID >= len(c.Prog.Packages) || c.Prog.Packages[ti.PkgID].ImportPath != "future" {
+		return false
+	}
+	if inst {
+		return len(ti.TypeArgs) == 1 && (ti.Name == name || hasPrefix(ti.Name, name+"_"))
+	}
+	return ti.Name == name
+}
+
+func hasPrefix(s string, p string) bool {
+	return len(s) >= len(p) && s[:len(p)] == p
+}
+
+// leafPoll finds the leaf protocol on type t (AO9): a method
+// `func (x *T) Poll(cx *future.Context) future.Poll[R]`. It returns the
+// method and R, or -1.
+func (c *const Checker) leafPoll(t int) (int, int) {
+	if t <= TInvalid {
+		return -1, TInvalid
+	}
+	fid := -1
+	if f, ok := c.Methods[strconv.Itoa(t)+":Poll"]; ok {
+		fid = f
+	} else if f2, ok2 := c.Methods[strconv.Itoa(c.TP.Underlying(t))+":Poll"]; ok2 {
+		fid = f2
+	}
+	if fid < 0 {
+		return -1, TInvalid
+	}
+	var fn *const FuncInfo = &c.Funcs[fid]
+	if !fn.RecvIsPtr || len(fn.ParamTypes) != 1 || len(fn.ResultTypes) != 1 || fn.IsAsync {
+		return -1, TInvalid
+	}
+	pt := fn.ParamTypes[0]
+	if c.TP.Types[pt].Kind != TKPtr || !c.isFuturePkgType(c.TP.Types[pt].Elem, "Context", false) {
+		return -1, TInvalid
+	}
+	rt := fn.ResultTypes[0]
+	if !c.isFuturePkgType(rt, "Poll", true) {
+		return -1, TInvalid
+	}
+	return fid, c.TP.Types[rt].TypeArgs[0]
+}
+
+// emptyStructType is struct{}.
+func (c *Checker) emptyStructType() int {
+	if id, ok := c.anonStructs[""]; ok {
+		return id
+	}
+	id := c.TP.Add(TypeInfo{Kind: TKStruct, Name: "$anon_struct", PkgID: c.curPkg, DeclID: -1})
+	c.anonStructs[""] = id
+	return id
+}
+
+// checkFutureNew checks `future.New(f(args))` (AO8).
+func (c *Checker) checkFutureNew(eid int) int {
+	sp := c.Prog.Tree.Exprs[eid].Span
+	if len(c.Prog.Tree.Exprs[eid].Args) != 1 {
+		c.errorAt(sp, "future.New takes one call of an async function (34 AO8)")
+		return TInvalid
+	}
+	arg := c.stripParens(c.Prog.Tree.Exprs[eid].Args[0])
+	if c.Prog.Tree.Exprs[arg].Kind != ExCall {
+		c.errorAt(sp, "the operand of future.New must be a call of a named async function or method (34 AO8)")
+		c.checkExpr(arg, TInvalid)
+		return TInvalid
+	}
+	saved := c.newOp
+	c.newOp = arg + 1
+	c.checkExpr(arg, TInvalid)
+	c.newOp = saved
+	isAsync, fid := c.asyncCallee(arg)
+	if isAsync && fid < 0 && c.unsafeOK() {
+		return c.checkFutureNewValue(eid, arg)
+	}
+	if !isAsync || fid < 0 {
+		c.errorAt(sp, "the operand of future.New must be a call of a named async function or method (34 AO8)")
+		return TInvalid
+	}
+	if len(c.Funcs[fid].ResultTypes) > 1 {
+		c.errorAt(sp, "future.New: a task's function has at most one result in this version (34 AO8)")
+		return TInvalid
+	}
+	if c.Funcs[fid].IsVariadic {
+		// The ... parameter is a view of storage made for the call: the
+		// task, which outlives the statement, would hold a borrow (27 3.8).
+		c.errorAt(sp, "future.New: "+c.Funcs[fid].Name+" is variadic, and its ... parameter is a view of storage the call makes, which the task would outlive (27 3.8); take a Vec instead")
+		return TInvalid
+	}
+	for aI, aN := 0, len(c.Prog.Tree.Exprs[arg].Args); aI < aN; aI++ {
+		a := c.Prog.Tree.Exprs[arg].Args[aI]
+		if r, ok := c.Res[c.resKey(c.curFunc, a)]; ok && r.Type > TInvalid && !c.isOwnedType(r.Type) {
+			c.errorAt(c.Prog.Tree.Exprs[a].Span, "future.New: the argument has type "+c.TP.TypeName(r.Type)+", which is not Owned; a task outlives this statement (34 AO8)")
+		}
+	}
+	if c.Funcs[fid].RecvType != TInvalid {
+		if c.Funcs[fid].RecvIsPtr {
+			c.errorAt(sp, "future.New: a method with a pointer receiver cannot become a task; the task would borrow the receiver (34 AO8)")
+		} else {
+			fx := c.stripParens(c.Prog.Tree.Exprs[arg].X)
+			rx := c.Prog.Tree.Exprs[fx].X
+			if r, ok := c.Res[c.resKey(c.curFunc, rx)]; ok && r.Type > TInvalid && !c.isOwnedType(r.Type) {
+				c.errorAt(sp, "future.New: the receiver is not Owned (34 AO8)")
+			}
+		}
+	}
+	rt := c.emptyStructType()
+	if len(c.Funcs[fid].ResultTypes) == 1 {
+		rt = c.Funcs[fid].ResultTypes[0]
+	}
+	taskT := c.instantiateGenericType("future", "Task", Vec[int]{rt})
+	if taskT <= TInvalid {
+		c.errorAt(sp, "future.New: package future (with type Task) must be imported (34 AO8)")
+		return TInvalid
+	}
+	if c.taskArgsSendable(arg, fid) {
+		// Only the arguments are in an unstarted task's frame: it may go
+		// to another thread (27 3.8, 3.10).
+		taskT = c.TP.SendBoundOf(taskT)
+	}
+	c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: taskT, Name: "future.New", ExtraID: rt, TargetID: fid})
+	return taskT
+}
+
+// taskArgsSendable: every argument (and the receiver) of the call arg that
+// future.New makes a task of is Sendable (27 3.8).
+func (c *Checker) taskArgsSendable(arg int, fid int) bool {
+	for aI := 0; aI < len(c.Prog.Tree.Exprs[arg].Args); aI++ {
+		a := c.Prog.Tree.Exprs[arg].Args[aI]
+		r, ok := c.Res[c.resKey(c.curFunc, a)]
+		if !ok || r.Type <= TInvalid {
+			return false
+		}
+		if c.TP.Types[r.Type].Kind == TKTuple {
+			for k := 0; k < len(c.TP.Types[r.Type].Results); k++ {
+				if !c.isSendableType(c.TP.Types[r.Type].Results[k]) {
+					return false
+				}
+			}
+		} else if !c.isSendableType(r.Type) {
+			return false
+		}
+	}
+	if c.Funcs[fid].RecvType != TInvalid {
+		fx := c.stripParens(c.Prog.Tree.Exprs[arg].X)
+		rx := c.Prog.Tree.Exprs[fx].X
+		r, ok := c.Res[c.resKey(c.curFunc, rx)]
+		if !ok || !c.isSendableType(r.Type) {
+			return false
+		}
+	}
+	return true
+}
+
+// checkFutureNewValue checks `unsafe(future.New(f(args)))` with f a local
+// async function value, as a callback parameter is (34 AO13): the task
+// borrows f's captures, so the unsafe code must destroy it before f's
+// owner is gone. future.Join and future.Race are written with it.
+func (c *Checker) checkFutureNewValue(eid int, arg int) int {
+	sp := c.Prog.Tree.Exprs[eid].Span
+	fx := c.stripParens(c.Prog.Tree.Exprs[arg].X)
+	if c.Prog.Tree.Exprs[fx].Kind != ExIdent || c.lookupLocal(c.Prog.Tree.Exprs[fx].Text) < 0 {
+		c.errorAt(sp, "unsafe future.New of a function value: the function must be a local variable or parameter (34 AO13)")
+		return TInvalid
+	}
+	ft := c.TP.Underlying(c.Res[c.resKey(c.curFunc, fx)].Type)
+	if c.TP.Types[ft].Kind == TKBox {
+		ft = c.TP.Underlying(c.TP.Types[ft].Elem)
+	}
+	if len(c.TP.Types[ft].Results) > 1 {
+		c.errorAt(sp, "future.New: a task's function has at most one result in this version (34 AO8)")
+		return TInvalid
+	}
+	rt := c.emptyStructType()
+	if len(c.TP.Types[ft].Results) == 1 {
+		rt = c.TP.Types[ft].Results[0]
+	}
+	taskT := c.instantiateGenericType("future", "Task", Vec[int]{rt})
+	if taskT <= TInvalid {
+		c.errorAt(sp, "future.New: package future (with type Task) must be imported (34 AO8)")
+		return TInvalid
+	}
+	c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: taskT, Name: "future.New", ExtraID: rt, TargetID: -1})
+	return taskT
+}
+
+// checkAsyncDecl checks where async may stand (AO1).
+func (c *Checker) checkAsyncDecl(fid int) {
+	if !c.Funcs[fid].IsAsync || c.Funcs[fid].DeclID < 0 || c.Funcs[fid].IsDefCheck || c.Funcs[fid].IsDefStub {
+		return
+	}
+	sp := c.Prog.Tree.Decls[c.Funcs[fid].DeclID].Span
+	if c.Funcs[fid].RecvType == TInvalid && (c.Funcs[fid].Name == "main" || c.Funcs[fid].Name == "init") {
+		c.errorAt(sp, "func "+c.Funcs[fid].Name+" cannot be async: run async code through an executor's entry (34 AO1)")
+	}
+	if c.Funcs[fid].ExternSym != "" || c.Funcs[fid].ExportSym != "" || c.Funcs[fid].Body == NoNode {
+		c.errorAt(sp, "an @extern, @export or @runtime function cannot be async (34 AO1)")
+	}
+}
+
+// checkAsyncRecursion reports async functions that await themselves,
+// directly or through others (AO5): the frame would be infinite.
+func (c *Checker) checkAsyncRecursion() {
+	state := map[int]int{} // 1 on the path, 2 done
+	for fid := 0; fid < len(c.Funcs); fid++ {
+		if c.Funcs[fid].IsAsync && !c.Funcs[fid].IsGeneric && state[fid] == 0 {
+			path := Vec[int]{}
+			c.asyncDFS(fid, &state, &path)
+		}
+	}
+}
+
+func (c *Checker) asyncDFS(fid int, state *map[int]int, path *Vec[int]) {
+	(*state)[fid] = 1
+	*path = append(*path, fid)
+	callees := copyIntVec(c.Funcs[fid].AwaitCallees)
+	for _, g := range callees {
+		if (*state)[g] == 1 {
+			cyc := ""
+			start := 0
+			for i := 0; i < len(*path); i++ {
+				if (*path)[i] == g {
+					start = i
+				}
+			}
+			for i := start; i < len(*path); i++ {
+				cyc += c.Funcs[(*path)[i]].Name + " → "
+			}
+			cyc += c.Funcs[g].Name
+			sp := Span{}
+			if c.Funcs[g].DeclID >= 0 {
+				sp = c.Prog.Tree.Decls[c.Funcs[g].DeclID].Span
+			}
+			c.errorAt(sp, "recursive async function ("+cyc+"): its frame would contain itself; await it through a boxed function, w := new(f) (34 AO5)")
+			continue
+		}
+		if (*state)[g] == 0 {
+			c.asyncDFS(g, state, path)
+		}
+	}
+	path.Truncate(len(*path) - 1)
+	(*state)[fid] = 2
+}
+
+// declIsBlocking reports `@blocking` on declaration did (AO11).
+func (c *const Checker) declIsBlocking(did int) bool {
+	if did < 0 {
+		return false
+	}
+	for _, a := range c.Prog.Tree.Decls[did].Attrs {
+		if a.Name == "blocking" {
+			return true
+		}
+	}
+	return false
+}
+
+// exprHasAwait reports an await in expression eid, outside the bodies of
+// function literals in it (they are functions of their own).
+func (c *const Checker) exprHasAwait(eid int) bool {
+	if eid == NoNode || eid < 0 || eid >= len(c.Prog.Tree.Exprs) {
+		return false
+	}
+	k := c.Prog.Tree.Exprs[eid].Kind
+	if k == ExAwait {
+		return true
+	}
+	if k == ExFuncLit {
+		return false
+	}
+	if c.exprHasAwait(c.Prog.Tree.Exprs[eid].X) || c.exprHasAwait(c.Prog.Tree.Exprs[eid].Y) || c.exprHasAwait(c.Prog.Tree.Exprs[eid].Z) {
+		return true
+	}
+	n := len(c.Prog.Tree.Exprs[eid].Args)
+	for i := 0; i < n; i++ {
+		if c.exprHasAwait(c.Prog.Tree.Exprs[eid].Args[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// stmtHasAwait reports an await in the expressions of statement sid itself
+// (not in nested statements).
+func (c *const Checker) stmtHasAwait(sid int) bool {
+	if sid == NoNode {
+		return false
+	}
+	var st *const StmtNode = &c.Prog.Tree.Stmts[sid]
+	if c.exprHasAwait(st.X) || c.exprHasAwait(st.Cond) {
+		return true
+	}
+	for _, e := range st.LHS {
+		if c.exprHasAwait(e) {
+			return true
+		}
+	}
+	for _, e := range st.RHS {
+		if c.exprHasAwait(e) {
+			return true
+		}
+	}
+	for _, e := range st.Exprs {
+		if c.exprHasAwait(e) {
+			return true
+		}
+	}
+	if st.Kind == StDecl && st.DeclID != NoNode {
+		for _, v := range c.Prog.Tree.Decls[st.DeclID].Values {
+			if c.exprHasAwait(v) {
+				return true
+			}
+		}
+	}
+	if st.Init != NoNode && c.stmtHasAwait(st.Init) {
+		return true
+	}
+	if st.Kind == StSwitch {
+		// The case expressions are evaluated by the switch itself (34 AO7).
+		for ci := 0; ci < len(st.Cases); ci++ {
+			for _, e := range st.Cases[ci].Exprs {
+				if c.exprHasAwait(e) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}

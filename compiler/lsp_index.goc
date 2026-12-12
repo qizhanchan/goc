@@ -1,0 +1,1276 @@
+// The goc lsp index: what one type-checked package (and the packages it
+// loads) declares and where each name refers to, distilled from the
+// Checker into plain data so it outlives the check and can be cached.
+//
+// A declaration is an lspSym, keyed by where its name is written; every
+// name in the source that refers to one is an lspOcc (declarations too).
+// Definition, references, rename, highlight, semantic tokens, call and type
+// hierarchy, implementation and completion all read this one table.
+package main
+
+import (
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// Semantic token types (lspTokenLegend) and modifiers.
+const (
+	lspTokNamespace = 0
+	lspTokType      = 1
+	lspTokClass     = 2
+	lspTokEnum      = 3
+	lspTokInterface = 4
+	lspTokStruct    = 5
+	lspTokTypeParam = 6
+	lspTokParameter = 7
+	lspTokVariable  = 8
+	lspTokProperty  = 9
+	lspTokEnumMem   = 10
+	lspTokFunction  = 11
+	lspTokMethod    = 12
+
+	lspModDecl     = 1
+	lspModReadonly = 2
+	lspModStd      = 4
+)
+
+const lspTokenLegend = "{\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"enum\",\"interface\",\"struct\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"enumMember\",\"function\",\"method\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\"]}"
+
+// LSP SymbolKind values used here.
+const (
+	lspSkModule    = 2
+	lspSkMethod    = 6
+	lspSkField     = 8
+	lspSkEnum      = 10
+	lspSkInterface = 11
+	lspSkFunction  = 12
+	lspSkVariable  = 13
+	lspSkConstant  = 14
+	lspSkEnumMem   = 22
+	lspSkStruct    = 23
+	lspSkClass     = 5
+)
+
+type lspBorrow struct {
+	Pos   int
+	Lines string
+}
+
+// lspSym is one declaration.
+type lspSym struct {
+	Name    string
+	Kind    int // LSP SymbolKind
+	Tok     int // semantic token type
+	File    int // index into lspIndex.Files
+	Pos     int // byte offset of the name
+	Start   int // the whole declaration, for outlines
+	End     int
+	Code    string // hover: the declaration as code
+	Doc     string // hover: its doc comment
+	Detail  string // one line: a type or a signature
+	Params  Vec[string]
+	Parent  int // the type a field, method, variant or interface method belongs to; -1
+	TypeSym int // a value's named type (pointers, ?T, Box stripped); -1
+	Pkg     int
+	Encl    int // the function a local or parameter belongs to; -1
+	IsLocal bool
+	IsParam bool
+	IsConst bool
+	IsStd   bool
+	Embedded bool
+	Borrows Vec[lspBorrow]
+}
+
+// lspOcc is one name in the source and the declaration it refers to.
+type lspOcc struct {
+	File int
+	Pos  int
+	Len  int
+	Sym  int
+	Decl bool
+	Encl int // the function it is in; -1 at package level
+}
+
+// lspHint is an inlay hint.
+type lspHint struct {
+	File  int
+	Pos   int
+	Label string
+	Kind  int // 1 type, 2 parameter
+	Left  bool
+	Right bool
+}
+
+// lspImport is one import in one file.
+type lspImport struct {
+	File  int
+	Alias string
+	Pkg   int
+	Sym   int
+}
+
+type lspIndex struct {
+	Key      string
+	Files    Vec[string]
+	Texts    Vec[string]
+	FilePkg  Vec[int]
+	PkgPaths Vec[string]
+	PkgNames Vec[string]
+	MainPkg  int
+	Syms     Vec[lspSym]
+	Occs     Vec[lspOcc] // sorted by file, then position
+	occFirst Vec[int]    // per file: first occurrence, and one past its last
+	occLast  Vec[int]
+	Hints    Vec[lspHint]
+	Imports  Vec[lspImport]
+	Impls    Vec[int] // pairs: concrete type sym, interface sym
+	Ok       bool
+}
+
+// lspMaps finds the symbol of a compiler entity while the index is built.
+type lspMaps struct {
+	funcByDecl  map[int]int
+	typeByDecl  map[int]int
+	global      map[int]int
+	konst       map[int]int
+	member      map[string]int // "decl:name" -> field / variant / interface method
+	local       map[string]int // "file:pos" -> local
+	imp         map[string]int // "file:alias" -> import
+	occSeen     map[string]bool
+	closureOf   map[int]int // closure FuncID -> index in c.Closures
+	callOf      map[int]int // callee expression -> call expression
+	hintSeen    map[string]bool
+	funcSymOfID map[int]int // FuncInfo ID -> sym (cache)
+	pseudo      map[string]int // names with no declaration: `true`, local constants, builtins
+}
+
+func lspKey2(a int, b int) string {
+	return strconv.Itoa(a) + ":" + strconv.Itoa(b)
+}
+
+func lspIsExported(name string) bool {
+	return name != "" && name[0] >= 'A' && name[0] <= 'Z'
+}
+
+func lspAddSym(idx *lspIndex, move s lspSym) int {
+	id := len(idx.Syms)
+	idx.Syms = append(idx.Syms, move s)
+	return id
+}
+
+func newLspSym(name string, kind int, tok int, file int, pos int) lspSym {
+	return lspSym{Name: name, Kind: kind, Tok: tok, File: file, Pos: pos, Start: pos, End: pos + len(name),
+		Parent: -1, TypeSym: -1, Pkg: -1, Encl: -1}
+}
+
+func lspReadText(ov *const map[string]string, path string) string {
+	if t, ok := (*ov)[path]; ok {
+		return t
+	}
+	t, err := os.ReadFileString(path)
+	if err != nil {
+		return ""
+	}
+	return t
+}
+
+// lspNamedSym is the symbol of the named type a value of type t is, through
+// pointers, optionals, boxes and cells; -1 for none.
+func lspNamedSym(c *Checker, m *lspMaps, t int) int {
+	for k := 0; k < 8 && t > 0 && t < len(c.TP.Types); k++ {
+		var ti *const TypeInfo = &c.TP.Types[t]
+		if ti.DeclID >= 0 {
+			if s, ok := m.typeByDecl[ti.DeclID]; ok {
+				return s
+			}
+			return -1
+		}
+		switch ti.Kind {
+		case TKPtr, TKOpt, TKBox, TKRc, TKCell, TKRefCell, TKWeak:
+			t = ti.Elem
+		default:
+			return -1
+		}
+	}
+	return -1
+}
+
+func lspTypeName(c *Checker, t int) string {
+	if t < 0 || t >= len(c.TP.Types) {
+		return "?"
+	}
+	return c.TP.TypeName(t)
+}
+
+// lspBuildIndex distills a checked program. key names the package
+// (lspServer.indexKey); ov holds the editor's buffers.
+func lspBuildIndex(c *Checker, key string, ov *const map[string]string, stdRoot string) lspIndex {
+	idx := lspIndex{Key: key, MainPkg: c.Prog.MainPkg, Ok: true}
+	m := lspMaps{funcByDecl: map[int]int{}, typeByDecl: map[int]int{}, global: map[int]int{}, konst: map[int]int{},
+		member: map[string]int{}, local: map[string]int{}, imp: map[string]int{}, occSeen: map[string]bool{},
+		closureOf: map[int]int{}, callOf: map[int]int{}, hintSeen: map[string]bool{}, funcSymOfID: map[int]int{}, pseudo: map[string]int{}}
+	nf := len(c.Prog.Tree.Files)
+	for f := 0; f < nf; f++ {
+		p := c.Prog.Tree.Files[f].Path
+		idx.Files = append(idx.Files, p)
+		idx.Texts = append(idx.Texts, lspReadText(ov, p))
+		idx.FilePkg = append(idx.FilePkg, -1)
+	}
+	for p := 0; p < len(c.Prog.Packages); p++ {
+		idx.PkgPaths = append(idx.PkgPaths, c.Prog.Packages[p].ImportPath)
+		idx.PkgNames = append(idx.PkgNames, c.Prog.Packages[p].Name)
+		for i := 0; i < len(c.Prog.Packages[p].FileIDs); i++ {
+			f := c.Prog.Packages[p].FileIDs[i]
+			if f >= 0 && f < nf {
+				idx.FilePkg[f] = p
+			}
+		}
+	}
+	for i := 0; i < len(c.Closures); i++ {
+		m.closureOf[c.Closures[i].FuncID] = i
+	}
+	for e := 0; e < len(c.Prog.Tree.Exprs); e++ {
+		if c.Prog.Tree.Exprs[e].Kind == ExCall && c.Prog.Tree.Exprs[e].X != NoNode {
+			m.callOf[c.Prog.Tree.Exprs[e].X] = e
+		}
+	}
+	// Pass 1: declarations.
+	for f := 0; f < nf; f++ {
+		lspIndexDecls(c, &idx, &m, f, stdRoot)
+	}
+	// Types of members and values now that every type has its symbol.
+	lspIndexTypes(c, &idx, &m)
+	lspIndexLocals(c, &idx, &m, stdRoot)
+	// Pass 2: references.
+	lspIndexRes(c, &idx, &m)
+	lspIndexTypeNodes(c, &idx, &m)
+	lspIndexCompLits(c, &idx, &m)
+	lspIndexImpls(c, &idx, &m)
+	lspIndexByName(c, &idx, &m)
+	lspSortOccs(&idx)
+	lspIndexEncl(&idx)
+	return idx
+}
+
+func lspSymOcc(idx *lspIndex, m *lspMaps, file int, pos int, n int, sym int, decl bool) {
+	if file < 0 || sym < 0 || pos < 0 {
+		return
+	}
+	k := lspKey2(file, pos)
+	if m.occSeen[k] {
+		return
+	}
+	m.occSeen[k] = true
+	idx.Occs = append(idx.Occs, lspOcc{File: file, Pos: pos, Len: n, Sym: sym, Decl: decl, Encl: -1})
+}
+
+// lspDeclare adds a symbol and its declaring occurrence.
+func lspDeclare(idx *lspIndex, m *lspMaps, move s lspSym) int {
+	file := s.File
+	pos := s.Pos
+	n := len(s.Name)
+	id := lspAddSym(idx, move s)
+	lspSymOcc(idx, m, file, pos, n, id, true)
+	return id
+}
+
+// lspFuncNamePos is where a function declaration's name is: after `func`
+// and the receiver.
+func lspFuncNamePos(text string, start int, name string, hasRecv bool) int {
+	i := start + 4
+	if hasRecv {
+		for i < len(text) && text[i] != '(' && text[i] != '\n' {
+			i++
+		}
+		if i < len(text) && text[i] == '(' {
+			i = lspMatchClose(text, i)
+		}
+	}
+	return lspWordFrom(text, i, name, 400)
+}
+
+// lspSignature is a function declaration's text up to its body.
+func lspSignature(text string, start int) string {
+	if start < 0 || start >= len(text) {
+		return ""
+	}
+	i := start
+	end := len(text)
+	for i < len(text) {
+		if j := lspSkipLiteral(text, i); j != i {
+			i = j
+			continue
+		}
+		ch := text[i]
+		if ch == '(' || ch == '[' {
+			i = lspMatchClose(text, i)
+			continue
+		}
+		if ch == '{' {
+			// `struct {` / `interface {` in a result type are part of it.
+			before := strings.TrimSpace(text[start:i])
+			if strings.HasSuffix(before, "struct") || strings.HasSuffix(before, "interface") {
+				i = lspMatchClose(text, i)
+				continue
+			}
+			end = i
+			break
+		}
+		if ch == '\n' {
+			end = i
+			break
+		}
+		i++
+	}
+	return strings.TrimSpace(text[start:end])
+}
+
+func lspIndexDecls(c *Checker, idx *lspIndex, m *lspMaps, f int, stdRoot string) {
+	text := idx.Texts[f]
+	pkg := idx.FilePkg[f]
+	isStd := stdRoot != "" && strings.HasPrefix(idx.Files[f], stdRoot+"/")
+	for _, did := range c.Prog.Tree.Files[f].Decls {
+		var d *const DeclNode = &c.Prog.Tree.Decls[did]
+		switch d.Kind {
+		case DcImport:
+			for _, sp := range d.Imports {
+				if sp.IsCpp {
+					continue
+				}
+				alias := sp.Alias
+				target := -1
+				if t, ok := c.Prog.ByPath[sp.Path]; ok {
+					target = t
+				}
+				if alias == "" {
+					if target >= 0 {
+						alias = c.Prog.Packages[target].Name
+					}
+					if alias == "" {
+						alias = lastPathSeg(sp.Path)
+					}
+				}
+				if alias == "_" || alias == "." {
+					continue
+				}
+				pos := sp.Span.Pos
+				s := newLspSym(alias, lspSkModule, lspTokNamespace, f, pos)
+				s.End = lspLineEnd(text, pos)
+				s.Code = "package " + alias + " (\"" + sp.Path + "\")"
+				s.Detail = "\"" + sp.Path + "\""
+				s.Pkg = target
+				s.IsStd = isStd
+				// The name is the alias when one is written, else the path.
+				n := len(alias)
+				if sp.Alias == "" {
+					n = lspLineEnd(text, pos) - pos
+					if q := strings.IndexByte(text[pos:lspLineEnd(text, pos)], '"'); q >= 0 {
+						r := strings.IndexByte(text[pos+q+1:lspLineEnd(text, pos)], '"')
+						if r >= 0 {
+							n = q + r + 2
+						}
+					}
+				}
+				id := lspAddSym(idx, move s)
+				lspSymOcc(idx, m, f, pos, n, id, true)
+				m.imp[strconv.Itoa(f)+":"+alias] = id
+				idx.Imports = append(idx.Imports, lspImport{File: f, Alias: alias, Pkg: target, Sym: id})
+			}
+		case DcType:
+			pos := lspWordFrom(text, d.Span.Pos, d.Name, 200)
+			kind := lspSkClass
+			tok := lspTokType
+			if d.IsStruct {
+				kind = lspSkStruct
+				tok = lspTokStruct
+			} else if d.IsInterface {
+				kind = lspSkInterface
+				tok = lspTokInterface
+			} else if d.IsEnum {
+				kind = lspSkEnum
+				tok = lspTokEnum
+			}
+			s := newLspSym(d.Name, kind, tok, f, pos)
+			s.End = lspDeclEnd(text, pos)
+			s.Code = lspTypeDeclText(c, did, text)
+			s.Doc = lspDocAbove(text, pos)
+			s.Pkg = pkg
+			s.IsStd = isStd
+			s.Detail = "type " + d.Name
+			tsym := lspDeclare(idx, m, move s)
+			m.typeByDecl[did] = tsym
+			for _, fl := range d.Fields {
+				for _, n := range fl.Names {
+					fp := lspWordFrom(text, fl.Span.Pos, n, 200)
+					fs := newLspSym(n, lspSkField, lspTokProperty, f, fp)
+					fs.End = lspLineEnd(text, fp)
+					fs.Parent = tsym
+					fs.Pkg = pkg
+					fs.IsStd = isStd
+					fs.Embedded = fl.Embedded
+					fs.Doc = lspDocAbove(text, fp)
+					fid := lspDeclare(idx, m, move fs)
+					m.member[lspKey2(did, 0)+":"+n] = fid
+				}
+			}
+			for _, v := range d.Variants {
+				vp := lspWordFrom(text, v.Span.Pos, v.Name, 200)
+				vs := newLspSym(v.Name, lspSkEnumMem, lspTokEnumMem, f, vp)
+				vs.End = lspLineEnd(text, vp)
+				vs.Parent = tsym
+				vs.Pkg = pkg
+				vs.IsStd = isStd
+				vs.IsConst = true
+				vs.Code = d.Name + "." + v.Name
+				vs.Detail = d.Name
+				vs.Doc = lspDocAbove(text, vp)
+				vid := lspDeclare(idx, m, move vs)
+				m.member[lspKey2(did, 0)+":"+v.Name] = vid
+			}
+			for _, im := range d.IfaceMethods {
+				if im.Name == "" {
+					continue
+				}
+				ip := lspWordFrom(text, im.Span.Pos, im.Name, 200)
+				is := newLspSym(im.Name, lspSkMethod, lspTokMethod, f, ip)
+				is.End = lspLineEnd(text, ip)
+				is.Parent = tsym
+				is.Pkg = pkg
+				is.IsStd = isStd
+				is.Code = strings.TrimSpace(text[im.Span.Pos:lspLineEnd(text, ip)])
+				is.Detail = is.Code
+				is.Doc = lspDocAbove(text, ip)
+				iid := lspDeclare(idx, m, move is)
+				m.member[lspKey2(did, 0)+":"+im.Name] = iid
+			}
+		case DcFunc:
+			hasRecv := d.RecvType != NoNode
+			pos := lspFuncNamePos(text, d.Span.Pos, d.Name, hasRecv)
+			kind := lspSkFunction
+			tok := lspTokFunction
+			if hasRecv {
+				kind = lspSkMethod
+				tok = lspTokMethod
+			}
+			s := newLspSym(d.Name, kind, tok, f, pos)
+			s.Start = d.Span.Pos
+			s.End = lspDeclEnd(text, d.Span.Pos)
+			s.Code = lspSignature(text, d.Span.Pos)
+			s.Detail = s.Code
+			s.Doc = lspDocAbove(text, d.Span.Pos)
+			s.Pkg = pkg
+			s.IsStd = isStd
+			for _, prm := range d.Params {
+				ptext := ""
+				if prm.Type != NoNode {
+					tsp := c.Prog.Tree.Types[prm.Type].Span
+					if tsp.File == f && tsp.Pos >= 0 && tsp.Pos < len(text) {
+						ptext = lspTypeText(text, tsp.Pos)
+					}
+				}
+				for _, n := range prm.Names {
+					if ptext != "" {
+						s.Params = append(s.Params, n+" "+ptext)
+					} else {
+						s.Params = append(s.Params, n)
+					}
+				}
+				if len(prm.Names) == 0 && ptext != "" {
+					s.Params = append(s.Params, ptext)
+				}
+			}
+			fsym := lspDeclare(idx, m, move s)
+			m.funcByDecl[did] = fsym
+		case DcVar, DcConst:
+			for _, n := range d.Names {
+				if n == "_" {
+					continue
+				}
+				np := lspWordFrom(text, d.Span.Pos, n, 400)
+				kind := lspSkVariable
+				if d.Kind == DcConst {
+					kind = lspSkConstant
+				}
+				s := newLspSym(n, kind, lspTokVariable, f, np)
+				s.End = lspLineEnd(text, np)
+				s.Doc = lspDocAbove(text, d.Span.Pos)
+				s.Pkg = pkg
+				s.IsStd = isStd
+				s.IsConst = d.Kind == DcConst
+				id := lspDeclare(idx, m, move s)
+				if d.Kind == DcVar {
+					for g := 0; g < len(c.Globals); g++ {
+						if c.Globals[g].DeclID == did && c.Globals[g].Name == n {
+							m.global[g] = id
+						}
+					}
+				} else {
+					for k := 0; k < len(c.Consts); k++ {
+						if c.Consts[k].PkgID == pkg && c.Consts[k].Name == n {
+							m.konst[k] = id
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// lspTypeText is the type written at pos: up to a `,`, `)` or end of line
+// at depth 0.
+func lspTypeText(text string, pos int) string {
+	i := pos
+	depth := 0
+	for i < len(text) {
+		if j := lspSkipLiteral(text, i); j != i {
+			i = j
+			continue
+		}
+		ch := text[i]
+		if ch == '(' || ch == '[' || ch == '{' {
+			depth++
+		} else if ch == ')' || ch == ']' || ch == '}' {
+			if depth == 0 {
+				break
+			}
+			depth--
+		} else if (ch == ',' || ch == '\n') && depth == 0 {
+			break
+		}
+		i++
+	}
+	return strings.TrimSpace(text[pos:i])
+}
+
+// lspIndexTypes fills in what needs every type's symbol: the types of
+// fields, package variables and constants, the details of members.
+func lspIndexTypes(c *Checker, idx *lspIndex, m *lspMaps) {
+	for t := 0; t < len(c.TP.Types); t++ {
+		did := c.TP.Types[t].DeclID
+		if did < 0 {
+			continue
+		}
+		tsym, ok := m.typeByDecl[did]
+		if !ok {
+			continue
+		}
+		for i := 0; i < len(c.TP.Types[t].Fields); i++ {
+			fl := c.TP.Types[t].Fields[i]
+			fs, ok2 := m.member[lspKey2(did, 0)+":"+fl.Name]
+			if !ok2 || idx.Syms[fs].Detail != "" {
+				continue
+			}
+			tn := lspTypeName(c, fl.Type)
+			idx.Syms[fs].Detail = tn
+			idx.Syms[fs].Code = "field " + fl.Name + " " + tn + " (in " + idx.Syms[tsym].Name + ")"
+			idx.Syms[fs].TypeSym = lspNamedSym(c, m, fl.Type)
+		}
+	}
+	for g := 0; g < len(c.Globals); g++ {
+		if s, ok := m.global[g]; ok {
+			tn := lspTypeName(c, c.Globals[g].Type)
+			idx.Syms[s].Detail = tn
+			idx.Syms[s].Code = "var " + c.Globals[g].Name + " " + tn
+			idx.Syms[s].TypeSym = lspNamedSym(c, m, c.Globals[g].Type)
+		}
+	}
+	for k := 0; k < len(c.Consts); k++ {
+		if s, ok := m.konst[k]; ok {
+			tn := lspTypeName(c, c.Consts[k].Type)
+			idx.Syms[s].Detail = tn
+			idx.Syms[s].Code = "const " + c.Consts[k].Name + " " + tn
+			idx.Syms[s].TypeSym = lspNamedSym(c, m, c.Consts[k].Type)
+		}
+	}
+	// Functions: their receiver's type, and the named type of the first
+	// result (completion after `f().`).
+	for fid := 0; fid < len(c.Funcs); fid++ {
+		var fn *const FuncInfo = &c.Funcs[fid]
+		if fn.DeclID == NoNode || fn.DeclID < 0 {
+			continue
+		}
+		s, ok := m.funcByDecl[fn.DeclID]
+		if !ok {
+			continue
+		}
+		m.funcSymOfID[fid] = s
+		if idx.Syms[s].Parent < 0 && fn.RecvBaseType > 0 {
+			idx.Syms[s].Parent = lspNamedSym(c, m, fn.RecvBaseType)
+		}
+		if idx.Syms[s].TypeSym < 0 && len(fn.ResultTypes) > 0 {
+			idx.Syms[s].TypeSym = lspNamedSym(c, m, fn.ResultTypes[0])
+		}
+	}
+}
+
+// lspLocalKey is the declaration a local stands for: a closure's capture
+// is the enclosing function's variable.
+func lspLocalOrigin(c *Checker, m *lspMaps, fid int, lid int) (int, int) {
+	for k := 0; k < 16; k++ {
+		if fid < 0 || fid >= len(c.Funcs) || lid < 0 || lid >= len(c.Funcs[fid].Locals) {
+			return -1, -1
+		}
+		if !c.Funcs[fid].Locals[lid].IsCapture {
+			return fid, lid
+		}
+		ci, ok := m.closureOf[fid]
+		if !ok {
+			return -1, -1
+		}
+		name := c.Funcs[fid].Locals[lid].Name
+		found := false
+		for _, cp := range c.Closures[ci].Captures {
+			if cp.Name == name {
+				lid = cp.OuterID
+				found = true
+				break
+			}
+		}
+		if !found {
+			return -1, -1
+		}
+		fid = c.Closures[ci].EnclFunc
+	}
+	return -1, -1
+}
+
+// lspFindWord is the offset of the whole word name in text[from:to], -1.
+func lspFindWord(text string, from int, to int, name string) int {
+	if from < 0 {
+		from = 0
+	}
+	if to > len(text) {
+		to = len(text)
+	}
+	i := from
+	for i < to {
+		k := strings.Index(text[i:to], name)
+		if k < 0 {
+			return -1
+		}
+		at := i + k
+		if (at == 0 || !isIdentByte(text[at-1])) && (at+len(name) >= len(text) || !isIdentByte(text[at+len(name)])) {
+			return at
+		}
+		i = at + 1
+	}
+	return -1
+}
+
+// lspLocalPos is where local lid of function fid is declared: its span
+// for a variable; for a parameter, receiver or named result (whose spans
+// the checker leaves empty) the name in the function's signature.
+func lspLocalPos(c *Checker, idx *lspIndex, m *lspMaps, fid int, lid int) (int, int) {
+	lc := c.Funcs[fid].Locals[lid]
+	if !lc.IsParam && !lc.IsRecv && !(lc.Span.Pos == 0 && lc.Span.Line == 0) {
+		f := lc.Span.File
+		if f < 0 || f >= len(idx.Files) {
+			return -1, -1
+		}
+		return f, lspWordFrom(idx.Texts[f], lc.Span.Pos, lc.Name, 200)
+	}
+	file := -1
+	start := -1
+	hasRecv := false
+	fnName := ""
+	if d := c.Funcs[fid].DeclID; d >= 0 && d < len(c.Prog.Tree.Decls) {
+		file = c.Prog.Tree.Decls[d].Span.File
+		start = c.Prog.Tree.Decls[d].Span.Pos
+		hasRecv = c.Prog.Tree.Decls[d].RecvType != NoNode
+		fnName = c.Prog.Tree.Decls[d].Name
+	} else if ci, ok := m.closureOf[fid]; ok {
+		ex := c.Closures[ci].ExprID
+		if ex >= 0 && ex < len(c.Prog.Tree.Exprs) {
+			file = c.Prog.Tree.Exprs[ex].Span.File
+			start = c.Prog.Tree.Exprs[ex].Span.Pos
+		}
+	}
+	if file < 0 || file >= len(idx.Files) || start < 0 {
+		return -1, -1
+	}
+	text := idx.Texts[file]
+	if start >= len(text) {
+		return -1, -1
+	}
+	i := start
+	// The receiver's parentheses.
+	if hasRecv {
+		a := strings.IndexByte(text[i:], '(')
+		if a < 0 {
+			return -1, -1
+		}
+		b := lspMatchClose(text, i+a)
+		if lc.IsRecv {
+			return file, lspFindWord(text, i+a, b, lc.Name)
+		}
+		i = b
+	}
+	if fnName != "" {
+		if np := lspFindWord(text, i, len(text), fnName); np >= 0 {
+			i = np + len(fnName)
+		}
+	}
+	// Type parameters, then the parameter list.
+	for i < len(text) && text[i] != '(' && text[i] != '[' && text[i] != '\n' {
+		i++
+	}
+	if i < len(text) && text[i] == '[' {
+		i = lspMatchClose(text, i)
+	}
+	for i < len(text) && text[i] != '(' && text[i] != '\n' {
+		i++
+	}
+	if i >= len(text) || text[i] != '(' {
+		return -1, -1
+	}
+	b := lspMatchClose(text, i)
+	if p := lspFindWord(text, i, b, lc.Name); p >= 0 {
+		return file, p
+	}
+	// A named result: in the results after the parameters.
+	return file, lspFindWord(text, b, lspLineEnd(text, b), lc.Name)
+}
+
+func lspIndexLocals(c *Checker, idx *lspIndex, m *lspMaps, stdRoot string) {
+	for fid := 0; fid < len(c.Funcs); fid++ {
+		var fn *const FuncInfo = &c.Funcs[fid]
+		if fn.IsGeneric {
+			continue
+		}
+		encl := -1
+		if s, ok := m.funcSymOfID[fid]; ok {
+			encl = s
+		} else if ci, ok2 := m.closureOf[fid]; ok2 {
+			// A closure's locals belong to the function around it.
+			ef := c.Closures[ci].EnclFunc
+			for k := 0; k < 8; k++ {
+				if s2, ok3 := m.funcSymOfID[ef]; ok3 {
+					encl = s2
+					break
+				}
+				cj, ok4 := m.closureOf[ef]
+				if !ok4 {
+					break
+				}
+				ef = c.Closures[cj].EnclFunc
+			}
+		}
+		for lid := 0; lid < len(fn.Locals); lid++ {
+			lc := fn.Locals[lid]
+			if lc.IsCapture || lc.Name == "" || lc.Name == "_" {
+				continue
+			}
+			f, pos := lspLocalPos(c, idx, m, fid, lid)
+			if f < 0 || pos < 0 {
+				continue
+			}
+			text := idx.Texts[f]
+			key := lspKey2(f, pos)
+			if _, seen := m.local[key]; seen {
+				continue
+			}
+			tok := lspTokVariable
+			if lc.IsParam || lc.IsRecv {
+				tok = lspTokParameter
+			}
+			s := newLspSym(lc.Name, lspSkVariable, tok, f, pos)
+			tn := lspTypeName(c, lc.Type)
+			s.Detail = tn
+			s.Code = "var " + lc.Name + " " + tn
+			s.IsLocal = true
+			s.IsParam = lc.IsParam || lc.IsRecv
+			s.Encl = encl
+			s.Pkg = idx.FilePkg[f]
+			s.IsStd = stdRoot != "" && strings.HasPrefix(idx.Files[f], stdRoot+"/")
+			s.TypeSym = lspNamedSym(c, m, lc.Type)
+			for i := 0; i < len(c.HoverBorrows); i++ {
+				h := c.HoverBorrows[i]
+				if h.Func == fid && h.Local == lid {
+					s.Borrows = append(s.Borrows, lspBorrow{Pos: h.Pos, Lines: h.Lines})
+				}
+			}
+			id := lspDeclare(idx, m, move s)
+			m.local[key] = id
+			// `x := …`: the type as an inlay hint after the name.
+			if !lc.IsParam && !lc.IsRecv && lspDefinedHere(text, pos+len(lc.Name)) {
+				lspAddHint(idx, m, f, pos+len(lc.Name), ": "+tn, 1, false, false)
+			}
+			// What the variable borrows, at the end of the line of each
+			// assignment.
+			for i := 0; i < len(idx.Syms[id].Borrows); i++ {
+				b := idx.Syms[id].Borrows[i]
+				if b.Pos < 0 || b.Pos > len(text) {
+					continue
+				}
+				label := strings.TrimSpace(strings.ReplaceAll(b.Lines, "\n", " "))
+				label = strings.TrimSpace(strings.ReplaceAll(label, "//", ""))
+				if label != "" {
+					lspAddHint(idx, m, f, lspLineEnd(text, b.Pos), label, 0, true, false)
+				}
+			}
+		}
+	}
+}
+
+// lspDefinedHere: the text after a name continues a `:=` definition
+// (`x := …`, `a, b := …`, `for k, v := range …`).
+func lspDefinedHere(text string, i int) bool {
+	end := lspLineEnd(text, i)
+	for i < end {
+		ch := text[i]
+		if ch == ' ' || ch == '\t' || ch == ',' || isIdentByte(ch) {
+			i++
+			continue
+		}
+		return i+1 < end && ch == ':' && text[i+1] == '='
+	}
+	return false
+}
+
+func lspAddHint(idx *lspIndex, m *lspMaps, f int, pos int, label string, kind int, left bool, right bool) {
+	k := lspKey2(f, pos) + label
+	if m.hintSeen[k] {
+		return
+	}
+	m.hintSeen[k] = true
+	idx.Hints = append(idx.Hints, lspHint{File: f, Pos: pos, Label: label, Kind: kind, Left: left, Right: right})
+}
+
+// lspResSym is the symbol an expression's resolution refers to, or -1.
+func lspResSym(c *Checker, idx *lspIndex, m *lspMaps, fid int, eid int, r *const ExprResolution) int {
+	switch r.Kind {
+	case ResLocal:
+		of, ol := lspLocalOrigin(c, m, fid, r.TargetID)
+		if of < 0 {
+			return -1
+		}
+		// A generic instance's resolutions may index another function's
+		// locals: trust only a local of the name written
+		// (lspIndexByName resolves the rest).
+		if c.Funcs[of].Locals[ol].Name != c.Prog.Tree.Exprs[eid].Text {
+			return -1
+		}
+		lf, pos := lspLocalPos(c, idx, m, of, ol)
+		if lf < 0 || pos < 0 {
+			return -1
+		}
+		if s, ok := m.local[lspKey2(lf, pos)]; ok {
+			return s
+		}
+	case ResGlobal:
+		if s, ok := m.global[r.TargetID]; ok {
+			return s
+		}
+	case ResConst:
+		name := c.Prog.Tree.Exprs[eid].Text
+		if s, ok := m.konst[r.TargetID]; ok && r.TargetID >= 0 && r.TargetID < len(c.Consts) && c.Consts[r.TargetID].Name == name {
+			return s
+		}
+		// `true`, `false`, `nil`, a local constant: no declaration to go
+		// to, but a hover.
+		return lspPseudo(c, idx, m, name, "const "+name+" "+lspTypeName(c, r.Type), lspTokVariable, true)
+	case ResBuiltin:
+		name := c.Prog.Tree.Exprs[eid].Text
+		return lspPseudo(c, idx, m, name, "builtin "+name, lspTokFunction, false)
+	case ResFunc, ResMethod:
+		if r.TargetID >= 0 && r.TargetID < len(c.Funcs) {
+			if s, ok := m.funcSymOfID[r.TargetID]; ok {
+				return s
+			}
+			if d := c.Funcs[r.TargetID].DeclID; d >= 0 {
+				if s, ok := m.funcByDecl[d]; ok {
+					return s
+				}
+			}
+		}
+	case ResField:
+		st := r.ExtraID
+		if st > 0 && st < len(c.TP.Types) && r.TargetID >= 0 && r.TargetID < len(c.TP.Types[st].Fields) {
+			if s, ok := m.member[lspKey2(c.TP.Types[st].DeclID, 0)+":"+c.TP.Types[st].Fields[r.TargetID].Name]; ok {
+				return s
+			}
+		}
+	case ResEnumVariant:
+		t := r.ExtraID
+		if t <= 0 || t >= len(c.TP.Types) || c.TP.Types[t].DeclID < 0 {
+			t = r.Type
+		}
+		for k := 0; k < 4 && t > 0 && t < len(c.TP.Types) && c.TP.Types[t].DeclID < 0; k++ {
+			t = c.TP.Types[t].Elem
+		}
+		if t > 0 && t < len(c.TP.Types) && r.TargetID >= 0 && r.TargetID < len(c.TP.Types[t].Variants) {
+			if s, ok := m.member[lspKey2(c.TP.Types[t].DeclID, 0)+":"+c.TP.Types[t].Variants[r.TargetID].Name]; ok {
+				return s
+			}
+		}
+	case ResIfaceMethod:
+		t := r.TargetID
+		if t > 0 && t < len(c.TP.Types) {
+			if s, ok := m.member[lspKey2(c.TP.Types[t].DeclID, 0)+":"+r.Name]; ok {
+				return s
+			}
+		}
+	case ResPkgRef:
+		var e *const ExprNode = &c.Prog.Tree.Exprs[eid]
+		if s, ok := m.imp[strconv.Itoa(e.Span.File)+":"+e.Text]; ok {
+			return s
+		}
+	case ResTypeRef, ResTypeConv:
+		t := r.ExtraID
+		if t <= 0 {
+			t = r.Type
+		}
+		return lspNamedSym(c, m, t)
+	}
+	return -1
+}
+
+// lspPseudo is the symbol of a name with no declaration (File -1).
+func lspPseudo(c *Checker, idx *lspIndex, m *lspMaps, name string, code string, tok int, isConst bool) int {
+	if s, ok := m.pseudo[code]; ok {
+		return s
+	}
+	ps := newLspSym(name, lspSkConstant, tok, -1, -1)
+	ps.Code = code
+	ps.IsConst = isConst
+	id := lspAddSym(idx, move ps)
+	m.pseudo[code] = id
+	return id
+}
+
+func lspIndexRes(c *Checker, idx *lspIndex, m *lspMaps) {
+	for k, r := range c.Res {
+		eid := k & 0xFFFFFFFF
+		fid := (k >> 32) - 1
+		if eid < 0 || eid >= len(c.Prog.Tree.Exprs) {
+			continue
+		}
+		var e *const ExprNode = &c.Prog.Tree.Exprs[eid]
+		if e.Kind != ExIdent && e.Kind != ExSelector && e.Kind != ExOptChain {
+			continue
+		}
+		f := e.Span.File
+		if f < 0 || f >= len(idx.Files) || e.Text == "" {
+			continue
+		}
+		s := lspResSym(c, idx, m, fid, eid, &r)
+		if s < 0 {
+			continue
+		}
+		pos := e.Span.Pos
+		text := idx.Texts[f]
+		if pos < 0 || pos+len(e.Text) > len(text) || text[pos:pos+len(e.Text)] != e.Text {
+			pos = lspWordFrom(text, pos, e.Text, 200)
+		}
+		lspSymOcc(idx, m, f, pos, len(e.Text), s, false)
+		// Parameter names before the literal arguments of a call.
+		if r.Kind == ResFunc || r.Kind == ResMethod {
+			if call, ok := m.callOf[eid]; ok {
+				lspCallHints(c, idx, m, call, s)
+			}
+		}
+	}
+}
+
+// lspCallHints labels a call's literal arguments with the parameter names.
+func lspCallHints(c *Checker, idx *lspIndex, m *lspMaps, call int, fsym int) {
+	np := len(idx.Syms[fsym].Params)
+	var args *const Vec[int] = &c.Prog.Tree.Exprs[call].Args
+	for i := 0; i < len(args) && i < np; i++ {
+		var a *const ExprNode = &c.Prog.Tree.Exprs[args[i]]
+		lit := a.Kind == ExIntLit || a.Kind == ExFloatLit || a.Kind == ExStringLit || a.Kind == ExRuneLit
+		if a.Kind == ExIdent && (a.Text == "true" || a.Text == "false" || a.Text == "nil") {
+			lit = true
+		}
+		if !lit || a.Span.File < 0 || a.Span.File >= len(idx.Files) {
+			continue
+		}
+		name := idx.Syms[fsym].Params[i]
+		if sp := strings.IndexByte(name, ' '); sp >= 0 {
+			name = name[:sp]
+		}
+		if name == "" || name == "_" {
+			continue
+		}
+		lspAddHint(idx, m, a.Span.File, a.Span.Pos, name+":", 2, false, true)
+	}
+}
+
+// lspIndexTypeNodes: type names written in types (`*const T`, `pkg.T`).
+func lspIndexTypeNodes(c *Checker, idx *lspIndex, m *lspMaps) {
+	for t := 0; t < len(c.Prog.Tree.Types); t++ {
+		var tn *const TypeNode = &c.Prog.Tree.Types[t]
+		if tn.Kind != TyIdent && tn.Kind != TyQual {
+			continue
+		}
+		f := tn.Span.File
+		if f < 0 || f >= len(idx.Files) {
+			continue
+		}
+		text := idx.Texts[f]
+		pkg := -1
+		namePos := tn.Span.Pos
+		if tn.Kind == TyQual {
+			if f >= len(c.FileImps) {
+				continue
+			}
+			p, ok := c.FileImps[f][tn.Pkg]
+			if !ok {
+				continue
+			}
+			pkg = p
+			if is, ok2 := m.imp[strconv.Itoa(f)+":"+tn.Pkg]; ok2 {
+				lspSymOcc(idx, m, f, tn.Span.Pos, len(tn.Pkg), is, false)
+			}
+			namePos = lspWordFrom(text, tn.Span.Pos+len(tn.Pkg), tn.Name, 100)
+		} else {
+			pkg = idx.FilePkg[f]
+		}
+		if pkg < 0 || pkg >= len(c.PkgTypeDecls) {
+			continue
+		}
+		did, ok := c.PkgTypeDecls[pkg][tn.Name]
+		if !ok {
+			continue
+		}
+		if s, ok2 := m.typeByDecl[did]; ok2 {
+			lspSymOcc(idx, m, f, namePos, len(tn.Name), s, false)
+		}
+	}
+}
+
+// lspIndexCompLits: the field names in `T{Name: v}`.
+func lspIndexCompLits(c *Checker, idx *lspIndex, m *lspMaps) {
+	for e := 0; e < len(c.Prog.Tree.Exprs); e++ {
+		var x *const ExprNode = &c.Prog.Tree.Exprs[e]
+		if x.Kind != ExCompLit || x.TypeID == NoNode || x.TypeID < 0 {
+			continue
+		}
+		var tn *const TypeNode = &c.Prog.Tree.Types[x.TypeID]
+		if tn.Kind != TyIdent && tn.Kind != TyQual && tn.Kind != TyGeneric {
+			continue
+		}
+		f := tn.Span.File
+		if f < 0 || f >= len(idx.Files) {
+			continue
+		}
+		name := tn.Name
+		qual := tn.Pkg
+		if tn.Kind == TyGeneric && tn.Base != NoNode {
+			name = c.Prog.Tree.Types[tn.Base].Name
+			qual = c.Prog.Tree.Types[tn.Base].Pkg
+		}
+		pkg := idx.FilePkg[f]
+		if qual != "" {
+			if f >= len(c.FileImps) {
+				continue
+			}
+			p, ok := c.FileImps[f][qual]
+			if !ok {
+				continue
+			}
+			pkg = p
+		}
+		if pkg < 0 || pkg >= len(c.PkgTypeDecls) {
+			continue
+		}
+		did, ok := c.PkgTypeDecls[pkg][name]
+		if !ok {
+			continue
+		}
+		for _, a := range x.Args {
+			var kv *const ExprNode = &c.Prog.Tree.Exprs[a]
+			if kv.Kind != ExKeyValue || kv.X == NoNode {
+				continue
+			}
+			var k *const ExprNode = &c.Prog.Tree.Exprs[kv.X]
+			if k.Kind != ExIdent {
+				continue
+			}
+			if s, ok2 := m.member[lspKey2(did, 0)+":"+k.Text]; ok2 {
+				lspSymOcc(idx, m, k.Span.File, k.Span.Pos, len(k.Text), s, false)
+			}
+		}
+	}
+}
+
+// lspIndexImpls pairs each named type with the interfaces whose methods
+// it has (by name: enough to navigate, the checker decides assignability).
+func lspIndexImpls(c *Checker, idx *lspIndex, m *lspMaps) {
+	// Method names per type symbol.
+	methods := map[int]string{}
+	for i := 0; i < len(idx.Syms); i++ {
+		p := idx.Syms[i].Parent
+		if p >= 0 && (idx.Syms[i].Kind == lspSkMethod) {
+			methods[p] = methods[p] + "|" + idx.Syms[i].Name + "|"
+		}
+	}
+	for i := 0; i < len(idx.Syms); i++ {
+		if idx.Syms[i].Kind != lspSkInterface {
+			continue
+		}
+		names := methods[i]
+		if names == "" {
+			continue
+		}
+		req := strings.Split(strings.Trim(names, "|"), "||")
+		for t := 0; t < len(idx.Syms); t++ {
+			if t == i || idx.Syms[t].Kind == lspSkInterface || idx.Syms[t].Parent >= 0 || idx.Syms[t].IsLocal {
+				continue
+			}
+			k := idx.Syms[t].Kind
+			if k != lspSkStruct && k != lspSkClass && k != lspSkEnum {
+				continue
+			}
+			have := methods[t]
+			if have == "" {
+				continue
+			}
+			all := true
+			for _, n := range req {
+				if !strings.Contains(have, "|"+n+"|") {
+					all = false
+					break
+				}
+			}
+			if all {
+				idx.Impls = append(idx.Impls, t)
+				idx.Impls = append(idx.Impls, i)
+			}
+		}
+	}
+}
+
+// lspIndexByName resolves the names of the package's own files that no
+// resolution covered (generic bodies) to a local of the function they are
+// in, declared before them.
+func lspIndexByName(c *Checker, idx *lspIndex, m *lspMaps) {
+	byName := map[string]string{}
+	for j := 0; j < len(idx.Syms); j++ {
+		if idx.Syms[j].IsLocal && idx.Syms[j].File >= 0 && idx.FilePkg[idx.Syms[j].File] == idx.MainPkg {
+			byName[idx.Syms[j].Name] = byName[idx.Syms[j].Name] + strconv.Itoa(j) + ","
+		}
+	}
+	for e := 0; e < len(c.Prog.Tree.Exprs); e++ {
+		var x *const ExprNode = &c.Prog.Tree.Exprs[e]
+		if x.Kind != ExIdent || x.Text == "" || x.Text == "_" {
+			continue
+		}
+		f := x.Span.File
+		if f < 0 || f >= len(idx.Files) || idx.FilePkg[f] != idx.MainPkg || m.occSeen[lspKey2(f, x.Span.Pos)] {
+			continue
+		}
+		ids := byName[x.Text]
+		if ids == "" {
+			continue
+		}
+		encl := lspEnclSym(idx, f, x.Span.Pos)
+		if encl < 0 {
+			continue
+		}
+		best := -1
+		for _, sid := range strings.Split(strings.TrimSuffix(ids, ","), ",") {
+			j, err := strconv.Atoi(sid)
+			if err != nil || idx.Syms[j].File != f || idx.Syms[j].Encl != encl || idx.Syms[j].Pos > x.Span.Pos {
+				continue
+			}
+			if best < 0 || idx.Syms[j].Pos > idx.Syms[best].Pos {
+				best = j
+			}
+		}
+		if best >= 0 {
+			lspSymOcc(idx, m, f, x.Span.Pos, len(x.Text), best, false)
+		}
+	}
+}
+
+// lspEnclSym is the innermost function declared around byte offset pos of
+// file f, or -1.
+func lspEnclSym(idx *lspIndex, f int, pos int) int {
+	best := -1
+	for j := 0; j < len(idx.Syms); j++ {
+		k := idx.Syms[j].Kind
+		if idx.Syms[j].File != f || (k != lspSkFunction && k != lspSkMethod) || idx.Syms[j].Start == idx.Syms[j].Pos {
+			continue
+		}
+		if pos >= idx.Syms[j].Start && pos < idx.Syms[j].End && (best < 0 || idx.Syms[j].Start > idx.Syms[best].Start) {
+			best = j
+		}
+	}
+	return best
+}
+
+// lspSortOccs orders the occurrences by file and position.
+func lspSortOccs(idx *lspIndex) {
+	n := len(idx.Occs)
+	keys := make(Vec[int], 0, n)
+	for i := 0; i < n; i++ {
+		keys = append(keys, idx.Occs[i].File<<44|idx.Occs[i].Pos<<22|i)
+	}
+	sort.Ints(keys[:])
+	sorted := make(Vec[lspOcc], 0, n)
+	for _, k := range keys {
+		sorted = append(sorted, idx.Occs[k&0x3FFFFF])
+	}
+	idx.Occs = move sorted
+	nf := len(idx.Files)
+	idx.occFirst = make(Vec[int], nf)
+	idx.occLast = make(Vec[int], nf)
+	for f := 0; f < nf; f++ {
+		idx.occFirst[f] = 0
+		idx.occLast[f] = 0
+	}
+	for i := n - 1; i >= 0; i-- {
+		idx.occFirst[idx.Occs[i].File] = i
+	}
+	for i := 0; i < n; i++ {
+		idx.occLast[idx.Occs[i].File] = i + 1
+	}
+}
+
+// lspIndexEncl records which function each occurrence is in.
+func lspIndexEncl(idx *lspIndex) {
+	for s := 0; s < len(idx.Syms); s++ {
+		k := idx.Syms[s].Kind
+		if (k != lspSkFunction && k != lspSkMethod) || idx.Syms[s].Parent >= 0 && idx.Syms[s].Start == idx.Syms[s].Pos {
+			continue
+		}
+		f := idx.Syms[s].File
+		a := idx.Syms[s].Start
+		b := idx.Syms[s].End
+		for i := idx.occFirst[f]; i < idx.occLast[f]; i++ {
+			if idx.Occs[i].Pos >= a && idx.Occs[i].Pos < b && idx.Occs[i].Sym != s {
+				idx.Occs[i].Encl = s
+			}
+		}
+	}
+}
+
+// lspOccAt is the occurrence covering byte offset at in file f, or -1.
+func (idx *const lspIndex) occAt(f int, at int) int {
+	if f < 0 || f >= len(idx.occFirst) {
+		return -1
+	}
+	for i := idx.occFirst[f]; i < idx.occLast[f]; i++ {
+		o := idx.Occs[i]
+		if at >= o.Pos && at <= o.Pos+o.Len {
+			return i
+		}
+		if o.Pos > at {
+			break
+		}
+	}
+	return -1
+}
+
+// fileOf is the index of path among the indexed files, or -1.
+func (idx *const lspIndex) fileOf(path string) int {
+	for i := 0; i < len(idx.Files); i++ {
+		if idx.Files[i] == path {
+			return i
+		}
+	}
+	return -1
+}

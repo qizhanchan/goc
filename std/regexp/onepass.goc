@@ -1,0 +1,537 @@
+// Ported from Go's regexp onepass.go (BSD license).
+package regexp
+
+import (
+	"regexp/syntax"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// "One-pass" regexp execution.
+// Some regexps can be analyzed to determine that they never need
+// backtracking: they are guaranteed to run in one pass over the string
+// without bothering to save all the usual NFA state.
+// Detect those and execute them more quickly.
+
+// onePassPrefix returns a literal string that all matches for the
+// regexp must start with. Complete is true if the prefix
+// is the entire match. Pc is the index of the last rune instruction
+// in the string. The onePassPrefix skips over the mandatory
+// EmptyBeginText.
+func onePassPrefix(p syntax.Prog) (string, bool, uint32) {
+	pc := uint32(p.Start)
+	if p.Inst[pc].Op != syntax.InstEmptyWidth || (syntax.EmptyOp(p.Inst[pc].Arg))&syntax.EmptyBeginText == 0 {
+		return "", p.Inst[pc].Op == syntax.InstMatch, uint32(p.Start)
+	}
+	pc = p.Inst[pc].Out
+	for p.Inst[pc].Op == syntax.InstNop {
+		pc = p.Inst[pc].Out
+	}
+	// Avoid allocation of buffer if prefix is empty.
+	if iop(p.Inst[pc].Op) != syntax.InstRune || len(p.Inst[pc].Rune) != 1 {
+		return "", p.Inst[pc].Op == syntax.InstMatch, uint32(p.Start)
+	}
+
+	// Have prefix; gather characters.
+	var buf strings.Builder
+	for iop(p.Inst[pc].Op) == syntax.InstRune && len(p.Inst[pc].Rune) == 1 && syntax.Flags(p.Inst[pc].Arg)&syntax.FoldCase == 0 && p.Inst[pc].Rune[0] != utf8.RuneError {
+		buf.WriteRune(p.Inst[pc].Rune[0])
+		pc = p.Inst[pc].Out
+	}
+	complete := false
+	if p.Inst[pc].Op == syntax.InstEmptyWidth &&
+		syntax.EmptyOp(p.Inst[pc].Arg)&syntax.EmptyEndText != 0 &&
+		p.Inst[p.Inst[pc].Out].Op == syntax.InstMatch {
+		complete = true
+	}
+	return buf.String(), complete, pc
+}
+
+// onePassNext selects the next actionable state of the prog, based on the input character.
+// It should only be called when i.Op == InstAlt or InstAltMatch, and from the one-pass machine.
+// One of the alternates may ultimately lead without input to end of line. If the instruction
+// is InstAltMatch the path to the InstMatch is in i.Out, the normal node in i.Next.
+func onePassNext(i onePassInst, r rune) uint32 {
+	next := matchRunePos(i.Rune[:], i.Arg, r)
+	if next >= 0 {
+		return i.Next[next]
+	}
+	if i.Op == syntax.InstAltMatch {
+		return i.Out
+	}
+	return 0
+}
+
+func iop(op syntax.InstOp) syntax.InstOp {
+	switch op {
+	case syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
+		op = syntax.InstRune
+	}
+	return op
+}
+
+func (q *queueOnePass) empty() bool {
+	return q.nextIndex >= q.size
+}
+
+func (q *queueOnePass) next() uint32 {
+	n := q.dense[q.nextIndex]
+	q.nextIndex++
+	return n
+}
+
+func (q *queueOnePass) clear() {
+	q.size = 0
+	q.nextIndex = 0
+}
+
+func (q *queueOnePass) contains(u uint32) bool {
+	if u >= uint32(len(q.sparse)) {
+		return false
+	}
+	return q.sparse[u] < q.size && q.dense[q.sparse[u]] == u
+}
+
+func (q *queueOnePass) insert(u uint32) {
+	if !q.contains(u) {
+		q.insertNew(u)
+	}
+}
+
+func (q *queueOnePass) insertNew(u uint32) {
+	if u >= uint32(len(q.sparse)) {
+		return
+	}
+	q.sparse[u] = q.size
+	q.dense[q.size] = u
+	q.size++
+}
+
+func newQueue(size int) queueOnePass {
+	return queueOnePass{
+		sparse: make(Vec[uint32], size),
+		dense:  make(Vec[uint32], size),
+	}
+}
+
+// mergeRuneSets merges two non-intersecting runesets, and returns the merged result,
+// and a NextIp array. The idea is that if a rune matches the OnePassRunes at index
+// i, NextIp[i/2] is the target. If the input sets intersect, an empty runeset and a
+// NextIp array with the single element mergeFailed is returned.
+// The code assumes that both inputs contain ordered and non-intersecting rune pairs.
+const mergeFailed = uint32(0xffffffff)
+
+func mergeRuneSets(leftRunes, rightRunes []const rune, leftPC, rightPC uint32) (Vec[rune], Vec[uint32]) {
+	leftLen := len(leftRunes)
+	rightLen := len(rightRunes)
+	if leftLen&0x1 != 0 || rightLen&0x1 != 0 {
+		panic("mergeRuneSets odd length []rune")
+	}
+	lx, rx := 0, 0
+	var merged Vec[rune]
+	var next Vec[uint32]
+
+	ix := -1
+	for lx < leftLen || rx < rightLen {
+		// Go's extend(&lx or &rx, ...): take the next pair from one side.
+		fromRight := false
+		switch {
+		case rx >= rightLen:
+			fromRight = false
+		case lx >= leftLen:
+			fromRight = true
+		case rightRunes[rx] < leftRunes[lx]:
+			fromRight = true
+		default:
+			fromRight = false
+		}
+		lo, hi := rune(0), rune(0)
+		pc := uint32(0)
+		if fromRight {
+			lo, hi, pc = rightRunes[rx], rightRunes[rx+1], rightPC
+		} else {
+			lo, hi, pc = leftRunes[lx], leftRunes[lx+1], leftPC
+		}
+		if ix > 0 && lo <= merged[ix] {
+			return Vec[rune]{}, Vec[uint32]{mergeFailed}
+		}
+		merged.push(lo)
+		merged.push(hi)
+		if fromRight {
+			rx += 2
+		} else {
+			lx += 2
+		}
+		ix += 2
+		next.push(pc)
+	}
+	return merged, next
+}
+
+// cleanupOnePass drops working memory, and restores certain shortcut instructions.
+func cleanupOnePass(prog *onePassProg, original syntax.Prog) {
+	for ix := range original.Inst {
+		switch original.Inst[ix].Op {
+		case syntax.InstAlt, syntax.InstAltMatch, syntax.InstRune:
+		case syntax.InstCapture, syntax.InstEmptyWidth, syntax.InstNop, syntax.InstMatch, syntax.InstFail:
+			prog.Inst[ix].Next = Vec[uint32]{}
+		case syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
+			prog.Inst[ix] = onePassInstOf(original.Inst[ix])
+		}
+	}
+}
+
+func onePassInstOf(inst syntax.Inst) onePassInst {
+	return onePassInst{Op: inst.Op, Out: inst.Out, Arg: inst.Arg, Rune: slices.Clone(inst.Rune[:])}
+}
+
+func isAltOp(op syntax.InstOp) bool {
+	return op == syntax.InstAlt || op == syntax.InstAltMatch
+}
+
+// target returns Inst[pc].Arg if arg, else Inst[pc].Out (Go keeps
+// pointers to these fields).
+func (p *onePassProg) target(pc uint32, arg bool) uint32 {
+	if arg {
+		return p.Inst[pc].Arg
+	}
+	return p.Inst[pc].Out
+}
+
+func (p *onePassProg) setTarget(pc uint32, arg bool, v uint32) {
+	if arg {
+		p.Inst[pc].Arg = v
+	} else {
+		p.Inst[pc].Out = v
+	}
+}
+
+// onePassCopy creates a copy of the original Prog, as we'll be modifying it.
+func onePassCopy(prog syntax.Prog) onePassProg {
+	p := onePassProg{
+		Start:  prog.Start,
+		NumCap: prog.NumCap,
+	}
+	for i := range prog.Inst {
+		p.Inst.push(onePassInstOf(prog.Inst[i]))
+	}
+
+	// rewrites one or more common Prog constructs that enable some otherwise
+	// non-onepass Progs to be onepass. A:BD (for example) means an InstAlt at
+	// ip A, that points to ips B & C.
+	// A:BC + B:DA => A:BC + B:CD
+	// A:BC + B:DC => A:DC + B:DC
+	for i := range p.Inst {
+		pc := uint32(i)
+		if !isAltOp(p.Inst[pc].Op) {
+			continue
+		}
+		// A:Bx + B:Ay
+		// p_A_Other := &p.Inst[pc].Out; p_A_Alt := &p.Inst[pc].Arg
+		aAltIsArg := true
+		// make sure a target is another Alt
+		alt := p.target(pc, aAltIsArg)
+		if !isAltOp(p.Inst[alt].Op) {
+			aAltIsArg = false
+			alt = p.target(pc, aAltIsArg)
+			if !isAltOp(p.Inst[alt].Op) {
+				continue
+			}
+		}
+		other := p.target(pc, !aAltIsArg)
+		// Analyzing both legs pointing to Alts is for another day
+		if isAltOp(p.Inst[other].Op) {
+			// too complicated
+			continue
+		}
+		instAltOut := p.Inst[alt].Out
+		instAltArg := p.Inst[alt].Arg
+		// simple empty transition loop
+		// A:BC + B:DA => A:BC + B:DC
+		// p_B_Alt := &p.Inst[alt].Out; p_B_Other := &p.Inst[alt].Arg
+		bAltIsArg := false
+		patch := false
+		if instAltOut == pc {
+			patch = true
+		} else if instAltArg == pc {
+			patch = true
+			bAltIsArg = true
+		}
+		if patch {
+			target3 := p.target(pc, !aAltIsArg)
+			p.setTarget(alt, bAltIsArg, target3)
+		}
+
+		// empty transition to common target
+		// A:BC + B:DC => A:DC + B:DC
+		if p.target(pc, !aAltIsArg) == p.target(alt, bAltIsArg) {
+			target2 := p.target(alt, !bAltIsArg)
+			p.setTarget(pc, aAltIsArg, target2)
+		}
+	}
+	return p
+}
+
+var anyRuneNotNL []const rune = []rune{0, '\n' - 1, '\n' + 1, unicode.MaxRune}
+var anyRune []const rune = []rune{0, unicode.MaxRune}
+
+// onePassChecker holds the state of makeOnePass (Go: local variables
+// captured by the recursive check closure).
+type onePassChecker struct {
+	p            onePassProg
+	instQueue    queueOnePass
+	visitQueue   queueOnePass
+	onePassRunes Vec[Vec[rune]]
+	m            Vec[bool]
+	depth        int // recursion depth of check
+}
+
+// maxOnePassDepth bounds check's recursion (Go: up to the program length,
+// < 1000), which would overrun a 256 KB coroutine stack. A deeper program
+// just is not run one-pass: the NFA gives the same results.
+const maxOnePassDepth = 128
+
+// fillNext sets Inst[pc].Next to n copies of inst.Out (n = pairs + 1).
+func (c *onePassChecker) fillNext(pc uint32) {
+	n := len(c.onePassRunes[pc])/2 + 1
+	out := c.p.Inst[pc].Out
+	next := make(Vec[uint32], n)
+	for i := range n {
+		next[i] = out
+	}
+	c.p.Inst[pc].Next = move next
+}
+
+// foldRunes returns the pairs r0,r0 for r0 and its case-folded runes, sorted.
+func foldRunes(r0 rune) Vec[rune] {
+	var runes Vec[rune]
+	runes.push(r0)
+	runes.push(r0)
+	for r1 := unicode.SimpleFold(r0); r1 != r0; r1 = unicode.SimpleFold(r1) {
+		runes.push(r1)
+		runes.push(r1)
+	}
+	slices.Sort(runes[:])
+	return runes
+}
+
+// check that paths from Alt instructions are unambiguous, and rebuild the new
+// program as a onepass program
+func (c *onePassChecker) check(pc uint32) bool {
+	if c.depth >= maxOnePassDepth {
+		return false
+	}
+	c.depth++
+	ok := c.check1(pc)
+	c.depth--
+	return ok
+}
+
+func (c *onePassChecker) check1(pc uint32) bool {
+	ok := true
+	if c.visitQueue.contains(pc) {
+		return ok
+	}
+	c.visitQueue.insert(pc)
+	switch c.p.Inst[pc].Op {
+	case syntax.InstAlt, syntax.InstAltMatch:
+		out := c.p.Inst[pc].Out
+		arg := c.p.Inst[pc].Arg
+		ok = c.check(out) && c.check(arg)
+		// check no-input paths to InstMatch
+		matchOut := c.m[out]
+		matchArg := c.m[arg]
+		if matchOut && matchArg {
+			ok = false
+			break
+		}
+		// Match on empty goes in inst.Out
+		if matchArg {
+			c.p.Inst[pc].Out = arg
+			c.p.Inst[pc].Arg = out
+			out, arg = arg, out
+			matchOut, matchArg = matchArg, matchOut
+		}
+		if matchOut {
+			c.m[pc] = true
+			c.p.Inst[pc].Op = syntax.InstAltMatch
+		}
+
+		// build a dispatch operator from the two legs of the alt.
+		merged, next := mergeRuneSets(c.onePassRunes[out][:], c.onePassRunes[arg][:], out, arg)
+		failed := len(next) > 0 && next[0] == mergeFailed
+		c.onePassRunes[pc] = move merged
+		c.p.Inst[pc].Next = move next
+		if failed {
+			ok = false
+			break
+		}
+	case syntax.InstCapture, syntax.InstNop, syntax.InstEmptyWidth:
+		out := c.p.Inst[pc].Out
+		ok = c.check(out)
+		c.m[pc] = c.m[out]
+		// pass matching runes back through these no-ops.
+		runes := slices.Clone(c.onePassRunes[out][:])
+		c.onePassRunes[pc] = move runes
+		c.fillNext(pc)
+	case syntax.InstMatch, syntax.InstFail:
+		c.m[pc] = c.p.Inst[pc].Op == syntax.InstMatch
+	case syntax.InstRune:
+		c.m[pc] = false
+		if len(c.p.Inst[pc].Next) > 0 {
+			break
+		}
+		out := c.p.Inst[pc].Out
+		c.instQueue.insert(out)
+		if len(c.p.Inst[pc].Rune) == 0 {
+			c.onePassRunes[pc] = Vec[rune]{}
+			c.p.Inst[pc].Next = Vec[uint32]{out}
+			break
+		}
+		var runes Vec[rune]
+		if len(c.p.Inst[pc].Rune) == 1 && syntax.Flags(c.p.Inst[pc].Arg)&syntax.FoldCase != 0 {
+			runes = foldRunes(c.p.Inst[pc].Rune[0])
+		} else {
+			runes = slices.Clone(c.p.Inst[pc].Rune[:])
+		}
+		c.onePassRunes[pc] = move runes
+		c.fillNext(pc)
+		c.p.Inst[pc].Op = syntax.InstRune
+	case syntax.InstRune1:
+		c.m[pc] = false
+		if len(c.p.Inst[pc].Next) > 0 {
+			break
+		}
+		c.instQueue.insert(c.p.Inst[pc].Out)
+		var runes Vec[rune]
+		// expand case-folded runes
+		r0 := c.p.Inst[pc].Rune[0]
+		if syntax.Flags(c.p.Inst[pc].Arg)&syntax.FoldCase != 0 {
+			runes = foldRunes(r0)
+		} else {
+			runes.push(r0)
+			runes.push(r0)
+		}
+		c.onePassRunes[pc] = move runes
+		c.fillNext(pc)
+		c.p.Inst[pc].Op = syntax.InstRune
+	case syntax.InstRuneAny:
+		c.m[pc] = false
+		if len(c.p.Inst[pc].Next) > 0 {
+			break
+		}
+		out := c.p.Inst[pc].Out
+		c.instQueue.insert(out)
+		c.onePassRunes[pc] = slices.Clone(anyRune)
+		c.p.Inst[pc].Next = Vec[uint32]{out}
+	case syntax.InstRuneAnyNotNL:
+		c.m[pc] = false
+		if len(c.p.Inst[pc].Next) > 0 {
+			break
+		}
+		c.instQueue.insert(c.p.Inst[pc].Out)
+		c.onePassRunes[pc] = slices.Clone(anyRuneNotNL)
+		c.fillNext(pc)
+	}
+	return ok
+}
+
+// makeOnePass creates a onepass Prog, if possible. It is possible if at any alt,
+// the match engine can always tell which branch to take. The routine may modify
+// p if it is turned into a onepass Prog. If it isn't possible for this to be a
+// onepass Prog, ok is false. makeOnePass is recursive
+// to the size of the Prog.
+func makeOnePass(move p onePassProg) (onePassProg, bool) {
+	// If the machine is very long, it's not worth the time to check if we can use one pass.
+	if len(p.Inst) >= 1000 {
+		return p, false
+	}
+
+	n := len(p.Inst)
+	c := onePassChecker{
+		p:            move p,
+		instQueue:    newQueue(n),
+		visitQueue:   newQueue(n),
+		onePassRunes: make(Vec[Vec[rune]], n),
+		m:            make(Vec[bool], n),
+	}
+
+	c.instQueue.clear()
+	c.instQueue.insert(uint32(c.p.Start))
+	ok := true
+	for !c.instQueue.empty() {
+		c.visitQueue.clear()
+		pc := c.instQueue.next()
+		if !c.check(pc) {
+			ok = false
+			break
+		}
+	}
+	if ok {
+		for i := 0; i < n; i++ {
+			var r Vec[rune]
+			r, c.onePassRunes[i] = c.onePassRunes[i], r
+			c.p.Inst[i].Rune = move r
+		}
+	}
+	return c.p, ok
+}
+
+// compileOnePass returns a new onePassProg suitable for onePass execution if the original Prog
+// can be recharacterized as a one-pass regexp program, and whether it could.
+// For a one pass prog, the fundamental condition that must
+// be true is: at any InstAlt, there must be no ambiguity about what branch to  take.
+func compileOnePass(prog syntax.Prog) (onePassProg, bool) {
+	var none onePassProg
+	if prog.Start == 0 {
+		return none, false
+	}
+	// onepass regexp is anchored
+	if prog.Inst[prog.Start].Op != syntax.InstEmptyWidth ||
+		syntax.EmptyOp(prog.Inst[prog.Start].Arg)&syntax.EmptyBeginText != syntax.EmptyBeginText {
+		return none, false
+	}
+	hasAlt := false
+	for i := range prog.Inst {
+		if isAltOp(prog.Inst[i].Op) {
+			hasAlt = true
+			break
+		}
+	}
+	// If we have alternates, every instruction leading to InstMatch must be EmptyEndText.
+	// Also, any match on empty text must be $.
+	for i := range prog.Inst {
+		opOut := prog.Inst[prog.Inst[i].Out].Op
+		switch prog.Inst[i].Op {
+		default:
+			if opOut == syntax.InstMatch && hasAlt {
+				return none, false
+			}
+		case syntax.InstAlt, syntax.InstAltMatch:
+			if opOut == syntax.InstMatch || prog.Inst[prog.Inst[i].Arg].Op == syntax.InstMatch {
+				return none, false
+			}
+		case syntax.InstEmptyWidth:
+			if opOut == syntax.InstMatch {
+				if syntax.EmptyOp(prog.Inst[i].Arg)&syntax.EmptyEndText == syntax.EmptyEndText {
+					continue
+				}
+				return none, false
+			}
+		}
+	}
+	// Creates a slightly optimized copy of the original Prog
+	// that cleans up some Prog idioms that block valid onepass programs
+	p := onePassCopy(prog)
+
+	// checkAmbiguity on InstAlts, build onepass Prog if possible
+	p2, ok := makeOnePass(move p)
+
+	if !ok {
+		return none, false
+	}
+	cleanupOnePass(&p2, prog)
+	return p2, true
+}

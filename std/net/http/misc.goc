@@ -1,0 +1,344 @@
+// Ported from Go's net/http csrf.go, responsecontroller.go and
+// filetransport.go (BSD license).
+package http
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/url"
+	"time"
+)
+
+// CrossOriginProtection implements protections against [Cross-Site Request
+// Forgery (CSRF)] by rejecting non-safe cross-origin browser requests.
+//
+// Cross-origin requests are currently detected with the [Sec-Fetch-Site]
+// header, available in all browsers since 2023, or by comparing the hostname of
+// the [Origin] header with the Host header.
+//
+// The GET, HEAD, and OPTIONS methods are [safe methods] and are always allowed.
+// It's important that applications do not perform any state changing actions
+// due to requests with safe methods.
+//
+// Requests without Sec-Fetch-Site or Origin headers are currently assumed to be
+// either same-origin or non-browser requests, and are allowed.
+//
+// The zero value of CrossOriginProtection is valid and has no trusted origins
+// or bypass patterns.
+//
+// (goc: configure it before handing it to Handler; the handler borrows
+// it.)
+//
+// [Sec-Fetch-Site]: https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Sec-Fetch-Site
+// [Origin]: https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Origin
+// [Cross-Site Request Forgery (CSRF)]: https://developer.mozilla.org/en-US/docs/Web/Security/Attacks/CSRF
+// [safe methods]: https://developer.mozilla.org/en-US/docs/Glossary/Safe/HTTP
+type CrossOriginProtection struct {
+	bypass  ServeMux
+	trusted map[string]bool
+	deny    ?Box[HandlerFunc]
+}
+
+// NewCrossOriginProtection returns a new [CrossOriginProtection] value.
+func NewCrossOriginProtection() CrossOriginProtection {
+	return CrossOriginProtection{}
+}
+
+// AddTrustedOrigin allows all requests with an [Origin] header
+// which exactly matches the given value.
+//
+// Origin header values are of the form "scheme://host[:port]".
+//
+// AddTrustedOrigin can be called concurrently with other methods
+// or request handling, and applies to future requests.
+//
+// [Origin]: https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Origin
+func (c *CrossOriginProtection) AddTrustedOrigin(origin string) error {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return fmt.Errorf("invalid origin %q: %w", origin, err)
+	}
+	if u.Scheme == "" {
+		return fmt.Errorf("invalid origin %q: scheme is required", origin)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("invalid origin %q: host is required", origin)
+	}
+	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("invalid origin %q: path, query, and fragment are not allowed", origin)
+	}
+	c.trusted[origin] = true
+	return nil
+}
+
+// AddInsecureBypassPattern permits all requests that match the given pattern.
+//
+// The pattern syntax and precedence rules are the same as [ServeMux]. Only
+// requests that match the pattern directly are permitted. Those that ServeMux
+// would redirect to a pattern (e.g. after cleaning the path or adding a
+// trailing slash) are not.
+//
+// AddInsecureBypassPattern panics if the pattern conflicts with one already
+// registered, or if the pattern is syntactically invalid (for example, an
+// improperly formed wildcard).
+//
+// AddInsecureBypassPattern can be called concurrently with other methods or
+// request handling, and applies to future requests.
+func (c *CrossOriginProtection) AddInsecureBypassPattern(pattern string) {
+	c.bypass.Handle(pattern, new(async func(w *ResponseWriter, r *Request) {}))
+}
+
+// SetDenyHandler sets a handler to invoke when a request is rejected.
+// The default error handler responds with a 403 Forbidden status.
+//
+// SetDenyHandler can be called concurrently with other methods
+// or request handling, and applies to future requests.
+//
+// Check can be used to retrieve the rejection reason.
+func (c *CrossOriginProtection) SetDenyHandler(move h ?Box[HandlerFunc]) {
+	c.deny = move h
+}
+
+// Check applies cross-origin checks to a request.
+// It returns an error if the request should be rejected.
+func (c *const CrossOriginProtection) Check(req *const Request) error {
+	switch req.Method {
+	case "GET", "HEAD", "OPTIONS":
+		// Safe methods are always allowed.
+		return nil
+	}
+
+	switch req.Header.Get("Sec-Fetch-Site") {
+	case "":
+		// No Sec-Fetch-Site header is present.
+		// Fallthrough to check the Origin header.
+	case "same-origin", "none":
+		return nil
+	default:
+		if c.isRequestExempt(req) {
+			return nil
+		}
+		return errCrossOriginRequest
+	}
+
+	origin := req.Header.Get("Origin")
+	if origin == "" {
+		// Neither Sec-Fetch-Site nor Origin headers are present.
+		// Either the request is same-origin or not a browser request.
+		return nil
+	}
+
+	if o, err := url.Parse(origin); err == nil && o.Host == req.Host {
+		// The Origin header matches the Host header. Note that the Host header
+		// doesn't include the scheme, so we don't know if this might be an
+		// HTTP→HTTPS cross-origin request. We fail open, since all modern
+		// browsers support Sec-Fetch-Site since 2023, and running an older
+		// browser makes a clear security trade-off already. Sites can mitigate
+		// this with HTTP Strict Transport Security (HSTS).
+		return nil
+	}
+
+	if c.isRequestExempt(req) {
+		return nil
+	}
+	return errCrossOriginRequestFromOldBrowser
+}
+
+var (
+	errCrossOriginRequest               = errors.New("cross-origin request detected from Sec-Fetch-Site header")
+	errCrossOriginRequestFromOldBrowser = errors.New("cross-origin request detected, and/or browser is out of date: " +
+		"Sec-Fetch-Site is missing, and Origin does not match Host")
+)
+
+// isRequestExempt checks the bypasses which require taking a lock, and should
+// be deferred until the last moment.
+func (c *const CrossOriginProtection) isRequestExempt(req *const Request) bool {
+	if c.bypass.findHandler(req).kind == foundPattern {
+		return true
+	}
+	origin := req.Header.Get("Origin")
+	// The request matches if the Origin header exactly matches a trusted origin.
+	return origin != "" && c.trusted[origin]
+}
+
+type crossOriginHandler struct {
+	// The *const CrossOriginProtection, by address: the handler is a
+	// Box[HandlerFunc], which holds only Owned values (02 C5). SAFETY: as
+	// documented on Handler, c outlives the handler and is not changed
+	// meanwhile.
+	addr unsafe.Ptr[CrossOriginProtection]
+	h    Box[HandlerFunc]
+}
+
+async func (x *const crossOriginHandler) ServeHTTP(w *ResponseWriter, r *Request) {
+	c := unsafe(x.addr.Raw())
+	if err := c.Check(r); err != nil {
+		if c.deny != nil {
+			await c.deny(w, r)
+			return
+		}
+		Error(w, err.Error(), StatusForbidden)
+		return
+	}
+	await x.h(w, r)
+}
+
+// Handler returns a handler that applies cross-origin checks
+// before invoking the handler h.
+//
+// If a request fails cross-origin checks, the request is rejected
+// with a 403 Forbidden status or handled with the handler passed
+// to [CrossOriginProtection.SetDenyHandler].
+//
+// (goc: the handler refers to c, which must outlive it.)
+func (c *const CrossOriginProtection) Handler(move h Box[HandlerFunc]) Box[HandlerFunc] {
+	return HandlerOf(crossOriginHandler{addr: unsafe.Of(c), h: h})
+}
+
+// A ResponseController is used by an HTTP handler to control the response.
+//
+// A ResponseController may not be used after the [Handler.ServeHTTP] method has returned.
+//
+// (goc: it borrows the ResponseWriter; see NewResponseController.)
+type ResponseController struct {
+	rw *ResponseWriter
+}
+
+// NewResponseController creates a [ResponseController] for a request.
+//
+// The ResponseWriter should be the original value passed to the [Handler.ServeHTTP] method,
+// or have an Unwrap method returning the original ResponseWriter.
+//
+// (goc: optional methods cannot be discovered at run time. Flush is
+// async: on the server's writer it sends what is buffered and waits until
+// the socket has taken it; on another writer it sends a zero-length
+// Write, which httptest.ResponseRecorder treats as a flush. Hijack,
+// SetReadDeadline, SetWriteDeadline and EnableFullDuplex return an error
+// wrapping ErrNotSupported.)
+func NewResponseController(rw *ResponseWriter) ResponseController {
+	return ResponseController{rw: rw}
+}
+
+func errNotSupported() error {
+	return fmt.Errorf("%w", ErrNotSupported)
+}
+
+// Flush flushes buffered data to the client.
+async func (c *ResponseController) Flush() error {
+	if r := c.rw.(?*response); r != nil {
+		if err := r.FlushError(); err != nil {
+			return err
+		}
+		return await r.drain()
+	}
+	c.rw.Write([]const byte{})
+	return nil
+}
+
+// Hijack lets the caller take over the connection.
+// See the Hijacker interface for details. (goc: not supported.)
+func (c *ResponseController) Hijack() (?net.Conn, error) {
+	return nil, errNotSupported()
+}
+
+// SetReadDeadline sets the deadline for reading the entire request, including the body.
+// (goc: not supported.)
+func (c *ResponseController) SetReadDeadline(deadline time.Time) error {
+	return errNotSupported()
+}
+
+// SetWriteDeadline sets the deadline for writing the response.
+// (goc: not supported.)
+func (c *ResponseController) SetWriteDeadline(deadline time.Time) error {
+	return errNotSupported()
+}
+
+// EnableFullDuplex indicates that the request handler will interleave reads from [Request.Body]
+// with writes to the [ResponseWriter]. (goc: not supported.)
+func (c *ResponseController) EnableFullDuplex() error {
+	return errNotSupported()
+}
+
+// fileTransport implements RoundTripper for the 'file' protocol.
+type fileTransport struct {
+	fh fileHandler
+}
+
+// NewFileTransport returns a new [RoundTripper], serving the provided
+// [FileSystem]. The returned RoundTripper ignores the URL host in its
+// incoming requests, as well as most other properties of the
+// request.
+//
+// The typical use case for NewFileTransport is to register the "file"
+// protocol with a [Transport], as in:
+//
+//	t := &http.Transport{}
+//	t.RegisterProtocol("file", http.NewFileTransport(new(http.Dir("/"))))
+//	c := &http.Client{Transport: t}
+//	res, err := c.Get("file:///etc/passwd")
+//	...
+func NewFileTransport(move fs Box[FileSystem]) Box[RoundTripFunc] {
+	return RoundTripperOf(fileTransport{fh: fileHandler{root: fs}})
+}
+
+// NewFileTransportFS returns a new [RoundTripper], serving the provided
+// file system fsys. The returned RoundTripper ignores the URL host in its
+// incoming requests, as well as most other properties of the
+// request. The files provided by fsys must implement [io.Seeker].
+func NewFileTransportFS(move fsys Box[SharedFS]) Box[RoundTripFunc] {
+	return NewFileTransport(FS(fsys))
+}
+
+async func (t *const fileTransport) RoundTrip(req *Request) (Response, error) {
+	var rw populateResponse
+	rw.res.Proto = "HTTP/1.0"
+	rw.res.ProtoMajor = 1
+	rw.res.Header = Header{}
+	rw.res.Close = true
+	rw.res.Request = new(req.shallow())
+	t.fh.serve(&rw, req)
+	if !rw.wroteHeader {
+		rw.WriteHeader(500)
+	}
+	if rw.hasContent {
+		rw.res.ContentLength = -1
+	}
+	rw.res.Body = newBody(move rw.body, nil)
+	return rw.res, nil
+}
+
+// populateResponse is a ResponseWriter that populates the *Response
+// in res.
+type populateResponse struct {
+	res         Response
+	body        Vec[byte]
+	wroteHeader bool
+	hasContent  bool
+}
+
+func (pr *populateResponse) Header() *Header {
+	return &pr.res.Header
+}
+
+func (pr *populateResponse) WriteHeader(code int) {
+	if pr.wroteHeader {
+		return
+	}
+	pr.wroteHeader = true
+	pr.res.StatusCode = code
+	pr.res.Status = fmt.Sprintf("%d %s", code, StatusText(code))
+}
+
+func (pr *populateResponse) Write(p []const byte) (int, error) {
+	if !pr.wroteHeader {
+		pr.WriteHeader(StatusOK)
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	pr.hasContent = true
+	pr.body = append(pr.body, p...)
+	return len(p), nil
+}

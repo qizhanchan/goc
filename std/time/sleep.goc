@@ -1,0 +1,570 @@
+// Timers and tickers. Ported from Go's time/sleep.go and tick.go (BSD
+// license), on threads instead of Go's runtime timers and without
+// channels: the language has neither (docs/spec 23).
+//
+// NewTimer, AfterFunc and NewTicker hand their timer to one service thread,
+// started on first use. It keeps every armed timer in a heap ordered by
+// deadline and waits for the earliest one or for a new request, so a timer
+// costs a heap entry, not a thread: a stopped or reset timer holds nothing
+// but that entry, and dead entries are swept out as Stop and Reset report
+// them.
+//
+// Differences from Go:
+//   - A Timer has no channel C. Wait blocks until it fires (true) or is
+//     stopped (false); a time limit belongs in the blocking call it limits
+//     (queue.RecvTimeout, a connection's deadline), not in a channel to
+//     select on.
+//   - A Ticker has no channel either: Next blocks until the next tick and
+//     returns nil once the ticker is stopped, so `for t := range &ticker`
+//     loops over the ticks. A tick is dropped when the reader is behind, as
+//     in Go.
+//   - There is no After and no Tick.
+//   - AfterFunc callbacks run one after another on a second service thread
+//     (Go: each in its own goroutine), so a callback that takes long delays
+//     other callbacks, though not other timers; f must be
+//     `func() & Owned & Sendable`.
+//   - Copies of a Timer or Ticker share the timer.
+package time
+
+import (
+	"mem"
+	"sync"
+	"sync/atomic"
+	"thread"
+)
+
+@runtime("goc_futex_wait")
+func futexWait(addr *const atomic.Int32, expected int32, timeoutNs int64) bool
+
+@runtime("goc_futex_wake")
+func futexWake(addr *const atomic.Int32)
+
+// when is a helper function for setting the 'when' field of a timer.
+// It returns what the time will be, in nanoseconds, Duration d in the future.
+// If d is negative, it is ignored. If the returned value would be less than
+// zero because of an overflow, MaxInt64 is returned.
+func when(d Duration) int64 {
+	if d <= 0 {
+		return runtimeNano()
+	}
+	t := runtimeNano() + int64(d)
+	if t < 0 {
+		// N.B. runtimeNano() and d are always positive, so addition
+		// (including overflow) will never result in t == 0.
+		t = 1<<63 - 1 // math.MaxInt64
+	}
+	return t
+}
+
+// timerState is shared by a Timer or Ticker and its heap entry.
+type timerState struct {
+	gen     int  // bumped by Stop and Reset; an entry with an older gen is dead
+	active  bool // armed and not yet fired (for one-shot timers)
+	stopped bool
+	pending ?Time // the time it fired or ticked, until Wait or Next takes it
+
+	// seq changes whenever pending is set or the timer is stopped or reset;
+	// Wait and Next sleep on it (see queue.Queue for the protocol).
+	seq atomic.Int32
+}
+
+// newState returns the state of a new armed timer and the address of its
+// wait word. The Mutex's value does not move and lives as long as any
+// handle, so the address stays good for whoever holds one.
+func newState() (sync.Mutex[timerState], unsafe.Ptr[atomic.Int32]) {
+	st := sync.NewMutex[timerState](timerState{active: true})
+	var w unsafe.Ptr[atomic.Int32]
+	st.With(func(s *timerState) { w = unsafe.Of(&s.seq) })
+	return st, w
+}
+
+// A timerReq asks the service thread to arm a timer, or (dead) reports
+// that Stop or Reset disarmed one, so the service knows when to sweep.
+type timerReq struct {
+	gen    int
+	when   int64 // runtime monotonic deadline
+	period int64 // > 0 for tickers
+	st     sync.Mutex[timerState]
+	f      ?sync.Mutex[timerFunc]
+	dead   bool
+}
+
+// timerFunc holds an AfterFunc callback behind the timer's shared mutex.
+type timerFunc struct {
+	f Box[func() & Owned & Sendable]
+}
+
+// Requests for the timer thread and due callbacks for the callback thread
+// wait in these two lists; each thread takes the whole list at once and
+// sleeps on the list's word while it is empty.
+var reqs = sync.NewMutex[Vec[?timerReq]](Vec[?timerReq]{})
+
+var reqSeq atomic.Int32
+
+var dueFuncs = sync.NewMutex[Vec[sync.Mutex[timerFunc]]](Vec[sync.Mutex[timerFunc]]{})
+
+var dueSeq atomic.Int32
+
+var timerStarted atomic.Int64
+
+func startTimer(move r timerReq) {
+	if timerStarted.Load() == 0 && timerStarted.CompareAndSwap(0, 1) {
+		// Both service threads run until the process exits.
+		t := thread.Spawn(new(move func() { serveTimers() }))
+		t.Detach()
+		f := thread.Spawn(new(move func() { serveFuncs() }))
+		f.Detach()
+	}
+	var slot ?timerReq = move r
+	reqs.With(func(q *Vec[?timerReq]) {
+		var e ?timerReq
+		mem.Swap(&e, &slot)
+		*q = append(*q, move e)
+	})
+	reqSeq.Add(1)
+	futexWake(&reqSeq)
+}
+
+// serveFuncs runs the AfterFunc callbacks that are due, one after another.
+func serveFuncs() {
+	for {
+		seq := dueSeq.Load()
+		var batch Vec[sync.Mutex[timerFunc]]
+		dueFuncs.With(func(q *Vec[sync.Mutex[timerFunc]]) { mem.Swap(&batch, q) })
+		if len(batch) == 0 {
+			futexWait(&dueSeq, seq, -1)
+			continue
+		}
+		for i := 0; i < len(batch); i++ {
+			batch[i].With(func(b *timerFunc) { b.f() })
+		}
+	}
+}
+
+// A timerEntry is an armed timer in the service's heap.
+type timerEntry struct {
+	gen    int
+	period int64
+	st     sync.Mutex[timerState]
+	f      ?sync.Mutex[timerFunc]
+}
+
+type heapItem struct {
+	when int64
+	slot int
+}
+
+// timerHeap is a min-heap of deadlines over a slab of entries. A Vec
+// cannot be shortened in place, so items and free keep a length of their
+// own (n, nfree) and reuse the elements past it.
+type timerHeap struct {
+	slots Vec[?timerEntry]
+	free  Vec[int]
+	nfree int
+	items Vec[heapItem]
+	n     int
+	dead  int // Stop/Reset reports since the last sweep
+}
+
+func (h *timerHeap) up(j int) {
+	for j > 0 {
+		i := (j - 1) / 2
+		if h.items[i].when <= h.items[j].when {
+			break
+		}
+		x := h.items[i]
+		h.items[i] = h.items[j]
+		h.items[j] = x
+		j = i
+	}
+}
+
+func (h *timerHeap) down(i int) {
+	n := h.n
+	for {
+		j := 2*i + 1
+		if j >= n {
+			break
+		}
+		if j2 := j + 1; j2 < n && h.items[j2].when < h.items[j].when {
+			j = j2
+		}
+		if h.items[i].when <= h.items[j].when {
+			break
+		}
+		x := h.items[i]
+		h.items[i] = h.items[j]
+		h.items[j] = x
+		i = j
+	}
+}
+
+func (h *timerHeap) freeSlot(slot int) {
+	h.slots[slot] = nil
+	if h.nfree < len(h.free) {
+		h.free[h.nfree] = slot
+	} else {
+		h.free = append(h.free, slot)
+	}
+	h.nfree++
+}
+
+func (h *timerHeap) push(when int64, move e timerEntry) {
+	slot := 0
+	if h.nfree > 0 {
+		h.nfree--
+		slot = h.free[h.nfree]
+		h.slots[slot] = e
+	} else {
+		slot = len(h.slots)
+		h.slots = append(h.slots, e)
+	}
+	it := heapItem{when: when, slot: slot}
+	if h.n < len(h.items) {
+		h.items[h.n] = it
+	} else {
+		h.items = append(h.items, it)
+	}
+	h.n++
+	h.up(h.n - 1)
+}
+
+// pop removes the earliest entry.
+func (h *timerHeap) pop() timerEntry {
+	slot := h.items[0].slot
+	h.n--
+	h.items[0] = h.items[h.n]
+	if h.n > 0 {
+		h.down(0)
+	}
+	e := h.slots[slot] ?? panic("time: empty timer slot")
+	h.freeSlot(slot)
+	return e
+}
+
+func entryLive(e *const timerEntry) bool {
+	live := false
+	gen := e.gen
+	e.st.With(func(s *timerState) { live = s.gen == gen && !s.stopped })
+	return live
+}
+
+// sweep drops the entries of stopped and reset timers.
+func (h *timerHeap) sweep() {
+	keep := Vec[heapItem]{}
+	for i := 0; i < h.n; i++ {
+		it := h.items[i]
+		alive := false
+		if e := h.slots[it.slot]; e != nil {
+			alive = entryLive(&e)
+		}
+		if alive {
+			keep = append(keep, it)
+		} else {
+			h.freeSlot(it.slot)
+		}
+	}
+	h.n = len(keep)
+	h.items = move keep
+	for i := h.n/2 - 1; i >= 0; i-- {
+		h.down(i)
+	}
+	if h.n == 0 {
+		// Give the slab back after a burst.
+		h.slots = Vec[?timerEntry]{}
+		h.free = Vec[int]{}
+		h.nfree = 0
+	}
+	h.dead = 0
+}
+
+func (h *timerHeap) add(move r timerReq) {
+	if r.dead {
+		h.dead++
+		if h.dead > 32 && h.dead*2 > h.n {
+			h.sweep()
+		}
+		return
+	}
+	h.push(r.when, timerEntry{gen: r.gen, period: r.period, st: r.st, f: r.f})
+}
+
+
+// takeReqs returns the requests that have arrived, waiting for one until
+// the runtime clock reaches deadline (< 0: no deadline); it returns none
+// when the deadline passed first.
+func takeReqs(deadline int64) Vec[?timerReq] {
+	for {
+		seq := reqSeq.Load()
+		var batch Vec[?timerReq]
+		reqs.With(func(q *Vec[?timerReq]) { mem.Swap(&batch, q) })
+		if len(batch) > 0 {
+			return batch
+		}
+		left := int64(-1)
+		if deadline >= 0 {
+			left = deadline - runtimeNano()
+			if left <= 0 {
+				return batch
+			}
+		}
+		futexWait(&reqSeq, seq, left)
+	}
+}
+
+// fire runs one due entry: records the time for Wait or Next (under the
+// timer's lock, so Stop and Reset never leave a stale one behind) and wakes
+// them, or hands its func to the callback thread. It returns true for a
+// ticker to re-arm.
+func fire(e *const timerEntry, due int64) bool {
+	live := false
+	gen := e.gen
+	isFunc := e.f != nil
+	periodic := e.period > 0
+	// Record the time the timer was due, like Go (Now() minus the delay).
+	v := Now().Add(Duration(due - runtimeNano()))
+	e.st.With(func(s *timerState) {
+		live = s.gen == gen && !s.stopped
+		if !live {
+			return
+		}
+		if !periodic {
+			s.active = false
+		}
+		if !isFunc && s.pending == nil {
+			s.pending = v
+		}
+		s.seq.Add(1)
+		futexWake(&s.seq)
+	})
+	if !live {
+		return false
+	}
+	if f := e.f; f != nil {
+		g := f // a capture loses the narrowing (08 L4)
+		dueFuncs.With(func(q *Vec[sync.Mutex[timerFunc]]) { *q = append(*q, g) })
+		dueSeq.Add(1)
+		futexWake(&dueSeq)
+	}
+	return periodic
+}
+
+func serveTimers() {
+	var h timerHeap
+	for {
+		deadline := int64(-1)
+		if h.n > 0 {
+			deadline = h.items[0].when
+		}
+		batch := takeReqs(deadline)
+		for i := 0; i < len(batch); i++ {
+			var r ?timerReq
+			mem.Swap(&r, &batch[i])
+			if r != nil {
+				h.add(move r)
+			}
+		}
+		now := runtimeNano()
+		for h.n > 0 && h.items[0].when <= now {
+			due := h.items[0].when
+			e := h.pop()
+			if fire(&e, due) {
+				// Re-arm a ticker; skip the ticks it fell behind on, as Go
+				// does, so the next one is in the future.
+				next := due + e.period
+				if next <= now {
+					next += ((now-next)/e.period + 1) * e.period
+				}
+				if next < due {
+					next = 1<<63 - 1
+				}
+				h.push(next, e)
+			}
+		}
+	}
+}
+
+// The Timer type represents a single event. A Timer must be created with
+// [NewTimer] or [AfterFunc]. Copies of a Timer share the timer.
+//
+// unsafe @assume: besides its shared state a Timer holds the address of the
+// wait word inside that state (see newState).
+unsafe @assume(Sendable, Shareable)
+type Timer struct {
+	st sync.Mutex[timerState]
+	w  unsafe.Ptr[atomic.Int32]
+	f  ?sync.Mutex[timerFunc]
+}
+
+// disarm stops the timer under its lock, drops a firing nobody has taken
+// yet, wakes whoever waits on it, and reports whether it was armed.
+func disarm(st sync.Mutex[timerState], stop bool) (was bool, gen int) {
+	st.With(func(s *timerState) {
+		was = s.active && !s.stopped
+		s.stopped = stop
+		s.active = !stop
+		s.gen++
+		gen = s.gen
+		s.pending = nil
+		s.seq.Add(1)
+		futexWake(&s.seq)
+	})
+	return
+}
+
+// Stop prevents the [Timer] from firing.
+// It returns true if the call stops the timer, false if the timer has already
+// expired or been stopped.
+//
+// For a func-based timer created with [AfterFunc](d, f),
+// if t.Stop returns false, then the timer has already expired
+// and the function f has been handed to the callback thread; Stop does not
+// wait for f to complete before returning.
+//
+// A Wait in progress returns false, and no Wait returns true after Stop
+// returns until the timer is Reset.
+func (t *Timer) Stop() bool {
+	was, gen := disarm(t.st, true)
+	if was {
+		startTimer(timerReq{gen: gen, when: 0, period: 0, st: t.st, f: nil, dead: true})
+	}
+	return was
+}
+
+// NewTimer creates a new Timer that will fire after at least duration d;
+// Wait for it with [Timer.Wait].
+func NewTimer(d Duration) Timer {
+	st, w := newState()
+	t := Timer{st: st, w: w, f: nil}
+	startTimer(timerReq{gen: 0, when: when(d), period: 0, st: t.st, f: nil, dead: false})
+	return t
+}
+
+// Wait blocks until the timer fires and returns true. It returns false,
+// at once or when it happens, if the timer is stopped, and also if it has
+// fired already and a Wait has returned true for that. Wait is for timers
+// made by NewTimer; an AfterFunc timer runs its function instead.
+func (t *const Timer) Wait() bool {
+	for {
+		seq := unsafe(t.w.Raw()).Load()
+		fired := false
+		over := false
+		t.st.With(func(s *timerState) {
+			if s.pending != nil {
+				s.pending = nil
+				fired = true
+			} else if !s.active {
+				over = true
+			}
+		})
+		if fired {
+			return true
+		}
+		if over {
+			return false
+		}
+		futexWait(unsafe(t.w.Raw()), seq, -1)
+	}
+}
+
+// Reset changes the timer to expire after duration d.
+// It returns true if the timer had been active, false if the timer had
+// expired or been stopped. A firing that no Wait has taken yet is dropped.
+func (t *Timer) Reset(d Duration) bool {
+	was, gen := disarm(t.st, false)
+	if was {
+		startTimer(timerReq{gen: gen, when: 0, period: 0, st: t.st, f: nil, dead: true})
+	}
+	startTimer(timerReq{gen: gen, when: when(d), period: 0, st: t.st, f: t.f, dead: false})
+	return was
+}
+
+// AfterFunc waits for the duration to elapse and then calls f on the timer
+// callback thread. It returns a [Timer] that can be used to cancel the call
+// using its Stop method.
+func AfterFunc(d Duration, move f Box[func() & Owned & Sendable]) Timer {
+	// Copies of the Timer and its armed requests share f: Reset may run it
+	// again, so its runs take turns on this mutex.
+	m := sync.NewMutex[timerFunc](timerFunc{f: move f})
+	st, w := newState()
+	t := Timer{st: st, w: w, f: m}
+	startTimer(timerReq{gen: 0, when: when(d), period: 0, st: t.st, f: m, dead: false})
+	return t
+}
+
+// A Ticker delivers “ticks” of a clock at intervals: [Ticker.Next] blocks
+// until the next one. Copies of a Ticker share the ticker.
+//
+// unsafe @assume: as for Timer.
+unsafe @assume(Sendable, Shareable)
+type Ticker struct {
+	st sync.Mutex[timerState]
+	w  unsafe.Ptr[atomic.Int32]
+}
+
+// NewTicker returns a new [Ticker] that ticks every d. The ticker will
+// adjust the time interval or drop ticks to make up for slow receivers.
+// The duration d must be greater than zero; if not, NewTicker will
+// panic.
+//
+// Unlike Go's, an unstopped Ticker keeps its heap entry until the
+// process exits; call Stop when done.
+func NewTicker(d Duration) Ticker {
+	if d <= 0 {
+		panic("non-positive interval for NewTicker")
+	}
+	st, w := newState()
+	t := Ticker{st: st, w: w}
+	startTimer(timerReq{gen: 0, when: when(d), period: int64(d), st: t.st, f: nil, dead: false})
+	return t
+}
+
+// Next blocks until the next tick and returns the time it was due. It
+// returns nil once the ticker is stopped, so a Ticker is an iterator:
+//
+//	for now := range &ticker { ... }
+func (t *Ticker) Next() ?Time {
+	for {
+		seq := unsafe(t.w.Raw()).Load()
+		var tick ?Time
+		over := false
+		t.st.With(func(s *timerState) {
+			if s.pending != nil {
+				tick = s.pending
+				s.pending = nil
+			} else if s.stopped {
+				over = true
+			}
+		})
+		if tick != nil {
+			return tick
+		}
+		if over {
+			return nil
+		}
+		futexWait(unsafe(t.w.Raw()), seq, -1)
+	}
+}
+
+// Stop turns off a ticker. After Stop there are no more ticks: a Next in
+// progress, and every later one, returns nil.
+func (t *Ticker) Stop() {
+	was, gen := disarm(t.st, true)
+	if was {
+		startTimer(timerReq{gen: gen, when: 0, period: 0, st: t.st, f: nil, dead: true})
+	}
+}
+
+// Reset stops a ticker and resets its period to the specified duration.
+// The next tick will arrive after the new period elapses. The duration d
+// must be greater than zero; if not, Reset will panic.
+func (t *Ticker) Reset(d Duration) {
+	if d <= 0 {
+		panic("non-positive interval for Ticker.Reset")
+	}
+	was, gen := disarm(t.st, false)
+	if was {
+		startTimer(timerReq{gen: gen, when: 0, period: 0, st: t.st, f: nil, dead: true})
+	}
+	startTimer(timerReq{gen: gen, when: when(d), period: int64(d), st: t.st, f: nil, dead: false})
+}

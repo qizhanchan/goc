@@ -1,0 +1,413 @@
+// Package zip provides support for reading and writing ZIP archives.
+// See the [ZIP specification] for details.
+//
+// This package does not support disk spanning.
+//
+// A note about ZIP64:
+//
+// To be backwards compatible the FileHeader has both 32 and 64 bit Size
+// fields. The 64 bit fields will always contain the correct value and
+// for normal archives both fields will be the same. For files requiring
+// the ZIP64 format the 32 bit fields will be 0xffffffff and the 64 bit
+// fields must be used instead.
+//
+// [ZIP specification]: https://support.pkware.com/pkzip/appnote
+//
+// Ported from Go's archive/zip (BSD license), adapted to goc:
+//   - File has a named field FileHeader (Go embeds it): f.FileHeader.Name.
+//   - Reader.File is a Vec[File] (Go: []*File); a File keeps a read-only
+//     borrow of the archive's io.ReaderAt, and File.Open does not borrow
+//     the File.
+//   - Writer borrows its io.Writer; Create/CreateHeader/CreateRaw return a
+//     FileWriter that borrows the Writer until the next Create or Close (Go
+//     returns an io.Writer with that validity rule). CreateHeader copies
+//     the header (Go keeps the pointer and fills in CRC and sizes later).
+//   - Only the Store and Deflate methods are supported: custom
+//     compressors/decompressors (Register*), Reader.Open (fs.FS), AddFS and
+//     OpenReader/ReadCloser are not implemented.
+package zip
+
+import (
+	"io/fs"
+	"path"
+	"time"
+)
+
+// Compression methods.
+const (
+	Store   uint16 = 0 // no compression
+	Deflate uint16 = 8 // DEFLATE compressed
+)
+
+const (
+	fileHeaderSignature      = 0x04034b50
+	directoryHeaderSignature = 0x02014b50
+	directoryEndSignature    = 0x06054b50
+	directory64LocSignature  = 0x07064b50
+	directory64EndSignature  = 0x06064b50
+	dataDescriptorSignature  = 0x08074b50 // de-facto standard; required by OS X Finder
+	fileHeaderLen            = 30         // + filename + extra
+	directoryHeaderLen       = 46         // + filename + extra + comment
+	directoryEndLen          = 22         // + comment
+	dataDescriptorLen        = 16         // four uint32: descriptor signature, crc32, compressed size, size
+	dataDescriptor64Len      = 24         // two uint32: signature, crc32 | two uint64: compressed size, size
+	directory64LocLen        = 20         //
+	directory64EndLen        = 56         // + extra
+
+	// Constants for the first byte in CreatorVersion.
+	creatorFAT    = 0
+	creatorUnix   = 3
+	creatorNTFS   = 11
+	creatorVFAT   = 14
+	creatorMacOSX = 19
+
+	// Version numbers.
+	zipVersion20 = 20 // 2.0
+	zipVersion45 = 45 // 4.5 (reads and writes zip64 archives)
+
+	// Limits for non zip64 files.
+	uint16max = (1 << 16) - 1
+	uint32max = (1 << 32) - 1
+
+	// Extra header IDs.
+	zip64ExtraID       = 0x0001 // Zip64 extended information
+	ntfsExtraID        = 0x000a // NTFS
+	unixExtraID        = 0x000d // UNIX
+	extTimeExtraID     = 0x5455 // Extended timestamp
+	infoZipUnixExtraID = 0x5855 // Info-ZIP Unix extension
+)
+
+// FileHeader describes a file within a ZIP file.
+// See the [ZIP specification] for details.
+//
+// [ZIP specification]: https://support.pkware.com/pkzip/appnote
+type FileHeader struct {
+	// Name is the name of the file.
+	//
+	// It must be a relative path, not start with a drive letter (such as "C:"),
+	// and must use forward slashes instead of back slashes. A trailing slash
+	// indicates that this file is a directory and should have no data.
+	Name string
+
+	// Comment is any arbitrary user-defined string shorter than 64KiB.
+	Comment string
+
+	// NonUTF8 indicates that Name and Comment are not encoded in UTF-8.
+	NonUTF8 bool
+
+	CreatorVersion uint16
+	ReaderVersion  uint16
+	Flags          uint16
+
+	// Method is the compression method. If zero, Store is used.
+	Method uint16
+
+	// Modified is the modified time of the file.
+	Modified time.Time
+
+	// ModifiedTime is an MS-DOS-encoded time.
+	//
+	// Deprecated: Use Modified instead.
+	ModifiedTime uint16
+
+	// ModifiedDate is an MS-DOS-encoded date.
+	//
+	// Deprecated: Use Modified instead.
+	ModifiedDate uint16
+
+	// CRC32 is the CRC32 checksum of the file content.
+	CRC32 uint32
+
+	// CompressedSize is the compressed size of the file in bytes.
+	//
+	// Deprecated: Use CompressedSize64 instead.
+	CompressedSize uint32
+
+	// UncompressedSize is the uncompressed size of the file in bytes.
+	//
+	// Deprecated: Use UncompressedSize64 instead.
+	UncompressedSize uint32
+
+	// CompressedSize64 is the compressed size of the file in bytes.
+	CompressedSize64 uint64
+
+	// UncompressedSize64 is the uncompressed size of the file in bytes.
+	UncompressedSize64 uint64
+
+	Extra         Vec[byte]
+	ExternalAttrs uint32 // Meaning depends on CreatorVersion
+}
+
+// clone returns a copy of h.
+func (h FileHeader) clone() FileHeader {
+	return FileHeader{
+		Name:               h.Name,
+		Comment:            h.Comment,
+		NonUTF8:            h.NonUTF8,
+		CreatorVersion:     h.CreatorVersion,
+		ReaderVersion:      h.ReaderVersion,
+		Flags:              h.Flags,
+		Method:             h.Method,
+		Modified:           h.Modified,
+		ModifiedTime:       h.ModifiedTime,
+		ModifiedDate:       h.ModifiedDate,
+		CRC32:              h.CRC32,
+		CompressedSize:     h.CompressedSize,
+		UncompressedSize:   h.UncompressedSize,
+		CompressedSize64:   h.CompressedSize64,
+		UncompressedSize64: h.UncompressedSize64,
+		Extra:              append(Vec[byte]{}, h.Extra...),
+		ExternalAttrs:      h.ExternalAttrs,
+	}
+}
+
+// FileInfo returns an fs.FileInfo for the [FileHeader]. (goc: it holds
+// a copy of the header's name, size, mode and time; Sys returns nil.)
+func (h FileHeader) FileInfo() Box[fs.FileInfo] {
+	mt := h.Modified.UTC()
+	if h.Modified.IsZero() {
+		mt = h.ModTime()
+	}
+	size := int64(h.UncompressedSize)
+	if h.UncompressedSize64 > 0 {
+		size = int64(h.UncompressedSize64)
+	}
+	return new(headerFileInfo{name: path.Base(h.Name), size: size, mode: h.Mode(), modTime: mt})
+}
+
+// headerFileInfo implements [fs.FileInfo].
+type headerFileInfo struct {
+	name    string
+	size    int64
+	mode    fs.FileMode
+	modTime time.Time
+}
+
+func (fi headerFileInfo) Name() string       { return fi.name }
+func (fi headerFileInfo) Size() int64        { return fi.size }
+func (fi headerFileInfo) IsDir() bool        { return fi.mode.IsDir() }
+func (fi headerFileInfo) ModTime() time.Time { return fi.modTime }
+func (fi headerFileInfo) Mode() fs.FileMode  { return fi.mode }
+func (fi headerFileInfo) Type() fs.FileMode  { return fi.mode.Type() }
+
+// FileInfoHeader creates a partially-populated [FileHeader] from an
+// fs.FileInfo.
+// Because fs.FileInfo's Name method returns only the base name of
+// the file it describes, it may be necessary to modify the Name field
+// of the returned header to provide the full path name of the file.
+// If compression is desired, callers should set the FileHeader.Method
+// field; it is unset by default.
+func FileInfoHeader(fi fs.FileInfo) (FileHeader, error) {
+	size := fi.Size()
+	fh := FileHeader{
+		Name:               fi.Name(),
+		UncompressedSize64: uint64(size),
+	}
+	fh.SetModTime(fi.ModTime())
+	fh.SetMode(fi.Mode())
+	if fh.UncompressedSize64 > uint32max {
+		fh.UncompressedSize = uint32max
+	} else {
+		fh.UncompressedSize = uint32(fh.UncompressedSize64)
+	}
+	return fh, nil
+}
+
+type directoryEnd struct {
+	diskNbr            uint32 // unused
+	dirDiskNbr         uint32 // unused
+	dirRecordsThisDisk uint64 // unused
+	directoryRecords   uint64
+	directorySize      uint64
+	directoryOffset    uint64 // relative to file
+	commentLen         uint16
+	comment            string
+}
+
+// timeZone returns a *time.Location based on the provided offset.
+// If the offset is non-sensible, then this uses an offset of zero.
+func timeZone(move offset time.Duration) time.Location {
+	const minOffset = -12 * time.Hour  // E.g., Baker island at -12:00
+	const maxOffset = 14 * time.Hour   // E.g., Line island at +14:00
+	const offsetAlias = 15 * time.Minute // E.g., Nepal at +5:45
+	offset = offset.Round(offsetAlias)
+	if offset < minOffset || maxOffset < offset {
+		offset = 0
+	}
+	return time.FixedZone("", int(offset/time.Second))
+}
+
+// msDosTimeToTime converts an MS-DOS date and time into a time.Time.
+// The resolution is 2s.
+// See: https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-dosdatetimetofiletime
+func msDosTimeToTime(dosDate, dosTime uint16) time.Time {
+	return time.Date(
+		// date bits 0-4: day of month; 5-8: month; 9-15: years since 1980
+		int(dosDate>>9+1980),
+		time.Month(dosDate>>5&0xf),
+		int(dosDate&0x1f),
+
+		// time bits 0-4: second/2; 5-10: minute; 11-15: hour
+		int(dosTime>>11),
+		int(dosTime>>5&0x3f),
+		int(dosTime&0x1f*2),
+		0, // nanoseconds
+
+		time.UTC,
+	)
+}
+
+// timeToMsDosTime converts a time.Time to an MS-DOS date and time.
+// The resolution is 2s.
+// See: https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-filetimetodosdatetime
+func timeToMsDosTime(t time.Time) (uint16, uint16) {
+	fDate := uint16(t.Day() + int(t.Month())<<5 + (t.Year()-1980)<<9)
+	fTime := uint16(t.Second()/2 + t.Minute()<<5 + t.Hour()<<11)
+	return fDate, fTime
+}
+
+// ModTime returns the modification time in UTC using the legacy
+// [FileHeader.ModifiedDate] and [FileHeader.ModifiedTime] fields.
+//
+// Deprecated: Use [FileHeader.Modified] instead.
+func (h FileHeader) ModTime() time.Time {
+	return msDosTimeToTime(h.ModifiedDate, h.ModifiedTime)
+}
+
+// SetModTime sets the [FileHeader.Modified], [FileHeader.ModifiedTime], and [FileHeader.ModifiedDate] fields
+// to the given time in UTC.
+//
+// Deprecated: Use [FileHeader.Modified] instead.
+func (h *FileHeader) SetModTime(t time.Time) {
+	u := t.UTC() // Convert to UTC for compatibility
+	h.Modified = u
+	d, tm := timeToMsDosTime(u)
+	h.ModifiedDate = d
+	h.ModifiedTime = tm
+}
+
+const (
+	// Unix constants. The specification doesn't mention them,
+	// but these seem to be the values agreed on by tools.
+	s_IFMT   = 0xf000
+	s_IFSOCK = 0xc000
+	s_IFLNK  = 0xa000
+	s_IFREG  = 0x8000
+	s_IFBLK  = 0x6000
+	s_IFDIR  = 0x4000
+	s_IFCHR  = 0x2000
+	s_IFIFO  = 0x1000
+	s_ISUID  = 0x800
+	s_ISGID  = 0x400
+	s_ISVTX  = 0x200
+
+	msdosDir      = 0x10
+	msdosReadOnly = 0x01
+)
+
+// Mode returns the permission and mode bits for the [FileHeader].
+func (h FileHeader) Mode() fs.FileMode {
+	var mode fs.FileMode
+	switch h.CreatorVersion >> 8 {
+	case creatorUnix, creatorMacOSX:
+		mode = unixModeToFileMode(h.ExternalAttrs >> 16)
+	case creatorNTFS, creatorVFAT, creatorFAT:
+		mode = msdosModeToFileMode(h.ExternalAttrs)
+	}
+	if len(h.Name) > 0 && h.Name[len(h.Name)-1] == '/' {
+		mode |= fs.ModeDir
+	}
+	return mode
+}
+
+// SetMode changes the permission and mode bits for the [FileHeader].
+func (h *FileHeader) SetMode(mode fs.FileMode) {
+	h.CreatorVersion = h.CreatorVersion&0xff | creatorUnix<<8
+	h.ExternalAttrs = fileModeToUnixMode(mode) << 16
+
+	// set MSDOS attributes too, as the original zip does.
+	if mode&fs.ModeDir != 0 {
+		h.ExternalAttrs |= msdosDir
+	}
+	if mode&0200 == 0 {
+		h.ExternalAttrs |= msdosReadOnly
+	}
+}
+
+// hasDataDescriptor reports whether the file has a data descriptor.
+func (h FileHeader) hasDataDescriptor() bool {
+	return h.Flags&0x8 != 0
+}
+
+func msdosModeToFileMode(m uint32) fs.FileMode {
+	var mode fs.FileMode
+	if m&msdosDir != 0 {
+		mode = fs.ModeDir | 0777
+	} else {
+		mode = 0666
+	}
+	if m&msdosReadOnly != 0 {
+		mode &^= 0222
+	}
+	return mode
+}
+
+func fileModeToUnixMode(mode fs.FileMode) uint32 {
+	var m uint32
+	switch mode & fs.ModeType {
+	case fs.ModeDir:
+		m = s_IFDIR
+	case fs.ModeSymlink:
+		m = s_IFLNK
+	case fs.ModeNamedPipe:
+		m = s_IFIFO
+	case fs.ModeSocket:
+		m = s_IFSOCK
+	case fs.ModeDevice:
+		m = s_IFBLK
+	case fs.ModeDevice | fs.ModeCharDevice:
+		m = s_IFCHR
+	default:
+		m = s_IFREG
+	}
+	if mode&fs.ModeSetuid != 0 {
+		m |= s_ISUID
+	}
+	if mode&fs.ModeSetgid != 0 {
+		m |= s_ISGID
+	}
+	if mode&fs.ModeSticky != 0 {
+		m |= s_ISVTX
+	}
+	return m | uint32(mode&0777)
+}
+
+func unixModeToFileMode(m uint32) fs.FileMode {
+	mode := fs.FileMode(m & 0777)
+	switch m & s_IFMT {
+	case s_IFBLK:
+		mode |= fs.ModeDevice
+	case s_IFCHR:
+		mode |= fs.ModeDevice | fs.ModeCharDevice
+	case s_IFDIR:
+		mode |= fs.ModeDir
+	case s_IFIFO:
+		mode |= fs.ModeNamedPipe
+	case s_IFLNK:
+		mode |= fs.ModeSymlink
+	case s_IFREG:
+		// nothing to do
+	case s_IFSOCK:
+		mode |= fs.ModeSocket
+	}
+	if m&s_ISGID != 0 {
+		mode |= fs.ModeSetgid
+	}
+	if m&s_ISUID != 0 {
+		mode |= fs.ModeSetuid
+	}
+	if m&s_ISVTX != 0 {
+		mode |= fs.ModeSticky
+	}
+	return mode
+}

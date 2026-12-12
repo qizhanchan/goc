@@ -1,0 +1,241 @@
+// std/eventloop: timers (order, cancel), a wake from another thread, a TCP
+// round trip on one loop with a nonblocking dial, and a Group of three
+// loops sharing one port.
+package main
+
+import (
+	"eventloop"
+	"fmt"
+	"net/netip"
+	"sync/atomic"
+	"thread"
+	"time"
+)
+
+func timers() {
+	l, err := eventloop.New()
+	if err != nil {
+		fmt.Println("new:", err)
+		return
+	}
+	l.After(30*time.Millisecond, 3)
+	l.After(10*time.Millisecond, 1)
+	t2 := l.After(20*time.Millisecond, 2)
+	l.After(0, 0)
+	fmt.Println("cancel 2:", l.Cancel(t2), "again:", l.Cancel(t2))
+	var evs Vec[eventloop.Event]
+	got := 0
+	for got < 3 {
+		l.Poll(&evs, -1)
+		for _, ev := range evs {
+			fmt.Println("timer", ev.Token, ev.Timer)
+			got++
+		}
+	}
+	l.Close()
+}
+
+func wake() {
+	l, err := eventloop.New()
+	if err != nil {
+		return
+	}
+	w, err := l.NewWaker(42)
+	if err != nil {
+		fmt.Println("waker:", err)
+		return
+	}
+	h := thread.Spawn(new(move func() {
+		time.Sleep(5 * time.Millisecond)
+		w.Wake()
+	}))
+	var evs Vec[eventloop.Event]
+	for len(evs) == 0 {
+		l.Poll(&evs, time.Second)
+	}
+	fmt.Println("woken", evs[0].Token, evs[0].Woken)
+	h.Join()
+	l.Close()
+	_, err = l.NewWaker(1)
+	fmt.Println("waker on a closed loop:", err)
+}
+
+// echo: a listener, a dialed client and the accepted server end, all on
+// one loop. Tokens: 0 listener, 1 client, 2 server end.
+func echo() {
+	l, _ := eventloop.New()
+	ln, err := eventloop.ListenTCP(netip.MustParseAddrPort("127.0.0.1:0"), false)
+	if err != nil {
+		fmt.Println("listen:", err)
+		return
+	}
+	l.Register(ln.Fd(), 0, eventloop.Readable)
+	cl, err := eventloop.DialTCP(ln.Addr())
+	if err != nil {
+		fmt.Println("dial:", err)
+		return
+	}
+	l.Register(cl.Fd(), 1, eventloop.Readable|eventloop.Writable)
+	sv := eventloop.TCPConn{} // closed until a connection is accepted
+	haveSv := false
+	sent := false
+	var evs Vec[eventloop.Event]
+	buf := make(Vec[byte], 64)
+	done := false
+	for !done {
+		l.Poll(&evs, time.Second)
+		for _, ev := range evs {
+			if ev.Token == 0 {
+				for {
+					c, err := ln.Accept()
+					if err != nil { // ErrWouldBlock: nothing more to accept
+						break
+					}
+					sv = move c
+					haveSv = true
+					l.Register(sv.Fd(), 2, eventloop.Readable)
+				}
+			} else if ev.Token == 1 && ev.Writable && !sent {
+				if err := cl.Connected(); err != nil {
+					fmt.Println("connect:", err)
+					return
+				}
+				ping := Vec[byte]("ping")
+				cl.Write(ping[:])
+				sent = true
+			} else if ev.Token == 2 && haveSv {
+				for {
+					n, err := sv.Read(buf[:])
+					if err == eventloop.ErrWouldBlock || n == 0 {
+						break
+					}
+					fmt.Println("server got", string(buf[:n]))
+					sv.Write(buf[:n])
+				}
+			} else if ev.Token == 1 && ev.Readable {
+				n, err := cl.Read(buf[:])
+				if err == nil && n > 0 {
+					fmt.Println("client got", string(buf[:n]))
+					done = true
+				}
+			}
+		}
+	}
+	fmt.Println("peer of client is listener:", cl.RemoteAddr() == ln.Addr())
+	cl.Close()
+	sv.Close()
+	ln.Close()
+	_, err = sv.Read(buf[:])
+	fmt.Println("read after close:", err)
+	bad, err := eventloop.DialTCP(netip.MustParseAddrPort("127.0.0.1:1"))
+	if err == nil {
+		l.Register(bad.Fd(), 9, eventloop.Writable)
+		for len(evs) == 0 || evs[0].Token != 9 {
+			l.Poll(&evs, time.Second)
+		}
+		fmt.Println("dial port 1 refused:", bad.Connected() != nil)
+		bad.Close()
+	} else {
+		fmt.Println("dial port 1 refused:", true)
+	}
+	l.Close()
+}
+
+// group: three server loops and a client thread; each server loop reads one
+// byte from every connection it gets.
+func group() {
+	g, err := eventloop.NewGroup(netip.MustParseAddrPort("127.0.0.1:0"), 3)
+	if err != nil {
+		fmt.Println("group:", err)
+		return
+	}
+	const conns = 9
+	var served atomic.Int64
+	var counts [3]atomic.Int64
+	thread.Parallel(4, func(i int) {
+		if i == 3 {
+			var cs Vec[eventloop.TCPConn]
+			for j := 0; j < conns; j++ {
+				c, err := eventloop.DialTCP(g.Addr())
+				if err != nil {
+					fmt.Println("dial:", err)
+					return
+				}
+				cs = append(cs, move c)
+			}
+			// The dials complete in the background; wait until each can
+			// write, then send one byte.
+			l, _ := eventloop.New()
+			for j := 0; j < len(cs); j++ {
+				l.Register(cs[j].Fd(), uint64(j), eventloop.Writable)
+			}
+			var evs Vec[eventloop.Event]
+			sent := 0
+			var done [conns]bool
+			for sent < conns {
+				l.Poll(&evs, time.Second)
+				for _, ev := range evs {
+					if !done[ev.Token] {
+						done[ev.Token] = true
+						x := Vec[byte]("x")
+						cs[ev.Token].Write(x[:])
+						sent++
+					}
+				}
+			}
+			for served.Load() < conns {
+				time.Sleep(time.Millisecond)
+			}
+			for j := 0; j < len(cs); j++ {
+				cs[j].Close()
+			}
+			l.Close()
+			return
+		}
+		ln, err := g.Listener(i)
+		if err != nil {
+			fmt.Println("listener:", err)
+			return
+		}
+		l, _ := eventloop.New()
+		ln.Register(&l, 1000)
+		var mine Vec[eventloop.TCPConn]
+		var evs Vec[eventloop.Event]
+		buf := make(Vec[byte], 8)
+		for served.Load() < conns {
+			l.Poll(&evs, 10*time.Millisecond)
+			for _, ev := range evs {
+				if ev.Token == 1000 {
+					for {
+						c, err := ln.Accept()
+						if err != nil {
+							break
+						}
+						l.Register(c.Fd(), uint64(len(mine)), eventloop.Readable)
+						mine = append(mine, move c)
+					}
+				} else {
+					n, _ := mine[ev.Token].Read(buf[:])
+					if n == 1 {
+						served.Add(1)
+						counts[i].Add(1)
+					}
+				}
+			}
+		}
+		for j := 0; j < len(mine); j++ {
+			mine[j].Close()
+		}
+		ln.Close()
+		l.Close()
+	})
+	fmt.Println("group served", served.Load(), "total", counts[0].Load()+counts[1].Load()+counts[2].Load())
+	g.Close()
+}
+
+func main() {
+	timers()
+	wake()
+	echo()
+	group()
+}

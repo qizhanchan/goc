@@ -1,0 +1,359 @@
+package main
+
+import (
+	"database/mysql"
+	"database/redis"
+	"database/sql"
+	"encoding/json"
+	"strconv"
+	"time"
+)
+
+// DB is the shop's database handle: package sql over the MySQL driver.
+// Tx is one of its transactions.
+type DB = sql.DB[mysql.Conn]
+type Tx = sql.Tx[mysql.Conn]
+
+// Prices are integer cents: no floating point for money.
+type Product struct {
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	PriceCents int64  `json:"price_cents"`
+	Stock      int64  `json:"stock"`
+	CreatedAt  string `json:"created_at"`
+	UpdatedAt  string `json:"updated_at"`
+}
+
+type Order struct {
+	ID         int64  `json:"id"`
+	ProductID  int64  `json:"product_id"`
+	Quantity   int64  `json:"quantity"`
+	TotalCents int64  `json:"total_cents"`
+	Status     string `json:"status"`
+	CreatedAt  string `json:"created_at"`
+	UpdatedAt  string `json:"updated_at"`
+}
+
+const schemaProducts = `CREATE TABLE IF NOT EXISTS products (
+  id          BIGINT PRIMARY KEY AUTO_INCREMENT,
+  name        VARCHAR(200) NOT NULL,
+  price_cents BIGINT NOT NULL,
+  stock       BIGINT NOT NULL,
+  created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+)`
+
+const schemaOrders = `CREATE TABLE IF NOT EXISTS orders (
+  id          BIGINT PRIMARY KEY AUTO_INCREMENT,
+  product_id  BIGINT NOT NULL,
+  quantity    BIGINT NOT NULL,
+  total_cents BIGINT NOT NULL,
+  status      VARCHAR(16) NOT NULL,
+  created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX (product_id)
+)`
+
+const productCols = "id, name, price_cents, stock, created_at, updated_at"
+const orderCols = "id, product_id, quantity, total_cents, status, created_at, updated_at"
+
+// Cached entries live for this long; writes delete them.
+const cacheTTL = 60 * time.Second
+
+func productKey(id int64) string { return "shop:product:" + strconv.FormatInt(id, 10) }
+func orderKey(id int64) string   { return "shop:order:" + strconv.FormatInt(id, 10) }
+
+// scanProduct reads a product row; nil if the query found none.
+func scanProduct(row *sql.Row) (?Product, error) {
+	var p Product
+	err := row.Scan(&p.ID, &p.Name, &p.PriceCents, &p.Stock, &p.CreatedAt, &p.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return _, err
+	}
+	return p, nil
+}
+
+func scanOrder(row *sql.Row) (?Order, error) {
+	var o Order
+	err := row.Scan(&o.ID, &o.ProductID, &o.Quantity, &o.TotalCents, &o.Status, &o.CreatedAt, &o.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return _, err
+	}
+	return o, nil
+}
+
+const selectProduct = "SELECT " + productCols + " FROM products WHERE id = ?"
+const selectOrder = "SELECT " + orderCols + " FROM orders WHERE id = ?"
+
+async func migrate(db *const DB) error {
+	if _, err := await db.Exec(schemaProducts); err != nil {
+		return err
+	}
+	_, err := await db.Exec(schemaOrders)
+	return err
+}
+
+// --- products ---
+
+async func loadProduct(db *const DB, id int64) (?Product, error) {
+	row := await db.QueryRow(selectProduct, id)
+	return scanProduct(&row)
+}
+
+// productJSON is the cache-aside read: Redis first, then MySQL, filling
+// the cache. hit reports where the answer came from; found is false for a
+// product that does not exist (absences are not cached).
+async func productJSON(db *const DB, cache *const redis.Client, id int64, out *Vec[byte]) (bool, bool, error) {
+	if v, err := await cache.Get(productKey(id)); err == nil && v != nil {
+		*out = move v
+		return true, true, nil
+	}
+	p, err := await loadProduct(db, id)
+	if err != nil {
+		return false, false, err
+	}
+	if p == nil {
+		return false, false, nil
+	}
+	b, jerr := json.Marshal(&p)
+	if jerr != nil {
+		return false, false, jerr
+	}
+	_ = await cache.Set(productKey(id), b[:], cacheTTL) // a cache that is down only slows reads
+	out.Clear()
+	*out = append(*out, b[:]...)
+	return true, false, nil
+}
+
+async func listProducts(db *const DB, limit int64, offset int64) (Vec[Product], error) {
+	rows, err := await db.Query("SELECT "+productCols+" FROM products ORDER BY id LIMIT ? OFFSET ?", limit, offset)
+	if err != nil {
+		return _, err
+	}
+	out := Vec[Product]{}
+	for await rows.Next() {
+		var p Product
+		if err := rows.Scan(&p.ID, &p.Name, &p.PriceCents, &p.Stock, &p.CreatedAt, &p.UpdatedAt); err != nil {
+			return _, err
+		}
+		out = append(out, move p)
+	}
+	if err := rows.Err(); err != nil {
+		return _, err
+	}
+	return out, nil
+}
+
+async func createProduct(db *const DB, in *const productInput) (int64, error) {
+	r, err := await db.Exec("INSERT INTO products (name, price_cents, stock) VALUES (?, ?, ?)", in.Name, in.PriceCents, in.Stock)
+	if err != nil {
+		return 0, err
+	}
+	return r.LastInsertId()
+}
+
+async func updateProduct(db *const DB, cache *const redis.Client, id int64, in *const productInput) (bool, error) {
+	r, err := await db.Exec("UPDATE products SET name = ?, price_cents = ?, stock = ? WHERE id = ?", in.Name, in.PriceCents, in.Stock, id)
+	if err != nil {
+		return false, err
+	}
+	_, _ = await cache.Del(productKey(id))
+	if n, _ := r.RowsAffected(); n == 0 {
+		// Unchanged values also report 0: tell "not found" apart.
+		p, err2 := await loadProduct(db, id)
+		return p != nil, err2
+	}
+	return true, nil
+}
+
+async func deleteProduct(db *const DB, cache *const redis.Client, id int64) (int, error) {
+	row := await db.QueryRow("SELECT COUNT(*) FROM orders WHERE product_id = ?", id)
+	var n int64
+	if err := row.Scan(&n); err != nil {
+		return 500, err
+	}
+	if n > 0 {
+		return 409, nil
+	}
+	r, err := await db.Exec("DELETE FROM products WHERE id = ?", id)
+	if err != nil {
+		return 500, err
+	}
+	_, _ = await cache.Del(productKey(id))
+	if k, _ := r.RowsAffected(); k == 0 {
+		return 404, nil
+	}
+	return 204, nil
+}
+
+// --- orders ---
+
+async func loadOrder(db *const DB, id int64) (?Order, error) {
+	row := await db.QueryRow(selectOrder, id)
+	return scanOrder(&row)
+}
+
+async func orderJSON(db *const DB, cache *const redis.Client, id int64, out *Vec[byte]) (bool, bool, error) {
+	if v, err := await cache.Get(orderKey(id)); err == nil && v != nil {
+		*out = move v
+		return true, true, nil
+	}
+	o, err := await loadOrder(db, id)
+	if err != nil {
+		return false, false, err
+	}
+	if o == nil {
+		return false, false, nil
+	}
+	b, jerr := json.Marshal(&o)
+	if jerr != nil {
+		return false, false, jerr
+	}
+	_ = await cache.Set(orderKey(id), b[:], cacheTTL)
+	out.Clear()
+	*out = append(*out, b[:]...)
+	return true, false, nil
+}
+
+async func listOrders(db *const DB, limit int64, offset int64) (Vec[Order], error) {
+	rows, err := await db.Query("SELECT "+orderCols+" FROM orders ORDER BY id LIMIT ? OFFSET ?", limit, offset)
+	if err != nil {
+		return _, err
+	}
+	out := Vec[Order]{}
+	for await rows.Next() {
+		var o Order
+		if err := rows.Scan(&o.ID, &o.ProductID, &o.Quantity, &o.TotalCents, &o.Status, &o.CreatedAt, &o.UpdatedAt); err != nil {
+			return _, err
+		}
+		out = append(out, move o)
+	}
+	if err := rows.Err(); err != nil {
+		return _, err
+	}
+	return out, nil
+}
+
+// placeOrder takes stock and records the order in one transaction. It
+// returns the new order's id, or a status for the client: 404 (no such
+// product), 409 (not enough stock). A return before Commit drops tx, which
+// rolls it back (sql.Tx's drop).
+async func placeOrder(db *const DB, cache *const redis.Client, productID int64, qty int64) (int64, int, error) {
+	tx, err := await db.Begin()
+	if err != nil {
+		return 0, 500, err
+	}
+	row := await tx.QueryRow(selectProduct+" FOR UPDATE", productID)
+	p, perr := scanProduct(&row)
+	if perr != nil {
+		return 0, 500, perr
+	}
+	if p == nil {
+		return 0, 404, nil
+	}
+	if p.Stock < qty {
+		return 0, 409, nil
+	}
+	if _, err := await tx.Exec("UPDATE products SET stock = stock - ? WHERE id = ?", qty, productID); err != nil {
+		return 0, 500, err
+	}
+	r, err2 := await tx.Exec("INSERT INTO orders (product_id, quantity, total_cents, status) VALUES (?, ?, ?, ?)", productID, qty, p.PriceCents*qty, "pending")
+	if err2 != nil {
+		return 0, 500, err2
+	}
+	if err := await tx.Commit(); err != nil {
+		return 0, 500, err
+	}
+	_, _ = await cache.Del(productKey(productID)) // its stock changed
+	id, _ := r.LastInsertId()
+	return id, 201, nil
+}
+
+// validNext: pending → paid → shipped; pending or paid → cancelled.
+func validNext(from string, to string) bool {
+	switch to {
+	case "paid":
+		return from == "pending"
+	case "shipped":
+		return from == "paid"
+	case "cancelled":
+		return from == "pending" || from == "paid"
+	}
+	return false
+}
+
+// setOrderStatus moves an order to status; cancelling gives the stock
+// back. It returns a status for the client: 200, 404, or 409 (a move the
+// order's state does not allow).
+async func setOrderStatus(db *const DB, cache *const redis.Client, id int64, status string) (int, error) {
+	tx, err := await db.Begin()
+	if err != nil {
+		return 500, err
+	}
+	row := await tx.QueryRow(selectOrder+" FOR UPDATE", id)
+	o, oerr := scanOrder(&row)
+	if oerr != nil {
+		return 500, oerr
+	}
+	if o == nil {
+		return 404, nil
+	}
+	if !validNext(o.Status, status) {
+		return 409, nil
+	}
+	if _, err := await tx.Exec("UPDATE orders SET status = ? WHERE id = ?", status, id); err != nil {
+		return 500, err
+	}
+	if status == "cancelled" {
+		if _, err := await tx.Exec("UPDATE products SET stock = stock + ? WHERE id = ?", o.Quantity, o.ProductID); err != nil {
+				return 500, err
+		}
+	}
+	if err := await tx.Commit(); err != nil {
+		return 500, err
+	}
+	_, _ = await cache.Del(orderKey(id))
+	if status == "cancelled" {
+		_, _ = await cache.Del(productKey(o.ProductID))
+	}
+	return 200, nil
+}
+
+// deleteOrder removes a pending or cancelled order (a pending one gives
+// its stock back). 204, 404, or 409.
+async func deleteOrder(db *const DB, cache *const redis.Client, id int64) (int, error) {
+	tx, err := await db.Begin()
+	if err != nil {
+		return 500, err
+	}
+	row := await tx.QueryRow(selectOrder+" FOR UPDATE", id)
+	o, oerr := scanOrder(&row)
+	if oerr != nil {
+		return 500, oerr
+	}
+	if o == nil {
+		return 404, nil
+	}
+	if o.Status != "pending" && o.Status != "cancelled" {
+		return 409, nil
+	}
+	if _, err := await tx.Exec("DELETE FROM orders WHERE id = ?", id); err != nil {
+		return 500, err
+	}
+	if o.Status == "pending" {
+		if _, err := await tx.Exec("UPDATE products SET stock = stock + ? WHERE id = ?", o.Quantity, o.ProductID); err != nil {
+				return 500, err
+		}
+	}
+	if err := await tx.Commit(); err != nil {
+		return 500, err
+	}
+	_, _ = await cache.Del(orderKey(id), productKey(o.ProductID))
+	return 204, nil
+}

@@ -1,0 +1,146 @@
+# Concurrency and Asynchronous Standard Library Design
+
+Per `Spec26` and `Spec27`, the goc language itself has no built-in goroutines, channels, `select`, or runtime scheduler: the only execution unit recognized by the language is the OS thread (`Spec26.1.2`), and async capability consists solely of the compiler transforming `async`/`await` into stackless state-machine frames and providing a minimal protocol (`Spec27.3.8`). Thread management, blocking queues, event loops, executors, and the async networking/database ecosystem are all designed and evolved as part of the standard library.
+
+## 1. OS Threads and Synchronization Primitives
+
+### 1.1 `std/thread`: Pure-Library Thread Entry Points
+
+`std/thread` is written entirely in goc and operates solely through runtime-wrapped platform thread primitives (`goc_os_thread_spawn`/`join`/`detach`/`num_cpu`), with no special compiler treatment whatsoever; all cross-thread safety boundaries are expressed via `Owned`, `Sendable`, and `Shareable` constraints on function signatures (`Spec26.1.3`).
+
+| API | Signature Highlights | Semantics and Engineering Considerations |
+|---|---|---|
+| `Spawn` / `SpawnStack` | `move f Box[func() & Owned & Sendable]`, returns `Handle` | Internally wraps the closure and passes it to the OS thread via `unsafe.Leak` and `unsafe.FuncOf`; the new thread retrieves, executes, and destroys it via `unsafe.Adopt`. `SpawnStack` allows explicitly specifying stack size for deep recursion or C stack overhead. `Handle` holds an `atomic.Uintptr` (move-only), and `Join`/`Detach` guarantee idempotency via `Swap(0)`. |
+| `Parallel` | `Parallel(n int, body func(i int) & Shareable)` | Fork-join entry point: spawns exactly `n-1` worker threads (not capped by CPU core count, making role-based partitioning convenient), runs index 0 on the calling thread, and waits for all threads to finish before returning. Because the callback does not outlive the call, it can safely borrow the caller's local variables. |
+| `Both` | `Both(side func() & Sendable, body func())` | Two-way fork-join: `side` runs on a new thread while `body` stays on the current thread, joining before return. Conflicting writes to the same variable by the two callbacks are rejected at compile time by the same-call aliasing rule (`Spec12.2.6`). |
+| `Scope` | `Scope(body func(g *const Group))`, `g.Spawn(move f Box[func() & Owned & Sendable])` | Designed for dynamic dispatch scenarios such as accept loops: no need to store each `Handle` individually; `Scope` returns only after `body` returns and all threads in the group finish (with the counter living on `Scope`'s stack frame). **Key difference from Rust's `std::thread::scope`**: threads in the group do not borrow external local variables and require `Owned`; use `Parallel` or `Both` when borrowing local variables is needed. |
+| `OnStack` | `OnStack(stackBytes int, f func() & Sendable)` | Synchronously runs `f` on a new thread with the specified stack size and waits for it to return, used for deep-recursion isolation or small-stack depth limit testing. Under ASan (4x) and `-O0` (2x) builds, the runtime automatically scales up the requested stack size to prevent false-positive overflows from instrumentation or unoptimized frames. |
+| `NumCPU` | `NumCPU() int` | Returns the number of logical CPU cores on the host. |
+
+### 1.2 `std/queue`: Cross-Thread Blocking Queues
+
+`std/queue` provides the `Queue[T Sendable & Owned]` handle type (copyable, satisfying `Sendable` and `Shareable`) to replace Go's cross-thread channels:
+
+- **Data structure**: Backed by `sync.Mutex[state[T]]` (containing a `Vec[?T]` ring buffer where elements enter and leave via `mem.Swap`) plus two raw pointers to wait words inside `state`. The struct is annotated with `unsafe @assume(Sendable, Shareable)` (the `Mutex`'s inner data lives on the heap until the last handle is destroyed, so its address is stable).
+- **Lost-wakeup-free wait protocol**: The runtime provides `goc_futex_wait(addr, expected, timeout_ns)` and `goc_futex_wake(addr)` backed by a 256-bucket address hash table (parking lot), avoiding per-wait-word OS object allocation. The queue maintains `recvSeq`/`sendSeq` sequence numbers and `recvWaiters`/`sendWaiters` counts: a waiter reads the sequence number first, acquires the lock to confirm the queue is empty/full, and then calls `goc_futex_wait` with the original sequence number; a waker updates the sequence number first and then checks the waiter count, skipping the syscall when no one is waiting.
+- **Semantic conventions**: `Send` on a closed queue panics; `Close` is idempotent; `TrySend` returns the value intact when full or closed; `RecvTimeout` returns `(item ?T, ok bool)` (`ok == false` indicates timeout); `Iter()` returns an iterator satisfying `Next() ?T` (`Spec21.2.6`), because `Queue`'s own methods take `*const` whereas `range` iterators require a pointer receiver on `Next`.
+
+### 1.3 `sync`, `io.Pipe`, `time`, and `context`
+
+- **`sync` primitives**: `sync.Mutex[T]` directly wraps the platform mutex and tracks the owning thread; same-thread re-entrant locking deterministically panics (`Spec10.1.5`). `RWMutex`, `Once`, `WaitGroup.Wait`, `Cond.Wait`, internal locks in `Map`/`Pool`, and the lock words in `sync/atomic.Value`/`Pointer` uniformly use a "short spin for 64 rounds, then block thread via `goc_futex_wait`" mechanism (`WaitGroup` also pairs a 32-bit generation word and `Cond` a sequence word, with `seq_cst` reads/writes on counts and sequences to prevent lost wakeups). `WaitGroup.Go` remains an `unsafe func` per `Spec26.1.3` because the new thread borrows the `WaitGroup` address.
+- **`io.Pipe`**: Redesigned as cross-thread-safe handles (`PipeReader`/`PipeWriter` satisfy `Sendable` and `Shareable`), also backed by `sync.Mutex[pipeState]` plus wait words. Semantics match Go (`Write` blocks until the reader consumes the data or the pipe closes; multiple writers queue up), with the sole difference that `Write` copies data into the shared state to avoid passing borrowed slices across threads.
+- **`time`**: Removes channel-based `Timer.C`, `Ticker.C`, `After`, and `Tick`, replacing them with `Timer.Wait() bool` (returns `true` on firing, `false` if stopped or already consumed) and `Ticker.Next() ?Time` (returns `nil` after `Stop`, usable directly in `for t := range &ticker`). Driven in the background by two separate OS threads (a timer service thread and a callback thread), with `AfterFunc` callbacks executing sequentially on the callback thread.
+- **`context`**: Removes `Done()`, no longer providing a channel substitute for cancellation. Polling code checks `Err()`; blocking calls take timeouts from `Deadline()`; interrupting blocking operations uniformly uses `context.AfterFunc` (e.g., triggering `Stopper.Stop()` or setting an expired deadline); when blocking to wait for cancellation is needed, `AfterFunc` sends a signal to a `queue.Queue`. `AfterFunc` callbacks share `time`'s callback thread with timer cancellations, and documentation explicitly requires callbacks not to block for long periods.
+
+## 2. Cross-Thread Cancellation Pattern (`Stopper`)
+
+### 2.1 Unified Contract
+
+Under the exclusive borrowing model, a listening socket (`*net.Listener`) or a running server (`*http.Server`) can only be exclusively held by a single thread at any given time; an external control thread cannot directly call `Close()` on it while it is blocked. To address this, the standard library establishes a unified **`Stopper` cross-thread cancellation pattern**:
+
+1. Before entering the service loop, the resource owner calls `Stopper()` to obtain a copyable control handle that satisfies `Sendable` and `Shareable`.
+2. Calling `Stop()` from any thread is idempotent and returns immediately, safely waking and terminating the party blocked in accept or an event loop.
+3. The underlying resources (sockets, listeners, server state) remain the responsibility of the original owner for closing and destruction; `Stopper` does not seize ownership.
+
+### 2.2 Two Implementation Paths
+
+- **`net.Listener.Stopper()`** (including `TCPListener` and `UnixListener`): Lazily creates a wakeup pipe pair. A listener with a `Stopper` uses `poll` in `Accept` to wait on both the listening socket and the pipe read end simultaneously; once `Stop()` writes to the pipe, any in-flight and subsequent `Accept` calls immediately return `ErrClosed`. This mechanism avoids cross-platform differences in whether closing or `shutdown`-ing a listening socket wakes `accept` (for example, `shutdown` does not wake a listening `accept` on macOS), and listeners that never call `Stopper()` consume no extra file descriptors. `Listener.SetDeadline` is also provided for non-blocking probing.
+- **`http.Server.Stopper()`**: Under the hood, uses `exec.Signal` to notify the watchdog task on the server's executor to initiate a graceful stop (matching the stop-triggering part of `Shutdown`), causing `ServeOn` to return `ErrServerClosed`. In multi-core `ServePerCore` scenarios, callers can collect each core's `Stopper` handle inside the per-core constructor callback `mk` for unified server shutdown.
+
+### 2.3 Boundaries of `net.Conn`
+
+Synchronous `net.Conn` methods take `*Conn`, so a connection is held by only one thread at a time, and timeout cancellation relies on pre-configured deadlines. Full-duplex cross-thread usage (one thread reading while another writes to the same connection) is not yet provided and will be designed together with connection read/write splitting when concrete requirements arise (see [03-spec-feedback.md](03-spec-feedback.md), Section 6.1).
+
+## 3. Per-Core Event Loops and Async Runtime
+
+For high-concurrency network and database services, goc's primary model is **one independent event loop per core (shared-nothing / per-core)** running stackless coroutines based on `Spec27`.
+
+### 3.1 `std/future`: Protocol Layer Between Compiler and Executor
+
+`std/future` defines the minimal async protocol recognized by the language (`Spec27.3.8`):
+- `future.New(f(args)) Task[R]`: Evaluates all `Owned` arguments and allocates a frame, producing an unstarted `Task[R]`; `Start()` binds it to the current thread and converts it into a `Frame[R]` (non-transferable, satisfying neither `Sendable` nor `Shareable`).
+- `Poll[R]` (`Ready(R)` / `Pending`), `Context`, and `Waker`: The executor drives `Frame.Poll(cx)` to advance the state machine; leaf futures save a copy of `Waker` before returning `Pending` and wake it when ready.
+- Combinators `future.Join` and `future.Race` (`Spec27.3.13`): Internally, the standard library uses `unsafe(future.New(…))` to construct two `async` callbacks as sub-frames embedded inside the combinator's own frame, exposing a completely safe external signature. Concurrent write conflicts to the same variable between the two branches are caught at compile time by `Spec12.2.6`, and `Race` immediately destroys (cancels) the other branch as soon as either completes.
+
+### 3.2 `std/eventloop`: Platform Event Loop Layer
+
+`std/eventloop` wraps platform `kqueue` (macOS/BSD) and `epoll` (Linux), providing non-blocking TCP listening and connecting, timer management, `Group` (multi-core port-sharing listener group), `Single`, `ListenerFromFd`, `ShutdownFd`, `Listener.Addr`, and cross-thread wakers for executors and upper-layer networking libraries to build async leaves.
+
+### 3.3 `std/exec`: Per-Core Executor and Blocking Offload
+
+`std/exec` builds atop `std/future` and `std/eventloop`, handling single-threaded task scheduling, I/O and timer leaves, cancellation cleanup, and cross-thread bridging:
+
+- **Executor and task lifecycle**: `Rt` encapsulates a per-core event loop and ready queue; `Rt.Run` includes a re-entrancy check; `Rt.Block(f async func())` provides a thin wrapper for synchronous code to block until a single async entry point finishes. `exec.Spawn[R](rt, task)` returns a `JoinHandle[R]`; leveraging `drop` (`Spec16.2.4`), dropping the handle automatically cancels the corresponding task, while explicitly calling `Detach()` allows the task to continue running.
+- **Multi-core startup**: `exec.PerCore(n, start)` launches independent threads and per-core `Rt` instances for the specified core count. Currently, executor 0 (the calling thread) returns its error verbatim, while errors from other executors preserve only the error message (see [03-spec-feedback.md](03-spec-feedback.md), Section 5 for details).
+- **Executor context and cross-thread coordination**:
+  - `await exec.Current()`: Retrieves the `Rt` of the current task via the executor handle carried in `future.Context`, allowing zero-value-initialized upper-layer components (such as a zero-value `http.Client`) to work without passing `Rt` explicitly.
+  - `exec.Signal`: Allows any OS thread to call `Fire()`, waking a task awaiting `await sig.Wait()` inside the target executor.
+  - `exec.Offload[R](rt, f)`: A general-purpose blocking offload facility built on `exec.Signal`, moving blocking syscalls that cannot be made async (such as `getaddrinfo` DNS resolution) onto worker threads so they do not stall other tasks on the current event loop (working with `Spec27.3.11`'s `@blocking` checks).
+- **Strict leaf readiness and `drop` cancellation**: `exec.Listener`, `exec.Conn`, and timer leaves all implement `drop` (`Spec27.3.9`), automatically withdrawing registered wakers from the event loop upon task cancellation or completion to eliminate dangling wakeups. All I/O leaves explicitly verify during `Poll` whether their own waker was consumed by the event loop, preventing premature false-readiness in `future.Join`/`future.Race` caused by another branch waking up (e.g., `Dial` returning before the connection is established).
+
+## 4. Async `net/http` Architecture Design
+
+`net/http` initially explored a synchronous multi-threaded design ("one kqueue/epoll polling thread + multiple worker threads"), but after `Spec27` landed, it was completely rebuilt atop `std/exec`'s per-core event loop to avoid maintaining separate sync and async HTTP ecosystems. The architecture centers on four core decisions:
+
+### 4.1 Handler Abstraction: Constraints with `async` Methods + `Box[HandlerFunc]`
+
+- Both `Handler.ServeHTTP` and `RoundTripper.RoundTrip` are `async` methods. Per `Spec27.3.1`, interfaces with `async` methods can only serve as generic constraints, not dynamic interfaces.
+- Locations requiring dynamic storage (`Server.Handler`, `ServeMux` routing table, middleware chains, `Client.Transport`) uniformly store `Box[HandlerFunc]` and `Box[RoundTripFunc]` (`HandlerFunc` is `async func(w *ResponseWriter, r *Request) & Owned`), with `HandlerOf[H Handler](move h H)` and `RoundTripperOf` provided for boxing (calling through a boxed function allocates the callee frame on the heap; see `Spec27.3.4`).
+- **Handlers no longer require `Sendable`/`Shareable`**: Each `Server` belongs to the single executor thread on which it runs (`ServeOn`). Handlers interleave concurrently on the same thread and can directly hold per-core `sql.DB`, `http.Client`, or `rc.Rc`/`cell.RefCell` state without locking.
+
+### 4.2 Synchronous `ResponseWriter` and Async `Flush`
+
+- `ResponseWriter` remains an ordinary dynamic interface with synchronous `Header()`, `Write([]const byte)`, and `WriteHeader(int)`, preserving direct compatibility with `fmt.Fprintf`, `io.Copy`, `ServeContent`, `httptest.ResponseRecorder`, and synchronous middleware wrappers.
+- The server buffers written data in memory, attempting a non-blocking direct socket write once the buffer exceeds 64 KiB; after the handler returns, the connection task asynchronously flushes any remaining bytes. When explicit backpressure or streaming push is needed, callers invoke `await http.NewResponseController(w).Flush()` (which internally identifies the server writer via `Spec23.2.8`'s `rw.(?*response)` and suspends until the write completes).
+
+### 4.3 Bounded Pre-Buffered Request and Response Bodies
+
+- **Server request body**: Before invoking the handler, the connection task finishes reading the request headers (bounded by `MaxHeaderBytes`) and the framed request body (`Content-Length` or chunked decoding with trailers). If it exceeds `Server.MaxBodyBytes` (defaulting to `DefaultMaxBodyBytes` = 10 MiB), the server immediately responds with `413` and closes the connection without invoking the handler; requests with `Expect: 100-continue` receive `100 Continue` before reading the body. This keeps `r.Body` a synchronous `io.Reader`, allowing ecosystem code such as `io.ReadAll` and `json.NewDecoder(r.Body)` to work unchanged.
+- **Client response body**: `Transport.RoundTrip` reads the entire response body before returning (up to `Transport.MaxResponseBodyBytes`, defaulting to 64 MiB) and immediately returns the idle connection to the per-core lock-free connection pool (`cell.RefCell`), eliminating the common Go pitfall of exhausting the connection pool by forgetting to `Close` the response body.
+- True streaming `async` request/response bodies are left as a forward-compatible extension (see [03-spec-feedback.md](03-spec-feedback.md), Section 6.2).
+
+### 4.4 Async Client, Zero-Value Resolution, and Thin Blocking Wrappers
+
+- `http.NewClient(rt)` / `http.NewTransport(rt)` create async clients bound to an executor, with `Do`/`Get`/`Post`/`PostForm`/`Head` all being `async` methods; zero-value `Client`/`Transport`/`NewClientConn` without an explicitly bound executor automatically fetch the current executor via `await exec.Current()` when called.
+- Package-level blocking functions (`http.Get`/`Post`/`PostForm`/`Head`) and blocking server entry points (`Server.Serve`/`ListenAndServe`) no longer maintain a second implementation; all are thin wrappers over `exec.Rt.Block` (package-level client functions run each single request on a temporary executor without connection reuse).
+- The multi-core HTTP server entry point is `http.ServePerCore(addr, n, mk)`: built on `exec.PerCore` and `eventloop.Group`, it invokes `mk(rt, i)` on each core's thread to independently construct that core's `Server`.
+- Global `DefaultServeMux` and package-level route registration are completely removed (see [00-overview.md](00-overview.md), Section 3.1).
+
+### 4.5 Connection Tasks, Timeouts, DNS Resolution, and Shutdown Semantics
+
+- **Subtask sets and borrowing**: Connection tasks run as a subtask set inside `ServeOn`'s frame and can therefore safely borrow `Server`; when `ServeOn` is canceled, subtasks are destroyed first in LIFO order.
+- **Timeouts and true cancellation**: Server `ReadTimeout`, `ReadHeaderTimeout`, `WriteTimeout`, and `IdleTimeout` are enforced by a subtask polling at one-quarter of the timeout interval and triggering `eventloop.ShutdownFd`. Client `Client.Timeout`, request context deadlines, `ResponseHeaderTimeout`, `ExpectContinueTimeout` (waiting for `100 Continue` or timing out before sending the request body), and server `TimeoutHandler` are all implemented via `future.Race` with timers, immediately canceling the handler or request at timeout suspension points (`Spec27.3.7`) and fully restoring Go semantics.
+- **Async DNS resolution**: `Transport.DialContext`/`Dial` is `async`; the default dialer connects directly for IP addresses and runs `net.ResolveTCPAddr` on a worker thread via `exec.Offload` for hostnames, without blocking the event loop.
+- **Difference between `Close` and `Shutdown`**: `Shutdown` closes the listener, calls `shutdown(2)` on idle connections, and waits for each `ServeOn` to return, guaranteeing that the port is released upon return; `Close` immediately calls `shutdown(2)` on all connections without waiting for the accept loop to exit—if immediate port rebinding is required, wait on `Shutdown`.
+
+## 5. Async Generic `database/sql` and Driver Ecosystem
+
+`database/sql` was likewise redesigned for the per-core async executor model, serving as a flagship proving ground for generic `async` constraints (`Spec27.3.1`), type packs (`Spec18.3`), and `drop` cleanup (`Spec16.2.4`).
+
+### 5.1 Single-Core Single-Threaded `sql.DB[C driver.Conn]`
+
+- `sql.DB[C driver.Conn]` is parameterized by the driver connection type `C`, with its connection pool stored in the current core's `cell.RefCell`—completely lock-free and never shared across threads. **This is an intentional design aligned with per-core event loops**, not a missing feature: multi-core services open one `DB` per core inside each core's startup callback, sizing total capacity as `per-core MaxOpenConns × cores`.
+- While the driver performs async I/O, the connection object is moved out of the `RefCell` pool and owned by the active task, strictly satisfying `Spec27.3.6` (`RefCell` borrow guards never live across suspension points); when active connections reach `SetMaxOpenConns`, tasks suspend waiting for a connection to be returned.
+
+### 5.2 Removing the Global Driver Registry
+
+- `driver.Conn` is a generic constraint declaring `async` methods (connection-centric: prepare, execute by handle, read rows), replacing dynamic interface composition.
+- Go's global driver registry (`sql.Register` and string-lookup `sql.Open(name, dsn)`) is removed. Instead, each driver package directly provides a strongly typed `Open` function returning `sql.DB[C]`, eliminating package-level mutable state and implicit `init` side effects while enabling full static monomorphization and zero-allocation inline frames on hot paths (`Spec27.3.5`).
+- `CloseStmt` and `CloseRows` remain synchronous methods; drivers can queue cleanup commands to execute before the next operation, keeping common business-code idioms like `defer rows.Close()` valid (`Spec27.3.3` forbids `await` inside `defer`).
+
+### 5.3 `Scan`, `ScanDests`, and Hot-Path Optimizations
+
+- `Exec*`, `Query*`, and `QueryRow*` (across `DB`, `Tx`, `Conn`, and `Stmt`) restore Go-style `args ...any` variadics (`Spec18.3`), with public methods acting as thin shells that collapse heterogeneous arguments at compile time into a homogeneous parameter slice for the internal core; `QueryRow` reads the first row before returning so `Row.Scan` remains synchronous.
+- `Rows.Scan` and `Row.Scan` likewise use `dest ...any` to provide the same call experience as Go. Because `Spec18.3.9` forbids expanding slices into type packs and `Spec18.3.5` forbids helper functions from returning views borrowed from type packs, the standard library additionally exposes `Rows.ScanDests` and `Row.ScanDests` specifically for dynamic scan scenarios where column counts are only known at runtime.
+- Hot-path optimizations: `Rows` holds the connection directly while open to avoid per-row return/reacquire cycles; parameter conversion is consolidated into a single `Vec` allocation; `Scan` reads directly into integer and floating-point destinations numerically without intermediate destination containers or text conversion, cutting a 20-row × 6-column I/O-free benchmark from 5.0 µs to 1.3 µs and matching hand-written dedicated clients in throughput under real e-commerce load tests.
+
+### 5.4 `drop`-Driven Auto-Return and Immediate Rollback
+
+`Rows`, `Tx`, `Conn`, and `DB` all implement `drop` (`Spec16.2.4`):
+- When a task is canceled mid-query or mid-transaction (`Spec27.3.7`) or a function returns early, object destruction automatically returns the connection to the pool, preventing connection leaks and eliminating boilerplate `defer tx.Rollback()` in Go.
+- To prevent uncommitted transactions from merely queuing `ROLLBACK` until the next connection reuse—which would hold database row locks for prolonged periods (causing concurrent checkout requests to block on locks until timeout)—`driver.Conn` specifically defines a synchronous `AbortTx` method: an uncommitted `Tx` immediately sends a `ROLLBACK` command over the non-blocking socket during `drop`, leaving its reply to be drained before the next command on that connection, thereby releasing server-side row locks immediately within synchronous destructor constraints.
+
+### 5.5 Drivers and Clients in Practice: `mysql` and `redis`
+
+- **`std/database/mysql`**: Fully implements the `driver.Conn` constraint, supporting DSN parsing, `parseTime`, `driver.Value` binary protocol encoding/decoding, an LRU cache of up to 256 server-side prepared statements keyed by SQL, and the `AbortTx` immediate rollback mechanism described above.
+- **`std/database/redis`**: Provides a per-core single-threaded connection pool, generic `Do`, and typed commands. Because `Spec27.3.5` forbids direct or indirect recursion in `async` functions (to prevent unbounded inline coroutine frames), arbitrarily nested array replies in the RESP protocol are parsed using an explicit stack and iterative loop instead of recursion.

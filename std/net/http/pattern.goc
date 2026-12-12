@@ -1,0 +1,752 @@
+// Ported from Go's net/http pattern.go and routing_tree.go (BSD license).
+package http
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"unicode"
+)
+
+// A pattern is something that can be matched against an HTTP request.
+// It has an optional method, an optional host, and a path.
+type pattern struct {
+	str    string // original string
+	method string
+	host   string
+	// The representation of a path differs from the surface syntax, which
+	// simplifies most algorithms.
+	//
+	// Paths ending in '/' are represented with an anonymous "..." wildcard.
+	// For example, the path "a/" is represented as a literal segment "a" followed
+	// by a segment with multi==true.
+	//
+	// Paths ending in "{$}" are represented with the literal segment "/".
+	// For example, the path "a/{$}" is represented as a literal segment "a" followed
+	// by a literal segment "/".
+	segments Vec[segment]
+	loc      string // source location of registering call, for helpful messages
+}
+
+func (p *const pattern) String() string { return p.str }
+
+func (p *const pattern) lastSegment() segment {
+	return p.segments[len(p.segments)-1]
+}
+
+// A segment is a pattern piece that matches one or more path segments, or
+// a trailing slash.
+//
+// If wild is false, it matches a literal segment, or, if s == "/", a trailing slash.
+// Examples:
+//
+//	"a" => segment{s: "a"}
+//	"/{$}" => segment{s: "/"}
+//
+// If wild is true and multi is false, it matches a single path segment.
+// Example:
+//
+//	"{x}" => segment{s: "x", wild: true}
+//
+// If both wild and multi are true, it matches all remaining path segments.
+// Example:
+//
+//	"{rest...}" => segment{s: "rest", wild: true, multi: true}
+type segment struct {
+	s     string // literal or wildcard name or "/" for "/{$}".
+	wild  bool
+	multi bool // "..." wildcard
+}
+
+// parsePattern parses a string into a Pattern.
+// The string's syntax is
+//
+//	[METHOD] [HOST]/[PATH]
+//
+// where:
+//   - METHOD is an HTTP method
+//   - HOST is a hostname
+//   - PATH consists of slash-separated segments, where each segment is either
+//     a literal or a wildcard of the form "{name}", "{name...}", or "{$}".
+//
+// METHOD, HOST and PATH are all optional; that is, the string can be "/".
+// If METHOD is present, it must be followed by at least one space or tab.
+// Wildcard names must be valid Go identifiers.
+// The "{$}" and "{name...}" wildcard must occur at the end of PATH.
+// PATH may end with a '/'.
+// Wildcard names in a path must be distinct.
+func parsePattern(s string) (pattern, error) {
+	off := 0 // offset into string
+	p, err := parsePatternAt(s, &off)
+	if err != nil {
+		return p, fmt.Errorf("at offset %d: %w", off, err)
+	}
+	return p, nil
+}
+
+func parsePatternAt(s string, off *int) (pattern, error) {
+	var p pattern
+	if len(s) == 0 {
+		return p, errors.New("empty pattern")
+	}
+	method := s
+	rest := ""
+	found := false
+	if i := strings.IndexAny(s, " \t"); i >= 0 {
+		method, rest, found = s[:i], strings.TrimLeft(s[i+1:], " \t"), true
+	}
+	if !found {
+		rest = method
+		method = ""
+	}
+	if method != "" && !validMethod(method) {
+		return p, fmt.Errorf("invalid method %q", method)
+	}
+	p.str = s
+	p.method = method
+
+	if found {
+		*off = len(method) + 1
+	}
+	i := strings.IndexByte(rest, '/')
+	if i < 0 {
+		return p, errors.New("host/path missing /")
+	}
+	p.host = rest[:i]
+	rest = rest[i:]
+	if j := strings.IndexByte(p.host, '{'); j >= 0 {
+		*off += j
+		return p, errors.New("host contains '{' (missing initial '/'?)")
+	}
+	// At this point, rest is the path.
+	*off += i
+
+	// An unclean path with a method that is not CONNECT can never match,
+	// because paths are cleaned before matching.
+	if method != "" && method != "CONNECT" && rest != cleanPath(rest) {
+		return p, errors.New("non-CONNECT pattern with unclean path can never match")
+	}
+
+	seenNames := map[string]bool{} // remember wildcard names to catch dups
+	for len(rest) > 0 {
+		// Invariant: rest[0] == '/'.
+		rest = rest[1:]
+		*off = len(s) - len(rest)
+		if len(rest) == 0 {
+			// Trailing slash.
+			p.segments.push(segment{wild: true, multi: true})
+			break
+		}
+		i := strings.IndexByte(rest, '/')
+		if i < 0 {
+			i = len(rest)
+		}
+		seg := rest[:i]
+		rest = rest[i:]
+		if i := strings.IndexByte(seg, '{'); i < 0 {
+			// Literal.
+			seg = pathUnescape(seg)
+			p.segments.push(segment{s: seg})
+		} else {
+			// Wildcard.
+			if i != 0 {
+				return p, errors.New("bad wildcard segment (must start with '{')")
+			}
+			if seg[len(seg)-1] != '}' {
+				return p, errors.New("bad wildcard segment (must end with '}')")
+			}
+			name := seg[1 : len(seg)-1]
+			if name == "$" {
+				if len(rest) != 0 {
+					return p, errors.New("{$} not at end")
+				}
+				p.segments.push(segment{s: "/"})
+				break
+			}
+			name2, multi := strings.CutSuffix(name, "...")
+			if multi && len(rest) != 0 {
+				return p, errors.New("{...} wildcard not at end")
+			}
+			if name2 == "" {
+				return p, errors.New("empty wildcard")
+			}
+			if !isValidWildcardName(name2) {
+				return p, fmt.Errorf("bad wildcard name %q", name2)
+			}
+			if seenNames[name2] {
+				return p, fmt.Errorf("duplicate wildcard name %q", name2)
+			}
+			seenNames[name2] = true
+			p.segments.push(segment{s: name2, wild: true, multi: multi})
+		}
+	}
+	return p, nil
+}
+
+func isValidWildcardName(s string) bool {
+	if s == "" {
+		return false
+	}
+	// Valid Go identifier.
+	i := 0
+	for _, c := range s {
+		if !unicode.IsLetter(c) && c != '_' && (i == 0 || !unicode.IsDigit(c)) {
+			return false
+		}
+		i++
+	}
+	return true
+}
+
+func pathUnescape(p string) string {
+	u, err := url.PathUnescape(p)
+	if err != nil {
+		// Invalidly escaped path; use the original
+		return p
+	}
+	return u
+}
+
+// relationship is a relationship between two patterns, p1 and p2.
+type relationship string
+
+const (
+	equivalent   relationship = "equivalent"   // both match the same requests
+	moreGeneral  relationship = "moreGeneral"  // p1 matches everything p2 does & more
+	moreSpecific relationship = "moreSpecific" // p2 matches everything p1 does & more
+	disjoint     relationship = "disjoint"     // there is no request that both match
+	overlaps     relationship = "overlaps"     // there is a request that both match, but neither is more specific
+)
+
+// conflictsWith reports whether p1 conflicts with p2, that is, whether
+// there is a request that both match but where neither is higher precedence
+// than the other.
+func (p1 *const pattern) conflictsWith(p2 *const pattern) bool {
+	if p1.host != p2.host {
+		// Either one host is empty and the other isn't, in which case the
+		// one with the host wins by rule 1, or neither host is empty
+		// and they differ, so they won't match the same paths.
+		return false
+	}
+	rel := p1.comparePathsAndMethods(p2)
+	return rel == equivalent || rel == overlaps
+}
+
+func (p1 *const pattern) comparePathsAndMethods(p2 *const pattern) relationship {
+	mrel := p1.compareMethods(p2)
+	// Optimization: avoid a call to comparePaths.
+	if mrel == disjoint {
+		return disjoint
+	}
+	prel := p1.comparePaths(p2)
+	return combineRelationships(mrel, prel)
+}
+
+// compareMethods determines the relationship between the method
+// part of patterns p1 and p2.
+func (p1 *const pattern) compareMethods(p2 *const pattern) relationship {
+	if p1.method == p2.method {
+		return equivalent
+	}
+	if p1.method == "" {
+		// p1 matches any method, but p2 does not, so p1 is more general.
+		return moreGeneral
+	}
+	if p2.method == "" {
+		return moreSpecific
+	}
+	if p1.method == "GET" && p2.method == "HEAD" {
+		// p1 matches GET and HEAD; p2 matches only HEAD.
+		return moreGeneral
+	}
+	if p2.method == "GET" && p1.method == "HEAD" {
+		return moreSpecific
+	}
+	return disjoint
+}
+
+// comparePaths determines the relationship between the path
+// part of two patterns.
+func (p1 *const pattern) comparePaths(p2 *const pattern) relationship {
+	// Optimization: if a path pattern doesn't end in a multi ("...") wildcard, then it
+	// can only match paths with the same number of segments.
+	if len(p1.segments) != len(p2.segments) && !p1.lastSegment().multi && !p2.lastSegment().multi {
+		return disjoint
+	}
+
+	// Consider corresponding segments in the two path patterns.
+	rel := equivalent
+	i := 0
+	for ; i < len(p1.segments) && i < len(p2.segments); i++ {
+		rel = combineRelationships(rel, compareSegments(p1.segments[i], p2.segments[i]))
+		if rel == disjoint {
+			return rel
+		}
+	}
+	// We've reached the end of the corresponding segments of the patterns.
+	// If they have the same number of segments, then we've already determined
+	// their relationship.
+	if i == len(p1.segments) && i == len(p2.segments) {
+		return rel
+	}
+	// Otherwise, the only way they could fail to be disjoint is if the shorter
+	// pattern ends in a multi. In that case, that multi is more general
+	// than the remainder of the longer pattern, so combine those two relationships.
+	if len(p1.segments) < len(p2.segments) && p1.lastSegment().multi {
+		return combineRelationships(rel, moreGeneral)
+	}
+	if len(p2.segments) < len(p1.segments) && p2.lastSegment().multi {
+		return combineRelationships(rel, moreSpecific)
+	}
+	return disjoint
+}
+
+// compareSegments determines the relationship between two segments.
+func compareSegments(s1, s2 segment) relationship {
+	if s1.multi && s2.multi {
+		return equivalent
+	}
+	if s1.multi {
+		return moreGeneral
+	}
+	if s2.multi {
+		return moreSpecific
+	}
+	if s1.wild && s2.wild {
+		return equivalent
+	}
+	if s1.wild {
+		if s2.s == "/" {
+			// A single wildcard doesn't match a trailing slash.
+			return disjoint
+		}
+		return moreGeneral
+	}
+	if s2.wild {
+		if s1.s == "/" {
+			return disjoint
+		}
+		return moreSpecific
+	}
+	// Both literals.
+	if s1.s == s2.s {
+		return equivalent
+	}
+	return disjoint
+}
+
+// combineRelationships determines the overall relationship of two patterns
+// given the relationships of a partition of the patterns into two parts.
+func combineRelationships(r1, r2 relationship) relationship {
+	switch r1 {
+	case equivalent:
+		return r2
+	case disjoint:
+		return disjoint
+	case overlaps:
+		if r2 == disjoint {
+			return disjoint
+		}
+		return overlaps
+	case moreGeneral, moreSpecific:
+		switch r2 {
+		case equivalent:
+			return r1
+		case inverseRelationship(r1):
+			return overlaps
+		default:
+			return r2
+		}
+	}
+	panic(fmt.Sprintf("unknown relationship %q", string(r1)))
+}
+
+// If p1 has relationship `r` to p2, then
+// p2 has inverseRelationship(r) to p1.
+func inverseRelationship(r relationship) relationship {
+	switch r {
+	case moreSpecific:
+		return moreGeneral
+	case moreGeneral:
+		return moreSpecific
+	}
+	return r
+}
+
+// describeConflict returns an explanation of why two patterns conflict.
+func describeConflict(p1, p2 *const pattern) string {
+	mrel := p1.compareMethods(p2)
+	prel := p1.comparePaths(p2)
+	rel := combineRelationships(mrel, prel)
+	if rel == equivalent {
+		return fmt.Sprintf("%s matches the same requests as %s", p1.str, p2.str)
+	}
+	if rel != overlaps {
+		panic("describeConflict called with non-conflicting patterns")
+	}
+	if prel == overlaps {
+		return fmt.Sprintf("%s and %s both match some paths, like %q.\nBut neither is more specific than the other.\n", p1.str, p2.str, commonPath(p1, p2)) +
+			fmt.Sprintf("%s matches %q, but %s doesn't.\n", p1.str, differencePath(p1, p2), p2.str) +
+			fmt.Sprintf("%s matches %q, but %s doesn't.", p2.str, differencePath(p2, p1), p1.str)
+	}
+	if mrel == moreGeneral && prel == moreSpecific {
+		return fmt.Sprintf("%s matches more methods than %s, but has a more specific path pattern", p1.str, p2.str)
+	}
+	if mrel == moreSpecific && prel == moreGeneral {
+		return fmt.Sprintf("%s matches fewer methods than %s, but has a more general path pattern", p1.str, p2.str)
+	}
+	return fmt.Sprintf("bug: unexpected way for two patterns %s and %s to conflict: methods %s, paths %s", p1.str, p2.str, string(mrel), string(prel))
+}
+
+func writeSegment(b *strings.Builder, s segment) {
+	b.WriteByte('/')
+	if !s.multi && s.s != "/" {
+		b.WriteString(s.s)
+	}
+}
+
+// commonPath returns a path that both p1 and p2 match.
+// It assumes there is such a path.
+func commonPath(p1, p2 *const pattern) string {
+	var b strings.Builder
+	i := 0
+	for ; i < len(p1.segments) && i < len(p2.segments); i++ {
+		if s1 := p1.segments[i]; s1.wild {
+			writeSegment(&b, p2.segments[i])
+		} else {
+			writeSegment(&b, s1)
+		}
+	}
+	for j := i; j < len(p1.segments); j++ {
+		writeSegment(&b, p1.segments[j])
+	}
+	if i >= len(p1.segments) {
+		for j := i; j < len(p2.segments); j++ {
+			writeSegment(&b, p2.segments[j])
+		}
+	}
+	return b.String()
+}
+
+// differencePath returns a path that p1 matches and p2 doesn't.
+// It assumes there is such a path.
+func differencePath(p1, p2 *const pattern) string {
+	var b strings.Builder
+	i := 0
+	for ; i < len(p1.segments) && i < len(p2.segments); i++ {
+		s1 := p1.segments[i]
+		s2 := p2.segments[i]
+		if s1.multi && s2.multi {
+			// From here the patterns match the same paths, so we must have found a difference earlier.
+			b.WriteByte('/')
+			return b.String()
+		}
+		if s1.multi && !s2.multi {
+			// s1 ends in a "..." wildcard but s2 does not.
+			// A trailing slash will distinguish them, unless s2 ends in "{$}",
+			// in which case any segment will do; prefer the wildcard name if
+			// it has one.
+			b.WriteByte('/')
+			if s2.s == "/" {
+				if s1.s != "" {
+					b.WriteString(s1.s)
+				} else {
+					b.WriteString("x")
+				}
+			}
+			return b.String()
+		}
+		if !s1.multi && s2.multi {
+			writeSegment(&b, s1)
+		} else if s1.wild && s2.wild {
+			// Both patterns will match whatever we put here; use
+			// the first wildcard name.
+			writeSegment(&b, s1)
+		} else if s1.wild && !s2.wild {
+			// s1 is a wildcard, s2 is a literal.
+			// Any segment other than s2.s will work.
+			// Prefer the wildcard name, but if it's the same as the literal,
+			// tweak the literal.
+			if s1.s != s2.s {
+				writeSegment(&b, s1)
+			} else {
+				b.WriteByte('/')
+				b.WriteString(s2.s + "x")
+			}
+		} else if !s1.wild && s2.wild {
+			writeSegment(&b, s1)
+		} else {
+			// Both are literals. A precondition of this function is that the
+			// patterns overlap, so they must be the same literal. Use it.
+			if s1.s != s2.s {
+				panic(fmt.Sprintf("literals differ: %q and %q", s1.s, s2.s))
+			}
+			writeSegment(&b, s1)
+		}
+	}
+	for j := i; j < len(p1.segments); j++ {
+		writeSegment(&b, p1.segments[j])
+	}
+	if i >= len(p1.segments) {
+		for j := i; j < len(p2.segments); j++ {
+			writeSegment(&b, p2.segments[j])
+		}
+	}
+	return b.String()
+}
+
+// ---- routing tree ----
+
+// A routingNode is a node in the decision tree. The nodes live in
+// ServeMux.nodes and refer to each other by index; -1 is no node.
+type routingNode struct {
+	// A leaf node holds a single pattern (an index into ServeMux.pats,
+	// -1 for none).
+	pat int
+
+	// An interior node maps parts of the incoming request to child nodes.
+	// special children keys:
+	//     "/"	trailing slash (resulting from {$})
+	//	   ""   single wildcard
+	children   map[string]int
+	multiChild int // child with multi wildcard
+	emptyChild int // optimization: child with key ""
+}
+
+func newNode() routingNode {
+	return routingNode{pat: -1, multiChild: -1, emptyChild: -1}
+}
+
+func (mux *ServeMux) root() int {
+	if len(mux.nodes) == 0 {
+		mux.nodes.push(newNode())
+	}
+	return 0
+}
+
+// addPattern adds a pattern and its associated Handler to the tree
+// at root.
+func (mux *ServeMux) addPattern(p *const pattern, idx int) {
+	// First level of tree is host.
+	root := mux.root()
+	n := mux.addChild(root, p.host)
+	// Second level of tree is method.
+	n = mux.addChild(n, p.method)
+	// Remaining levels are path.
+	mux.addSegments(n, p.segments[:], idx)
+}
+
+// addSegments adds the given segments to the tree rooted at n.
+// If there are no segments, then n is a leaf node that holds
+// the given pattern and handler.
+func (mux *ServeMux) addSegments(n int, segs []const segment, idx int) {
+	if len(segs) == 0 {
+		mux.set(n, idx)
+		return
+	}
+	seg := segs[0]
+	if seg.multi {
+		if len(segs) != 1 {
+			panic("multi wildcard not last")
+		}
+		c := len(mux.nodes)
+		mux.nodes.push(newNode())
+		mux.nodes[n].multiChild = c
+		mux.set(c, idx)
+	} else if seg.wild {
+		addChild2 := mux.addChild(n, "")
+		mux.addSegments(addChild2, segs[1:], idx)
+	} else {
+		addChild := mux.addChild(n, seg.s)
+		mux.addSegments(addChild, segs[1:], idx)
+	}
+}
+
+// set sets the pattern and handler for n, which
+// must be a leaf node.
+func (mux *ServeMux) set(n int, idx int) {
+	if mux.nodes[n].pat >= 0 {
+		panic("non-nil leaf fields")
+	}
+	mux.nodes[n].pat = idx
+}
+
+// addChild adds a child node with the given key to n
+// if one does not exist, and returns the child.
+func (mux *ServeMux) addChild(n int, key string) int {
+	if key == "" {
+		if mux.nodes[n].emptyChild < 0 {
+			c := len(mux.nodes)
+			mux.nodes.push(newNode())
+			mux.nodes[n].emptyChild = c
+		}
+		return mux.nodes[n].emptyChild
+	}
+	if c := mux.findChild(n, key); c >= 0 {
+		return c
+	}
+	c := len(mux.nodes)
+	mux.nodes.push(newNode())
+	mux.nodes[n].children[key] = c
+	return c
+}
+
+// findChild returns the child of n with the given key, or -1
+// if there is no such child.
+func (mux *const ServeMux) findChild(n int, key string) int {
+	if n < 0 {
+		return -1
+	}
+	if key == "" {
+		return mux.nodes[n].emptyChild
+	}
+	if c, ok := mux.nodes[n].children[key]; ok {
+		return c
+	}
+	return -1
+}
+
+// match returns the leaf node under root that matches the arguments, and a list
+// of values for pattern wildcards in the order that the wildcards appear.
+// For example, if the request path is "/a/b/c" and the pattern is "/{x}/b/{y}",
+// then the second return value will be []string{"a", "c"}.
+func (mux *const ServeMux) match(host, method, p string) (int, Vec[string]) {
+	if len(mux.nodes) == 0 {
+		return -1, Vec[string]{}
+	}
+	if host != "" {
+		// There is a host. If there is a pattern that specifies that host and it
+		// matches, we are done. If the pattern doesn't match, fall through to
+		// try patterns with no host.
+		if l, m := mux.matchMethodAndPath(mux.findChild(0, host), method, p); l >= 0 {
+			return l, m
+		}
+	}
+	return mux.matchMethodAndPath(mux.nodes[0].emptyChild, method, p)
+}
+
+// matchMethodAndPath matches the method and path.
+// Its return values are the same as [routingNode.match].
+// The receiver should be a child of the root.
+func (mux *const ServeMux) matchMethodAndPath(n int, method, p string) (int, Vec[string]) {
+	if n < 0 {
+		return -1, Vec[string]{}
+	}
+	if l, m := mux.matchPath(mux.findChild(n, method), p, Vec[string]{}); l >= 0 {
+		// Exact match of method name.
+		return l, m
+	}
+	if method == "HEAD" {
+		// GET matches HEAD too.
+		if l, m := mux.matchPath(mux.findChild(n, "GET"), p, Vec[string]{}); l >= 0 {
+			return l, m
+		}
+	}
+	// No exact match; try patterns with no method.
+	return mux.matchPath(mux.nodes[n].emptyChild, p, Vec[string]{})
+}
+
+// matchPath matches a path.
+// Its return values are the same as [routingNode.match].
+// matchPath calls itself recursively. The matches argument holds the wildcard matches
+// found so far.
+func (mux *const ServeMux) matchPath(n int, p string, move matches Vec[string]) (int, Vec[string]) {
+	if n < 0 {
+		return -1, Vec[string]{}
+	}
+	// If path is empty, then we are done.
+	// If n is a leaf node, we found a match; return it.
+	// If n is an interior node (which means it has a nil pattern),
+	// then we failed to match.
+	if p == "" {
+		if mux.nodes[n].pat < 0 {
+			return -1, Vec[string]{}
+		}
+		return n, matches
+	}
+	// Get the first segment of path.
+	seg, rest := firstSegment(p)
+	// First try matching against patterns that have a literal for this position.
+	// We know by construction that such patterns are more specific than those
+	// with a wildcard at this position (they are either more specific, equivalent,
+	// or overlap, and we ruled out the first two when the patterns were registered).
+	if n2, m := mux.matchPath(mux.findChild(n, seg), rest, slicesCloneStr(matches[:])); n2 >= 0 {
+		return n2, m
+	}
+	// If matching a literal fails, try again with patterns that have a single
+	// wildcard (represented by an empty string in the child mapping).
+	// Again, by construction, patterns with a single wildcard must be more specific than
+	// those with a multi wildcard.
+	// We skip this step if the segment is a trailing slash, because single wildcards
+	// don't match trailing slashes.
+	if seg != "/" {
+		m2 := slicesCloneStr(matches[:])
+		m2.push(seg)
+		if n2, m := mux.matchPath(mux.nodes[n].emptyChild, rest, move m2); n2 >= 0 {
+			return n2, m
+		}
+	}
+	// Lastly, match the pattern (there can be at most one) that has a multi
+	// wildcard in this position to the rest of the path.
+	if c := mux.nodes[n].multiChild; c >= 0 {
+		// Don't record a match for a nameless wildcard (which arises from a
+		// trailing slash in the pattern).
+		if mux.pats[mux.nodes[c].pat].lastSegment().s != "" {
+			matches.push(pathUnescape(p[1:])) // remove initial slash
+		}
+		return c, matches
+	}
+	return -1, Vec[string]{}
+}
+
+func slicesCloneStr(s []const string) Vec[string] {
+	var v Vec[string]
+	v = append(v, s...)
+	return v
+}
+
+// firstSegment splits path into its first segment, and the rest.
+// The path must begin with "/".
+// If path consists of only a slash, firstSegment returns ("/", "").
+// The segment is returned unescaped, if possible.
+func firstSegment(p string) (string, string) {
+	if p == "/" {
+		return "/", ""
+	}
+	p = p[1:] // drop initial slash
+	i := strings.IndexByte(p, '/')
+	if i < 0 {
+		i = len(p)
+	}
+	return pathUnescape(p[:i]), p[i:]
+}
+
+// matchingMethodsTree adds to methodSet all the methods that would result in a
+// match if passed to routingNode.match with the given host and path.
+func (mux *const ServeMux) matchingMethodsTree(host, p string, methodSet *map[string]bool) {
+	if len(mux.nodes) == 0 {
+		return
+	}
+	if host != "" {
+		mux.matchingMethodsPath(mux.findChild(0, host), p, methodSet)
+	}
+	mux.matchingMethodsPath(mux.nodes[0].emptyChild, p, methodSet)
+	if (*methodSet)["GET"] {
+		(*methodSet)["HEAD"] = true
+	}
+}
+
+func (mux *const ServeMux) matchingMethodsPath(n int, p string, set *map[string]bool) {
+	if n < 0 {
+		return
+	}
+	for method, c := range mux.nodes[n].children {
+		if l, _ := mux.matchPath(c, p, Vec[string]{}); l >= 0 {
+			(*set)[method] = true
+		}
+	}
+	// Don't look at the empty child. If there were an empty
+	// child, it would match on any method, but we only
+	// call this when we fail to match on a method.
+}

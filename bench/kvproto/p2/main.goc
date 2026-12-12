@@ -1,0 +1,205 @@
+// P2: one thread, one event loop (the Redis model): nonblocking sockets,
+// a kqueue reporting which connections are ready, and each connection's
+// state kept in a table the loop owns. The store belongs to the loop's
+// thread: no locks.
+//
+// The application side is written as callbacks on the loop's events: when
+// a connection is readable, read what is there, run every complete
+// command, try to write the replies; what does not fit in the socket
+// waits for a write report.
+//
+// With LOOPS=n (default 1) it runs n loops on n threads, shared-nothing:
+// every loop waits on the same listening socket, accepts its own
+// connections and has its own copy of the store, prefilled with the keys
+// redis-benchmark -r 100000 uses (a SET is seen only by the connections of
+// its loop). This measures how the I/O path scales across cores, not a
+// sharded store: forwarding commands to the loop that owns a key is not
+// prototyped.
+//
+//   PORT (default 6402), LOOPS (default 1)
+package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"thread"
+)
+
+// conn is one connection's state between events.
+type conn struct {
+	open bool
+	buf  Vec[byte] // input; [r, w) not yet parsed
+	r    int
+	w    int
+	out  Vec[byte] // replies; [sent, len) not yet written
+	sent int
+}
+
+type server struct {
+	loop  Loop
+	lfd   int32
+	conns Vec[conn] // by descriptor
+	store Store
+}
+
+func (s *server) accept() {
+	for {
+		fd := Accept(s.lfd)
+		if fd < 0 {
+			return
+		}
+		for len(s.conns) <= int(fd) {
+			s.conns = append(s.conns, conn{})
+		}
+		c := &s.conns[fd]
+		c.open = true
+		if len(c.buf) == 0 {
+			c.buf = make(Vec[byte], 16*1024)
+		}
+		c.r, c.w, c.sent = 0, 0, 0
+		c.out.Clear()
+		s.loop.WatchRead(fd)
+	}
+}
+
+func (s *server) close(fd int32) {
+	s.conns[fd].open = false
+	Close(fd)
+}
+
+// flush writes what it can; true if everything was written.
+func (s *server) flush(fd int32) bool {
+	c := &s.conns[fd]
+	for c.sent < len(c.out) {
+		n := Write(fd, c.out[c.sent:])
+		if n == -1 {
+			return false
+		}
+		if n < 0 {
+			s.close(fd)
+			return false
+		}
+		c.sent += n
+	}
+	c.out.Clear()
+	c.sent = 0
+	return true
+}
+
+func (s *server) readable(fd int32) {
+	c := &s.conns[fd]
+	if c.sent < len(c.out) {
+		return // still writing: read again once the replies are out
+	}
+	if c.w == len(c.buf) {
+		if c.r > 0 {
+			copy(c.buf[:], c.buf[c.r:c.w])
+			c.w -= c.r
+			c.r = 0
+		} else {
+			nb := make(Vec[byte], 2*len(c.buf))
+			copy(nb[:], c.buf[:c.w])
+			c.buf = move nb
+		}
+	}
+	n := Read(fd, c.buf[c.w:])
+	if n == -1 {
+		return
+	}
+	if n <= 0 {
+		s.close(fd)
+		return
+	}
+	c.w += n
+	for c.r < c.w {
+		var cmd Cmd
+		m := parse(c.buf[c.r:c.w], &cmd)
+		if m == 0 {
+			break
+		}
+		if m < 0 {
+			appendStr(&c.out, "-ERR protocol error\r\n")
+			s.flush(fd)
+			s.close(fd)
+			return
+		}
+		exec(&s.store, c.buf[c.r:c.r+m], &cmd, &c.out)
+		c.r += m
+	}
+	if c.r == c.w {
+		c.r, c.w = 0, 0
+	}
+	if !s.flush(fd) && s.conns[fd].open {
+		s.loop.WatchWrite(fd, true)
+	}
+}
+
+func (s *server) writable(fd int32) {
+	if s.flush(fd) {
+		s.loop.WatchWrite(fd, false)
+		s.readable(fd) // input that waited for the replies
+	}
+}
+
+// prefill stores key:000000000000 … key:000000099999 with 64-byte values.
+func prefill(st *Store) {
+	for i := 0; i < 100000; i++ {
+		var k Vec[byte]
+		appendStr(&k, "key:")
+		d := strconv.Itoa(i)
+		for j := len(d); j < 12; j++ {
+			k = append(k, '0')
+		}
+		appendStr(&k, d)
+		var v Vec[byte]
+		for j := 0; j < 64; j++ {
+			v = append(v, 'x')
+		}
+		st.m[string(k[:])] = move v
+	}
+}
+
+func serve(lfd int32) {
+	s := server{loop: newLoop(), lfd: lfd, store: newStore()}
+	prefill(&s.store)
+	s.loop.WatchRead(lfd)
+	for {
+		n := s.loop.Wait()
+		for i := 0; i < n; i++ {
+			fd, isWrite, eof := s.loop.Event(i)
+			if fd == lfd {
+				s.accept()
+			} else if int(fd) < len(s.conns) && s.conns[fd].open {
+				if isWrite {
+					s.writable(fd)
+				} else {
+					s.readable(fd) // at EOF the read returns 0 and closes
+				}
+				_ = eof
+			}
+		}
+	}
+}
+
+func main() {
+	port := 6402
+	if p, err := strconv.Atoi(os.Getenv("PORT")); err == nil {
+		port = p
+	}
+	loops := 1
+	if n, err := strconv.Atoi(os.Getenv("LOOPS")); err == nil && n > 0 {
+		loops = n
+	}
+	lfd := ListenTCP4(port)
+	if lfd < 0 {
+		fmt.Println("listen failed")
+		return
+	}
+	fmt.Println("p2 listening on port", port, "loops", loops)
+	if loops == 1 {
+		serve(lfd)
+		return
+	}
+	thread.Parallel(loops, func(i int) { serve(lfd) })
+}

@@ -1,0 +1,655 @@
+// Package tar implements access to tar archives.
+//
+// Tape archives (tar) are a file format for storing a sequence of files that
+// can be read and written in a streaming manner.
+// This package aims to cover most variations of the format,
+// including those produced by GNU and BSD tar tools.
+//
+// Ported from Go's archive/tar (BSD license), adapted to goc:
+//   - Reader.Next returns a Header value (Go: *Header); Writer.WriteHeader
+//     takes a read-only Header.
+//   - NewReader/NewWriter return values borrowing their argument.
+//   - Header.FileInfo returns a Box[fs.FileInfo] holding a copy of the
+//     header's name, size, mode and time (Sys returns nil); FileInfoHeader
+//     does not look at fi.Sys() or FileInfoNames (no type assertions) and
+//     does no user/group lookups.
+//   - Writer.AddFS is not implemented. Reader.Next returns ErrInsecurePath
+//     (with the header) for a name that is not local, such as "../x" or
+//     "/etc/passwd" (Go does so only with GODEBUG=tarinsecurepath=0).
+package tar
+
+import (
+	"errors"
+	"io/fs"
+	"math"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var (
+	ErrHeader          = errors.New("archive/tar: invalid tar header")
+	ErrWriteTooLong    = errors.New("archive/tar: write too long")
+	ErrFieldTooLong    = errors.New("archive/tar: header field too long")
+	ErrWriteAfterClose = errors.New("archive/tar: write after close")
+	ErrInsecurePath    = errors.New("archive/tar: insecure file path")
+	errMissData        = errors.New("archive/tar: sparse file references non-existent data")
+	errUnrefData       = errors.New("archive/tar: sparse file contains unreferenced data")
+	errWriteHole       = errors.New("archive/tar: write non-NUL byte in sparse hole")
+	errSparseTooLong   = errors.New("archive/tar: sparse map too long")
+)
+
+// headerError builds the "cannot encode header" error from its parts.
+func headerError(parts []const string) error {
+	const prefix = "archive/tar: cannot encode header"
+	var ss Vec[string]
+	for _, s := range parts {
+		if s != "" {
+			ss = append(ss, s)
+		}
+	}
+	if len(ss) == 0 {
+		return errors.New(prefix)
+	}
+	return errors.New(prefix + ": " + strings.Join(ss, "; and "))
+}
+
+// Type flags for Header.Typeflag.
+const (
+	// Type '0' indicates a regular file.
+	TypeReg = '0'
+
+	// Deprecated: Use TypeReg instead.
+	TypeRegA = '\x00'
+
+	// Type '1' to '6' are header-only flags and may not have a data body.
+	TypeLink    = '1' // Hard link
+	TypeSymlink = '2' // Symbolic link
+	TypeChar    = '3' // Character device node
+	TypeBlock   = '4' // Block device node
+	TypeDir     = '5' // Directory
+	TypeFifo    = '6' // FIFO node
+
+	// Type '7' is reserved.
+	TypeCont = '7'
+
+	// Type 'x' is used by the PAX format to store key-value records that
+	// are only relevant to the next file.
+	// This package transparently handles these types.
+	TypeXHeader = 'x'
+
+	// Type 'g' is used by the PAX format to store key-value records that
+	// are relevant to all subsequent files.
+	// This package only supports parsing and composing such headers,
+	// but does not currently support persisting the global state across files.
+	TypeXGlobalHeader = 'g'
+
+	// Type 'S' indicates a sparse file in the GNU format.
+	TypeGNUSparse = 'S'
+
+	// Types 'L' and 'K' are used by the GNU format for a meta file
+	// used to store the path or link name for the next file.
+	// This package transparently handles these types.
+	TypeGNULongName = 'L'
+	TypeGNULongLink = 'K'
+)
+
+// Keywords for PAX extended header records.
+const (
+	paxNone     = "" // Indicates that no PAX key is suitable
+	paxPath     = "path"
+	paxLinkpath = "linkpath"
+	paxSize     = "size"
+	paxUid      = "uid"
+	paxGid      = "gid"
+	paxUname    = "uname"
+	paxGname    = "gname"
+	paxMtime    = "mtime"
+	paxAtime    = "atime"
+	paxCtime    = "ctime"   // Removed from later revision of PAX spec, but was valid
+	paxCharset  = "charset" // Currently unused
+	paxComment  = "comment" // Currently unused
+
+	paxSchilyXattr = "SCHILY.xattr."
+
+	// Keywords for GNU sparse files in a PAX extended header.
+	paxGNUSparse          = "GNU.sparse."
+	paxGNUSparseNumBlocks = "GNU.sparse.numblocks"
+	paxGNUSparseOffset    = "GNU.sparse.offset"
+	paxGNUSparseNumBytes  = "GNU.sparse.numbytes"
+	paxGNUSparseMap       = "GNU.sparse.map"
+	paxGNUSparseName      = "GNU.sparse.name"
+	paxGNUSparseMajor     = "GNU.sparse.major"
+	paxGNUSparseMinor     = "GNU.sparse.minor"
+	paxGNUSparseSize      = "GNU.sparse.size"
+	paxGNUSparseRealSize  = "GNU.sparse.realsize"
+)
+
+// basicKeys is a set of the PAX keys for which we have built-in support.
+// This does not contain "charset" or "comment", which are both PAX-specific,
+// so adding them as first-class features of Header is unlikely.
+// Users can use the PAXRecords field to set it themselves.
+func basicKey(k string) bool {
+	switch k {
+	case paxPath, paxLinkpath, paxSize, paxUid, paxGid, paxUname, paxGname, paxMtime, paxAtime, paxCtime:
+		return true
+	}
+	return false
+}
+
+// A Header represents a single header in a tar archive.
+// Some fields may not be populated.
+//
+// For forward compatibility, users that retrieve a Header from Reader.Next,
+// mutate it in some ways, and then pass it back to Writer.WriteHeader
+// should do so by creating a new Header and copying the fields
+// that they are interested in preserving.
+type Header struct {
+	// Typeflag is the type of header entry.
+	// The zero value is automatically promoted to either TypeReg or TypeDir
+	// depending on the presence of a trailing slash in Name.
+	Typeflag byte
+
+	Name     string // Name of file entry
+	Linkname string // Target name of link (valid for TypeLink or TypeSymlink)
+
+	Size  int64  // Logical file size in bytes
+	Mode  int64  // Permission and mode bits
+	Uid   int    // User ID of owner
+	Gid   int    // Group ID of owner
+	Uname string // User name of owner
+	Gname string // Group name of owner
+
+	// If the Format is unspecified, then Writer.WriteHeader rounds ModTime
+	// to the nearest second and ignores the AccessTime and ChangeTime fields.
+	//
+	// To use AccessTime or ChangeTime, specify the Format as PAX or GNU.
+	// To use sub-second resolution, specify the Format as PAX.
+	ModTime    time.Time // Modification time
+	AccessTime time.Time // Access time (requires either PAX or GNU support)
+	ChangeTime time.Time // Change time (requires either PAX or GNU support)
+
+	Devmajor int64 // Major device number (valid for TypeChar or TypeBlock)
+	Devminor int64 // Minor device number (valid for TypeChar or TypeBlock)
+
+	// Xattrs stores extended attributes as PAX records under the
+	// "SCHILY.xattr." namespace.
+	//
+	// Deprecated: Use PAXRecords instead.
+	Xattrs map[string]string
+
+	// PAXRecords is a map of PAX extended header records.
+	//
+	// User-defined records should have keys of the following form:
+	//	VENDOR.keyword
+	// Where VENDOR is some namespace in all uppercase, and keyword may
+	// not contain the '=' character (e.g., "GOLANG.pkg.version").
+	// The key and value should be non-empty UTF-8 strings.
+	//
+	// When Writer.WriteHeader is called, PAX records derived from the
+	// other fields in Header take precedence over PAXRecords.
+	PAXRecords map[string]string
+
+	// Format specifies the format of the tar header.
+	//
+	// This is set by Reader.Next as a best-effort guess at the format.
+	// Since the Reader liberally reads some non-compliant files,
+	// it is possible for this to be FormatUnknown.
+	//
+	// If the format is unspecified when Writer.WriteHeader is called,
+	// then it uses the first format (in the order of USTAR, PAX, GNU)
+	// capable of encoding this Header (see Format).
+	Format Format
+}
+
+func cloneMap(m map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// clone returns a copy of h (maps included).
+func (h Header) clone() Header {
+	return Header{
+		Typeflag: h.Typeflag, Name: h.Name, Linkname: h.Linkname,
+		Size: h.Size, Mode: h.Mode, Uid: h.Uid, Gid: h.Gid, Uname: h.Uname, Gname: h.Gname,
+		ModTime: h.ModTime, AccessTime: h.AccessTime, ChangeTime: h.ChangeTime,
+		Devmajor: h.Devmajor, Devminor: h.Devminor,
+		Xattrs: cloneMap(h.Xattrs), PAXRecords: cloneMap(h.PAXRecords), Format: h.Format,
+	}
+}
+
+// sparseEntry represents a Length-sized fragment at Offset in the file.
+type sparseEntry struct{ Offset, Length int64 }
+
+func (s sparseEntry) endOffset() int64 { return s.Offset + s.Length }
+
+// validateSparseEntries reports whether sp is a valid sparse map.
+// It does not matter whether sp represents data fragments or hole fragments.
+func validateSparseEntries(sp []const sparseEntry, size int64) bool {
+	// Validate all sparse entries. These are the same checks as performed by
+	// the BSD tar utility.
+	if size < 0 {
+		return false
+	}
+	var pre sparseEntry
+	for _, cur := range sp {
+		switch {
+		case cur.Offset < 0 || cur.Length < 0:
+			return false // Negative values are never okay
+		case cur.Offset > math.MaxInt64-cur.Length:
+			return false // Integer overflow with large length
+		case cur.endOffset() > size:
+			return false // Region extends beyond the actual size
+		case pre.endOffset() > cur.Offset:
+			return false // Regions cannot overlap and must be in order
+		}
+		pre = cur
+	}
+	return true
+}
+
+// invertSparseEntries converts a sparse map from one form to the other.
+// If the input is sparseHoles, then it will output sparseDatas and vice-versa.
+// The input must have been already validated.
+func invertSparseEntries(src []const sparseEntry, size int64) Vec[sparseEntry] {
+	var dst Vec[sparseEntry]
+	var pre sparseEntry
+	for _, cur := range src {
+		if cur.Length == 0 {
+			continue // Skip empty fragments
+		}
+		pre.Length = cur.Offset - pre.Offset
+		if pre.Length > 0 {
+			dst = append(dst, pre) // Only add non-empty fragments
+		}
+		pre.Offset = cur.endOffset()
+	}
+	pre.Length = size - pre.Offset // Possibly the only empty fragment
+	return append(dst, pre)
+}
+
+// formatChecker accumulates the state of Header.allowedFormats (Go uses
+// closures over local variables).
+type formatChecker struct {
+	format     Format
+	paxHdrs    map[string]string
+	whyNoUSTAR string
+	whyNoPAX   string
+	whyNoGNU   string
+	preferPAX  bool // Prefer PAX over USTAR
+}
+
+func (c *formatChecker) verifyString(h *const Header, s string, size int, name string, paxKey string) {
+	// NUL-terminator is optional for path and linkpath.
+	// Technically, it is required for uname and gname,
+	// but neither GNU nor BSD tar checks for it.
+	tooLong := len(s) > size
+	allowLongGNU := paxKey == paxPath || paxKey == paxLinkpath
+	if hasNUL(s) || (tooLong && !allowLongGNU) {
+		c.whyNoGNU = "GNU cannot encode " + name + "=" + strconv.Quote(s)
+		c.format.mustNotBe(FormatGNU)
+	}
+	if !isASCII(s) || tooLong {
+		canSplitUSTAR := paxKey == paxPath
+		_, _, ok := splitUSTARPath(s)
+		if !canSplitUSTAR || !ok {
+			c.whyNoUSTAR = "USTAR cannot encode " + name + "=" + strconv.Quote(s)
+			c.format.mustNotBe(FormatUSTAR)
+		}
+		if paxKey == paxNone {
+			c.whyNoPAX = "PAX cannot encode " + name + "=" + strconv.Quote(s)
+			c.format.mustNotBe(FormatPAX)
+		} else {
+			c.paxHdrs[paxKey] = s
+		}
+	}
+	v, ok := h.PAXRecords[paxKey]
+	if ok && v == s {
+		c.paxHdrs[paxKey] = v
+	}
+}
+
+func (c *formatChecker) verifyNumeric(h *const Header, n int64, size int, name string, paxKey string) {
+	if !fitsInBase256(size, n) {
+		c.whyNoGNU = "GNU cannot encode " + name + "=" + strconv.FormatInt(n, 10)
+		c.format.mustNotBe(FormatGNU)
+	}
+	if !fitsInOctal(size, n) {
+		c.whyNoUSTAR = "USTAR cannot encode " + name + "=" + strconv.FormatInt(n, 10)
+		c.format.mustNotBe(FormatUSTAR)
+		if paxKey == paxNone {
+			c.whyNoPAX = "PAX cannot encode " + name + "=" + strconv.FormatInt(n, 10)
+			c.format.mustNotBe(FormatPAX)
+		} else {
+			c.paxHdrs[paxKey] = strconv.FormatInt(n, 10)
+		}
+	}
+	v, ok := h.PAXRecords[paxKey]
+	if ok && v == strconv.FormatInt(n, 10) {
+		c.paxHdrs[paxKey] = v
+	}
+}
+
+func (c *formatChecker) verifyTime(h *const Header, ts time.Time, size int, name string, paxKey string) {
+	if ts.IsZero() {
+		return // Always okay
+	}
+	if !fitsInBase256(size, ts.Unix()) {
+		c.whyNoGNU = "GNU cannot encode " + name + "=" + ts.String()
+		c.format.mustNotBe(FormatGNU)
+	}
+	isMtime := paxKey == paxMtime
+	fitsOctal := fitsInOctal(size, ts.Unix())
+	if (isMtime && !fitsOctal) || !isMtime {
+		c.whyNoUSTAR = "USTAR cannot encode " + name + "=" + ts.String()
+		c.format.mustNotBe(FormatUSTAR)
+	}
+	needsNano := ts.Nanosecond() != 0
+	if !isMtime || !fitsOctal || needsNano {
+		c.preferPAX = true // USTAR may truncate sub-second measurements
+		if paxKey == paxNone {
+			c.whyNoPAX = "PAX cannot encode " + name + "=" + ts.String()
+			c.format.mustNotBe(FormatPAX)
+		} else {
+			c.paxHdrs[paxKey] = formatPAXTime(ts)
+		}
+	}
+	v, ok := h.PAXRecords[paxKey]
+	if ok && v == formatPAXTime(ts) {
+		c.paxHdrs[paxKey] = v
+	}
+}
+
+// onlyRecords reports whether h has nothing but Name, Typeflag, Xattrs,
+// PAXRecords and Format set (Go: reflect.DeepEqual with such a Header).
+func (h Header) onlyRecords() bool {
+	return h.Linkname == "" && h.Size == 0 && h.Mode == 0 && h.Uid == 0 && h.Gid == 0 &&
+		h.Uname == "" && h.Gname == "" && h.ModTime.IsZero() && h.AccessTime.IsZero() &&
+		h.ChangeTime.IsZero() && h.Devmajor == 0 && h.Devminor == 0
+}
+
+// allowedFormats determines which formats can be used.
+// The value returned is the logical OR of multiple possible formats.
+// If the value is FormatUnknown, then the input Header cannot be encoded
+// and an error is returned explaining why.
+//
+// As a by-product of checking the fields, this function returns paxHdrs, which
+// contain all fields that could not be directly encoded.
+// A value receiver ensures that this method does not mutate the source Header.
+func (h Header) allowedFormats() (Format, map[string]string, error) {
+	c := formatChecker{format: FormatUSTAR | FormatPAX | FormatGNU, paxHdrs: map[string]string{}}
+
+	// Check basic fields.
+	c.verifyString(&h, h.Name, lenName, "Name", paxPath)
+	c.verifyString(&h, h.Linkname, lenLinkName, "Linkname", paxLinkpath)
+	c.verifyString(&h, h.Uname, lenUserName, "Uname", paxUname)
+	c.verifyString(&h, h.Gname, lenGroupName, "Gname", paxGname)
+	c.verifyNumeric(&h, h.Mode, lenMode, "Mode", paxNone)
+	c.verifyNumeric(&h, int64(h.Uid), lenUid, "Uid", paxUid)
+	c.verifyNumeric(&h, int64(h.Gid), lenGid, "Gid", paxGid)
+	c.verifyNumeric(&h, h.Size, lenSize, "Size", paxSize)
+	c.verifyNumeric(&h, h.Devmajor, lenDevMajor, "Devmajor", paxNone)
+	c.verifyNumeric(&h, h.Devminor, lenDevMinor, "Devminor", paxNone)
+	c.verifyTime(&h, h.ModTime, lenModTime, "ModTime", paxMtime)
+	c.verifyTime(&h, h.AccessTime, lenAccessTime, "AccessTime", paxAtime)
+	c.verifyTime(&h, h.ChangeTime, lenChangeTime, "ChangeTime", paxCtime)
+
+	// Check for header-only types.
+	whyOnlyPAX := ""
+	whyOnlyGNU := ""
+	switch h.Typeflag {
+	case TypeReg, TypeChar, TypeBlock, TypeFifo, TypeGNUSparse:
+		// Exclude TypeLink and TypeSymlink, since they may reference directories.
+		if strings.HasSuffix(h.Name, "/") {
+			return FormatUnknown, map[string]string{}, headerError([]const string{"filename may not have trailing slash"})
+		}
+	case TypeXHeader, TypeGNULongName, TypeGNULongLink:
+		return FormatUnknown, map[string]string{}, headerError([]const string{"cannot manually encode TypeXHeader, TypeGNULongName, or TypeGNULongLink headers"})
+	case TypeXGlobalHeader:
+		if !h.onlyRecords() {
+			return FormatUnknown, map[string]string{}, headerError([]const string{"only PAXRecords should be set for TypeXGlobalHeader"})
+		}
+		whyOnlyPAX = "only PAX supports TypeXGlobalHeader"
+		c.format.mayOnlyBe(FormatPAX)
+	}
+	if !isHeaderOnlyType(h.Typeflag) && h.Size < 0 {
+		return FormatUnknown, map[string]string{}, headerError([]const string{"negative size on header-only type"})
+	}
+
+	// Check PAX records.
+	if len(h.Xattrs) > 0 {
+		for k, v := range h.Xattrs {
+			c.paxHdrs[paxSchilyXattr+k] = v
+		}
+		whyOnlyPAX = "only PAX supports Xattrs"
+		c.format.mayOnlyBe(FormatPAX)
+	}
+	if len(h.PAXRecords) > 0 {
+		for k, v := range h.PAXRecords {
+			_, exists := c.paxHdrs[k]
+			switch {
+			case exists:
+				continue // Do not overwrite existing records
+			case h.Typeflag == TypeXGlobalHeader:
+				c.paxHdrs[k] = v // Copy all records
+			case !basicKey(k) && !strings.HasPrefix(k, paxGNUSparse):
+				c.paxHdrs[k] = v // Ignore local records that may conflict
+			}
+		}
+		whyOnlyPAX = "only PAX supports PAXRecords"
+		c.format.mayOnlyBe(FormatPAX)
+	}
+	for k, v := range c.paxHdrs {
+		if !validPAXRecord(k, v) {
+			return FormatUnknown, map[string]string{}, headerError([]const string{"invalid PAX record: " + strconv.Quote(k+" = "+v)})
+		}
+	}
+
+	// Check desired format.
+	wantFormat := h.Format
+	if wantFormat != FormatUnknown {
+		if wantFormat.has(FormatPAX) && !c.preferPAX {
+			wantFormat.mayBe(FormatUSTAR) // PAX implies USTAR allowed too
+		}
+		c.format.mayOnlyBe(wantFormat) // Set union of formats allowed and format wanted
+	}
+	var err error
+	if c.format == FormatUnknown {
+		switch h.Format {
+		case FormatUSTAR:
+			err = headerError([]const string{"Format specifies USTAR", c.whyNoUSTAR, whyOnlyPAX, whyOnlyGNU})
+		case FormatPAX:
+			err = headerError([]const string{"Format specifies PAX", c.whyNoPAX, whyOnlyGNU})
+		case FormatGNU:
+			err = headerError([]const string{"Format specifies GNU", c.whyNoGNU, whyOnlyPAX})
+		default:
+			err = headerError([]const string{c.whyNoUSTAR, c.whyNoPAX, c.whyNoGNU, whyOnlyPAX, whyOnlyGNU})
+		}
+	}
+	return c.format, c.paxHdrs, err
+}
+
+// FileInfo returns an fs.FileInfo for the Header.
+func (h Header) FileInfo() Box[fs.FileInfo] {
+	mode := headerMode(h.Mode, h.Typeflag)
+	name := path.Base(h.Name)
+	if mode.IsDir() {
+		name = path.Base(path.Clean(h.Name))
+	}
+	return new(headerFileInfo{name: name, size: h.Size, mode: mode, modTime: h.ModTime})
+}
+
+// headerFileInfo implements fs.FileInfo.
+type headerFileInfo struct {
+	name    string
+	size    int64
+	mode    fs.FileMode
+	modTime time.Time
+}
+
+func (fi headerFileInfo) Size() int64        { return fi.size }
+func (fi headerFileInfo) IsDir() bool        { return fi.mode.IsDir() }
+func (fi headerFileInfo) ModTime() time.Time { return fi.modTime }
+func (fi headerFileInfo) Name() string       { return fi.name }
+func (fi headerFileInfo) Mode() fs.FileMode  { return fi.mode }
+
+// headerMode returns the permission and mode bits for the headerFileInfo.
+func headerMode(hmode int64, typeflag byte) fs.FileMode {
+	// Set file permission bits.
+	mode := fs.FileMode(hmode).Perm()
+
+	// Set setuid, setgid and sticky bits.
+	if hmode&c_ISUID != 0 {
+		mode |= fs.ModeSetuid
+	}
+	if hmode&c_ISGID != 0 {
+		mode |= fs.ModeSetgid
+	}
+	if hmode&c_ISVTX != 0 {
+		mode |= fs.ModeSticky
+	}
+
+	// Set file mode bits; clear perm, setuid, setgid, and sticky bits.
+	m := fs.FileMode(hmode) &^ 07777
+	switch m {
+	case c_ISDIR:
+		mode |= fs.ModeDir
+	case c_ISFIFO:
+		mode |= fs.ModeNamedPipe
+	case c_ISLNK:
+		mode |= fs.ModeSymlink
+	case c_ISBLK:
+		mode |= fs.ModeDevice
+	case c_ISCHR:
+		mode |= fs.ModeDevice
+		mode |= fs.ModeCharDevice
+	case c_ISSOCK:
+		mode |= fs.ModeSocket
+	}
+
+	switch typeflag {
+	case TypeSymlink:
+		mode |= fs.ModeSymlink
+	case TypeChar:
+		mode |= fs.ModeDevice
+		mode |= fs.ModeCharDevice
+	case TypeBlock:
+		mode |= fs.ModeDevice
+	case TypeDir:
+		mode |= fs.ModeDir
+	case TypeFifo:
+		mode |= fs.ModeNamedPipe
+	}
+
+	return mode
+}
+
+// Mode constants from the USTAR spec:
+// See http://pubs.opengroup.org/onlinepubs/9699919799/utilities/pax.html#tag_20_92_13_06
+const (
+	c_ISUID = 04000 // Set uid
+	c_ISGID = 02000 // Set gid
+	c_ISVTX = 01000 // Save text (sticky bit)
+
+	// Common Unix mode constants; these are not defined in any common tar standard.
+	// Header.FileInfo understands these, but FileInfoHeader will never produce these.
+	c_ISDIR  = 040000  // Directory
+	c_ISFIFO = 010000  // FIFO
+	c_ISREG  = 0100000 // Regular file
+	c_ISLNK  = 0120000 // Symbolic link
+	c_ISBLK  = 060000  // Block special file
+	c_ISCHR  = 020000  // Character special file
+	c_ISSOCK = 0140000 // Socket
+)
+
+// FileInfoHeader creates a partially-populated [Header] from fi.
+// If fi describes a symlink, FileInfoHeader records link as the link target.
+// If fi describes a directory, a slash is appended to the name.
+//
+// Since fs.FileInfo's Name method only returns the base name of
+// the file it describes, it may be necessary to modify Header.Name
+// to provide the full path name of the file.
+func FileInfoHeader(fi fs.FileInfo, link string) (Header, error) {
+	fm := fi.Mode()
+	h := Header{
+		Name:    fi.Name(),
+		ModTime: fi.ModTime(),
+		Mode:    int64(fm.Perm()), // or'd with c_IS* constants later
+	}
+	switch {
+	case fm.IsRegular():
+		h.Typeflag = TypeReg
+		h.Size = fi.Size()
+	case fi.IsDir():
+		h.Typeflag = TypeDir
+		h.Name += "/"
+	case fm&fs.ModeSymlink != 0:
+		h.Typeflag = TypeSymlink
+		h.Linkname = link
+	case fm&fs.ModeDevice != 0:
+		if fm&fs.ModeCharDevice != 0 {
+			h.Typeflag = TypeChar
+		} else {
+			h.Typeflag = TypeBlock
+		}
+	case fm&fs.ModeNamedPipe != 0:
+		h.Typeflag = TypeFifo
+	case fm&fs.ModeSocket != 0:
+		return h, errors.New("archive/tar: sockets not supported")
+	default:
+		return h, errors.New("archive/tar: unknown file mode " + fm.String())
+	}
+	if fm&fs.ModeSetuid != 0 {
+		h.Mode |= c_ISUID
+	}
+	if fm&fs.ModeSetgid != 0 {
+		h.Mode |= c_ISGID
+	}
+	if fm&fs.ModeSticky != 0 {
+		h.Mode |= c_ISVTX
+	}
+	return h, nil
+}
+
+// FileInfoNames extends [fs.FileInfo].
+// Passing an instance of this to [FileInfoHeader] permits the caller
+// to avoid a system-dependent name lookup by specifying the Uname and Gname directly.
+// (goc: FileInfoHeader cannot detect it; set Header.Uname/Gname instead.)
+type FileInfoNames interface {
+	Name() string
+	Size() int64
+	Mode() fs.FileMode
+	ModTime() time.Time
+	IsDir() bool
+	// Uname should give a user name.
+	Uname() (string, error)
+	// Gname should give a group name.
+	Gname() (string, error)
+}
+
+// isHeaderOnlyType checks if the given type flag is of the type that has no
+// data section even if a size is specified.
+func isHeaderOnlyType(flag byte) bool {
+	switch flag {
+	case TypeLink, TypeSymlink, TypeChar, TypeBlock, TypeDir, TypeFifo:
+		return true
+	default:
+		return false
+	}
+}
+
+// sortedKeys returns the keys of m in order.
+func sortedKeys(m map[string]string) Vec[string] {
+	var keys Vec[string]
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys[:])
+	return keys
+}
+

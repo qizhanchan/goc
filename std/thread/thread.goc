@@ -1,0 +1,279 @@
+// Package thread starts operating-system threads.
+//
+// The language has no `go` statement and no tasks (docs/spec 23): a thread
+// is the only unit of execution it knows, and this package is the standard
+// library's way to start one. It is an ordinary library: the compiler does
+// not know any of these functions, and what may cross to another thread is
+// said in their signatures (23 AN3). Spawn keeps its function and runs it on
+// a new thread without waiting, so the function is a
+// Box[func() & Owned & Sendable]: it owns what it captured (a `move func`)
+// and all of that may move to another thread. Such a thread cannot borrow
+// the spawning function's variables; it shares through handles
+// (sync.Mutex[T], queue.Queue[T], atomics). Scope starts threads of the same
+// kind and waits for all of them; Parallel, Both and OnStack run callbacks
+// that may borrow, and return when they are done.
+//
+// A thread runs on its own stack, 8 MiB by default as for the main thread;
+// calling C from it is a plain call. A panic on any thread ends the process
+// (32 AL1), and so does returning from main, which does not wait for other
+// threads (32 AL7).
+package thread
+
+import "sync/atomic"
+
+// spawnRawAt is spawnRaw remembering the caller of Spawn: the thread's
+// reports name it (Spec34.4.3).
+@track_caller
+@runtime("goc_os_thread_spawn_at")
+unsafe func spawnRawAt(start unsafe.Ptr[func(unsafe.Ptr[byte])], arg unsafe.Ptr[byte], stackBytes int64) uintptr
+
+@runtime("goc_os_thread_spawn")
+unsafe func spawnRaw(start unsafe.Ptr[func(unsafe.Ptr[byte])], arg unsafe.Ptr[byte], stackBytes int64) uintptr
+
+@runtime("goc_os_thread_join")
+func joinRaw(h uintptr)
+
+@runtime("goc_os_thread_detach")
+func detachRaw(h uintptr)
+
+@runtime("goc_os_num_cpu")
+func numCPU() int64
+
+// NumCPU returns the number of processors available to the process, at
+// least 1.
+func NumCPU() int { return int(numCPU()) }
+
+// start carries a thread's function to it.
+type start struct {
+	f Box[func() & Owned & Sendable]
+}
+
+// run is what the new thread executes: it takes back the start that Spawn
+// leaked for it, calls the function and destroys it with what it captured.
+func run(arg unsafe.Ptr[byte]) {
+	s := unsafe(unsafe.Adopt[start](unsafe.Cast[start](arg)))
+	s.f()
+}
+
+// A Handle refers to a thread started by Spawn. It can only be moved; give
+// it to Join to wait for the thread or to Detach to let it run on. A Handle
+// that is dropped without either leaves the thread running and leaks a few
+// bytes.
+type Handle struct {
+	raw atomic.Uintptr
+}
+
+// Spawn runs f on a new thread and returns at once. Starting the thread
+// happens before f begins (29 AI11). It panics if the system cannot create
+// the thread.
+@track_caller
+func Spawn(move f Box[func() & Owned & Sendable]) Handle {
+	return SpawnStack(0, move f)
+}
+
+// SpawnStack is Spawn with a stack of at least stackBytes bytes for the new
+// thread (0 or less: the default). Code that calls C functions with a large
+// or unknown stack use decides this (29 AI1, item 10).
+@track_caller
+func SpawnStack(stackBytes int, move f Box[func() & Owned & Sendable]) Handle {
+	b := new(start{f: move f})
+	arg := unsafe(unsafe.Cast[byte](unsafe.Leak(move b)))
+	var h Handle
+	h.raw.Store(unsafe(spawnRawAt(unsafe.FuncOf(run), arg, int64(stackBytes))))
+	return h
+}
+
+// Join blocks until the thread has finished: its function has returned and
+// everything the function owned is destroyed. The end of the thread happens
+// before Join returns (29 AI11). Join on a Handle that was already joined or
+// detached does nothing.
+@blocking
+func (h *Handle) Join() {
+	if raw := h.raw.Swap(0); raw != 0 {
+		joinRaw(raw)
+	}
+}
+
+// Detach gives up the right to Join: the thread runs on by itself and its
+// resources are released when it ends.
+func (h *Handle) Detach() {
+	if raw := h.raw.Swap(0); raw != 0 {
+		detachRaw(raw)
+	}
+}
+
+// ---- Fork-join: threads that borrow -------------------------------------------
+//
+// Parallel and Both are how safe code lets other threads borrow its
+// variables (23 AN3): they take ordinary callback parameters and return
+// only when every thread they started has finished, so a callback's
+// borrows end with the call like any other callback's (20 AB2). What a
+// callback may capture is written in its type: `& Shareable` for one that
+// several threads call at once (read-only borrows of Shareable things),
+// `& Sendable` for one that a single other thread calls.
+
+type parArg struct {
+	body unsafe.Closure[func(int)]
+	i    int
+}
+
+func runPar(arg unsafe.Ptr[byte]) {
+	a := unsafe(unsafe.Cast[parArg](arg).Raw())
+	unsafe(a.body(a.i))
+}
+
+// Parallel calls body(0), body(1), … body(n-1) at the same time, each on a
+// thread of its own (body(0) on the calling thread), and returns when all
+// of the calls have returned. It does nothing if n is less than 1.
+//
+// It starts exactly n-1 threads however many processors there are: split
+// the work by NumCPU to spread a loop over the processors.
+@blocking
+func Parallel(n int, body func(i int) & Shareable) {
+	if n < 1 {
+		return
+	}
+	// The threads get the address of their parArg: body and args outlive
+	// them because this function joins them all before it returns.
+	c := unsafe.ClosureOf(body)
+	args := Vec[parArg]{}
+	for i := 1; i < n; i++ {
+		args = append(args, parArg{body: c, i: i})
+	}
+	hs := Vec[uintptr]{}
+	for k := 0; k < len(args); k++ {
+		arg := unsafe(unsafe.Cast[byte](unsafe.Of(&args[k])))
+		hs = append(hs, unsafe(spawnRaw(unsafe.FuncOf(runPar), arg, 0)))
+	}
+	body(0)
+	for _, h := range hs {
+		joinRaw(h)
+	}
+}
+
+type bothArg struct {
+	f unsafe.Closure[func()]
+}
+
+func runBoth(arg unsafe.Ptr[byte]) {
+	a := unsafe(unsafe.Cast[bothArg](arg).Raw())
+	unsafe(a.f())
+}
+
+// Both runs side on a new thread and body on the calling thread, and
+// returns when both have returned. The two may borrow different variables,
+// or share read-only ones that are Shareable.
+@blocking
+func Both(side func() & Sendable, body func()) {
+	a := bothArg{f: unsafe.ClosureOf(side)}
+	arg := unsafe(unsafe.Cast[byte](unsafe.Of(&a)))
+	h := unsafe(spawnRaw(unsafe.FuncOf(runBoth), arg, 0))
+	body()
+	joinRaw(h)
+}
+
+// OnStack calls f on a new thread whose stack has at least stackBytes
+// bytes (0 or less: the default) and returns when f has returned. It is
+// how deeply recursive code gets the stack it needs, whatever the stack
+// of the thread that asks; f may borrow like any callback.
+//
+// On WebAssembly (one thread, docs/spec 33 2.5) f runs on the calling
+// thread, whose stack is the module's: 8 MiB; asking for more panics.
+func OnStack(stackBytes int, f func() & Sendable) {
+	const if meta.Arch == "wasm" {
+		if stackBytes > 8<<20 {
+			panic("thread.OnStack: a wasm32 program's stack is 8 MiB (docs/spec 33 2.5)")
+		}
+		f()
+		return
+	}
+	a := bothArg{f: unsafe.ClosureOf(f)}
+	arg := unsafe(unsafe.Cast[byte](unsafe.Of(&a)))
+	joinRaw(unsafe(spawnRaw(unsafe.FuncOf(runBoth), arg, int64(stackBytes))))
+}
+
+// ---- Scope: a group of threads joined together ---------------------------------
+
+@runtime("goc_futex_wait")
+unsafe func futexWait(addr unsafe.Ptr[atomic.Int32], expected int32, timeoutNs int64) bool
+
+@runtime("goc_futex_wake")
+unsafe func futexWake(addr unsafe.Ptr[atomic.Int32])
+
+// A Group starts threads that Scope waits for. It exists only inside the
+// Scope call that made it.
+type Group struct {
+	running atomic.Int32 // threads started and not yet finished
+}
+
+// groupStart carries a group thread's function and its group to it.
+type groupStart struct {
+	f Box[func() & Owned & Sendable]
+	g unsafe.Ptr[atomic.Int32]
+}
+
+// wordOf returns the address of a wait word: the key the runtime's wait
+// and wake take.
+func wordOf(p *const atomic.Int32) unsafe.Ptr[atomic.Int32] {
+	return unsafe(unsafe.Cast[atomic.Int32](unsafe.Of(p)))
+}
+
+// runOwned calls the function and destroys it with what it captured.
+func runOwned(move s Box[groupStart]) {
+	s.f()
+}
+
+func runGroup(arg unsafe.Ptr[byte]) {
+	s := unsafe(unsafe.Adopt[groupStart](unsafe.Cast[groupStart](arg)))
+	g := s.g
+	runOwned(move s)
+	// The group outlives this thread up to here: Scope returns only after
+	// running reaches zero. After the Add it may be gone, and the wake uses
+	// the address only as a key.
+	if unsafe(g.Raw()).Add(-1) == 0 {
+		unsafe(futexWake(g))
+	}
+}
+
+// Scope calls body with a Group and returns when body has returned and
+// every thread started through the group has finished. It is the shape of
+// an accept loop: body starts a thread per connection and Scope waits for
+// the connections still being served when the loop ends.
+//
+// The group's threads own what they capture, like Spawn's; unlike Spawn's
+// they are never left running. Unlike Rust's thread::scope, they cannot
+// borrow the caller's variables: how many there are is known only when the
+// program runs. To let threads borrow, use Parallel or Both.
+@blocking
+func Scope(body func(g *const Group)) {
+	var g Group
+	body(&g)
+	for {
+		n := g.running.Load()
+		if n == 0 {
+			return
+		}
+		unsafe(futexWait(wordOf(&g.running), n, -1))
+	}
+}
+
+// Spawn runs f on a new thread of the group and returns at once. It
+// panics if the system cannot create the thread.
+func (g *const Group) Spawn(move f Box[func() & Owned & Sendable]) {
+	g.SpawnStack(0, move f)
+}
+
+// SpawnStack is Spawn with a stack of at least stackBytes bytes (see the
+// package's SpawnStack).
+func (g *const Group) SpawnStack(stackBytes int, move f Box[func() & Owned & Sendable]) {
+	g.running.Add(1)
+	gp := wordOf(&g.running)
+	b := new(groupStart{f: move f, g: gp})
+	arg := unsafe(unsafe.Cast[byte](unsafe.Leak(move b)))
+	detachRaw(unsafe(spawnRaw(unsafe.FuncOf(runGroup), arg, int64(stackBytes))))
+}
+
+// Running returns the number of the group's threads that have not finished.
+func (g *const Group) Running() int {
+	return int(g.running.Load())
+}

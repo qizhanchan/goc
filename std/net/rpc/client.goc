@@ -1,0 +1,311 @@
+// Ported from Go's net/rpc (BSD license).
+package rpc
+
+import (
+	"errors"
+	"io"
+	"net"
+)
+
+// ServerError represents an error that has been returned from the remote
+// side of the RPC connection.
+type ServerError string
+
+func (e ServerError) Error() string {
+	return string(e)
+}
+
+// ErrShutdown is returned by calls on a client that has been shut down.
+var ErrShutdown = errors.New("connection is shut down")
+
+var errDiscarded = errors.New("rpc: response discarded: it arrived while another call was waited for")
+
+// Call represents an active RPC. In goc it is generic over the argument
+// and reply types and owns both (Go: Args and Reply are any, the reply a
+// pointer); Done is set when the call is complete (Go: a channel that
+// receives the Call).
+type Call[Args any, Reply any] struct {
+	ServiceMethod string // The name of the service and method to call.
+	Args          Args   // The argument to the function.
+	Reply         Reply  // The reply from the function.
+	Error         error  // After completion, the error status.
+	Done          bool   // Whether the call is complete.
+	seq           uint64
+}
+
+// Client represents an RPC Client. There may be multiple outstanding
+// Calls associated with a single Client. In goc a Client is used by
+// one thread at a time, which reads the responses in Call and Wait.
+type Client struct {
+	codec    Box[ClientCodec]
+	seq      uint64
+	pending  map[uint64]bool  // outstanding calls
+	results  map[uint64]error // results of calls read while another was waited for
+	closing  bool             // user has called Close
+	shutdown bool             // server has told us to stop
+	err      error            // why the client shut down
+}
+
+// A ClientCodec implements writing of RPC requests and reading of RPC
+// responses for the client side of an RPC session. The client calls
+// WriteRequest to write a request to the connection and calls
+// ReadResponseHeader and ReadResponseBody in pairs to read responses. The
+// client calls Close when finished with the connection. ReadResponseBody
+// may be called with a nil argument to force the body of the response to
+// be read and then discarded. See NewClient's comment for information
+// about concurrent access.
+type ClientCodec interface {
+	*WriteRequest(r *const Request, body *const Value) error
+	*ReadResponseHeader(r *Response) error
+	*ReadResponseBody(body ?*Target) error
+
+	*Close() error
+}
+
+// send writes the request of a new call and returns its sequence number.
+func (client *Client) send(serviceMethod string, args *const Value) (uint64, error) {
+	if client.shutdown || client.closing {
+		return 0, ErrShutdown
+	}
+	seq := client.seq
+	client.seq++
+	client.pending[seq] = true
+	req := Request{ServiceMethod: serviceMethod, Seq: seq}
+	if err := client.codec.WriteRequest(&req, args); err != nil {
+		delete(client.pending, seq)
+		return seq, err
+	}
+	return seq, nil
+}
+
+// fail shuts the client down because of err (Go's input loop ending).
+func (client *Client) fail(err error) {
+	if client.shutdown {
+		return
+	}
+	client.shutdown = true
+	if err == io.EOF {
+		if client.closing {
+			err = ErrShutdown
+		} else {
+			err = io.ErrUnexpectedEOF
+		}
+	}
+	client.err = err
+}
+
+// wait reads responses until the one with sequence number seq, decoding
+// its body into dest.
+func (client *Client) wait(seq uint64, dest *Target) error {
+	for {
+		if r := &client.results[seq]; r != nil {
+			err := *r
+			delete(client.results, seq)
+			return err
+		}
+		if !client.pending[seq] {
+			return ErrShutdown
+		}
+		if client.shutdown {
+			delete(client.pending, seq)
+			return client.err
+		}
+		var resp Response
+		if err := client.codec.ReadResponseHeader(&resp); err != nil {
+			client.fail(err)
+			continue
+		}
+		s := resp.Seq
+		if s == seq {
+			delete(client.pending, s)
+			if resp.Error != "" {
+				if err := client.codec.ReadResponseBody(nil); err != nil {
+					client.fail(errors.New("reading error body: " + err.Error()))
+				}
+				return new(ServerError(resp.Error))
+			}
+			if err := client.codec.ReadResponseBody(dest); err != nil {
+				client.fail(err)
+				return errors.New("reading body " + err.Error())
+			}
+			return nil
+		}
+		// The response of another call, which cannot be decoded here, or
+		// of no call at all.
+		if client.pending[s] {
+			delete(client.pending, s)
+			if resp.Error != "" {
+				client.results[s] = new(ServerError(resp.Error))
+			} else {
+				client.results[s] = errDiscarded
+			}
+		}
+		if err := client.codec.ReadResponseBody(nil); err != nil {
+			client.fail(errors.New("reading error body: " + err.Error()))
+		}
+	}
+}
+
+// NewClient returns a new Client to handle requests to the set of services
+// at the other end of the connection (Go: *Client). The Client owns the
+// connection; it reads responses only while Call or Wait run (Go starts a
+// goroutine that reads them).
+func NewClient(move conn Box[io.ReadWriteCloser]) Client {
+	var codec Box[ClientCodec] = new(gobClientCodec{g: newGobConn(move conn)})
+	return NewClientWithCodec(codec)
+}
+
+// NewClientWithCodec is like NewClient but uses the specified codec to
+// encode requests and decode responses.
+func NewClientWithCodec(move codec Box[ClientCodec]) Client {
+	return Client{codec: codec}
+}
+
+// DialHTTP connects to an HTTP RPC server at the specified network
+// address listening on the default HTTP RPC path.
+func DialHTTP(network, address string) (Client, error) {
+	return DialHTTPPath(network, address, DefaultRPCPath)
+}
+
+// DialHTTPPath connects to an HTTP RPC server at the specified network
+// address and path. goc reads the server's CONNECT response line and
+// headers itself (Go uses net/http).
+func DialHTTPPath(network, address, path string) (Client, error) {
+	conn, err := net.Dial(network, address)
+	if err != nil {
+		return _, err
+	}
+	conn.Write([]const byte("CONNECT " + path + " HTTP/1.0\n\n"))
+
+	// Require successful HTTP response before switching to RPC protocol.
+	status, err := readConnectResponse(&conn)
+	if err == nil && status == connected {
+		return NewClient(new(conn)), nil
+	}
+	if err == nil {
+		err = errors.New("unexpected HTTP response: " + status)
+	}
+	conn.Close()
+	return NewClient(new(conn)), new(net.OpError{
+		Op:   "dial-http",
+		Net:  network + " " + address,
+		Addr: nil,
+		Err:  err,
+	})
+}
+
+// readConnectResponse reads an HTTP response header byte by byte (so as
+// not to read into the RPC stream) and returns its status ("200 OK").
+func readConnectResponse(conn *net.Conn) (string, error) {
+	line := Vec[byte]{}
+	status := ""
+	first := true
+	one := make(Vec[byte], 1)
+	for {
+		n, err := conn.Read(one[:])
+		if n == 0 {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			if err == nil {
+				continue
+			}
+			return "", err
+		}
+		c := one[0]
+		if c != '\n' {
+			line = append(line, c)
+			continue
+		}
+		l := string(line[:])
+		if len(l) > 0 && l[len(l)-1] == '\r' {
+			l = l[:len(l)-1]
+		}
+		line = Vec[byte]{}
+		if first {
+			first = false
+			// "HTTP/1.0 200 Connected to Go RPC"
+			sp := -1
+			for i := 0; i < len(l); i++ {
+				if l[i] == ' ' {
+					sp = i
+					break
+				}
+			}
+			if sp < 0 || len(l) < 5 || l[:5] != "HTTP/" {
+				return "", errors.New("malformed HTTP response " + quote(l))
+			}
+			status = l[sp+1:]
+			for len(status) > 0 && status[0] == ' ' {
+				status = status[1:]
+			}
+			continue
+		}
+		if l == "" {
+			return status, nil
+		}
+	}
+}
+
+func quote(s string) string {
+	return "\"" + s + "\""
+}
+
+// Dial connects to an RPC server at the specified network address.
+func Dial(network, address string) (Client, error) {
+	conn, err := net.Dial(network, address)
+	if err != nil {
+		return _, err
+	}
+	return NewClient(new(conn)), nil
+}
+
+// Close calls the underlying codec's Close method. If the connection is
+// already shutting down, ErrShutdown is returned.
+func (client *Client) Close() error {
+	if client.closing {
+		return ErrShutdown
+	}
+	client.closing = true
+	return client.codec.Close()
+}
+
+// Go invokes the function asynchronously: it sends the request and returns
+// the Call, which owns args and reply (Go: pointers and a done channel).
+// Wait reads the response into call.Reply.
+func (client *Client) Go[Args any, Reply any](serviceMethod string, move args Args, move reply Reply) Call[Args, Reply] {
+	call := Call[Args, Reply]{ServiceMethod: serviceMethod, Args: move args, Reply: move reply}
+	v := ValueOf(&call.Args)
+	seq, err := client.send(serviceMethod, &v)
+	call.seq = seq
+	if err != nil {
+		call.Error = err
+		call.Done = true
+	}
+	return call
+}
+
+// Wait reads responses until call is done and returns call.Error (Go:
+// <-call.Done). It returns at once for a call that is done.
+func (client *Client) Wait[Args any, Reply any](call *Call[Args, Reply]) error {
+	if call.Done {
+		return call.Error
+	}
+	t := TargetOf(&call.Reply)
+	err := client.wait(call.seq, &t)
+	call.Error = err
+	call.Done = true
+	return err
+}
+
+// Call invokes the named function, waits for it to complete, and returns
+// its error status.
+func (client *Client) Call[Args any, Reply any](serviceMethod string, args *const Args, reply *Reply) error {
+	v := ValueOf(args)
+	seq, err := client.send(serviceMethod, &v)
+	if err != nil {
+		return err
+	}
+	t := TargetOf(reply)
+	return client.wait(seq, &t)
+}

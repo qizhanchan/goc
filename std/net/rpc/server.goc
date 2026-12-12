@@ -1,0 +1,408 @@
+/*
+Package rpc provides access to the exported methods of an object across a
+network or other I/O connection. A server registers an object, making it
+visible as a service with the name of the type of the object. After
+registration, exported methods of the object will be accessible remotely.
+A server may register multiple objects (services) of different types but it
+is an error to register multiple objects of the same type.
+
+Ported from Go's net/rpc (BSD license). goc has no run-time reflection,
+so the parts of Go's API that take `any` are typed:
+
+  - Methods are registered explicitly. Method[Args, Reply](name, fn) makes
+    a Func from a function `func(args *const Args, reply *Reply) error`
+    (Go's `func (t *T) Name(args *Args, reply *Reply) error`, found by
+    reflection); NewReceiver(typeName, Vec[Func]{…}) groups them under the name
+    of their receiver type, and Register / RegisterName take that Receiver.
+    A stateful receiver is captured by the functions (move func, sharing
+    state through sync.Mutex or atomics). Funcs whose names are not
+    exported are ignored, as in Go.
+  - Client.Call[Args, Reply](serviceMethod, &args, &reply) is typed.
+    Client.Go returns a Call that owns its Args and Reply (Go: pointers),
+    and there is no background goroutine reading responses: Client.Wait
+    reads them until the call is done (Go: receive from Call.Done, here a
+    bool). A response for an outstanding call that is not being waited for
+    cannot be decoded (its Reply is not reachable) and is discarded; that
+    call then fails. Go's server answers in any order, goc's in order.
+  - Codecs get bodies as Value / Target interfaces (Go: any), which the
+    generic functions implement for the concrete type with encoding/gob
+    and encoding/json (see Value).
+  - Constructors return values (Go: pointers) and connections and codecs
+    are passed as Box[io.ReadWriteCloser] / Box[ServerCodec] /
+    Box[ClientCodec]; Server values share their services (copies of a
+    Server are the same server), so DefaultServer is a Server value.
+  - A server handles the requests of one connection one at a time, on the
+    caller's thread (Go runs each call in its own goroutine); Accept
+    serves each connection on a thread of its own and returns when
+    accepting fails, after those threads finish (each when its client
+    hangs up). To end Accept from another thread, stop the listener
+    (net.Listener.Stopper).
+  - There is no net/http yet: HandleHTTP and ServeHTTP are not provided.
+    DialHTTP and DialHTTPPath speak the CONNECT handshake themselves.
+*/
+package rpc
+
+import (
+	"mem"
+	"encoding/gob"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"strings"
+	"sync"
+	"thread"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	// Defaults used by HandleHTTP
+	DefaultRPCPath   = "/_goRPC_"
+	DefaultDebugPath = "/debug/rpc"
+)
+
+// Request is a header written before every RPC call. It is used internally
+// but documented here as an aid to debugging, such as when analyzing
+// network traffic.
+type Request struct {
+	ServiceMethod string // format: "Service.Method"
+	Seq           uint64 // sequence number chosen by client
+}
+
+// Response is a header written before every RPC return. It is used
+// internally but documented here as an aid to debugging, such as when
+// analyzing network traffic.
+type Response struct {
+	ServiceMethod string // echoes that of the Request
+	Seq           uint64 // echoes that of the request
+	Error         string // error, if any.
+}
+
+func init() {
+	// The gob wire names of the headers are their Go type names.
+	gob.RegisterName("net/rpc.Request", Request{})
+	gob.RegisterName("net/rpc.Response", Response{})
+}
+
+// invalidRequest is the body sent with an error response (Go:
+// struct{}{}).
+type invalidRequest struct{}
+
+// A Func is a registered RPC method (Go's methodType, found by
+// reflection): its name and a function that reads the arguments from a
+// codec, calls the method and writes the response.
+type Func struct {
+	name   string
+	invoke Box[func(codec *ServerCodec, req *const Request) error & Owned & Sendable & Shareable]
+}
+
+// Name returns the method name.
+func (f *const Func) Name() string { return f.name }
+
+// Method returns the Func of the RPC method name implemented by fn. The
+// arguments are decoded into a zero Args and the reply starts as a zero
+// Reply; if fn returns an error, it is sent back to the client as a string
+// and the reply is not.
+func Method[Args Zero, Reply Zero](name string, move fn func(args *const Args, reply *Reply) error & Owned & Sendable & Shareable) Func {
+	return Func{name: name, invoke: new(move func(codec *ServerCodec, req *const Request) error {
+		var args Args
+		t := TargetOf(&args)
+		if err := codec.ReadRequestBody(&t); err != nil {
+			return err
+		}
+		var reply Reply
+		errmsg := ""
+		if err := fn(&args, &reply); err != nil {
+			errmsg = err.Error()
+		}
+		if errmsg != "" {
+			sendResponse(codec, req, errmsg)
+			return nil
+		}
+		v := ValueOf(&reply)
+		resp := Response{ServiceMethod: req.ServiceMethod, Seq: req.Seq}
+		codec.WriteResponse(&resp, &v)
+		return nil
+	})}
+}
+
+// A Receiver is what Go's Register finds by reflection on its argument:
+// the name of the receiver's type and its methods.
+type Receiver struct {
+	TypeName string
+	Methods  Vec[Func]
+}
+
+// NewReceiver returns the Receiver of type typeName with the given
+// methods.
+// (goc: a Func owns its function and cannot be copied, 20 AB3, so the
+// methods come in a Vec the Receiver takes over.)
+func NewReceiver(typeName string, move methods Vec[Func]) Receiver {
+	return Receiver{TypeName: typeName, Methods: move methods}
+}
+
+type service struct {
+	name    string          // name of service
+	methods map[string]Func // registered methods
+}
+
+type serviceMap struct {
+	m map[string]service
+}
+
+// Server represents an RPC Server. Copies of a Server share its services.
+type Server struct {
+	services sync.Mutex[serviceMap]
+}
+
+// NewServer returns a new Server (Go: *Server).
+func NewServer() Server {
+	return Server{services: sync.NewMutex[serviceMap](serviceMap{})}
+}
+
+// DefaultServer is the default instance of Server (Go: *Server).
+var DefaultServer = NewServer()
+
+// isExported reports whether name starts with an upper-case letter (Go's
+// token.IsExported).
+func isExported(name string) bool {
+	r, _ := utf8.DecodeRuneInString(name)
+	return unicode.IsUpper(r)
+}
+
+// Register publishes in the server the set of methods of the receiver
+// value that satisfy the following conditions:
+//   - exported method of exported type
+//   - two arguments, both of exported type
+//   - the second argument is a pointer
+//   - one return value, of type error
+//
+// It returns an error if the receiver is not an exported type or has no
+// suitable methods. It also logs the error using package log. The client
+// accesses each method using a string of the form "Type.Method", where
+// Type is the receiver's concrete type.
+func (server *const Server) Register(move rcvr Receiver) error {
+	return server.register(move rcvr, "", false)
+}
+
+// RegisterName is like Register but uses the provided name for the type
+// instead of the receiver's concrete type.
+func (server *const Server) RegisterName(name string, move rcvr Receiver) error {
+	return server.register(move rcvr, name, true)
+}
+
+func (server *const Server) register(move rcvr Receiver, name string, useName bool) error {
+	sname := name
+	if !useName {
+		sname = rcvr.TypeName
+	}
+	if sname == "" {
+		s := "rpc.Register: no service name for type " + rcvr.TypeName
+		log.Print(s)
+		return errors.New(s)
+	}
+	if !useName && !isExported(sname) {
+		s := "rpc.Register: type " + sname + " is not exported"
+		log.Print(s)
+		return errors.New(s)
+	}
+	methods := map[string]Func{}
+	for {
+		m := rcvr.Methods.Pop()
+		if m == nil {
+			break
+		}
+		if isExported(m.name) {
+			methods[m.name] = move m
+		}
+	}
+	if len(methods) == 0 {
+		str := "rpc.Register: type " + sname + " has no exported methods of suitable type"
+		log.Print(str)
+		return errors.New(str)
+	}
+	dup := false
+	server.services.With(func(sm *serviceMap) {
+		if p := &sm.m[sname]; p != nil {
+			dup = true
+			return
+		}
+		sm.m[sname] = service{name: sname, methods: mem.Take(&methods)}
+	})
+	if dup {
+		return errors.New("rpc: service already defined: " + sname)
+	}
+	return nil
+}
+
+// sendResponse writes an error response with an invalidRequest body.
+func sendResponse(codec *ServerCodec, req *const Request, errmsg string) {
+	resp := Response{ServiceMethod: req.ServiceMethod, Seq: req.Seq, Error: errmsg}
+	body := invalidRequest{}
+	v := ValueOf(&body)
+	codec.WriteResponse(&resp, &v)
+}
+
+// lookup finds the method for "Service.Method".
+// It returns the method's function as a raw closure: a registered method is
+// never removed and the Server outlives the call, so the caller may call it
+// after the lock is released (21 AC5).
+func (server *const Server) lookup(serviceMethod string) (?unsafe.Closure[func(codec *ServerCodec, req *const Request) error & Owned & Sendable & Shareable], error) {
+	dot := strings.LastIndex(serviceMethod, ".")
+	if dot < 0 {
+		return nil, errors.New("rpc: service/method request ill-formed: " + serviceMethod)
+	}
+	serviceName := serviceMethod[:dot]
+	methodName := serviceMethod[dot+1:]
+	var f ?unsafe.Closure[func(codec *ServerCodec, req *const Request) error & Owned & Sendable & Shareable]
+	found := false
+	server.services.With(func(sm *serviceMap) {
+		if s := &sm.m[serviceName]; s != nil {
+			found = true
+			if m := &s.methods[methodName]; m != nil {
+				f = unsafe.ClosureOf(m.invoke)
+			}
+		}
+	})
+	if !found {
+		return nil, errors.New("rpc: can't find service " + serviceMethod)
+	}
+	if f == nil {
+		return nil, errors.New("rpc: can't find method " + serviceMethod)
+	}
+	return f, nil
+}
+
+// serveOne reads and answers one request. It returns the error and whether
+// the server should keep reading.
+func (server *const Server) serveOne(codec *ServerCodec) (error, bool) {
+	var req Request
+	if err := codec.ReadRequestHeader(&req); err != nil {
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return err, false
+		}
+		return errors.New("rpc: server cannot decode request: " + err.Error()), false
+	}
+	f, err := server.lookup(req.ServiceMethod)
+	if err != nil {
+		// discard body
+		codec.ReadRequestBody(nil)
+		sendResponse(codec, &req, err.Error())
+		return err, true
+	}
+	if f != nil {
+		// SAFETY: see lookup; the method's function is Shareable.
+		if err := unsafe(f(codec, &req)); err != nil {
+			sendResponse(codec, &req, err.Error())
+			return err, true
+		}
+	}
+	return nil, true
+}
+
+// ServeConn runs the server on a single connection. ServeConn blocks,
+// serving the connection until the client hangs up. The caller typically
+// invokes ServeConn on a thread of its own. ServeConn uses the gob wire format (see
+// package gob) on the connection. To use an alternate codec, use
+// ServeCodec. See NewClient's comment for information about concurrent
+// access.
+func (server *const Server) ServeConn(move conn Box[io.ReadWriteCloser]) {
+	var codec Box[ServerCodec] = new(gobServerCodec{g: newGobConn(move conn)})
+	server.ServeCodec(move codec)
+}
+
+// ServeCodec is like ServeConn but uses the specified codec to decode
+// requests and encode responses.
+func (server *const Server) ServeCodec(move codec Box[ServerCodec]) {
+	for {
+		_, keepReading := server.serveOne(&*codec)
+		if !keepReading {
+			break
+		}
+	}
+	codec.Close()
+}
+
+// ServeRequest is like ServeCodec but synchronously serves a single
+// request. It does not close the codec upon completion.
+func (server *const Server) ServeRequest(codec *ServerCodec) error {
+	err, _ := server.serveOne(codec)
+	return err
+}
+
+// Accept accepts connections on the listener and serves requests for
+// each incoming connection. Accept blocks until the listener returns a
+// non-nil error, then waits for the connections being served. The caller
+// typically invokes Accept on a thread of its own.
+func (server *const Server) Accept(lis *net.Listener) {
+	thread.Scope(func(g *const thread.Group) {
+		for {
+			conn, err := lis.Accept()
+			if err != nil {
+				log.Print("rpc.Serve: accept:" + err.Error())
+				return
+			}
+			srv := *server // a copy is the same server
+			g.Spawn(new(move func() {
+				srv.ServeConn(new(conn))
+			}))
+		}
+	})
+}
+
+// Register publishes the receiver's methods in the DefaultServer.
+func Register(move rcvr Receiver) error { return DefaultServer.Register(rcvr) }
+
+// RegisterName is like Register but uses the provided name for the type
+// instead of the receiver's concrete type.
+func RegisterName(name string, move rcvr Receiver) error {
+	return DefaultServer.RegisterName(name, rcvr)
+}
+
+// A ServerCodec implements reading of RPC requests and writing of RPC
+// responses for the server side of an RPC session. The server calls
+// ReadRequestHeader and ReadRequestBody in pairs to read requests from the
+// connection, and it calls WriteResponse to write a response back. The
+// server calls Close when finished with the connection. ReadRequestBody may
+// be called with a nil argument to force the body of the request to be
+// read and discarded. See NewClient's comment for information about
+// concurrent access.
+type ServerCodec interface {
+	*ReadRequestHeader(r *Request) error
+	*ReadRequestBody(body ?*Target) error
+	*WriteResponse(r *const Response, body *const Value) error
+
+	// Close can be called multiple times and must be idempotent.
+	*Close() error
+}
+
+// ServeConn runs the DefaultServer on a single connection. ServeConn
+// blocks, serving the connection until the client hangs up. The caller
+// typically invokes ServeConn on a thread of its own. ServeConn uses the gob wire format
+// (see package gob) on the connection. To use an alternate codec, use
+// ServeCodec. See NewClient's comment for information about concurrent
+// access.
+func ServeConn(move conn Box[io.ReadWriteCloser]) {
+	DefaultServer.ServeConn(move conn)
+}
+
+// ServeCodec is like ServeConn but uses the specified codec to decode
+// requests and encode responses.
+func ServeCodec(move codec Box[ServerCodec]) {
+	DefaultServer.ServeCodec(move codec)
+}
+
+// ServeRequest is like ServeCodec but synchronously serves a single
+// request. It does not close the codec upon completion.
+func ServeRequest(codec *ServerCodec) error {
+	return DefaultServer.ServeRequest(codec)
+}
+
+// Accept accepts connections on the listener and serves requests to
+// DefaultServer for each incoming connection. Accept blocks; the caller
+// typically invokes it on a thread of its own.
+func Accept(lis *net.Listener) { DefaultServer.Accept(lis) }
+
+// Can connect to RPC service using HTTP CONNECT to rpcPath.
+var connected = "200 Connected to Go RPC"

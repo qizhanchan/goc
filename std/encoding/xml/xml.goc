@@ -1,0 +1,1292 @@
+// Package xml implements a simple XML 1.0 parser that understands XML name
+// spaces.
+//
+// Ported from Go's encoding/xml (BSD license). The token-level Decoder and
+// Encoder are reflection-free ports; Marshal/Unmarshal walk struct fields
+// with compile-time reflection (meta.Fields). goc differences:
+//   - Token is an enum of StartElement, EndElement, CharData, Comment,
+//     ProcInst and Directive (Go's Token is `any`). Tokens own their data,
+//     so Copy/CopyToken only duplicate.
+//   - NewDecoder/NewEncoder return values that borrow the reader/writer.
+//   - The element name of a struct without an XMLName field or a name from
+//     the enclosing field is unknown (no meta.TypeName yet): Marshal
+//     reports UnsupportedTypeError for it.
+//   - Marshaler/Unmarshaler (and encoding.TextMarshaler) implementations of
+//     user types are not called (no meta.Implements yet).
+//   - Decoder.CharsetReader is a function that receives the charset name
+//     and reports whether the input may be read as is.
+package xml
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// A SyntaxError represents a syntax error in the XML input stream.
+type SyntaxError struct {
+	Msg  string
+	Line int
+}
+
+func (e SyntaxError) Error() string {
+	return "XML syntax error on line " + strconv.Itoa(e.Line) + ": " + e.Msg
+}
+
+// A Name represents an XML name (Local) annotated with a name space
+// identifier (Space). In tokens returned by Decoder.Token, the Space
+// identifier is given as a canonical URL, not the short prefix used in the
+// document being parsed.
+type Name struct {
+	Space string
+	Local string
+}
+
+// An Attr represents an attribute in an XML element (Name=Value).
+type Attr struct {
+	Name  Name
+	Value string
+}
+
+// A StartElement represents an XML start element.
+type StartElement struct {
+	Name Name
+	Attr Vec[Attr]
+}
+
+// Copy creates a new copy of StartElement.
+func (e StartElement) Copy() StartElement {
+	attrs := Vec[Attr]{}
+	attrs = append(attrs, e.Attr[:]...)
+	return StartElement{Name: e.Name, Attr: attrs}
+}
+
+// End returns the corresponding XML end element.
+func (e StartElement) End() EndElement {
+	return EndElement{Name: e.Name}
+}
+
+// An EndElement represents an XML end element.
+type EndElement struct {
+	Name Name
+}
+
+// A CharData represents XML character data (raw text), in which XML escape
+// sequences have been replaced by the characters they represent.
+type CharData Vec[byte]
+
+// Copy creates a new copy of CharData.
+func (c CharData) Copy() CharData {
+	var o CharData
+	o = append(o, c[:]...)
+	return o
+}
+
+// A Comment represents an XML comment of the form <!--comment-->. The
+// bytes do not include the <!-- and --> comment markers.
+type Comment Vec[byte]
+
+// Copy creates a new copy of Comment.
+func (c Comment) Copy() Comment {
+	var o Comment
+	o = append(o, c[:]...)
+	return o
+}
+
+// A ProcInst represents an XML processing instruction of the form
+// <?target inst?>
+type ProcInst struct {
+	Target string
+	Inst   Vec[byte]
+}
+
+// Copy creates a new copy of ProcInst.
+func (p ProcInst) Copy() ProcInst {
+	inst := Vec[byte]{}
+	inst = append(inst, p.Inst[:]...)
+	return ProcInst{Target: p.Target, Inst: inst}
+}
+
+// A Directive represents an XML directive of the form <!text>. The bytes
+// do not include the <! and > markers.
+type Directive Vec[byte]
+
+// Copy creates a new copy of Directive.
+func (d Directive) Copy() Directive {
+	var o Directive
+	o = append(o, d[:]...)
+	return o
+}
+
+// A Token is an interface holding one of the token types: StartElement,
+// EndElement, CharData, Comment, ProcInst, or Directive.
+type Token enum {
+	StartElement StartElement
+	EndElement   EndElement
+	CharData     CharData
+	Comment      Comment
+	ProcInst     ProcInst
+	Directive    Directive
+}
+
+// CopyToken returns a copy of a Token.
+func CopyToken(t *const Token) Token {
+	switch v := (*t).(type) {
+	case StartElement:
+		return Token.StartElement(v.Copy())
+	case EndElement:
+		return Token.EndElement(v)
+	case CharData:
+		return Token.CharData(v.Copy())
+	case Comment:
+		return Token.Comment(v.Copy())
+	case ProcInst:
+		return Token.ProcInst(v.Copy())
+	case Directive:
+		return Token.Directive(v.Copy())
+	}
+}
+
+// A TokenReader is anything that can decode a stream of XML tokens,
+// including a Decoder.
+type TokenReader interface {
+	*Token() (Token, error)
+}
+
+const (
+	stkStart = 0
+	stkNs    = 1
+	stkEOF   = 2
+)
+
+type stackEntry struct {
+	kind int
+	name Name
+	ok   bool
+}
+
+// A Decoder represents an XML parser reading a particular input stream.
+// The parser assumes that its input is encoded in UTF-8.
+type Decoder struct {
+	// Strict defaults to true, enforcing the requirements of the XML
+	// specification. If set to false, the parser allows input containing
+	// common mistakes.
+	Strict bool
+
+	// When Strict == false, AutoClose indicates a set of elements to
+	// consider closed immediately after they are opened, regardless of
+	// whether an end element is present.
+	AutoClose Vec[string]
+
+	// Entity can be used to map non-standard entity names to string
+	// replacements.
+	Entity map[string]string
+
+	// CharsetReader, if set, is consulted for a non-UTF-8 charset declared
+	// in the XML header; it reports whether the input may be read as is.
+	CharsetReader ?Box[func(charset string) bool]
+
+	// DefaultSpace sets the default name space used for unadorned tags,
+	// as if the entire XML stream were wrapped in an element containing
+	// the attribute xmlns="DefaultSpace".
+	DefaultSpace string
+
+	rd             ?*io.Reader
+	tr             ?*TokenReader
+	rbuf           Vec[byte]
+	rpos           int
+	rend           int
+	buf            bytes.Buffer
+	saving         bool
+	saved          bytes.Buffer
+	stk            Vec[stackEntry]
+	stkN           int
+	stkDepth       int
+	unmarshalDepth int
+	needClose      bool
+	toClose        Name
+	nextToken      ?Token
+	nextByte       int
+	ns             map[string]string
+	err            error
+	line           int
+	linestart      int64
+	offset         int64
+	inUnmarshalXML bool
+}
+
+// NewDecoder creates a new XML parser reading from r. In goc the
+// Decoder borrows r.
+func NewDecoder(r *io.Reader) Decoder {
+	return Decoder{rd: r, nextByte: -1, line: 1, Strict: true}
+}
+
+// NewTokenDecoder creates a new XML parser using an underlying token
+// stream.
+func NewTokenDecoder(t *TokenReader) Decoder {
+	return Decoder{tr: t, nextByte: -1, line: 1, Strict: true}
+}
+
+func newBytesDecoder(data []const byte) Decoder {
+	d := Decoder{nextByte: -1, line: 1, Strict: true}
+	d.rbuf = append(d.rbuf, data...)
+	d.rend = len(data)
+	return d
+}
+
+// Token returns the next XML token in the input stream. At the end of the
+// input stream, Token returns an error and io.EOF.
+//
+// Token guarantees that the StartElement and EndElement tokens it returns
+// are properly nested and matched. Token implements XML name spaces: the
+// Name of each token has its Space set to the URL identifying its name
+// space when known.
+func (d *Decoder) Token() (Token, error) {
+	if d.stkN > 0 && d.stk[d.stkN-1].kind == stkEOF {
+		return Token.CharData(CharData{}), io.EOF
+	}
+	var t Token
+	if d.nextToken != nil {
+		// Swapped out: d.nextToken is left nil.
+		var nt ?Token
+		nt, d.nextToken = d.nextToken, nt
+		t = move nt ?? panic("xml: nil")
+	} else {
+		tok, err := d.rawToken()
+		if err != nil {
+			if err == io.EOF && d.stkN > 0 && d.stk[d.stkN-1].kind != stkEOF {
+				err = d.syntaxError("unexpected EOF")
+			}
+			return Token.CharData(CharData{}), err
+		}
+		t = move tok
+	}
+	if !d.Strict {
+		if ac := d.autoClose(&t); ac != nil {
+			d.nextToken = move t
+			t = Token.EndElement(ac)
+		}
+	}
+	switch v0 := t.(type) {
+	case StartElement:
+		v := v0.Copy() // v0 is borrowed from t
+		for i := 0; i < len(v.Attr); i++ {
+			a := v.Attr[i]
+			if a.Name.Space == xmlnsPrefix {
+				_, had := d.ns[a.Name.Local]
+				d.pushNs(a.Name.Local, d.ns[a.Name.Local], had)
+				d.ns[a.Name.Local] = a.Value
+			}
+			if a.Name.Space == "" && a.Name.Local == xmlnsPrefix {
+				_, had := d.ns[""]
+				d.pushNs("", d.ns[""], had)
+				d.ns[""] = a.Value
+			}
+		}
+		d.pushElement(v.Name)
+		d.translate(&v.Name, true)
+		for i := 0; i < len(v.Attr); i++ {
+			d.translate(&v.Attr[i].Name, false)
+		}
+		return Token.StartElement(v), nil
+	case EndElement:
+		v := v0
+		if !d.popElement(&v) {
+			return Token.CharData(CharData{}), d.err
+		}
+		return Token.EndElement(v), nil
+	default:
+	}
+	return t, nil
+}
+
+const xmlURL = "http://www.w3.org/XML/1998/namespace"
+const xmlnsPrefix = "xmlns"
+const xmlPrefix = "xml"
+
+// translate applies the name space prefix map to n.
+func (d *const Decoder) translate(n *Name, isElementName bool) {
+	if n.Space == xmlnsPrefix {
+		return
+	} else if n.Space == "" && !isElementName {
+		return
+	} else if n.Space == xmlPrefix {
+		n.Space = xmlURL
+	} else if n.Space == "" && n.Local == xmlnsPrefix {
+		return
+	}
+	if p := &d.ns[n.Space]; p != nil {
+		n.Space = d.ns[n.Space]
+	} else if n.Space == "" {
+		n.Space = d.DefaultSpace
+	}
+}
+
+func (d *Decoder) push(e stackEntry) {
+	if d.stkN < len(d.stk) {
+		d.stk[d.stkN] = e
+	} else {
+		d.stk = append(d.stk, e)
+	}
+	d.stkN++
+	if e.kind == stkStart {
+		d.stkDepth++
+	}
+}
+
+func (d *Decoder) pop() ?stackEntry {
+	if d.stkN == 0 {
+		return nil
+	}
+	d.stkN--
+	e := d.stk[d.stkN]
+	if e.kind == stkStart {
+		d.stkDepth--
+	}
+	return e
+}
+
+// pushEOF records that the decoder has reached the end of the current
+// element: an EOF marker below the innermost start element (and its name
+// space records), so that Token returns io.EOF there.
+func (d *Decoder) pushEOF() {
+	i := d.stkN - 1
+	for i >= 0 && d.stk[i].kind != stkStart {
+		i--
+	}
+	for i-1 >= 0 && d.stk[i-1].kind == stkNs {
+		i--
+	}
+	if i < 0 {
+		i = 0
+	}
+	d.push(stackEntry{kind: stkEOF})
+	for k := d.stkN - 1; k > i; k-- {
+		d.stk[k] = d.stk[k-1]
+	}
+	d.stk[i] = stackEntry{kind: stkEOF}
+}
+
+// popEOF undoes a pushEOF; it reports whether the marker was on top.
+func (d *Decoder) popEOF() bool {
+	if d.stkN == 0 || d.stk[d.stkN-1].kind != stkEOF {
+		return false
+	}
+	d.pop()
+	return true
+}
+
+func (d *Decoder) pushElement(name Name) {
+	d.push(stackEntry{kind: stkStart, name: name})
+}
+
+func (d *Decoder) pushNs(local string, url string, ok bool) {
+	d.push(stackEntry{kind: stkNs, name: Name{Space: url, Local: local}, ok: ok})
+}
+
+func (d *const Decoder) syntaxError(msg string) error {
+	return new(SyntaxError{Msg: msg, Line: d.line})
+}
+
+// popElement records that an element has been closed, checking it against
+// the open element.
+func (d *Decoder) popElement(t *EndElement) bool {
+	e := d.pop()
+	name := t.Name
+	if e == nil {
+		d.err = d.syntaxError("unexpected end element </" + name.Local + ">")
+		return false
+	}
+	s := e
+	if s.kind != stkStart {
+		d.err = d.syntaxError("unexpected end element </" + name.Local + ">")
+		return false
+	}
+	if s.name.Local != name.Local {
+		if !d.Strict {
+			d.needClose = true
+			d.toClose = t.Name
+			t.Name = s.name
+			return true
+		}
+		d.err = d.syntaxError("element <" + s.name.Local + "> closed by </" + name.Local + ">")
+		return false
+	}
+	if s.name.Space != name.Space {
+		ns := name.Space
+		if name.Space == "" {
+			ns = `""`
+		}
+		d.err = d.syntaxError("element <" + s.name.Local + "> in space " + s.name.Space + " closed by </" + name.Local + "> in space " + ns)
+		return false
+	}
+	d.translate(&t.Name, true)
+	for d.stkN > 0 && d.stk[d.stkN-1].kind != stkStart && d.stk[d.stkN-1].kind != stkEOF {
+		x := d.pop() ?? stackEntry{}
+		if x.ok {
+			d.ns[x.name.Local] = x.name.Space
+		} else {
+			delete(d.ns, x.name.Local)
+		}
+	}
+	return true
+}
+
+// autoClose returns the end element to insert when the innermost element
+// is in AutoClose and t does not close it.
+func (d *const Decoder) autoClose(t *const Token) ?EndElement {
+	if d.stkN == 0 || d.stk[d.stkN-1].kind != stkStart {
+		return nil
+	}
+	top := d.stk[d.stkN-1].name
+	for i := 0; i < len(d.AutoClose); i++ {
+		if strings.EqualFold(d.AutoClose[i], top.Local) {
+			closes := false
+			switch v := t.(type) {
+			case EndElement:
+				closes = strings.EqualFold(v.Name.Local, top.Local)
+			default:
+			}
+			if !closes {
+				return EndElement{Name: top}
+			}
+			break
+		}
+	}
+	return nil
+}
+
+var errRawToken = errors.New("xml: cannot use RawToken from UnmarshalXML method")
+
+// RawToken is like Token but does not verify that start and end elements
+// match and does not translate name space prefixes to their corresponding
+// URLs.
+func (d *Decoder) RawToken() (Token, error) {
+	if d.inUnmarshalXML {
+		return Token.CharData(CharData{}), errRawToken
+	}
+	return d.rawToken()
+}
+
+func (d *Decoder) noTok() (Token, error) {
+	return Token.CharData(CharData{}), d.err
+}
+
+func (d *Decoder) rawToken() (Token, error) {
+	if d.tr != nil {
+		tr := d.tr
+		return tr.Token()
+	}
+	if d.err != nil {
+		return d.noTok()
+	}
+	if d.needClose {
+		d.needClose = false
+		return Token.EndElement(EndElement{Name: d.toClose}), nil
+	}
+	b, ok := d.getc()
+	if !ok {
+		return d.noTok()
+	}
+	if b != '<' {
+		d.ungetc(b)
+		data, ok2 := d.text(-1, false)
+		if !ok2 {
+			return d.noTok()
+		}
+		return Token.CharData(toCharData(data[:])), nil
+	}
+	if b, ok = d.mustgetc(); !ok {
+		return d.noTok()
+	}
+	switch b {
+	case '/':
+		name, ok2 := d.nsname()
+		if !ok2 {
+			if d.err == nil {
+				d.err = d.syntaxError("expected element name after </")
+			}
+			return d.noTok()
+		}
+		d.space()
+		if b, ok = d.mustgetc(); !ok {
+			return d.noTok()
+		}
+		if b != '>' {
+			d.err = d.syntaxError("invalid characters between </" + name.Local + " and >")
+			return d.noTok()
+		}
+		return Token.EndElement(EndElement{Name: name}), nil
+	case '?':
+		target, ok2 := d.name()
+		if !ok2 {
+			if d.err == nil {
+				d.err = d.syntaxError("expected target name after <?")
+			}
+			return d.noTok()
+		}
+		d.space()
+		d.buf.Reset()
+		var b0 byte
+		for {
+			if b, ok = d.mustgetc(); !ok {
+				return d.noTok()
+			}
+			d.buf.WriteByte(b)
+			if b0 == '?' && b == '>' {
+				break
+			}
+			b0 = b
+		}
+		all := d.buf.Bytes()
+		data := Vec[byte]{}
+		data = append(data, all[:len(all)-2]...)
+		if target == "xml" {
+			content := string(data[:])
+			ver := procInst("version", content)
+			if ver != "" && ver != "1.0" {
+				d.err = errors.New("xml: unsupported version " + strconv.Quote(ver) + "; only version 1.0 is supported")
+				return d.noTok()
+			}
+			enc := procInst("encoding", content)
+			if enc != "" && enc != "utf-8" && enc != "UTF-8" && !strings.EqualFold(enc, "utf-8") {
+				if d.CharsetReader == nil {
+					d.err = errors.New("xml: encoding " + strconv.Quote(enc) + " declared but Decoder.CharsetReader is nil")
+					return d.noTok()
+				}
+				if !d.CharsetReader(enc) {
+					d.err = errors.New("xml: opening charset " + strconv.Quote(enc) + ": unsupported")
+					return d.noTok()
+				}
+			}
+		}
+		return Token.ProcInst(ProcInst{Target: target, Inst: data}), nil
+	case '!':
+		if b, ok = d.mustgetc(); !ok {
+			return d.noTok()
+		}
+		if b == '-' {
+			if b, ok = d.mustgetc(); !ok {
+				return d.noTok()
+			}
+			if b != '-' {
+				d.err = d.syntaxError("invalid sequence <!- not part of <!--")
+				return d.noTok()
+			}
+			d.buf.Reset()
+			var b0 byte
+			var b1 byte
+			for {
+				if b, ok = d.mustgetc(); !ok {
+					return d.noTok()
+				}
+				d.buf.WriteByte(b)
+				if b0 == '-' && b1 == '-' {
+					if b != '>' {
+						d.err = d.syntaxError(`invalid sequence "--" not allowed in comments`)
+						return d.noTok()
+					}
+					break
+				}
+				b0 = b1
+				b1 = b
+			}
+			all := d.buf.Bytes()
+			var c Comment
+			c = append(c, all[:len(all)-3]...)
+			return Token.Comment(c), nil
+		}
+		if b == '[' {
+			for i := 0; i < 6; i++ {
+				if b, ok = d.mustgetc(); !ok {
+					return d.noTok()
+				}
+				if b != "CDATA["[i] {
+					d.err = d.syntaxError("invalid <![ sequence")
+					return d.noTok()
+				}
+			}
+			data, ok2 := d.text(-1, true)
+			if !ok2 {
+				return d.noTok()
+			}
+			return Token.CharData(toCharData(data[:])), nil
+		}
+		// Probably a directive: <!DOCTYPE ...>, <!ENTITY ...>, etc.
+		d.buf.Reset()
+		d.buf.WriteByte(b)
+		inquote := byte(0)
+		depth := 0
+		pending := false // b is already read and must be handled
+		for {
+			if !pending {
+				if b, ok = d.mustgetc(); !ok {
+					return d.noTok()
+				}
+				if inquote == 0 && b == '>' && depth == 0 {
+					break
+				}
+			}
+			pending = false
+			d.buf.WriteByte(b)
+			if b == inquote {
+				inquote = 0
+			} else if inquote != 0 {
+			} else if b == '\'' || b == '"' {
+				inquote = b
+			} else if b == '>' && inquote == 0 {
+				depth--
+			} else if b == '<' && inquote == 0 {
+				// Look for <!-- to begin comment.
+				s := "!--"
+				matched := true
+				for i := 0; i < len(s); i++ {
+					if b, ok = d.mustgetc(); !ok {
+						return d.noTok()
+					}
+					if b != s[i] {
+						for j := 0; j < i; j++ {
+							d.buf.WriteByte(s[j])
+						}
+						depth++
+						pending = true
+						matched = false
+						break
+					}
+				}
+				if matched {
+					// Remove < that was written above.
+					d.buf.Truncate(d.buf.Len() - 1)
+					var b0 byte
+					var b1 byte
+					for {
+						if b, ok = d.mustgetc(); !ok {
+							return d.noTok()
+						}
+						if b0 == '-' && b1 == '-' && b == '>' {
+							break
+						}
+						b0 = b1
+						b1 = b
+					}
+					// Replace the comment with a space in the returned
+					// Directive body.
+					d.buf.WriteByte(' ')
+				}
+			}
+		}
+		var dir Directive
+		dir = append(dir, d.buf.Bytes()...)
+		return Token.Directive(dir), nil
+	}
+
+	// Must be an open element like <a href="foo">
+	d.ungetc(b)
+	name, ok2 := d.nsname()
+	if !ok2 {
+		if d.err == nil {
+			d.err = d.syntaxError("expected element name after <")
+		}
+		return d.noTok()
+	}
+	empty := false
+	attr := Vec[Attr]{}
+	for {
+		d.space()
+		if b, ok = d.mustgetc(); !ok {
+			return d.noTok()
+		}
+		if b == '/' {
+			empty = true
+			if b, ok = d.mustgetc(); !ok {
+				return d.noTok()
+			}
+			if b != '>' {
+				d.err = d.syntaxError("expected /> in element")
+				return d.noTok()
+			}
+			break
+		}
+		if b == '>' {
+			break
+		}
+		d.ungetc(b)
+		a := Attr{}
+		an, ok3 := d.nsname()
+		if !ok3 {
+			if d.err == nil {
+				d.err = d.syntaxError("expected attribute name in element")
+			}
+			return d.noTok()
+		}
+		a.Name = an
+		d.space()
+		if b, ok = d.mustgetc(); !ok {
+			return d.noTok()
+		}
+		if b != '=' {
+			if d.Strict {
+				d.err = d.syntaxError("attribute name without = in element")
+				return d.noTok()
+			}
+			d.ungetc(b)
+			a.Value = a.Name.Local
+		} else {
+			d.space()
+			data, ok4 := d.attrval()
+			if !ok4 {
+				return d.noTok()
+			}
+			a.Value = string(data[:])
+		}
+		attr = append(attr, a)
+	}
+	if empty {
+		d.needClose = true
+		d.toClose = name
+	}
+	return Token.StartElement(StartElement{Name: name, Attr: attr}), nil
+}
+
+func (d *Decoder) attrval() (Vec[byte], bool) {
+	b, ok := d.mustgetc()
+	if !ok {
+		return Vec[byte]{}, false
+	}
+	if b == '"' || b == '\'' {
+		return d.text(int(b), false)
+	}
+	if d.Strict {
+		d.err = d.syntaxError("unquoted or missing attribute value in element")
+		return Vec[byte]{}, false
+	}
+	d.ungetc(b)
+	d.buf.Reset()
+	for {
+		b, ok = d.mustgetc()
+		if !ok {
+			return Vec[byte]{}, false
+		}
+		if 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z' || '0' <= b && b <= '9' || b == '_' || b == ':' || b == '-' {
+			d.buf.WriteByte(b)
+		} else {
+			d.ungetc(b)
+			break
+		}
+	}
+	out := Vec[byte]{}
+	out = append(out, d.buf.Bytes()...)
+	return out, true
+}
+
+// space skips spaces.
+func (d *Decoder) space() {
+	for {
+		b, ok := d.getc()
+		if !ok {
+			return
+		}
+		if b != ' ' && b != '\r' && b != '\n' && b != '\t' {
+			d.ungetc(b)
+			return
+		}
+	}
+}
+
+// readByte reads the next input byte, refilling the buffer from the
+// reader.
+func (d *Decoder) readByte() (byte, error) {
+	if d.rpos < d.rend {
+		c := d.rbuf[d.rpos]
+		d.rpos++
+		return c, nil
+	}
+	if d.rd == nil {
+		return 0, io.EOF
+	}
+	r := d.rd
+	if len(d.rbuf) < 4096 {
+		d.rbuf = make(Vec[byte], 4096)
+	}
+	for {
+		n, err := r.Read(d.rbuf[:])
+		if n > 0 {
+			d.rpos = 1
+			d.rend = n
+			return d.rbuf[0], nil
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+}
+
+// getc reads a single byte from the input stream.
+func (d *Decoder) getc() (byte, bool) {
+	if d.err != nil {
+		return 0, false
+	}
+	var b byte
+	if d.nextByte >= 0 {
+		b = byte(d.nextByte)
+		d.nextByte = -1
+	} else {
+		c, err := d.readByte()
+		if err != nil {
+			d.err = err
+			return 0, false
+		}
+		b = c
+		if d.saving {
+			d.saved.WriteByte(b)
+		}
+	}
+	if b == '\n' {
+		d.line++
+		d.linestart = d.offset + 1
+	}
+	d.offset++
+	return b, true
+}
+
+// InputOffset returns the input stream byte offset of the current decoder
+// position. The offset gives the location of the end of the most recently
+// returned token and the beginning of the next token.
+func (d *const Decoder) InputOffset() int64 {
+	return d.offset
+}
+
+// InputPos returns the line of the current decoder position and the 1
+// based input position of the line. The position gives the location of
+// the end of the most recently returned token.
+func (d *const Decoder) InputPos() (int, int) {
+	return d.line, int(d.offset-d.linestart) + 1
+}
+
+// savedOffset returns the offset in the saved buffer of the next byte.
+func (d *const Decoder) savedOffset() int {
+	n := d.saved.Len()
+	if d.nextByte >= 0 {
+		n--
+	}
+	return n
+}
+
+// mustgetc is like getc, but an EOF is a syntax error.
+func (d *Decoder) mustgetc() (byte, bool) {
+	b, ok := d.getc()
+	if !ok {
+		if d.err == io.EOF {
+			d.err = d.syntaxError("unexpected EOF")
+		}
+	}
+	return b, ok
+}
+
+// ungetc unreads a single byte.
+func (d *Decoder) ungetc(b byte) {
+	if b == '\n' {
+		d.line--
+	}
+	d.nextByte = int(b)
+	d.offset--
+}
+
+func entityRune(s string) rune {
+	switch s {
+	case "lt":
+		return '<'
+	case "gt":
+		return '>'
+	case "amp":
+		return '&'
+	case "apos":
+		return '\''
+	case "quot":
+		return '"'
+	}
+	return -1
+}
+
+// text reads plain text up to the next < (or, if quote >= 0, up to the
+// closing quote), decoding character references and entities.
+func (d *Decoder) text(quote int, cdata bool) (Vec[byte], bool) {
+	var b0 byte
+	var b1 byte
+	trunc := 0
+	d.buf.Reset()
+	for {
+		b, ok := d.getc()
+		if !ok {
+			if cdata {
+				if d.err == io.EOF {
+					d.err = d.syntaxError("unexpected EOF in CDATA section")
+				}
+				return Vec[byte]{}, false
+			}
+			break
+		}
+		// <![CDATA[ section ends with ]]>.
+		if quote < 0 && b0 == ']' && b1 == ']' && b == '>' {
+			if cdata {
+				trunc = 2
+				break
+			}
+			d.err = d.syntaxError("unescaped ]]> not in CDATA section")
+			return Vec[byte]{}, false
+		}
+		// Stop reading text if we see a <.
+		if b == '<' && !cdata {
+			if quote >= 0 {
+				d.err = d.syntaxError("unescaped < inside quoted string")
+				return Vec[byte]{}, false
+			}
+			d.ungetc('<')
+			break
+		}
+		if quote >= 0 && b == byte(quote) {
+			break
+		}
+		if b == '&' && !cdata {
+			// Read escaped character expression up to semicolon.
+			before := d.buf.Len()
+			d.buf.WriteByte('&')
+			text := ""
+			haveText := false
+			if b, ok = d.mustgetc(); !ok {
+				return Vec[byte]{}, false
+			}
+			if b == '#' {
+				d.buf.WriteByte(b)
+				if b, ok = d.mustgetc(); !ok {
+					return Vec[byte]{}, false
+				}
+				base := 10
+				if b == 'x' {
+					base = 16
+					d.buf.WriteByte(b)
+					if b, ok = d.mustgetc(); !ok {
+						return Vec[byte]{}, false
+					}
+				}
+				start := d.buf.Len()
+				for '0' <= b && b <= '9' || base == 16 && 'a' <= b && b <= 'f' || base == 16 && 'A' <= b && b <= 'F' {
+					d.buf.WriteByte(b)
+					if b, ok = d.mustgetc(); !ok {
+						return Vec[byte]{}, false
+					}
+				}
+				if b != ';' {
+					d.ungetc(b)
+				} else {
+					s := string(d.buf.Bytes()[start:])
+					d.buf.WriteByte(';')
+					n, err := strconv.ParseUint(s, base, 64)
+					if err == nil && n <= unicode.MaxRune {
+						text = string(rune(n))
+						haveText = true
+					}
+				}
+			} else {
+				d.ungetc(b)
+				if !d.readName() {
+					if d.err != nil {
+						return Vec[byte]{}, false
+					}
+				}
+				if b, ok = d.mustgetc(); !ok {
+					return Vec[byte]{}, false
+				}
+				if b != ';' {
+					d.ungetc(b)
+				} else {
+					name := d.buf.Bytes()[before+1:]
+					if isName(name) {
+						s := string(name)
+						if r := entityRune(s); r >= 0 {
+							text = string(r)
+							haveText = true
+						} else if p := &d.Entity[s]; p != nil {
+							text = d.Entity[s]
+							haveText = true
+						}
+					}
+					d.buf.WriteByte(';')
+				}
+			}
+			if haveText {
+				d.buf.Truncate(before)
+				d.buf.WriteString(text)
+				b0 = 0
+				b1 = 0
+				continue
+			}
+			if !d.Strict {
+				b0 = 0
+				b1 = 0
+				continue
+			}
+			ent := string(d.buf.Bytes()[before:])
+			if ent[len(ent)-1] != ';' {
+				ent += " (no semicolon)"
+			}
+			d.err = d.syntaxError("invalid character entity " + ent)
+			return Vec[byte]{}, false
+		}
+		// We must rewrite unescaped \r and \r\n into \n.
+		if b == '\r' {
+			d.buf.WriteByte('\n')
+		} else if b1 == '\r' && b == '\n' {
+			// Skip \n, we already wrote \n.
+		} else {
+			d.buf.WriteByte(b)
+		}
+		b0 = b1
+		b1 = b
+	}
+	all := d.buf.Bytes()
+	data := all[:len(all)-trunc]
+	// Inspect each rune for being a disallowed character.
+	k := 0
+	for k < len(data) {
+		r, size := utf8.DecodeRune(data[k:])
+		if r == utf8.RuneError && size == 1 {
+			d.err = d.syntaxError("invalid UTF-8")
+			return Vec[byte]{}, false
+		}
+		k += size
+		if !isInCharacterRange(r) {
+			d.err = d.syntaxError("illegal character code " + formatU(r))
+			return Vec[byte]{}, false
+		}
+	}
+	out := Vec[byte]{}
+	out = append(out, data...)
+	return out, true
+}
+
+// formatU formats r as fmt's %U does.
+func formatU(r rune) string {
+	s := strings.ToUpper(strconv.FormatInt(int64(r), 16))
+	for len(s) < 4 {
+		s = "0" + s
+	}
+	return "U+" + s
+}
+
+// isInCharacterRange reports whether r is in the XML Char production.
+func isInCharacterRange(r rune) bool {
+	return r == 0x09 || r == 0x0A || r == 0x0D || r >= 0x20 && r <= 0xD7FF || r >= 0xE000 && r <= 0xFFFD || r >= 0x10000 && r <= 0x10FFFF
+}
+
+// nsname reads a name space name, i.e. "prefix:local".
+func (d *Decoder) nsname() (Name, bool) {
+	var name Name
+	s, ok := d.name()
+	if !ok {
+		return name, false
+	}
+	if strings.Count(s, ":") > 1 {
+		return name, false
+	}
+	space, local, found := strings.Cut(s, ":")
+	if !found || space == "" || local == "" {
+		name.Local = s
+	} else {
+		name.Space = space
+		name.Local = local
+	}
+	return name, true
+}
+
+// name reads a name, i.e. a string of name characters.
+func (d *Decoder) name() (string, bool) {
+	d.buf.Reset()
+	if !d.readName() {
+		return "", false
+	}
+	b := d.buf.Bytes()
+	if !isName(b) {
+		d.err = d.syntaxError("invalid XML name: " + string(b))
+		return "", false
+	}
+	return string(b), true
+}
+
+// readName reads a name and appends it to d.buf.
+func (d *Decoder) readName() bool {
+	b, ok := d.mustgetc()
+	if !ok {
+		return false
+	}
+	if b < utf8.RuneSelf && !isNameByte(b) {
+		d.ungetc(b)
+		return false
+	}
+	d.buf.WriteByte(b)
+	for {
+		if b, ok = d.mustgetc(); !ok {
+			return false
+		}
+		if b < utf8.RuneSelf && !isNameByte(b) {
+			d.ungetc(b)
+			break
+		}
+		d.buf.WriteByte(b)
+	}
+	return true
+}
+
+func isNameByte(c byte) bool {
+	return 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '_' || c == ':' || c == '.' || c == '-'
+}
+
+func isName(s []const byte) bool {
+	if len(s) == 0 {
+		return false
+	}
+	c, n := utf8.DecodeRune(s)
+	if c == utf8.RuneError && n == 1 {
+		return false
+	}
+	if !unicode.Is(first, c) {
+		return false
+	}
+	for n < len(s) {
+		c2, n2 := utf8.DecodeRune(s[n:])
+		if c2 == utf8.RuneError && n2 == 1 {
+			return false
+		}
+		if !unicode.Is(first, c2) && !unicode.Is(second, c2) {
+			return false
+		}
+		n += n2
+	}
+	return true
+}
+
+func isNameString(s string) bool {
+	return isName([]const byte(s))
+}
+
+// escapeTo appends the escaped form of s to out.
+func escapeTo(move out Vec[byte], s []const byte, escapeNewline bool) Vec[byte] {
+	last := 0
+	i := 0
+	for i < len(s) {
+		r, width := utf8.DecodeRune(s[i:])
+		i += width
+		esc := ""
+		switch r {
+		case '"':
+			esc = "&#34;"
+		case '\'':
+			esc = "&#39;"
+		case '&':
+			esc = "&amp;"
+		case '<':
+			esc = "&lt;"
+		case '>':
+			esc = "&gt;"
+		case '\t':
+			esc = "&#x9;"
+		case '\n':
+			if !escapeNewline {
+				continue
+			}
+			esc = "&#xA;"
+		case '\r':
+			esc = "&#xD;"
+		default:
+			if !isInCharacterRange(r) || (r == 0xFFFD && width == 1) {
+				esc = "�"
+			} else {
+				continue
+			}
+		}
+		out = append(out, s[last:i-width]...)
+		out = append(out, esc...)
+		last = i
+	}
+	out = append(out, s[last:]...)
+	return out
+}
+
+// EscapeText writes to w the properly escaped XML equivalent of the plain
+// text data s.
+func EscapeText(w *io.Writer, s []const byte) error {
+	out := escapeTo(Vec[byte]{}, s, true)
+	_, err := w.Write(out[:])
+	return err
+}
+
+// Escape is like EscapeText but omits the error return value. It is
+// provided for backwards compatibility with Go 1.0.
+func Escape(w *io.Writer, s []const byte) {
+	EscapeText(w, s)
+}
+
+// procInst parses the `param="..."` or `param='...'` value out of the
+// provided string, returning "" if not found.
+func procInst(param0, s string) string {
+	param := param0 + "="
+	lenp := len(param)
+	i := 0
+	var sep byte
+	for i < len(s) {
+		sub := s[i:]
+		k := strings.Index(sub, param)
+		if k < 0 || lenp+k >= len(sub) {
+			return ""
+		}
+		i += lenp + k + 1
+		if c := sub[lenp+k]; c == '\'' || c == '"' {
+			sep = c
+			break
+		}
+	}
+	if sep == 0 {
+		return ""
+	}
+	j := strings.IndexByte(s[i:], sep)
+	if j < 0 {
+		return ""
+	}
+	return s[i : i+j]
+}
+
+// Skip reads tokens until it has consumed the end element matching the
+// most recent start element already consumed, skipping nested structures.
+// It returns nil if it finds an end element matching the start element;
+// otherwise it returns an error describing the problem.
+func (d *Decoder) Skip() error {
+	depth := int64(0)
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return err
+		}
+		switch tok {
+		case StartElement:
+			depth++
+		case EndElement:
+			if depth == 0 {
+				return nil
+			}
+			depth--
+		default:
+		}
+	}
+}
+
+// toCharData copies data into a CharData (a Vec->CharData conversion
+// currently frees the buffer twice).
+func toCharData(data []const byte) CharData {
+	var c CharData
+	c = append(c, data...)
+	return c
+}

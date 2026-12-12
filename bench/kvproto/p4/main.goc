@@ -1,0 +1,236 @@
+// P4: P2 written on the standard library's event loop (std/eventloop)
+// instead of the prototype's own kqueue code: one loop per thread, the
+// port shared through an eventloop.Group, so each loop gets its share of
+// the connections (round-robin hand-off on macOS, SO_REUSEPORT on Linux).
+// Registrations are edge-triggered: after a report, read until the read
+// would block.
+//
+// As in P2 with LOOPS > 1, every loop has its own copy of the store,
+// prefilled with the keys redis-benchmark -r 100000 uses.
+//
+//   PORT (default 6403), LOOPS (default 1)
+package main
+
+import (
+	"eventloop"
+	"fmt"
+	"net/netip"
+	"os"
+	"strconv"
+	"thread"
+)
+
+const acceptToken = eventloop.MaxToken
+
+// conn is one connection's state between events.
+type conn struct {
+	open bool
+	c    eventloop.TCPConn
+	buf  Vec[byte] // input; [r, w) not yet parsed
+	r    int
+	w    int
+	out  Vec[byte] // replies; [sent, len) not yet written
+	sent int
+	wantW bool // registered for writable reports (a write blocked)
+}
+
+type server struct {
+	loop  eventloop.Loop
+	ln    eventloop.Listener
+	conns Vec[conn] // by token (a slot index)
+	free  Vec[int]
+	store Store
+}
+
+func (s *server) accept() {
+	for {
+		c, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		var i int
+		if len(s.free) > 0 {
+			i = s.free[len(s.free)-1]
+			s.free.Truncate(len(s.free) - 1)
+		} else {
+			i = len(s.conns)
+			s.conns = append(s.conns, conn{})
+		}
+		s.loop.Register(c.Fd(), uint64(i), eventloop.Readable)
+		k := &s.conns[i]
+		k.open = true
+		k.c = move c
+		if len(k.buf) == 0 {
+			k.buf = make(Vec[byte], 16*1024)
+		}
+		k.r, k.w, k.sent = 0, 0, 0
+		k.wantW = false
+		k.out.Clear()
+	}
+}
+
+func (s *server) close(i int) {
+	s.conns[i].open = false
+	s.conns[i].c.Close()
+	s.free = append(s.free, i)
+}
+
+// flush writes what it can; true if everything was written. When a write
+// blocks it asks for writable reports, and drops them once all is out:
+// asking for them all the time costs a report each time the send buffer
+// drains.
+func (s *server) flush(i int) bool {
+	k := &s.conns[i]
+	for k.sent < len(k.out) {
+		n, err := k.c.Write(k.out[k.sent:])
+		if err == eventloop.ErrWouldBlock {
+			if !k.wantW {
+				k.wantW = true
+				s.loop.Reregister(k.c.Fd(), uint64(i), eventloop.Readable|eventloop.Writable)
+			}
+			return false
+		}
+		if err != nil {
+			s.close(i)
+			return false
+		}
+		k.sent += n
+	}
+	k.out.Clear()
+	k.sent = 0
+	if k.wantW {
+		k.wantW = false
+		s.loop.Reregister(k.c.Fd(), uint64(i), eventloop.Readable)
+	}
+	return true
+}
+
+// readable reads until the socket is drained (edge-triggered), running
+// every complete command; it stops early while replies wait to be sent. A
+// read that fills less than the buffer has drained the socket, which saves
+// the read that would only say ErrWouldBlock.
+func (s *server) readable(i int) {
+	for {
+		k := &s.conns[i]
+		if !k.open || k.sent < len(k.out) {
+			return // still writing: the writable report resumes reading
+		}
+		if k.w == len(k.buf) {
+			if k.r > 0 {
+				copy(k.buf[:], k.buf[k.r:k.w])
+				k.w -= k.r
+				k.r = 0
+			} else {
+				nb := make(Vec[byte], 2*len(k.buf))
+				copy(nb[:], k.buf[:k.w])
+				k.buf = move nb
+			}
+		}
+		n, err := k.c.Read(k.buf[k.w:])
+		if err == eventloop.ErrWouldBlock {
+			return
+		}
+		if err != nil || n == 0 {
+			s.close(i)
+			return
+		}
+		short := k.w+n < len(k.buf)
+		k.w += n
+		for k.r < k.w {
+			var cmd Cmd
+			m := parse(k.buf[k.r:k.w], &cmd)
+			if m == 0 {
+				break
+			}
+			if m < 0 {
+				appendStr(&k.out, "-ERR protocol error\r\n")
+				s.flush(i)
+				s.close(i)
+				return
+			}
+			exec(&s.store, k.buf[k.r:k.r+m], &cmd, &k.out)
+			k.r += m
+		}
+		if k.r == k.w {
+			k.r, k.w = 0, 0
+		}
+		if !s.flush(i) || short {
+			return
+		}
+	}
+}
+
+// prefill stores key:000000000000 … key:000000099999 with 64-byte values.
+func prefill(st *Store) {
+	for i := 0; i < 100000; i++ {
+		var k Vec[byte]
+		appendStr(&k, "key:")
+		d := strconv.Itoa(i)
+		for j := len(d); j < 12; j++ {
+			k = append(k, '0')
+		}
+		appendStr(&k, d)
+		var v Vec[byte]
+		for j := 0; j < 64; j++ {
+			v = append(v, 'x')
+		}
+		st.m[string(k[:])] = move v
+	}
+}
+
+func serve(g *const eventloop.Group, core int) {
+	ln, err := g.Listener(core)
+	if err != nil {
+		fmt.Println("listener:", err)
+		return
+	}
+	l, err := eventloop.New()
+	if err != nil {
+		fmt.Println("loop:", err)
+		return
+	}
+	s := server{loop: move l, ln: move ln, store: newStore()}
+	prefill(&s.store)
+	s.ln.Register(&s.loop, acceptToken)
+	var evs Vec[eventloop.Event]
+	for {
+		if err := s.loop.Poll(&evs, -1); err != nil {
+			fmt.Println("poll:", err)
+			return
+		}
+		for _, ev := range evs {
+			if ev.Token == acceptToken {
+				s.accept()
+				continue
+			}
+			i := int(ev.Token)
+			if i >= len(s.conns) || !s.conns[i].open {
+				continue
+			}
+			if ev.Writable && s.flush(i) {
+				s.readable(i) // input that waited for the replies
+			}
+			if ev.Readable || ev.Hangup {
+				s.readable(i)
+			}
+		}
+	}
+}
+
+func main() {
+	port := 6403
+	if p, err := strconv.Atoi(os.Getenv("PORT")); err == nil {
+		port = p
+	}
+	loops := 1
+	if n, err := strconv.Atoi(os.Getenv("LOOPS")); err == nil && n > 0 {
+		loops = n
+	}
+	g, err := eventloop.NewGroup(netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(port)), loops)
+	if err != nil {
+		fmt.Println("listen:", err)
+		return
+	}
+	fmt.Println("p4 listening on", g.Addr().String(), "loops", loops)
+	thread.Parallel(loops, func(i int) { serve(&g, i) })
+}

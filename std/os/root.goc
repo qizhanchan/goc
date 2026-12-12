@@ -1,0 +1,1344 @@
+// Ported from Go's os/root.go, os/root_openat.go, os/root_unix.go and
+// os/file.go's DirFS and CopyFS (BSD license). Root holds an open
+// descriptor of its directory and resolves every name one component at a
+// time with openat(O_NOFOLLOW|O_DIRECTORY), reading symbolic links itself,
+// so that no name (and no concurrent rename or symlink swap) resolves
+// outside the root. The final component is handed to the *at system call
+// relative to its parent's descriptor.
+package os
+
+import (
+	"errors"
+	"io"
+	"io/fs"
+	"slices"
+	"strings"
+	"time"
+)
+
+var errPathEscapes = errors.New("path escapes from parent")
+
+const rootMaxSymlinks = 8
+
+// Root may be used to only access files within a single directory tree.
+//
+// Methods on Root can only access files and directories beneath a root directory.
+// If any component of a file name passed to a method of Root references a location
+// outside the root, the method returns an error.
+// File names may reference the directory itself (.).
+//
+// Methods on Root will follow symbolic links, but symbolic links may not
+// reference a location outside the root.
+// Symbolic links must not be absolute.
+type Root struct {
+	name   string
+	dir    File // the root directory, open (closed when the Root is dropped)
+	closed bool
+}
+
+// OpenInRoot opens the file name in the directory dir.
+// It is equivalent to OpenRoot(dir) followed by opening the file in the root.
+//
+// OpenInRoot returns an error if any component of the name
+// references a location outside of dir.
+func OpenInRoot(dir string, name string) (File, error) {
+	r, err := OpenRoot(dir)
+	if err != nil {
+		return File{fd: -1}, err
+	}
+	defer r.Close()
+	return r.Open(name)
+}
+
+func closedRoot(name string) Root {
+	return Root{name: name, dir: File{fd: -1}, closed: true}
+}
+
+func dirOpenFlags() int {
+	return nativeFlags(O_RDONLY | oDIRECTORY | oNOFOLLOW)
+}
+
+// OpenRoot opens the named directory for use as a [Root].
+// If there is an error, it will be of type [*PathError].
+func OpenRoot(name string) (Root, error) {
+	if hasNUL(name) {
+		return closedRoot(name), pathErr("open", name, eINVAL)
+	}
+	fd, e := openRawFlags(name, nativeFlags(O_RDONLY|oDIRECTORY), 0)
+	if e != 0 {
+		return closedRoot(name), pathErr("open", name, e)
+	}
+	return Root{name: name, dir: File{fd: int64(fd), name: name}}, nil
+}
+
+// Name returns the name of the directory presented to OpenRoot.
+//
+// It is safe to call Name after [Close].
+func (r *const Root) Name() string {
+	return r.name
+}
+
+// Close closes the Root.
+// After Close is called, methods on Root return errors.
+func (r *Root) Close() error {
+	if !r.closed {
+		r.closed = true
+		r.dir.Close()
+	}
+	return nil
+}
+
+// fd is the root's directory descriptor, or -1 once closed.
+func (r *const Root) fd() int32 {
+	if r.closed {
+		return -1
+	}
+	return int32(r.dir.fd)
+}
+
+// splitPathInRoot splits s into components, after the given prefix and
+// before the suffix; it reports whether s ends in a slash.
+func splitPathInRoot(s string, prefix []const string, suffix []const string) (Vec[string], bool, error) {
+	parts := Vec[string]{}
+	if len(s) == 0 {
+		return parts, false, errors.New("empty path")
+	}
+	if IsPathSeparator(s[0]) {
+		return parts, false, errPathEscapes
+	}
+	for _, p := range prefix {
+		parts.push(p)
+	}
+	endsInSlash := false
+	i := 0
+	j := 1
+	for {
+		if j < len(s) && !IsPathSeparator(s[j]) {
+			// Keep looking for the end of this component.
+			j++
+			continue
+		}
+		parts.push(s[i:j])
+		// Advance to the next component, or end of the path.
+		partEnd := j
+		for j < len(s) && IsPathSeparator(s[j]) {
+			j++
+		}
+		if j == len(s) {
+			// If this is the last path component,
+			// check for any trailing path separators.
+			if len(s[partEnd:]) > 0 {
+				endsInSlash = true
+			}
+			break
+		}
+		if parts[len(parts)-1] == "." {
+			// Remove "." components, except at the end.
+			parts = dropLast(parts)
+		}
+		i = j
+		j++
+	}
+	if len(suffix) > 0 && len(parts) > 0 && parts[len(parts)-1] == "." {
+		// Remove a trailing "." component if we're joining to a suffix.
+		parts = dropLast(parts)
+	}
+	for _, p := range suffix {
+		parts.push(p)
+	}
+	return parts, endsInSlash, nil
+}
+
+// rootWalk resolves a name inside a root (Go: doInRoot). stack holds the
+// open descriptors of parts[:i], each opened from the previous one with
+// O_NOFOLLOW|O_DIRECTORY; ".." pops it, and a symbolic link is read with
+// readlinkat and spliced into parts, so resolution never leaves the
+// root's descriptor. After walk, parent() and last() name the final
+// component.
+type rootWalk struct {
+	root        int32
+	stack       Vec[int32] // stack[:depth] are open
+	depth       int
+	parts       Vec[string]
+	i           int
+	links       int
+	endsInSlash bool
+	mkdir       bool // create missing directories (MkdirAll)
+	perm        int
+}
+
+func newRootWalk(rootfd int32, name string) (rootWalk, error) {
+	w := rootWalk{root: rootfd}
+	if rootfd < 0 {
+		return w, ErrClosed
+	}
+	if hasNUL(name) {
+		return w, errnoErr(eINVAL)
+	}
+	parts, endsInSlash, err := splitPathInRoot(name, []string{}, []string{})
+	if err != nil {
+		return w, err
+	}
+	w.parts = move parts
+	w.endsInSlash = endsInSlash
+	return w, nil
+}
+
+func (w *rootWalk) close() {
+	for w.depth > 0 {
+		w.pop()
+	}
+}
+
+func (w *rootWalk) push(fd int32) {
+	if w.depth < len(w.stack) {
+		w.stack[w.depth] = fd
+	} else {
+		w.stack.push(fd)
+	}
+	w.depth++
+}
+
+func (w *rootWalk) pop() {
+	if w.depth > 0 {
+		w.depth--
+		cclose(w.stack[w.depth])
+	}
+}
+
+func (w *const rootWalk) parent() int32 {
+	if w.depth == 0 {
+		return w.root
+	}
+	return w.stack[w.depth-1]
+}
+
+func (w *const rootWalk) last() string {
+	return w.parts[w.i]
+}
+
+// follow replaces the component at i, a symbolic link to link, with the
+// components of link.
+func (w *rootWalk) follow(link string) error {
+	w.links++
+	if w.links > rootMaxSymlinks {
+		return errnoErr(eLOOP())
+	}
+	newparts, newEndsInSlash, err := splitPathInRoot(link, w.parts[:w.i], w.parts[w.i+1:])
+	if err != nil {
+		return err
+	}
+	if w.i == len(w.parts)-1 && newEndsInSlash {
+		w.endsInSlash = true
+	}
+	w.parts = move newparts
+	if len(w.parts) == 0 {
+		w.parts.push(".")
+	}
+	return nil
+}
+
+// followIfLink follows the component at i if it is a symbolic link,
+// reporting whether it was one.
+func (w *rootWalk) followIfLink() (bool, error) {
+	link, ok := readlinkatRaw(w.parent(), w.parts[w.i])
+	if !ok {
+		return false, nil
+	}
+	return true, w.follow(link)
+}
+
+// walk opens the directories leading to the final component.
+func (w *rootWalk) walk() error {
+	for {
+		if w.parts[w.i] == ".." {
+			// Resolve one or more parent ("..") path components.
+			end := w.i + 1
+			for end < len(w.parts) && w.parts[end] == ".." {
+				end++
+			}
+			count := end - w.i
+			if count > w.i {
+				return errPathEscapes
+			}
+			kept := Vec[string]{}
+			for k := 0; k < len(w.parts); k++ {
+				if k < w.i-count || k >= end {
+					kept.push(w.parts[k])
+				}
+			}
+			w.parts = move kept
+			for k := 0; k < count; k++ {
+				w.pop()
+			}
+			w.i -= count
+			if len(w.parts) == 0 {
+				w.parts.push(".")
+			} else if w.i == len(w.parts) {
+				// The name ended in "..": its final component is the
+				// directory now on top of the stack.
+				w.i--
+				w.pop()
+			}
+			continue
+		}
+		if w.i == len(w.parts)-1 {
+			if w.endsInSlash && w.parts[w.i] != "." {
+				// "name/" must be a directory: follow a symbolic link,
+				// as the system would.
+				st, e := fstatatRaw(w.parent(), w.parts[w.i], true)
+				if e == 0 {
+					m := modeFromSys(st.mode)
+					if m&ModeSymlink != 0 {
+						if isLink, err := w.followIfLink(); err != nil {
+							return err
+						} else if isLink {
+							continue
+						}
+					}
+					if !m.IsDir() && m&ModeSymlink == 0 {
+						return errnoErr(eNOTDIR)
+					}
+				}
+			}
+			return nil
+		}
+		fd, e := openatRaw(w.parent(), w.parts[w.i], dirOpenFlags(), 0)
+		if e == eNOENT && w.mkdir {
+			if me := mkdiratRaw(w.parent(), w.parts[w.i], w.perm); me != 0 && me != eEXIST {
+				return errnoErr(me)
+			}
+			fd, e = openatRaw(w.parent(), w.parts[w.i], dirOpenFlags(), 0)
+		}
+		if e != 0 {
+			if e != eNOENT {
+				if isLink, err := w.followIfLink(); err != nil {
+					return err
+				} else if isLink {
+					continue
+				}
+			}
+			return errnoErr(e)
+		}
+		w.push(fd)
+		w.i++
+	}
+}
+
+// readlinkatRaw reads the symbolic link name in dirfd; false if it is
+// not one.
+func readlinkatRaw(dirfd int32, name string) (string, bool) {
+	p := cstr(name)
+	for n := 256; n <= 1<<16; n *= 2 {
+		buf := make(Vec[byte], n)
+		r := creadlinkat(dirfd, &p[0], buf[:])
+		if r < 0 {
+			return "", false
+		}
+		if r < n {
+			return string(buf[:r]), true
+		}
+	}
+	return "", false
+}
+
+func mkdiratRaw(dirfd int32, name string, perm int) int {
+	p := cstr(name)
+	for {
+		if cmkdirat(dirfd, &p[0], int32(perm)) == 0 {
+			return 0
+		}
+		e := getErrno()
+		if e != eINTR {
+			return e
+		}
+	}
+}
+
+func unlinkatRaw(dirfd int32, name string, flags int32) int {
+	p := cstr(name)
+	if cunlinkat(dirfd, &p[0], flags) == 0 {
+		return 0
+	}
+	return getErrno()
+}
+
+// removeatRaw is Remove for name in dirfd.
+func removeatRaw(dirfd int32, name string) int {
+	e := unlinkatRaw(dirfd, name, 0)
+	if e == 0 {
+		return 0
+	}
+	e1 := unlinkatRaw(dirfd, name, atRemoveDir())
+	if e1 == 0 {
+		return 0
+	}
+	// Both failed: rmdir(file) reports ENOTDIR, so the other error is
+	// the real one.
+	if e1 != eNOTDIR {
+		e = e1
+	}
+	return e
+}
+
+// readNamesAt lists the directory open as fd (which stays open).
+func readNamesAt(fd int32) (Vec[string], int) {
+	names := Vec[string]{}
+	dfd, e := dupDir(fd)
+	if dfd < 0 {
+		return names, e
+	}
+	d := cfdopendir(dfd)
+	if d == 0 {
+		e = getErrno()
+		cclose(dfd)
+		return names, e
+	}
+	for {
+		name, _, done, re := readdirRaw(d)
+		if re != 0 {
+			cclosedir(d)
+			return names, re
+		}
+		if done {
+			break
+		}
+		if name != "." && name != ".." {
+			names.push(name)
+		}
+	}
+	cclosedir(d)
+	return names, 0
+}
+
+// removeAllAt removes name in dirfd and everything below it, never
+// following a symbolic link; 0 or the first errno.
+func removeAllAt(dirfd int32, name string) int {
+	e := removeatRaw(dirfd, name)
+	if e == 0 || e == eNOENT {
+		return 0
+	}
+	fd, oe := openatRaw(dirfd, name, dirOpenFlags(), 0)
+	if oe != 0 {
+		if oe == eNOENT {
+			return 0
+		}
+		if oe == eNOTDIR || oe == eLOOP() {
+			return e // not a directory: Remove's error
+		}
+		return oe
+	}
+	first := 0
+	for {
+		names, re := readNamesAt(fd)
+		if re != 0 {
+			first = re
+			break
+		}
+		if len(names) == 0 {
+			break
+		}
+		progress := false
+		for _, n := range names {
+			ce := removeAllAt(fd, n)
+			if ce == 0 {
+				progress = true
+			} else if first == 0 {
+				first = ce
+			}
+		}
+		if !progress || first != 0 {
+			break
+		}
+	}
+	cclose(fd)
+	e = unlinkatRaw(dirfd, name, atRemoveDir())
+	if e == 0 || e == eNOENT {
+		return first
+	}
+	if first == 0 {
+		first = e
+	}
+	return first
+}
+
+func rootErr(op string, name string, err error) error {
+	return new(PathError{Op: op, Path: name, Err: err})
+}
+
+// Open opens the named file in the root for reading.
+// See [Open] for more details.
+func (r *const Root) Open(name string) (File, error) {
+	return r.OpenFile(name, O_RDONLY, 0)
+}
+
+// Create creates or truncates the named file in the root.
+// See [Create] for more details.
+func (r *const Root) Create(name string) (File, error) {
+	return r.OpenFile(name, O_RDWR|O_CREATE|O_TRUNC, 0666)
+}
+
+// OpenFile opens the named file in the root.
+// See [OpenFile] for more details.
+//
+// If perm contains bits other than the nine least-significant bits (0o777),
+// OpenFile returns an error.
+func (r *const Root) OpenFile(name string, flag int, perm FileMode) (File, error) {
+	if perm&0777 != perm {
+		return File{fd: -1}, rootErr("openat", name, errors.New("unsupported file mode"))
+	}
+	f, err := rootOpenFile(r.fd(), r.name, name, flag, perm)
+	if err != nil {
+		return File{fd: -1}, rootErr("openat", name, err)
+	}
+	return f, nil
+}
+
+// rootOpenFile opens name in the root directory rootfd (named rootName).
+func rootOpenFile(rootfd int32, rootName string, name string, flag int, perm FileMode) (File, error) {
+	w, err := newRootWalk(rootfd, name)
+	if err != nil {
+		return File{fd: -1}, err
+	}
+	defer w.close()
+	for {
+		if err := w.walk(); err != nil {
+			return File{fd: -1}, err
+		}
+		fl := flag | oNOFOLLOW
+		if w.endsInSlash {
+			fl |= oDIRECTORY
+		}
+		fd, e := openatRaw(w.parent(), w.last(), nativeFlags(fl), int(syscallMode(perm)))
+		if e == 0 {
+			return File{fd: int64(fd), name: joinPath(rootName, name), appendMode: flag&O_APPEND != 0}, nil
+		}
+		if e != eNOENT {
+			if isLink, ferr := w.followIfLink(); ferr != nil {
+				return File{fd: -1}, ferr
+			} else if isLink {
+				continue
+			}
+		}
+		return File{fd: -1}, errnoErr(e)
+	}
+}
+
+// OpenRoot opens the named directory in the root.
+// If there is an error, it will be of type [*PathError].
+func (r *const Root) OpenRoot(name string) (Root, error) {
+	f, err := rootOpenFile(r.fd(), r.name, name, O_RDONLY|oDIRECTORY, 0)
+	if err != nil {
+		return closedRoot(joinPath(r.name, name)), rootErr("openat", name, err)
+	}
+	full := f.name
+	return Root{name: full, dir: f}, nil
+}
+
+// rootStat stats name in the root rootfd, following a final symbolic
+// link unless lstat.
+func rootStat(rootfd int32, name string, lstat bool) (fileStat, error) {
+	w, err := newRootWalk(rootfd, name)
+	if err != nil {
+		return fileStat{}, err
+	}
+	defer w.close()
+	for {
+		if err := w.walk(); err != nil {
+			return fileStat{}, err
+		}
+		st, e := fstatatRaw(w.parent(), w.last(), true)
+		if e != 0 {
+			return fileStat{}, errnoErr(e)
+		}
+		if !lstat && modeFromSys(st.mode)&ModeSymlink != 0 {
+			if isLink, ferr := w.followIfLink(); ferr != nil {
+				return fileStat{}, ferr
+			} else if isLink {
+				continue
+			}
+		}
+		return newFileStat(name, st), nil
+	}
+}
+
+// rootReadlink reads the symbolic link name in the root rootfd.
+func rootReadlink(rootfd int32, name string) (string, error) {
+	w, err := newRootWalk(rootfd, name)
+	if err != nil {
+		return "", err
+	}
+	defer w.close()
+	if err := w.walk(); err != nil {
+		return "", err
+	}
+	link, ok := readlinkatRaw(w.parent(), w.last())
+	if !ok {
+		return "", errnoErr(getErrno())
+	}
+	return link, nil
+}
+
+// atFinal runs op on the final component of name, after following it
+// when it is a symbolic link and follow is set; op returns an errno.
+func (r *const Root) atFinal(name string, follow bool, op func(dirfd int32, last string) int) error {
+	w, err := newRootWalk(r.fd(), name)
+	if err != nil {
+		return err
+	}
+	defer w.close()
+	for {
+		if err := w.walk(); err != nil {
+			return err
+		}
+		if follow {
+			if isLink, ferr := w.followIfLink(); ferr != nil {
+				return ferr
+			} else if isLink {
+				continue
+			}
+		}
+		if e := op(w.parent(), w.last()); e != 0 {
+			return errnoErr(e)
+		}
+		return nil
+	}
+}
+
+// Chmod changes the mode of the named file in the root to mode.
+// See [Chmod] for more details.
+func (r *const Root) Chmod(name string, mode FileMode) error {
+	m := int32(syscallMode(mode))
+	err := r.atFinal(name, true, func(dirfd int32, last string) int {
+		p := cstr(last)
+		// The link check just made the name a non-link; where the system
+		// supports it, don't follow one that replaced it since.
+		flags := int32(0)
+		if !isLinux() {
+			flags = atSymlinkNofollow()
+		}
+		if cfchmodat(dirfd, &p[0], m, flags) != 0 {
+			return getErrno()
+		}
+		return 0
+	})
+	if err != nil {
+		return rootErr("chmodat", name, err)
+	}
+	return nil
+}
+
+// Mkdir creates a new directory in the root
+// with the specified name and permission bits (before umask).
+// See [Mkdir] for more details.
+//
+// If perm contains bits other than the nine least-significant bits (0o777),
+// Mkdir returns an error.
+func (r *const Root) Mkdir(name string, perm FileMode) error {
+	if perm&0777 != perm {
+		return rootErr("mkdirat", name, errors.New("unsupported file mode"))
+	}
+	pm := int(syscallMode(perm))
+	err := r.atFinal(name, false, func(dirfd int32, last string) int {
+		return mkdiratRaw(dirfd, last, pm)
+	})
+	if err != nil {
+		return rootErr("mkdirat", name, err)
+	}
+	return nil
+}
+
+// MkdirAll creates a new directory in the root, along with any necessary parents.
+// See [MkdirAll] for more details.
+//
+// If perm contains bits other than the nine least-significant bits (0o777),
+// MkdirAll returns an error.
+func (r *const Root) MkdirAll(name string, perm FileMode) error {
+	if perm&0777 != perm {
+		return rootErr("mkdirat", name, errors.New("unsupported file mode"))
+	}
+	w, err := newRootWalk(r.fd(), name)
+	if err != nil {
+		return rootErr("mkdirat", name, err)
+	}
+	defer w.close()
+	w.mkdir = true
+	w.perm = int(syscallMode(perm))
+	for {
+		if err := w.walk(); err != nil {
+			return rootErr("mkdirat", name, err)
+		}
+		e := mkdiratRaw(w.parent(), w.last(), w.perm)
+		if e == 0 {
+			return nil
+		}
+		if e != eEXIST {
+			return rootErr("mkdirat", name, errnoErr(e))
+		}
+		st, se := fstatatRaw(w.parent(), w.last(), true)
+		if se != 0 {
+			return rootErr("mkdirat", name, errnoErr(se))
+		}
+		m := modeFromSys(st.mode)
+		if m.IsDir() {
+			return nil
+		}
+		if m&ModeSymlink != 0 {
+			if isLink, ferr := w.followIfLink(); ferr != nil {
+				return rootErr("mkdirat", name, ferr)
+			} else if isLink {
+				continue
+			}
+		}
+		return rootErr("mkdirat", name, errnoErr(eNOTDIR))
+	}
+}
+
+// Chown changes the numeric uid and gid of the named file in the root.
+// See [Chown] for more details.
+func (r *const Root) Chown(name string, uid int, gid int) error {
+	err := r.atFinal(name, true, func(dirfd int32, last string) int {
+		p := cstr(last)
+		if cfchownat(dirfd, &p[0], int32(uid), int32(gid), atSymlinkNofollow()) != 0 {
+			return getErrno()
+		}
+		return 0
+	})
+	if err != nil {
+		return rootErr("chownat", name, err)
+	}
+	return nil
+}
+
+// Lchown changes the numeric uid and gid of the named file in the root.
+// See [Lchown] for more details.
+func (r *const Root) Lchown(name string, uid int, gid int) error {
+	err := r.atFinal(name, false, func(dirfd int32, last string) int {
+		p := cstr(last)
+		if cfchownat(dirfd, &p[0], int32(uid), int32(gid), atSymlinkNofollow()) != 0 {
+			return getErrno()
+		}
+		return 0
+	})
+	if err != nil {
+		return rootErr("lchownat", name, err)
+	}
+	return nil
+}
+
+// Chtimes changes the access and modification times of the named file in the root.
+// See [Chtimes] for more details.
+func (r *const Root) Chtimes(name string, atime time.Time, mtime time.Time) error {
+	var ts [4]int64
+	ts[1] = utimeOmit()
+	ts[3] = utimeOmit()
+	if !atime.IsZero() {
+		ts[0] = atime.Unix()
+		ts[1] = int64(atime.Nanosecond())
+	}
+	if !mtime.IsZero() {
+		ts[2] = mtime.Unix()
+		ts[3] = int64(mtime.Nanosecond())
+	}
+	err := r.atFinal(name, true, func(dirfd int32, last string) int {
+		p := cstr(last)
+		t := ts
+		if cutimensat(dirfd, &p[0], &t, atSymlinkNofollow()) != 0 {
+			return getErrno()
+		}
+		return 0
+	})
+	if err != nil {
+		return rootErr("chtimesat", name, err)
+	}
+	return nil
+}
+
+func cleanIsDot(name string) bool {
+	parts, _, err := splitPathInRoot(name, []string{}, []string{})
+	if err != nil {
+		return false
+	}
+	depth := 0
+	for _, p := range parts {
+		if p == ".." {
+			depth--
+		} else if p != "." {
+			depth++
+		}
+	}
+	return depth == 0
+}
+
+// Remove removes the named file or (empty) directory in the root.
+// See [Remove] for more details.
+func (r *const Root) Remove(name string) error {
+	if r.closed {
+		return rootErr("removeat", name, ErrClosed)
+	}
+	if endsWithDot(name) && cleanIsDot(name) {
+		return rootErr("removeat", name, errnoErr(eINVAL))
+	}
+	err := r.atFinal(name, false, func(dirfd int32, last string) int {
+		return removeatRaw(dirfd, last)
+	})
+	if err != nil {
+		return rootErr("removeat", name, err)
+	}
+	return nil
+}
+
+// RemoveAll removes the named file or directory and any children that it contains.
+// See [RemoveAll] for more details.
+func (r *const Root) RemoveAll(name string) error {
+	for len(name) > 0 && IsPathSeparator(name[len(name)-1]) {
+		name = name[:len(name)-1]
+	}
+	if endsWithDot(name) {
+		return rootErr("RemoveAll", name, errnoErr(eINVAL))
+	}
+	err := r.atFinal(name, false, func(dirfd int32, last string) int {
+		if last == "." || last == ".." {
+			return eINVAL
+		}
+		return removeAllAt(dirfd, last)
+	})
+	if err != nil {
+		if e := errnoOf(err); e == eNOTDIR || e == eNOENT {
+			return nil
+		}
+		return rootErr("RemoveAll", name, err)
+	}
+	return nil
+}
+
+// Stat returns a [FileInfo] describing the named file in the root.
+// See [Stat] for more details.
+func (r *const Root) Stat(name string) (fileStat, error) {
+	fi, err := rootStat(r.fd(), name, false)
+	if err != nil {
+		return fi, rootErr("statat", name, err)
+	}
+	return fi, nil
+}
+
+// Lstat returns a [FileInfo] describing the named file in the root.
+// If the file is a symbolic link, the returned FileInfo
+// describes the symbolic link.
+// See [Lstat] for more details.
+func (r *const Root) Lstat(name string) (fileStat, error) {
+	fi, err := rootStat(r.fd(), name, true)
+	if err != nil {
+		return fi, rootErr("statat", name, err)
+	}
+	return fi, nil
+}
+
+// Readlink returns the destination of the named symbolic link in the root.
+// See [Readlink] for more details.
+func (r *const Root) Readlink(name string) (string, error) {
+	link, err := rootReadlink(r.fd(), name)
+	if err != nil {
+		return "", rootErr("readlinkat", name, err)
+	}
+	return link, nil
+}
+
+// twoNames resolves the parents of oldname and newname (neither final
+// component followed) and runs op on them.
+func (r *const Root) twoNames(op string, oldname string, newname string, f func(oldfd int32, oldlast string, newfd int32, newlast string) error) error {
+	ow, err := newRootWalk(r.fd(), oldname)
+	if err != nil {
+		return rootErr(op, oldname, err)
+	}
+	defer ow.close()
+	if err := ow.walk(); err != nil {
+		return rootErr(op, oldname, err)
+	}
+	nw, err := newRootWalk(r.fd(), newname)
+	if err != nil {
+		return rootErr(op, newname, err)
+	}
+	defer nw.close()
+	if err := nw.walk(); err != nil {
+		return rootErr(op, newname, err)
+	}
+	return f(ow.parent(), ow.last(), nw.parent(), nw.last())
+}
+
+// Rename renames (moves) oldname to newname.
+// Both paths are relative to the root.
+// See [Rename] for more details.
+func (r *const Root) Rename(oldname string, newname string) error {
+	return r.twoNames("renameat", oldname, newname, func(oldfd int32, oldlast string, newfd int32, newlast string) error {
+		a := cstr(oldlast)
+		b := cstr(newlast)
+		if crenameat(oldfd, &a[0], newfd, &b[0]) != 0 {
+			return new(LinkError{Op: "renameat", Old: oldname, New: newname, Err: errnoErr(getErrno())})
+		}
+		return nil
+	})
+}
+
+// Link creates newname as a hard link to the oldname file.
+// Both paths are relative to the root.
+// See [Link] for more details.
+func (r *const Root) Link(oldname string, newname string) error {
+	return r.twoNames("linkat", oldname, newname, func(oldfd int32, oldlast string, newfd int32, newlast string) error {
+		if st, e := fstatatRaw(oldfd, oldlast, true); e == 0 && modeFromSys(st.mode)&ModeSymlink != 0 {
+			return rootErr("linkat", oldname, errors.New("cannot create a hard link to a symlink"))
+		}
+		a := cstr(oldlast)
+		b := cstr(newlast)
+		if clinkat(oldfd, &a[0], newfd, &b[0], 0) != 0 {
+			return new(LinkError{Op: "linkat", Old: oldname, New: newname, Err: errnoErr(getErrno())})
+		}
+		return nil
+	})
+}
+
+// Symlink creates newname as a symbolic link to oldname.
+// See [Symlink] for more details.
+//
+// Symlink does not validate oldname,
+// which may reference a location outside the root.
+func (r *const Root) Symlink(oldname string, newname string) error {
+	if hasNUL(oldname) {
+		return new(LinkError{Op: "symlinkat", Old: oldname, New: newname, Err: errnoErr(eINVAL)})
+	}
+	err := r.atFinal(newname, false, func(dirfd int32, last string) int {
+		a := cstr(oldname)
+		b := cstr(last)
+		if csymlinkat(&a[0], dirfd, &b[0]) != 0 {
+			return getErrno()
+		}
+		return 0
+	})
+	if err != nil {
+		if errnoOf(err) == 0 {
+			return rootErr("symlinkat", newname, err)
+		}
+		return new(LinkError{Op: "symlinkat", Old: oldname, New: newname, Err: err})
+	}
+	return nil
+}
+
+// readAllFile reads f to its end.
+func readAllFile(f *File) (Vec[byte], error) {
+	data := Vec[byte]{}
+	size := 512
+	if st, serr := f.Stat(); serr == nil && st.size > 0 {
+		size = int(st.size) + 1
+	}
+	buf := make(Vec[byte], size)
+	for {
+		n, rerr := f.Read(buf[:])
+		for i := 0; i < n; i++ {
+			data.push(buf[i])
+		}
+		if rerr == io.EOF {
+			return data, nil
+		}
+		if rerr != nil {
+			return data, rerr
+		}
+	}
+}
+
+// ReadFile reads the named file in the root and returns its contents.
+// See [ReadFile] for more details.
+func (r *const Root) ReadFile(name string) (Vec[byte], error) {
+	f, err := r.Open(name)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	defer f.Close()
+	return readAllFile(&f)
+}
+
+// WriteFile writes data to the named file in the root, creating it if necessary.
+// See [WriteFile] for more details. (goc: data is a string.)
+func (r *const Root) WriteFile(name string, data string, perm FileMode) error {
+	f, err := r.OpenFile(name, O_WRONLY|O_CREATE|O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write([]const byte(data))
+	if err1 := f.Close(); err1 != nil && err == nil {
+		err = err1
+	}
+	return err
+}
+
+// FS returns a file system (an fs.FS) for the tree of files in the root.
+//
+// The result implements [io/fs.StatFS], [io/fs.ReadFileFS],
+// [io/fs.ReadDirFS], and [io/fs.ReadLinkFS].
+// (goc: the file system holds its own descriptor of the root
+// directory, closed when it is dropped.)
+func (r *const Root) FS() DirFSys {
+	d := DirFSys{dir: r.name, root: true, rootDir: File{fd: -1}}
+	if !r.closed {
+		if fd, _ := dupDir(int32(r.dir.fd)); fd >= 0 {
+			d.rootDir = File{fd: int64(fd), name: r.name}
+		}
+	}
+	return d
+}
+
+// DirFSys is the file system of DirFS and Root.FS (Go returns it as an
+// fs.FS).
+type DirFSys struct {
+	dir     string
+	root    bool
+	rootDir File // Root.FS: the root directory
+}
+
+// DirFS returns a file system (an fs.FS) for the tree of files rooted at the directory dir.
+//
+// Note that DirFS("/prefix") only guarantees that the Open calls it makes to the
+// operating system will begin with "/prefix": DirFS("/prefix").Open("file") is the
+// same as os.Open("/prefix/file"). So if /prefix/file is a symbolic link pointing outside
+// the /prefix tree, then using DirFS does not stop the access any more than using
+// os.Open does. Additionally, the root of the fs.FS returned for a relative path,
+// DirFS("prefix"), will be affected by later calls to Chdir. DirFS is therefore not
+// a general substitute for a chroot-style security mechanism when the directory tree
+// contains arbitrary content.
+//
+// Use [Root.FS] to obtain a fs.FS that prevents escapes from the tree via symbolic links.
+//
+// The directory dir must not be "".
+//
+// The result implements [io/fs.StatFS], [io/fs.ReadFileFS], [io/fs.ReadDirFS], and
+// [io/fs.ReadLinkFS].
+func DirFS(dir string) DirFSys {
+	return DirFSys{dir: dir, rootDir: File{fd: -1}}
+}
+
+// join returns the path for name in dir.
+func (d DirFSys) join(name string) (string, error) {
+	if d.dir == "" {
+		return "", errors.New("os: DirFS with empty root")
+	}
+	if !fs.ValidPath(name) {
+		return "", ErrInvalid
+	}
+	if name == "." {
+		return d.dir, nil
+	}
+	return d.dir + "/" + name, nil
+}
+
+// rootfd is the descriptor of a Root.FS's root (-1 once closed).
+func (d *const DirFSys) rootfd() int32 {
+	return int32(d.rootDir.fd)
+}
+
+func (d DirFSys) joinLstat(name string) (string, error) {
+	if !fs.ValidPath(name) {
+		return "", ErrInvalid
+	}
+	if name == "." {
+		return d.dir, nil
+	}
+	return d.dir + "/" + name, nil
+}
+
+// fsFile is the fs.File of DirFSys.Open: an os File whose Stat returns a
+// boxed FileInfo.
+type fsFile struct {
+	f File
+}
+
+func (x *fsFile) Stat() (?Box[fs.FileInfo], error) {
+	fi, err := x.f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return new(fi), nil
+}
+
+func (x *fsFile) Read(p []byte) (int, error) { return x.f.Read(p) }
+func (x *fsFile) Close() error                { return x.f.Close() }
+
+func (x *fsFile) ReadDir(n int) (Vec[Box[fs.DirEntry]], error) { return x.f.ReadDir(n) }
+
+func (d DirFSys) Open(name string) (?Box[fs.File], error) {
+	if d.root {
+		if !fs.ValidPath(name) {
+			return nil, rootErr("open", name, ErrInvalid)
+		}
+		f, err := rootOpenFile(d.rootfd(), d.dir, name, O_RDONLY, 0)
+		if err != nil {
+			return nil, rootErr("open", name, err)
+		}
+		return new(fsFile{f: f}), nil
+	}
+	full, err := d.join(name)
+	if err != nil {
+		return nil, rootErr("open", name, err)
+	}
+	f, oerr := Open(full)
+	if oerr != nil {
+		// DirFS takes a string appropriate for GOOS,
+		// while the name argument here is always slash separated.
+		// d.join will have mixed the two; undo that for
+		// error reporting.
+		if pe := errors.As[PathError](oerr); pe != nil {
+			return nil, rootErr(pe.Op, name, pe.Err)
+		}
+		return nil, oerr
+	}
+	return new(fsFile{f: f}), nil
+}
+
+// The ReadFile method calls the [ReadFile] function for the file
+// with the given name in the directory, if that file exists.
+func (d DirFSys) ReadFile(name string) (Vec[byte], error) {
+	if d.root {
+		if !fs.ValidPath(name) {
+			return Vec[byte]{}, rootErr("readfile", name, ErrInvalid)
+		}
+		f, err := rootOpenFile(d.rootfd(), d.dir, name, O_RDONLY, 0)
+		if err != nil {
+			return Vec[byte]{}, rootErr("readfile", name, err)
+		}
+		b, rerr := readAllFile(&f)
+		f.Close() // a defer here would be inside the if (05 H1)
+		return b, rerr
+	}
+	full, err := d.join(name)
+	if err != nil {
+		return Vec[byte]{}, rootErr("readfile", name, err)
+	}
+	b, rerr := ReadFile(full)
+	if rerr != nil {
+		if pe := errors.As[PathError](rerr); pe != nil {
+			return b, rootErr(pe.Op, name, pe.Err)
+		}
+		return b, rerr
+	}
+	return b, nil
+}
+
+// ReadDir reads the named directory, returning all its directory entries sorted
+// by filename. Through this method, dirFS implements [io/fs.ReadDirFS].
+func (d DirFSys) ReadDir(name string) (Vec[Box[fs.DirEntry]], error) {
+	if d.root {
+		if !fs.ValidPath(name) {
+			return Vec[Box[fs.DirEntry]]{}, rootErr("readdir", name, ErrInvalid)
+		}
+		f, err := rootOpenFile(d.rootfd(), d.dir, name, O_RDONLY, 0)
+		if err != nil {
+			return Vec[Box[fs.DirEntry]]{}, rootErr("readdir", name, err)
+		}
+		entries, rerr := f.ReadDir(-1)
+		f.Close() // a defer here would be inside the if (05 H1)
+		if rerr != nil {
+			return entries, rerr
+		}
+		slices.SortFunc(entries[:], func(a, b Box[fs.DirEntry]) int {
+			return strings.Compare(a.Name(), b.Name())
+		})
+		return entries, nil
+	}
+	full, err := d.join(name)
+	if err != nil {
+		return Vec[Box[fs.DirEntry]]{}, rootErr("readdir", name, err)
+	}
+	entries, rerr := ReadDir(full)
+	if rerr != nil {
+		if pe := errors.As[PathError](rerr); pe != nil {
+			return entries, rootErr(pe.Op, name, pe.Err)
+		}
+		return entries, rerr
+	}
+	return entries, nil
+}
+
+func (d DirFSys) Stat(name string) (?Box[fs.FileInfo], error) {
+	if d.root {
+		return d.rootStat("stat", name, false)
+	}
+	full, err := d.join(name)
+	if err != nil {
+		return nil, rootErr("stat", name, err)
+	}
+	f, serr := Stat(full)
+	if serr != nil {
+		if pe := errors.As[PathError](serr); pe != nil {
+			return nil, rootErr(pe.Op, name, pe.Err)
+		}
+		return nil, serr
+	}
+	return new(f), nil
+}
+
+func (d DirFSys) rootStat(op string, name string, lstat bool) (?Box[fs.FileInfo], error) {
+	if !fs.ValidPath(name) {
+		return nil, rootErr(op, name, ErrInvalid)
+	}
+	f, err := rootStat(d.rootfd(), name, lstat)
+	if err != nil {
+		return nil, rootErr(op, name, err)
+	}
+	return new(f), nil
+}
+
+func (d DirFSys) Lstat(name string) (?Box[fs.FileInfo], error) {
+	if d.root {
+		return d.rootStat("lstat", name, true)
+	}
+	full, err := d.joinLstat(name)
+	if err != nil {
+		return nil, rootErr("lstat", name, err)
+	}
+	f, serr := Lstat(full)
+	if serr != nil {
+		if pe := errors.As[PathError](serr); pe != nil {
+			return nil, rootErr(pe.Op, name, pe.Err)
+		}
+		return nil, serr
+	}
+	return new(f), nil
+}
+
+func (d DirFSys) ReadLink(name string) (string, error) {
+	if d.root {
+		if !fs.ValidPath(name) {
+			return "", rootErr("readlink", name, ErrInvalid)
+		}
+		s, err := rootReadlink(d.rootfd(), name)
+		if err != nil {
+			return "", rootErr("readlink", name, err)
+		}
+		return s, nil
+	}
+	full, err := d.joinLstat(name)
+	if err != nil {
+		return "", rootErr("readlink", name, err)
+	}
+	s, rerr := Readlink(full)
+	if rerr != nil {
+		if pe := errors.As[PathError](rerr); pe != nil {
+			return "", rootErr(pe.Op, name, pe.Err)
+		}
+		return "", rerr
+	}
+	return s, nil
+}
+
+// CopyFS copies the file system fsys into the directory dir,
+// creating dir if necessary.
+//
+// Files are created with mode 0o666 plus any execute permissions
+// from the source, and directories are created with mode 0o777
+// (before umask).
+//
+// CopyFS will not overwrite existing files. If a file name in fsys
+// already exists in the destination, CopyFS will return an error
+// such that errors.Is(err, fs.ErrExist) will be true.
+//
+// Symbolic links in fsys are not supported. A *PathError with Err set
+// to ErrInvalid is returned when copying from a symbolic link.
+//
+// Symbolic links in dir are followed.
+//
+// New files added to fsys (including if dir is a subdirectory of fsys)
+// while CopyFS is running are not guaranteed to be copied.
+//
+// Copying stops at and returns the first error encountered.
+// (goc: fsys must be an fs.ReadDirFS; files are read with fs.ReadFile.)
+func CopyFS(dir string, fsys *const fs.ReadDirFS) error {
+	return copyFSDir(dir, fsys, ".")
+}
+
+func copyFSDir(dir string, fsys *const fs.ReadDirFS, path string) error {
+	newPath := joinPath(dir, path)
+	if path == "." {
+		newPath = dir
+	}
+	if err := MkdirAll(newPath, 0777); err != nil {
+		return err
+	}
+	entries, err := fsys.ReadDir(path)
+	if err != nil {
+		return err
+	}
+	slices.SortFunc(entries[:], func(a, b Box[fs.DirEntry]) int {
+		return strings.Compare(a.Name(), b.Name())
+	})
+	for i := 0; i < len(entries); i++ {
+		name := entries[i].Name()
+		sub := name
+		if path != "." {
+			sub = path + "/" + name
+		}
+		t := entries[i].Type()
+		if t.IsDir() {
+			if err := copyFSDir(dir, fsys, sub); err != nil {
+				return err
+			}
+			continue
+		}
+		if !t.IsRegular() {
+			return rootErr("CopyFS", sub, ErrInvalid)
+		}
+		perm := FileMode(0666)
+		if info, ierr := entries[i].Info(); ierr == nil {
+			if fi := move info; fi != nil {
+				perm |= fi.Mode() & 0111
+			}
+		}
+		data, rerr := readFSFile(fsys, sub)
+		if rerr != nil {
+			return rerr
+		}
+		w, werr := OpenFile(joinPath(dir, sub), O_CREATE|O_EXCL|O_WRONLY, perm)
+		if werr != nil {
+			return werr
+		}
+		if _, err := w.Write(data[:]); err != nil {
+			w.Close()
+			return rootErr("CopyFS", sub, err)
+		}
+		if err := w.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readFSFile(fsys *const fs.ReadDirFS, name string) (Vec[byte], error) {
+	data := Vec[byte]{}
+	fo, err := fsys.Open(name)
+	if err != nil {
+		return data, err
+	}
+	if f := move fo; f != nil {
+		buf := make(Vec[byte], 32*1024)
+		for {
+			n, rerr := f.Read(buf[:])
+			for i := 0; i < n; i++ {
+				data.push(buf[i])
+			}
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				f.Close()
+				return data, rerr
+			}
+		}
+		f.Close()
+	}
+	return data, nil
+}
+
+func dropLast(v Vec[string]) Vec[string] {
+	out := Vec[string]{}
+	for i := 0; i+1 < len(v); i++ {
+		out.push(v[i])
+	}
+	return out
+}

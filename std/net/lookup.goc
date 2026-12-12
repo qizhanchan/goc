@@ -1,0 +1,818 @@
+// Name resolution. Ported from Go's net/lookup.go, cgo_unix.go, hosts.go
+// and dnsclient_unix.go (BSD license).
+//
+// Host and address lookups use the C library (getaddrinfo, getnameinfo)
+// after /etc/hosts for reverse lookups; MX, NS, SRV and TXT records are
+// queried with a small DNS client over UDP using the name servers of
+// /etc/resolv.conf (like Go's pure resolver).
+package net
+
+import (
+	"context"
+	"net/netip"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+unsafe @extern("getaddrinfo")
+func c_getaddrinfo(node *const byte, service uintptr, hints *const byte, res *uintptr) int32
+
+unsafe @extern("freeaddrinfo")
+func c_freeaddrinfo(p uintptr)
+
+unsafe @extern("gai_strerror")
+func c_gai_strerror(code int32) uintptr
+
+unsafe @extern("getnameinfo")
+func c_getnameinfo(sa []const byte, host []byte, serv uintptr, servlen uint32, flags int32) int32
+
+// A Resolver looks up names and numbers.
+//
+// A nil *Resolver is equivalent to a zero Resolver (DefaultResolver).
+type Resolver struct {
+	// PreferGo controls whether Go's built-in DNS resolver is preferred.
+	// The goc resolver always behaves the same way.
+	PreferGo bool
+
+	// StrictErrors controls the behavior of temporary errors.
+	StrictErrors bool
+
+	// Dial optionally specifies an alternate dialer for use by the DNS
+	// client. Not used by this implementation.
+	Dial ?Box[func(ctx context.Context, network, address string) (Conn, error) & Owned & Sendable & Shareable]
+}
+
+// DefaultResolver is the resolver used by the package-level Lookup
+// functions and by Dialers without a specified Resolver.
+var DefaultResolver = Resolver{}
+
+// An MX represents a single DNS MX record.
+type MX struct {
+	Host string
+	Pref uint16
+}
+
+// An NS represents a single DNS NS record.
+type NS struct {
+	Host string
+}
+
+// An SRV represents a single DNS SRV record.
+type SRV struct {
+	Target   string
+	Port     uint16
+	Priority uint16
+	Weight   uint16
+}
+
+// LookupHost looks up the given host using the local resolver. It returns
+// a slice of that host's addresses.
+func LookupHost(host string) (Vec[string], error) {
+	return DefaultResolver.LookupHost(context.Background(), host)
+}
+
+// LookupHost looks up the given host using the local resolver.
+func (r *const Resolver) LookupHost(ctx context.Context, host string) (Vec[string], error) {
+	if host == "" {
+		return Vec[string]{}, notFound(host)
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return Vec[string]{host}, nil
+	}
+	ips, err := lookupIPAddr("ip", host)
+	if err != nil {
+		return Vec[string]{}, err
+	}
+	out := Vec[string]{}
+	for _, ip := range ips {
+		out = append(out, ip.String())
+	}
+	return out, nil
+}
+
+// LookupIP looks up host using the local resolver. It returns a slice of
+// that host's IPv4 and IPv6 addresses.
+func LookupIP(host string) (Vec[IP], error) {
+	return DefaultResolver.LookupIP(context.Background(), "ip", host)
+}
+
+// LookupIP looks up host for the given network using the local resolver.
+// network must be one of "ip", "ip4" or "ip6".
+func (r *const Resolver) LookupIP(ctx context.Context, network, host string) (Vec[IP], error) {
+	afnet, _, err := parseNetwork(network, false)
+	if err != nil {
+		return Vec[IP]{}, err
+	}
+	if afnet != "ip" && afnet != "ip4" && afnet != "ip6" {
+		return Vec[IP]{}, unknownNetwork(network)
+	}
+	if host == "" {
+		return Vec[IP]{}, notFound(host)
+	}
+	addrs, _, lerr := internetAddrList(afnet, host)
+	if lerr != nil {
+		return Vec[IP]{}, lerr
+	}
+	ips := Vec[IP]{}
+	for _, a := range addrs {
+		ips = append(ips, a.IP)
+	}
+	return ips, nil
+}
+
+// LookupIPAddr looks up host using the local resolver. It returns a slice
+// of that host's IPv4 and IPv6 addresses.
+func (r *const Resolver) LookupIPAddr(ctx context.Context, host string) (Vec[IPAddr], error) {
+	return lookupIPAddr("ip", host)
+}
+
+// LookupNetIP looks up host using the local resolver. It returns a slice
+// of that host's IP addresses of the type specified by network.
+func (r *const Resolver) LookupNetIP(ctx context.Context, network, host string) (Vec[netip.Addr], error) {
+	ips, err := r.LookupIP(ctx, network, host)
+	if err != nil {
+		return Vec[netip.Addr]{}, err
+	}
+	ret := Vec[netip.Addr]{}
+	for _, ip := range ips {
+		if a := netip.AddrFromSlice(ip.Bytes()); a != nil {
+			ret = append(ret, a)
+		}
+	}
+	return ret, nil
+}
+
+// LookupPort looks up the port for the given network and service.
+func LookupPort(network, service string) (int, error) {
+	return DefaultResolver.LookupPort(context.Background(), network, service)
+}
+
+// LookupPort looks up the port for the given network and service.
+func (r *const Resolver) LookupPort(ctx context.Context, network, service string) (int, error) {
+	port, needsLookup := parsePort(service)
+	if needsLookup {
+		if network == "" {
+			network = "ip"
+		}
+		switch network {
+		case "tcp", "tcp4", "tcp6", "udp", "udp4", "udp6", "ip":
+		default:
+			return 0, new(AddrError{Err: "unknown network", Addr: network})
+		}
+		p, err := lookupPortMap(network, service)
+		if err != nil {
+			return 0, err
+		}
+		port = p
+	}
+	if 0 > port || port > 65535 {
+		return 0, new(AddrError{Err: "invalid port", Addr: service})
+	}
+	return port, nil
+}
+
+func builtinPort(network, service string) int {
+	if network == "udp" {
+		if service == "domain" {
+			return 53
+		}
+		return -1
+	}
+	switch service {
+	case "ftp":
+		return 21
+	case "ftps":
+		return 990
+	case "gopher":
+		return 70
+	case "http":
+		return 80
+	case "https":
+		return 443
+	case "imap2":
+		return 143
+	case "imap3":
+		return 220
+	case "imaps":
+		return 993
+	case "pop3":
+		return 110
+	case "pop3s":
+		return 995
+	case "smtp":
+		return 25
+	case "submissions":
+		return 465
+	case "ssh":
+		return 22
+	case "telnet":
+		return 23
+	}
+	return -1
+}
+
+// servicesPort looks service up in /etc/services.
+func servicesPort(network, service string) int {
+	data, err := os.ReadFileString("/etc/services")
+	if err != nil {
+		return -1
+	}
+	for _, line := range strings.Split(data, "\n") {
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		portnet := f[1]
+		j := strings.IndexByte(portnet, '/')
+		if j < 0 || portnet[j+1:] != network {
+			continue
+		}
+		port, k, ok := dtoi(portnet[:j])
+		if !ok || port <= 0 || k != j {
+			continue
+		}
+		for fi := 0; fi < len(f); fi++ {
+			if fi == 1 {
+				continue
+			}
+			if lowerASCII(f[fi]) == service {
+				return port
+			}
+		}
+	}
+	return -1
+}
+
+func lookupPortMapWithNetwork(network, errNetwork, service string) (int, error) {
+	lower := lowerASCII(service)
+	if p := builtinPort(network, lower); p >= 0 {
+		return p, nil
+	}
+	if p := servicesPort(network, lower); p >= 0 {
+		return p, nil
+	}
+	return 0, new(DNSError{Err: errUnknownPort, Name: errNetwork + "/" + service, IsNotFound: true})
+}
+
+func lookupPortMap(network, service string) (int, error) {
+	switch network {
+	case "ip":
+		if p, err := lookupPortMapWithNetwork("tcp", "ip", service); err == nil {
+			return p, nil
+		}
+		return lookupPortMapWithNetwork("udp", "ip", service)
+	case "tcp", "tcp4", "tcp6":
+		return lookupPortMapWithNetwork("tcp", "tcp", service)
+	}
+	return lookupPortMapWithNetwork("udp", "udp", service)
+}
+
+// lookupIPAddr resolves a literal address or a host name.
+func lookupIPAddr(network, host string) (Vec[IPAddr], error) {
+	if host == "" {
+		return Vec[IPAddr]{}, notFound(host)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		b := ip.AsSlice()
+		return Vec[IPAddr]{IPAddr{IP: IPFromSlice(b[:]).To16(), Zone: ip.Zone()}}, nil
+	}
+	ips, _, err := getaddrinfo(network, host, false)
+	for i := 0; i < len(ips); i++ {
+		ips[i].IP = ips[i].IP.To16()
+	}
+	return ips, err
+}
+
+// getaddrinfo resolves host with the C library; with canon it also
+// returns the canonical name.
+func getaddrinfo(network, host string, canon bool) (Vec[IPAddr], string, error) {
+	var hints [48]byte
+	family := int32(0)
+	last := network[len(network)-1]
+	if last == '4' {
+		family = afInet
+	} else if last == '6' {
+		family = afInet6()
+	}
+	flags := 0
+	if canon {
+		flags = 2 // AI_CANONNAME
+	}
+	hints[0] = byte(flags)
+	hints[4] = byte(family)
+	hints[8] = sockStream
+	h := cBytes(host)
+	var res uintptr
+	code := c_getaddrinfo(&h[0], 0, &hints[0], &res)
+	if code != 0 {
+		return Vec[IPAddr]{}, "", gaiError(code, host)
+	}
+	out := Vec[IPAddr]{}
+	cname := ""
+	p := res
+	first := true
+	for p != 0 {
+		var ai [48]byte
+		nextOff := 40
+		cnOff := 24
+		saOff := 32
+		const if meta.Arch == "wasm" {
+			// wasm32: 4-byte pointers after the four ints and ai_addrlen.
+			c_memcpy(&ai[0], p, 32)
+			saOff = 20
+			cnOff = 24
+			nextOff = 28
+		} else {
+			c_memcpy(&ai[0], p, 48)
+			if !isDarwin {
+				cnOff = 32
+				saOff = 24
+			}
+		}
+		alen := uint32(ai[16]) | uint32(ai[17])<<8
+		if first && canon {
+			cname = cString(readPtr(&ai, cnOff))
+		}
+		first = false
+		sap := readPtr(&ai, saOff)
+		if sap != 0 && alen > 0 && alen <= 128 {
+			var sa sockaddr
+			c_memcpy(&sa.b[0], sap, uint(alen))
+			sa.n = alen
+			f := sa.family()
+			if f == afInet || f == afInet6() {
+				out = append(out, IPAddr{IP: sa.ip(), Zone: sa.zone()})
+			}
+		}
+		p = readPtr(&ai, nextOff)
+	}
+	c_freeaddrinfo(res)
+	return out, cname, nil
+}
+
+func readPtr(b *const [48]byte, off int) uintptr {
+	v := uint64(0)
+	for i := int(unsafe.Sizeof(uintptr(0))) - 1; i >= 0; i-- {
+		v = v<<8 | uint64(b[off+i])
+	}
+	return uintptr(v)
+}
+
+func gaiError(code int32, name string) error {
+	noname := int32(8)
+	nodata := int32(7)
+	again := int32(2)
+	if !isDarwin {
+		noname = -2
+		nodata = -5
+		again = -3
+	}
+	if code == noname || code == nodata {
+		return notFound(name)
+	}
+	msg := cString(c_gai_strerror(code))
+	if msg != "" && msg[0] >= 'A' && msg[0] <= 'Z' {
+		msg = string([]byte{msg[0] + ('a' - 'A')}) + msg[1:]
+	}
+	return new(DNSError{Err: msg, Name: name, IsTemporary: code == again})
+}
+
+// LookupAddr performs a reverse lookup for the given address, returning a
+// list of names mapping to that address.
+func LookupAddr(addr string) (Vec[string], error) {
+	return DefaultResolver.LookupAddr(context.Background(), addr)
+}
+
+// LookupAddr performs a reverse lookup for the given address.
+func (r *const Resolver) LookupAddr(ctx context.Context, addr string) (Vec[string], error) {
+	ip, err := netip.ParseAddr(addr)
+	if err != nil {
+		return Vec[string]{}, new(DNSError{Err: "invalid address", Name: addr})
+	}
+	if names := hostsByAddr(ip); len(names) > 0 {
+		return names, nil
+	}
+	b := ip.AsSlice()
+	nip := IPFromSlice(b[:])
+	var sa sockaddr
+	if ip.Is4() {
+		sa = sockaddrInet4(nip, 0)
+	} else {
+		sa = sockaddrInet6(nip, 0, ip.Zone())
+	}
+	var host [1025]byte
+	flags := int32(4) // NI_NAMEREQD
+	if !isDarwin {
+		flags = 8
+	}
+	code := c_getnameinfo(sa.bytes(), host[:], 0, 0, flags)
+	if code != 0 {
+		return Vec[string]{}, gaiError(code, addr)
+	}
+	i := 0
+	for i < len(host) && host[i] != 0 {
+		i++
+	}
+	return Vec[string]{absDomainName(string(host[:i]))}, nil
+}
+
+// hostsByAddr returns the names of ip in /etc/hosts.
+func hostsByAddr(ip netip.Addr) Vec[string] {
+	out := Vec[string]{}
+	data, err := os.ReadFileString("/etc/hosts")
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(data, "\n") {
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		a, perr := netip.ParseAddr(f[0])
+		if perr != nil || a.Unmap() != ip.Unmap() {
+			continue
+		}
+		for i := 1; i < len(f); i++ {
+			out = append(out, f[i])
+		}
+	}
+	return out
+}
+
+func absDomainName(s string) string {
+	if len(s) > 0 && s[len(s)-1] != '.' {
+		return s + "."
+	}
+	return s
+}
+
+// LookupCNAME returns the canonical name for the given host.
+func LookupCNAME(host string) (string, error) {
+	return DefaultResolver.LookupCNAME(context.Background(), host)
+}
+
+// LookupCNAME returns the canonical name for the given host.
+func (r *const Resolver) LookupCNAME(ctx context.Context, host string) (string, error) {
+	if r.PreferGo && hostsHasName(host) {
+		// Go's own resolver answers from /etc/hosts with the name as is.
+		return host, nil
+	}
+	_, cname, err := getaddrinfo("ip", host, true)
+	if err != nil {
+		return "", err
+	}
+	if cname == "" {
+		cname = host
+	}
+	return absDomainName(cname), nil
+}
+
+// isDomainName checks if a string is a presentation-format domain name
+// (currently restricted to hostname-compatible "preferred name" LDH labels
+// and SRV-like "underscore labels"; see golang.org/issue/12421).
+func isDomainName(s string) bool {
+	if s == "." {
+		return true
+	}
+	l := len(s)
+	if l == 0 || l > 254 || l == 254 && s[l-1] != '.' {
+		return false
+	}
+	last := byte('.')
+	nonNumeric := false
+	partlen := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || c == '_' {
+			nonNumeric = true
+			partlen++
+		} else if '0' <= c && c <= '9' {
+			partlen++
+		} else if c == '-' {
+			if last == '.' {
+				return false
+			}
+			partlen++
+			nonNumeric = true
+		} else if c == '.' {
+			if last == '.' || last == '-' {
+				return false
+			}
+			if partlen > 63 || partlen == 0 {
+				return false
+			}
+			partlen = 0
+		} else {
+			return false
+		}
+		last = c
+	}
+	if last == '-' || partlen > 63 {
+		return false
+	}
+	return nonNumeric
+}
+
+// LookupMX returns the DNS MX records for the given domain name sorted by
+// preference.
+func LookupMX(name string) (Vec[MX], error) {
+	return DefaultResolver.LookupMX(context.Background(), name)
+}
+
+// LookupMX returns the DNS MX records for the given domain name sorted by
+// preference.
+func (r *const Resolver) LookupMX(ctx context.Context, name string) (Vec[MX], error) {
+	out := Vec[MX]{}
+	rrs, err := dnsQuery(name, 15)
+	if err != nil {
+		return out, err
+	}
+	for _, rr := range rrs {
+		out = append(out, MX{Host: rr.name, Pref: rr.a})
+	}
+	slices.SortStableFunc(out[:], func(x, y MX) int { return int(x.Pref) - int(y.Pref) })
+	return out, nil
+}
+
+// LookupNS returns the DNS NS records for the given domain name.
+func LookupNS(name string) (Vec[NS], error) {
+	return DefaultResolver.LookupNS(context.Background(), name)
+}
+
+// LookupNS returns the DNS NS records for the given domain name.
+func (r *const Resolver) LookupNS(ctx context.Context, name string) (Vec[NS], error) {
+	out := Vec[NS]{}
+	rrs, err := dnsQuery(name, 2)
+	if err != nil {
+		return out, err
+	}
+	for _, rr := range rrs {
+		out = append(out, NS{Host: rr.name})
+	}
+	return out, nil
+}
+
+// LookupTXT returns the DNS TXT records for the given domain name.
+func LookupTXT(name string) (Vec[string], error) {
+	return DefaultResolver.LookupTXT(context.Background(), name)
+}
+
+// LookupTXT returns the DNS TXT records for the given domain name.
+func (r *const Resolver) LookupTXT(ctx context.Context, name string) (Vec[string], error) {
+	out := Vec[string]{}
+	rrs, err := dnsQuery(name, 16)
+	if err != nil {
+		return out, err
+	}
+	for _, rr := range rrs {
+		out = append(out, rr.name)
+	}
+	return out, nil
+}
+
+// LookupSRV tries to resolve an SRV query of the given service, protocol,
+// and domain name. The proto is "tcp" or "udp". The returned records are
+// sorted by priority and weight.
+func LookupSRV(service, proto, name string) (string, Vec[SRV], error) {
+	return DefaultResolver.LookupSRV(context.Background(), service, proto, name)
+}
+
+// LookupSRV tries to resolve an SRV query of the given service, protocol,
+// and domain name.
+func (r *const Resolver) LookupSRV(ctx context.Context, service, proto, name string) (string, Vec[SRV], error) {
+	target := name
+	if service != "" || proto != "" {
+		target = "_" + service + "._" + proto + "." + name
+	}
+	out := Vec[SRV]{}
+	rrs, err := dnsQuery(target, 33)
+	if err != nil {
+		return "", out, err
+	}
+	for _, rr := range rrs {
+		out = append(out, SRV{Target: rr.name, Priority: rr.a, Weight: rr.b, Port: rr.c})
+	}
+	slices.SortStableFunc(out[:], func(x, y SRV) int {
+		if x.Priority != y.Priority {
+			return int(x.Priority) - int(y.Priority)
+		}
+		return int(y.Weight) - int(x.Weight)
+	})
+	return absDomainName(target), out, nil
+}
+
+// dnsRR is one answer record: a name (or TXT text) and up to three numbers.
+type dnsRR struct {
+	name string
+	a    uint16
+	b    uint16
+	c    uint16
+}
+
+func nameservers() Vec[string] {
+	out := Vec[string]{}
+	data, err := os.ReadFileString("/etc/resolv.conf")
+	if err == nil {
+		for _, line := range strings.Split(data, "\n") {
+			f := strings.Fields(line)
+			if len(f) >= 2 && f[0] == "nameserver" {
+				if a, perr := netip.ParseAddr(f[1]); perr == nil {
+					out = append(out, JoinHostPort(a.String(), "53"))
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, "127.0.0.1:53", "[::1]:53")
+	}
+	return out
+}
+
+func appendName(move b Vec[byte], name string) Vec[byte] {
+	for _, label := range strings.Split(strings.TrimSuffix(name, "."), ".") {
+		b = append(b, byte(len(label)))
+		b = append(b, label...)
+	}
+	return append(b, 0)
+}
+
+// readName decodes a possibly compressed name at off; it returns the name
+// (absolute, with a trailing dot) and the offset after it.
+func readName(msg []const byte, off int) (string, int, bool) {
+	out := Vec[byte]{}
+	end := -1
+	hops := 0
+	for {
+		if off >= len(msg) {
+			return "", 0, false
+		}
+		l := int(msg[off])
+		if l == 0 {
+			off++
+			break
+		}
+		if l&0xc0 == 0xc0 {
+			if off+1 >= len(msg) || hops > 20 {
+				return "", 0, false
+			}
+			if end < 0 {
+				end = off + 2
+			}
+			off = (l&0x3f)<<8 | int(msg[off+1])
+			hops++
+			continue
+		}
+		if off+1+l > len(msg) {
+			return "", 0, false
+		}
+		out = append(out, msg[off+1:off+1+l]...)
+		out = append(out, '.')
+		off += 1 + l
+	}
+	if end < 0 {
+		end = off
+	}
+	if len(out) == 0 {
+		return ".", end, true
+	}
+	return string(out), end, true
+}
+
+func be16(b []const byte, off int) uint16 { return uint16(b[off])<<8 | uint16(b[off+1]) }
+
+// dnsQuery sends a query for name and type qtype to the configured
+// servers and returns the answers of that type.
+func dnsQuery(name string, qtype uint16) (Vec[dnsRR], error) {
+	if !isDomainName(name) {
+		return Vec[dnsRR]{}, notFound(name)
+	}
+	q := Vec[byte]{}
+	id := uint16(time.NowUnixNano())
+	q = append(q, byte(id>>8), byte(id), 1, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+	q = appendName(q, name)
+	q = append(q, byte(qtype>>8), byte(qtype), 0, 1)
+	var lastErr error = notFound(name)
+	for _, server := range nameservers() {
+		raddr, rerr := ResolveUDPAddr("udp", server)
+		if rerr != nil {
+			continue
+		}
+		c, err := DialUDP("udp", nil, &raddr)
+		if err != nil {
+			lastErr = new(DNSError{Err: err.Error(), Name: name, Server: server})
+			continue
+		}
+		c.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, werr := c.Write(q[:]); werr != nil {
+			lastErr = new(DNSError{Err: werr.Error(), Name: name, Server: server})
+			continue
+		}
+		buf := make(Vec[byte], 4096)
+		n, rerr2 := c.Read(buf[:])
+		if rerr2 != nil {
+			lastErr = new(DNSError{Err: "i/o timeout", Name: name, Server: server, IsTimeout: true})
+			continue
+		}
+		msg := buf[:n]
+		if n < 12 || be16(msg, 0) != id {
+			lastErr = new(DNSError{Err: "server misbehaving", Name: name, Server: server, IsTemporary: true})
+			continue
+		}
+		rcode := msg[3] & 0xf
+		if rcode == 3 {
+			return Vec[dnsRR]{}, new(DNSError{Err: errNoSuchHost, Name: name, Server: server, IsNotFound: true})
+		}
+		if rcode != 0 {
+			lastErr = new(DNSError{Err: "server misbehaving", Name: name, Server: server, IsTemporary: true})
+			continue
+		}
+		qd := int(be16(msg, 4))
+		an := int(be16(msg, 6))
+		off := 12
+		for i := 0; i < qd; i++ {
+			_, o, ok := readName(msg, off)
+			if !ok {
+				return Vec[dnsRR]{}, new(DNSError{Err: "cannot unmarshal DNS message", Name: name, Server: server})
+			}
+			off = o + 4
+		}
+		out := Vec[dnsRR]{}
+		for i := 0; i < an; i++ {
+			_, o, ok := readName(msg, off)
+			if !ok || o+10 > n {
+				break
+			}
+			typ := be16(msg, o)
+			rdlen := int(be16(msg, o+8))
+			rd := o + 10
+			off = rd + rdlen
+			if off > n || typ != qtype {
+				continue
+			}
+			if qtype == 15 {
+				h, _, ok2 := readName(msg, rd+2)
+				if ok2 {
+					out = append(out, dnsRR{name: h, a: be16(msg, rd)})
+				}
+			} else if qtype == 2 {
+				h, _, ok2 := readName(msg, rd)
+				if ok2 {
+					out = append(out, dnsRR{name: h})
+				}
+			} else if qtype == 33 {
+				h, _, ok2 := readName(msg, rd+6)
+				if ok2 {
+					out = append(out, dnsRR{name: h, a: be16(msg, rd), b: be16(msg, rd+2), c: be16(msg, rd+4)})
+				}
+			} else if qtype == 16 {
+				t := Vec[byte]{}
+				p := rd
+				for p < off {
+					l := int(msg[p])
+					if p+1+l > off {
+						break
+					}
+					t = append(t, msg[p+1:p+1+l]...)
+					p += 1 + l
+				}
+				out = append(out, dnsRR{name: string(t)})
+			}
+		}
+		if len(out) == 0 {
+			return out, new(DNSError{Err: errNoSuchHost, Name: name, Server: server, IsNotFound: true})
+		}
+		return out, nil
+	}
+	return Vec[dnsRR]{}, lastErr
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+// hostsHasName reports whether /etc/hosts lists name.
+func hostsHasName(name string) bool {
+	data, err := os.ReadFileString("/etc/hosts")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(data, "\n") {
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		f := strings.Fields(line)
+		for i := 1; i < len(f); i++ {
+			if lowerASCII(f[i]) == lowerASCII(name) {
+				return true
+			}
+		}
+	}
+	return false
+}

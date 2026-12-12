@@ -1,0 +1,1180 @@
+// Serving on std/exec (Spec27, async/await and one event loop per core,
+// step 4): a Server belongs to one executor, and ServeOn serves a listener
+// of that executor, each connection on a task of its own. The blocking
+// Serve and ListenAndServe run ServeOn on an executor of their own
+// (exec.Rt.Block); ServePerCore runs one per core.
+//
+// A connection's task reads a whole request (head and body, up to
+// MaxHeaderBytes and MaxBodyBytes) into memory, runs the handler, and
+// writes the response: the ResponseWriter buffers, sending what the socket
+// takes without waiting, and the task writes the rest when the handler has
+// returned (or when it awaits ResponseController.Flush).
+//
+// The connection tasks are children of the ServeOn call's own task (a
+// taskSet in its frame), so they may borrow the Server: cancelling ServeOn
+// cancels them first.
+package http
+
+import (
+	"bytes"
+	"bufio"
+	"cell"
+	"context"
+	"errors"
+	"eventloop"
+	"exec"
+	"fmt"
+	"future"
+	"mem"
+	"net"
+	"net/netip"
+	"rc"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// DefaultMaxBodyBytes is the largest request body a Server reads when
+// Server.MaxBodyBytes is not set (goc only): 10 MiB.
+const DefaultMaxBodyBytes = 10 << 20
+
+// ---- A set of child tasks -----------------------------------------------------
+
+// setShared is the part of a taskSet its children's wakers reach.
+type setShared struct {
+	ready  Vec[int]
+	queued Vec[bool]
+	parent ?future.Waker
+	news   Vec[future.Task[struct{}]] // spawned, not yet started
+}
+
+// A taskSet runs a varying number of tasks inside the task that awaits
+// run: each child has its own waker, which queues it and wakes the parent.
+// Children may borrow what the parent's frame holds (they reach it through
+// raw pointers): the set is in that frame, and cancel destroys them.
+type taskSet struct {
+	frames Vec[future.Frame[struct{}]]
+	cxs    Vec[future.Context]
+	free   Vec[int]
+	live   int
+	sh     rc.Rc[cell.RefCell[setShared]]
+}
+
+func newTaskSet() taskSet {
+	return taskSet{sh: rc.New[cell.RefCell[setShared]](cell.NewRefCell[setShared](setShared{}))}
+}
+
+// spawn adds t; it starts at the set's next poll.
+func (ts *const taskSet) spawn(move t future.Task[struct{}]) {
+	var slot ?future.Task[struct{}] = move t
+	var w ?future.Waker
+	(*ts.sh).With(func(s *setShared) {
+		if x := mem.Take(&slot); x != nil {
+			s.news = append(s.news, move x)
+		}
+		w = s.parent
+	})
+	if x := w; x != nil {
+		x.Wake()
+	}
+}
+
+func setWaker(sh rc.Rc[cell.RefCell[setShared]], id int) future.Waker {
+	return future.NewWaker(new(move func() {
+		var w ?future.Waker
+		(*sh).With(func(s *setShared) {
+			if id < len(s.queued) && !s.queued[id] {
+				s.queued[id] = true
+				s.ready = append(s.ready, id)
+			}
+			w = s.parent
+		})
+		if x := w; x != nil {
+			x.Wake()
+		}
+	}))
+}
+
+// start starts the spawned tasks and queues them; h is the parent's
+// executor handle, which the children's contexts carry too.
+func (ts *taskSet) start(h unsafe.Ptr[byte], hasH bool) {
+	for {
+		var t ?future.Task[struct{}]
+		(*ts.sh).With(func(s *setShared) {
+			t = s.news.Pop()
+		})
+		if t == nil {
+			return
+		}
+		id := len(ts.frames)
+		if len(ts.free) > 0 {
+			id = ts.free[len(ts.free)-1]
+			ts.free.Truncate(len(ts.free) - 1)
+			ts.frames[id] = (move t).Start()
+		} else {
+			ts.frames = append(ts.frames, (move t).Start())
+			if hasH {
+				ts.cxs = append(ts.cxs, future.NewContextOn(setWaker(ts.sh, id), h))
+			} else {
+				ts.cxs = append(ts.cxs, future.NewContext(setWaker(ts.sh, id)))
+			}
+			(*ts.sh).With(func(s *setShared) { s.queued = append(s.queued, false) })
+		}
+		ts.live++
+		(*ts.sh).With(func(s *setShared) {
+			if !s.queued[id] {
+				s.queued[id] = true
+				s.ready = append(s.ready, id)
+			}
+		})
+	}
+}
+
+// next returns a queued child, or -1.
+func (ts *const taskSet) next() int {
+	id := -1
+	(*ts.sh).With(func(s *setShared) {
+		if len(s.ready) > 0 {
+			id = s.ready[len(s.ready)-1]
+			s.ready.Truncate(len(s.ready) - 1)
+			s.queued[id] = false
+		}
+	})
+	return id
+}
+
+// cancel destroys the children (and the tasks not started), and lets go
+// of the parent's waker.
+func (ts *taskSet) cancel() {
+	ts.frames.Clear()
+	(*ts.sh).With(func(s *setShared) {
+		s.news.Clear()
+		s.parent = nil
+		s.ready.Clear()
+	})
+	ts.cxs.Clear()
+	ts.live = 0
+}
+
+// setLeaf is what run awaits: it polls the queued children, Ready when
+// none is left.
+type setLeaf struct {
+	ts unsafe.Ptr[taskSet]
+}
+
+func (l *setLeaf) Poll(cx *future.Context) future.Poll[bool] {
+	ts := unsafe(l.ts.Raw())
+	w := cx.Waker()
+	h, hasH := cx.Handle()
+	(*ts.sh).With(func(s *setShared) { s.parent = w })
+	for {
+		ts.start(h, hasH)
+		id := ts.next()
+		if id < 0 {
+			break
+		}
+		if ts.frames[id].Done() {
+			continue
+		}
+		switch ts.frames[id].Poll(&ts.cxs[id]) {
+		case Ready:
+			ts.live--
+			ts.free = append(ts.free, id)
+		case Pending:
+		}
+	}
+	if ts.live == 0 {
+		return future.Ready[bool](true)
+	}
+	return future.Pending[bool]()
+}
+
+// run runs the children until none is left.
+async func (ts *taskSet) run() {
+	_ = await setLeaf{ts: unsafe.Of(ts)}.wait()
+}
+
+func (l setLeaf) wait() setLeaf { return l }
+
+// ---- The server's state on its executor -----------------------------------------
+
+// connEntry is a connection being served, as Shutdown, Close and the
+// deadline sweep see it.
+type connEntry struct {
+	idle     bool  // between requests
+	deadline int64 // Unix ns when it is given up; 0: never
+}
+
+// serverState is a Server's state, on the executor it serves on.
+type serverState struct {
+	inShutdown        bool
+	closed            bool
+	disableKeepAlives bool
+	hooksRun          bool
+	serving           int // ServeOn calls running
+	sweeping          bool
+	conns             map[int]connEntry // by descriptor
+	waiters           Vec[future.Waker] // woken when the server shuts down or a ServeOn ends
+	rt                ?exec.Rt
+	stop              ?sync.Mutex[stopShared] // made by the first Stopper call
+}
+
+// stopShared is what a Server shares with its Stoppers: whether Stop was
+// called, and the signals of the ServeOn calls that watch for it.
+type stopShared struct {
+	stopped bool
+	sigs    Vec[exec.Signal]
+}
+
+// A Stopper stops a [Server] from another thread (goc only). A Server
+// belongs to the executor it serves on, so code on other threads cannot
+// call its Shutdown; it calls Stop instead. A Stopper is a handle: copies
+// stop the same server, and it may outlive it.
+type Stopper struct {
+	m sync.Mutex[stopShared]
+}
+
+// Stopper returns a handle that stops s. Call it on the server's thread,
+// before or while it serves: with ServePerCore, in mk, and keep the
+// handles of all the loops.
+func (s *const Server) Stopper() Stopper {
+	var out ?sync.Mutex[stopShared]
+	s.with(func(st *serverState) {
+		if st.stop == nil {
+			st.stop = sync.NewMutex[stopShared](stopShared{})
+		}
+		out = st.stop
+	})
+	if m := out; m != nil {
+		return Stopper{m: m}
+	}
+	panic("http: Stopper")
+}
+
+// Stop shuts the server down gracefully, as Shutdown does: its listeners
+// close and so do its idle connections; the active ones finish their
+// request first. Its ServeOn calls then return ErrServerClosed. Stop
+// returns at once; stopping twice does nothing.
+func (sp *const Stopper) Stop() {
+	sp.m.With(func(v *stopShared) {
+		if v.stopped {
+			return
+		}
+		v.stopped = true
+		for i := 0; i < len(v.sigs); i++ {
+			v.sigs[i].Fire()
+		}
+	})
+}
+
+// stopWatch is the task of a ServeOn call that turns a Stop into the
+// start of the shutdown. The Server is passed by address, as acceptLoop's.
+async func stopWatch(sa uintptr, rt exec.Rt, sg exec.Signal) {
+	s := unsafe(unsafe.FromAddr[Server](sa).Raw())
+	fired := await future.Race[bool](async func() bool {
+		await sg.Wait(rt)
+		return true
+	}, async func() bool {
+		await s.untilStopped()
+		return false
+	})
+	if fired {
+		s.beginShutdown()
+	}
+}
+
+func (s *const Server) with(f func(st *serverState)) {
+	s.st.With(f)
+}
+
+func (s *const Server) shuttingDown() bool {
+	v := false
+	s.with(func(st *serverState) { v = st.inShutdown })
+	return v
+}
+
+func (s *const Server) doKeepAlives() bool {
+	v := false
+	s.with(func(st *serverState) { v = !st.disableKeepAlives && !st.inShutdown })
+	return v
+}
+
+// wakeAll wakes whatever waits for the server's state to change.
+func (s *const Server) wakeAll() {
+	ws := Vec[future.Waker]{}
+	s.with(func(st *serverState) {
+		for len(st.waiters) > 0 {
+			if w := st.waiters.Pop(); w != nil {
+				ws = append(ws, w)
+			}
+		}
+	})
+	for i := 0; i < len(ws); i++ {
+		ws[i].Wake()
+	}
+}
+
+// changeLeaf waits once for wakeAll.
+type changeLeaf struct {
+	s      *const Server
+	waited bool
+}
+
+func (l *changeLeaf) Poll(cx *future.Context) future.Poll[bool] {
+	if l.waited {
+		return future.Ready[bool](true)
+	}
+	l.waited = true
+	w := cx.Waker()
+	l.s.with(func(st *serverState) { st.waiters = append(st.waiters, w) })
+	return future.Pending[bool]()
+}
+
+func (s *const Server) changed() changeLeaf { return changeLeaf{s: s} }
+
+// untilStopped returns when the server shuts down.
+async func (s *const Server) untilStopped() {
+	for !s.shuttingDown() {
+		_ = await s.changed()
+	}
+}
+
+// SetKeepAlivesEnabled controls whether HTTP keep-alives are enabled.
+// By default, keep-alives are always enabled. Only very
+// resource-constrained environments or servers in the process of
+// shutting down should disable them.
+func (s *const Server) SetKeepAlivesEnabled(v bool) {
+	s.with(func(st *serverState) { st.disableKeepAlives = !v })
+}
+
+// Close immediately closes all active listeners and any connections in
+// state [StateNew], [StateActive], or [StateIdle]. For a graceful
+// shutdown, use [Server.Shutdown].
+//
+// (goc: unlike Go's, the listeners are not yet closed when Close
+// returns: they close when their ServeOn calls see the flag, on the
+// executor's next turn, and nothing is accepted in between. To know the
+// port is free, wait for Shutdown instead. The connections are shut down
+// (shutdown(2)), so their reads and writes fail. Call it from a task of
+// the executor the server serves on.)
+func (s *const Server) Close() error {
+	fds := Vec[int]{}
+	s.with(func(st *serverState) {
+		st.inShutdown = true
+		st.closed = true
+		for fd, _ := range st.conns {
+			fds = append(fds, fd)
+		}
+	})
+	for _, fd := range fds {
+		eventloop.ShutdownFd(fd)
+	}
+	s.wakeAll()
+	return nil
+}
+
+// Shutdown gracefully shuts down the server without interrupting any
+// active connections. Shutdown works by first closing all open
+// listeners, then closing all idle connections, and then waiting
+// indefinitely for connections to return to idle and then shut down.
+// If the provided context expires before the shutdown is complete,
+// Shutdown returns the context's error, otherwise it returns any
+// error returned from closing the [Server]'s underlying Listener(s).
+//
+// (goc: async; call it from a task of the executor the server serves
+// on. It returns when every ServeOn call has returned.)
+async func (s *const Server) Shutdown(ctx context.Context) error {
+	rt := s.beginShutdown()
+	for {
+		busy := false
+		s.with(func(st *serverState) { busy = st.serving > 0 })
+		if !busy {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if r := rt; r != nil {
+			var ex exec.Rt = r
+			// Wake for a ServeOn ending, or every 10 ms for the context.
+			_ = await future.Race[bool](async func() bool {
+				_ = await s.changed()
+				return true
+			}, async func() bool {
+				await ex.Sleep(10 * time.Millisecond)
+				return true
+			})
+		} else {
+			return nil
+		}
+	}
+}
+
+// beginShutdown is the part of Shutdown that does not wait: it marks the
+// server as shutting down, runs the hooks once, and closes the idle
+// connections. It returns the server's executor.
+func (s *const Server) beginShutdown() ?exec.Rt {
+	runHooks := false
+	var rt ?exec.Rt
+	s.with(func(st *serverState) {
+		st.inShutdown = true
+		runHooks = !st.hooksRun
+		st.hooksRun = true
+		rt = st.rt
+	})
+	if runHooks {
+		for i := 0; i < len(s.onShutdown); i++ {
+			s.onShutdown[i]()
+		}
+	}
+	s.closeIdle()
+	s.wakeAll()
+	return rt
+}
+
+// closeIdle shuts down the connections that wait for a request.
+func (s *const Server) closeIdle() {
+	fds := Vec[int]{}
+	s.with(func(st *serverState) {
+		for fd, e := range st.conns {
+			if e.idle {
+				fds = append(fds, fd)
+			}
+		}
+	})
+	for _, fd := range fds {
+		eventloop.ShutdownFd(fd)
+	}
+}
+
+// RegisterOnShutdown registers a function to call on [Server.Shutdown].
+// This can be used to gracefully shutdown connections that have
+// undergone ALPN protocol upgrade or that have been hijacked.
+func (s *Server) RegisterOnShutdown(move f func() & Owned) {
+	s.onShutdown.push(new(move f))
+}
+
+func (s *const Server) setState(c *const exec.Conn, state ConnState) {
+	if s.ConnState != nil {
+		s.ConnState(c, state)
+	}
+}
+
+func (s *const Server) maxBodyBytes() int64 {
+	if s.MaxBodyBytes > 0 {
+		return s.MaxBodyBytes
+	}
+	return DefaultMaxBodyBytes
+}
+
+// ---- Serving --------------------------------------------------------------------
+
+// ServeOn accepts connections on ln, an exec.Listener of rt, and serves
+// each on a task of its own, calling s.Handler (required) for
+// their requests (goc only; the async form of [Server.Serve]). It
+// returns [ErrServerClosed] after [Server.Shutdown] or [Server.Close],
+// once every connection it accepted is closed, or the error accepting
+// failed with. The listener is closed when ServeOn returns.
+//
+// A Server belongs to the executor it serves on: its handler runs on that
+// executor's thread, so it may hold that executor's resources (a sql.DB,
+// a Client). Several ServeOn calls on one executor may share a Server.
+async func (s *const Server) ServeOn(rt exec.Rt, move ln exec.Listener) error {
+	if s.shuttingDown() {
+		return ErrServerClosed
+	}
+	if s.Handler == nil {
+		return errNoHandler
+	}
+	s.with(func(st *serverState) {
+		st.serving++
+		st.rt = rt
+	})
+	baseCtx := context.Background()
+	if s.BaseContext != nil {
+		baseCtx = s.BaseContext(&ln)
+	}
+	baseCtx = context.WithValue(baseCtx, ServerContextKey, s.Addr)
+	var result error = ErrServerClosed
+	ts := newTaskSet()
+	defer ts.cancel()
+	ts.spawn(future.New(acceptLoop(unsafe.Of(s).Addr(), rt, move ln, baseCtx, unsafe.Of(&ts).Addr(), unsafe.Of(&result).Addr())))
+	var stop ?sync.Mutex[stopShared]
+	s.with(func(st *serverState) { stop = st.stop })
+	if m := stop; m != nil {
+		if sg, serr := rt.NewSignal(); serr == nil {
+			m.With(func(v *stopShared) {
+				v.sigs = append(v.sigs, sg)
+				if v.stopped {
+					sg.Fire()
+				}
+			})
+			ts.spawn(future.New(stopWatch(unsafe.Of(s).Addr(), rt, sg)))
+		}
+	}
+	if s.ReadTimeout > 0 || s.ReadHeaderTimeout > 0 || s.WriteTimeout > 0 || s.IdleTimeout > 0 {
+		start := false
+		s.with(func(st *serverState) {
+			start = !st.sweeping
+			st.sweeping = true
+		})
+		if start {
+			ts.spawn(future.New(sweep(unsafe.Of(s).Addr(), rt)))
+		}
+	}
+	await ts.run()
+	s.with(func(st *serverState) { st.serving-- })
+	s.wakeAll()
+	return result
+}
+
+type acceptResult struct {
+	c    ?exec.Conn
+	err  error
+	stop bool
+}
+
+// acceptLoop is ServeOn's accepting task. The Server, the taskSet and
+// the result are passed by address (a task's arguments are Owned, 34 AO8).
+// SAFETY: they are ServeOn's (its receiver and frame), and its taskSet
+// destroys this task before they go.
+async func acceptLoop(sa uintptr, rt exec.Rt, move ln exec.Listener, baseCtx context.Context, tsa uintptr, resa uintptr) {
+	s := unsafe(unsafe.FromAddr[Server](sa).Raw())
+	ts := unsafe(unsafe.FromAddr[taskSet](tsa).Raw())
+	for !s.shuttingDown() {
+		r := await future.Race[acceptResult](async func() acceptResult {
+			c, err := await ln.Accept()
+			if err != nil {
+				return acceptResult{err: err}
+			}
+			return acceptResult{c: move c}
+		}, async func() acceptResult {
+			await s.untilStopped()
+			return acceptResult{stop: true}
+		})
+		if r.stop {
+			break
+		}
+		if r.err != nil {
+			if !s.shuttingDown() {
+				unsafe(unsafe.FromAddr[error](resa).Store(r.err))
+			}
+			break
+		}
+		if c := mem.Take(&r.c); c != nil {
+			ts.spawn(future.New(serveConnTask(sa, rt, move c, baseCtx)))
+		}
+	}
+	ln.Close()
+	if s.shuttingDown() {
+		s.closeIdle()
+	}
+}
+
+// sweep gives up the connections whose deadline has passed (they are shut
+// down: their task sees the end of the stream or a failed write).
+async func sweep(sa uintptr, rt exec.Rt) {
+	s := unsafe(unsafe.FromAddr[Server](sa).Raw())
+	tick := 250 * time.Millisecond
+	for _, d := range [4]time.Duration{s.ReadTimeout, s.ReadHeaderTimeout, s.WriteTimeout, s.IdleTimeout} {
+		if d > 0 && d/4 < tick {
+			tick = d / 4
+		}
+	}
+	if tick < time.Millisecond {
+		tick = time.Millisecond
+	}
+	for !s.shuttingDown() {
+		stopped := await future.Race[bool](async func() bool {
+			await rt.Sleep(tick)
+			return false
+		}, async func() bool {
+			await s.untilStopped()
+			return true
+		})
+		if stopped {
+			break
+		}
+		now := time.Now().UnixNano()
+		fds := Vec[int]{}
+		s.with(func(st *serverState) {
+			for fd, e := range st.conns {
+				if e.deadline != 0 && now >= e.deadline {
+					fds = append(fds, fd)
+				}
+			}
+		})
+		for _, fd := range fds {
+			eventloop.ShutdownFd(fd)
+		}
+	}
+	s.with(func(st *serverState) { st.sweeping = false })
+}
+
+// connCtx is one connection being served.
+type connCtx struct {
+	c          *const exec.Conn
+	fd         int
+	rt         exec.Rt
+	buf        Vec[byte] // bytes read, from off on not yet used
+	off        int
+	rbuf       Vec[byte] // what one read reads into
+	eof        bool
+	rerr       error
+	ctx        context.Context
+	remoteAddr string
+}
+
+// fill reads more onto the end of buf (offsets into it stay valid): false
+// at the end of the stream or on an error.
+async func (cs *connCtx) fill() bool {
+	if cs.eof || cs.rerr != nil {
+		return false
+	}
+	if len(cs.rbuf) == 0 {
+		cs.rbuf = make(Vec[byte], 16<<10)
+	}
+	r, err := await cs.c.Read(cs.rbuf[:])
+	if err != nil {
+		cs.rerr = err
+		return false
+	}
+	if r == 0 {
+		cs.eof = true
+		return false
+	}
+	cs.buf = append(cs.buf, cs.rbuf[:r]...)
+	return true
+}
+
+// compact drops the bytes before off.
+func (cs *connCtx) compact() {
+	if cs.off == 0 {
+		return
+	}
+	if cs.off >= len(cs.buf) {
+		cs.buf.Clear()
+	} else {
+		rest := Vec[byte]{}
+		rest = append(rest, cs.buf[cs.off:]...)
+		cs.buf = move rest
+	}
+	cs.off = 0
+}
+
+func (s *const Server) setConn(fd int, idle bool, d time.Duration) {
+	dl := int64(0)
+	if d > 0 {
+		dl = time.Now().Add(d).UnixNano()
+	}
+	s.with(func(st *serverState) { st.conns[fd] = connEntry{idle: idle, deadline: dl} })
+}
+
+// serveConnTask serves one connection. SAFETY: as acceptLoop's.
+async func serveConnTask(sa uintptr, rt exec.Rt, move c exec.Conn, baseCtx context.Context) {
+	s := unsafe(unsafe.FromAddr[Server](sa).Raw())
+	remoteAddr := c.RemoteAddr().String()
+	ctx := context.WithValue(baseCtx, LocalAddrContextKey, c.LocalAddr().String())
+	if s.ConnContext != nil {
+		ctx = s.ConnContext(ctx, &c)
+	}
+	fd := c.Fd()
+	s.setState(&c, StateNew)
+	cs := connCtx{c: &c, fd: fd, rt: rt, ctx: ctx, remoteAddr: remoteAddr}
+	first := true
+	for {
+		d := s.IdleTimeout
+		if first || d <= 0 {
+			d = s.ReadHeaderTimeout
+			if d <= 0 {
+				d = s.ReadTimeout
+			}
+		}
+		s.setConn(fd, true, d)
+		if s.shuttingDown() && !first {
+			break
+		}
+		if !await s.serveOne(&cs, first) {
+			break
+		}
+		first = false
+		s.setState(&c, StateIdle)
+	}
+	s.with(func(st *serverState) { delete(st.conns, fd) })
+	s.setState(&c, StateClosed)
+	// c is dropped: closed.
+}
+
+// headerEnd returns the length of the message head at the start of b (up
+// to and including the empty line), or -1 if it is not complete.
+func headerEnd(b []const byte) int {
+	for i := 0; i < len(b); i++ {
+		if b[i] != '\n' {
+			continue
+		}
+		if i+1 < len(b) && b[i+1] == '\n' {
+			return i + 2
+		}
+		if i+2 < len(b) && b[i+1] == '\r' && b[i+2] == '\n' {
+			return i + 3
+		}
+	}
+	return -1
+}
+
+// chunkState is how far chunkedEnd has got in a chunked body: it resumes
+// there when more of the body has arrived, so a body read in many pieces
+// is scanned once.
+type chunkState struct {
+	i       int       // the start of the next chunk-size line (or of the trailer)
+	data    Vec[byte] // the data of the chunks scanned
+	trailer Header    // set when the body is complete
+	last    bool      // the last chunk was scanned: i is at the trailer
+}
+
+// chunkedEnd scans a chunked body at the start of b from where st left
+// off: its length up to and including the trailer, or -1 if it is not
+// complete yet. The data and the trailer go to st.
+func chunkedEnd(b []const byte, st *chunkState) (int, error) {
+	for !st.last {
+		i := st.i
+		nl := bytes.IndexByte(b[i:], '\n')
+		if nl < 0 {
+			if len(b)-i > 4096 {
+				return 0, errors.New("http: chunk size line too long")
+			}
+			return -1, nil
+		}
+		line := b[i : i+nl]
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if semi := bytes.IndexByte(line, ';'); semi >= 0 {
+			line = line[:semi]
+		}
+		line = bytes.TrimRight(line, " \t")
+		if len(line) == 0 {
+			return 0, errors.New("http: empty chunk size")
+		}
+		size := int64(0)
+		for _, c := range line {
+			var v byte
+			switch {
+			case c >= '0' && c <= '9':
+				v = c - '0'
+			case c >= 'a' && c <= 'f':
+				v = c - 'a' + 10
+			case c >= 'A' && c <= 'F':
+				v = c - 'A' + 10
+			default:
+				return 0, errors.New("http: invalid byte in chunk length")
+			}
+			if size > (1 << 40) {
+				return 0, errors.New("http: chunk length too large")
+			}
+			size = size*16 + int64(v)
+		}
+		i += nl + 1
+		if size == 0 {
+			st.last = true
+			st.i = i
+			break
+		}
+		if int64(len(b)-i) < size+2 {
+			return -1, nil
+		}
+		data := b[i : i+int(size)]
+		i += int(size)
+		if b[i] == '\r' {
+			i++
+		}
+		if i >= len(b) {
+			return -1, nil
+		}
+		if b[i] != '\n' {
+			return 0, errors.New("http: malformed chunked encoding")
+		}
+		st.data = append(st.data, data...)
+		st.i = i + 1
+	}
+	// The trailer: header lines up to an empty one (scanned again from its
+	// start until it is complete).
+	i := st.i
+	trailer := Header{}
+	for {
+		nl := bytes.IndexByte(b[i:], '\n')
+		if nl < 0 {
+			if len(b)-st.i > maxServerTrailerBytes {
+				return 0, errTooLarge
+			}
+			return -1, nil
+		}
+		line := b[i : i+nl]
+		i += nl + 1
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if len(line) == 0 {
+			st.trailer = move trailer
+			return i, nil
+		}
+		k, v, ok := strings.Cut(string(line), ":")
+		if !ok {
+			return 0, errors.New("http: malformed trailer")
+		}
+		trailer.Add(strings.TrimSpace(k), strings.TrimSpace(v))
+	}
+}
+
+// maxServerTrailerBytes bounds the trailer of a chunked request body.
+const maxServerTrailerBytes = 4096
+
+// reply writes a canned response that ends the connection.
+async func reply(cs *connCtx, msg string) {
+	_ = await cs.c.WriteAll([]const byte(msg))
+}
+
+// serveOne reads one request, runs the handler and writes the response.
+// It reports whether the connection stays open for another one.
+async func (s *const Server) serveOne(cs *connCtx, first bool) bool {
+	const errorHeaders = "\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n"
+	limit := int(s.initialReadLimitSize())
+	cs.compact() // the request starts at buf[0] (fill keeps offsets valid)
+	end := -1
+	sawBytes := len(cs.buf) > cs.off
+	if sawBytes {
+		s.setState(cs.c, StateActive)
+	}
+	for {
+		end = headerEnd(cs.buf[cs.off:])
+		if end >= 0 {
+			break
+		}
+		if len(cs.buf)-cs.off >= limit {
+			const publicErr = "431 Request Header Fields Too Large"
+			await reply(cs, "HTTP/1.1 "+publicErr+errorHeaders+publicErr)
+			return false
+		}
+		if !await cs.fill() {
+			return false // nothing to reply to: the client went away
+		}
+		if !sawBytes {
+			sawBytes = true
+			s.setState(cs.c, StateActive)
+			d := s.ReadTimeout
+			if s.ReadHeaderTimeout > 0 {
+				d = s.ReadHeaderTimeout
+			}
+			s.setConn(cs.fd, false, d)
+		}
+	}
+	if !sawBytes || end > limit {
+		if end > limit {
+			const publicErr = "431 Request Header Fields Too Large"
+			await reply(cs, "HTTP/1.1 "+publicErr+errorHeaders+publicErr)
+		}
+		return false
+	}
+	s.setConn(cs.fd, false, s.ReadTimeout)
+	headStart := cs.off
+	var req Request
+	var th transferHead
+	var err error
+	{
+		br := bytes.NewReader(cs.buf[headStart : headStart+end])
+		bb := bufio.NewReader(&br)
+		req, th, err = readRequestHead(&bb)
+	}
+	if err == nil {
+		err = validateServerRequest(&req)
+	}
+	if err != nil {
+		if err == errTooLarge {
+			const publicErr = "431 Request Header Fields Too Large"
+			await reply(cs, "HTTP/1.1 "+publicErr+errorHeaders+publicErr)
+		} else if isUnsupportedTEError(err) {
+			code := StatusNotImplemented
+			await reply(cs, fmt.Sprintf("HTTP/1.1 %d %s%sUnsupported transfer encoding", code, StatusText(code), errorHeaders))
+		} else if v := errors.As[statusError](err); v != nil {
+			await reply(cs, fmt.Sprintf("HTTP/1.1 %d %s: %s%s%d %s: %s", v.code, StatusText(v.code), v.text, errorHeaders, v.code, StatusText(v.code), v.text))
+		} else {
+			const publicErr = "400 Bad Request"
+			await reply(cs, "HTTP/1.1 "+publicErr+errorHeaders+publicErr)
+		}
+		return false
+	}
+	if req.Header.get("Expect") != "" && !req.expectsContinue() {
+		await reply(cs, "HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		return false
+	}
+	bodyStart := headStart + end
+
+	// The body, all of it, before the handler runs.
+	maxBody := s.maxBodyBytes()
+	continued := false
+	var data Vec[byte]
+	bodyEnd := bodyStart
+	if th.chunked {
+		var cst chunkState
+		for {
+			n, cerr := chunkedEnd(cs.buf[bodyStart:], &cst)
+			if cerr != nil {
+				const publicErr = "400 Bad Request"
+				await reply(cs, "HTTP/1.1 "+publicErr+errorHeaders+publicErr)
+				return false
+			}
+			if n >= 0 {
+				bodyEnd = bodyStart + n
+				data = move cst.data
+				if len(cst.trailer) > 0 {
+					for k, vv := range cst.trailer {
+						for _, v := range vv {
+							req.Trailer.Add(k, v)
+						}
+					}
+				}
+				break
+			}
+			if int64(len(cs.buf)-bodyStart) > maxBody+64<<10 {
+				await reply(cs, "HTTP/1.1 413 Request Entity Too Large"+errorHeaders+"413 Request Entity Too Large")
+				return false
+			}
+			if !continued && req.expectsContinue() && req.ProtoAtLeast(1, 1) {
+				continued = true
+				if werr := await cs.c.WriteAll([]const byte("HTTP/1.1 100 Continue\r\n\r\n")); werr != nil {
+					return false
+				}
+			}
+			if !await cs.fill() {
+				return false
+			}
+		}
+		if int64(len(data)) > maxBody {
+			await reply(cs, "HTTP/1.1 413 Request Entity Too Large"+errorHeaders+"413 Request Entity Too Large")
+			return false
+		}
+		req.Body = newBody(move data, nil)
+	} else if th.realLength > 0 {
+		if th.realLength > maxBody {
+			await reply(cs, "HTTP/1.1 413 Request Entity Too Large"+errorHeaders+"413 Request Entity Too Large")
+			return false
+		}
+		n := int(th.realLength)
+		for len(cs.buf)-bodyStart < n {
+			if !continued && req.expectsContinue() && req.ProtoAtLeast(1, 1) {
+				continued = true
+				if werr := await cs.c.WriteAll([]const byte("HTTP/1.1 100 Continue\r\n\r\n")); werr != nil {
+					return false
+				}
+			}
+			if !await cs.fill() {
+				return false
+			}
+		}
+		data = append(data, cs.buf[bodyStart:bodyStart+n]...)
+		bodyEnd = bodyStart + n
+		req.Body = newBody(move data, nil)
+	} else {
+		req.Body = emptyBody()
+	}
+	cs.off = bodyEnd
+	if cs.off == len(cs.buf) {
+		cs.buf.Clear()
+		cs.off = 0
+	}
+	if s.shuttingDown() {
+		return false
+	}
+	s.setConn(cs.fd, false, s.WriteTimeout)
+
+	reqCtx, cancel := context.WithCancel(cs.ctx)
+	req.ctx = reqCtx
+	req.RemoteAddr = cs.remoteAddr
+	req.rt = cs.rt
+	reuse := false
+	{
+		w := response{
+			c:                cs.c,
+			srv:              s,
+			method:           req.Method,
+			protoMajor:       req.ProtoMajor,
+			protoMinor:       req.ProtoMinor,
+			handlerHeader:    Header{},
+			contentLength:    -1,
+			wants10KeepAlive: req.wantsHttp10KeepAlive(),
+			wantsClose:       req.wantsClose(),
+		}
+		await s.serveRequest(&w, &req)
+		w.finishRequest()
+		await w.drain()
+		reuse = w.shouldReuseConnection()
+	}
+	cancel()
+	return reuse && s.doKeepAlives()
+}
+
+// ---- Blocking entry points ------------------------------------------------------
+
+// Serve accepts incoming connections on the Listener l, creating a new
+// task for each. The tasks read requests and then call s.Handler to
+// reply to them.
+//
+// Serve always returns a non-nil error and closes l. After
+// [Server.Shutdown] or [Server.Close], the returned error is
+// [ErrServerClosed].
+//
+// (goc: Serve blocks the calling thread, running ServeOn on an
+// executor of its own with one event loop; the handler runs on this
+// thread. For one loop per core, see [ServePerCore].)
+@blocking
+func (s *const Server) Serve(move l net.Listener) error {
+	if s.shuttingDown() {
+		l.Close()
+		return ErrServerClosed
+	}
+	fd := -1
+	if raw, err := l.SyscallConn(); err == nil {
+		raw.Control(func(f uintptr) { fd = int(f) })
+	}
+	tl, err := eventloop.ListenerFromFd(fd)
+	l.Close()
+	if err != nil {
+		return err
+	}
+	rt, rerr := exec.New()
+	if rerr != nil {
+		return rerr
+	}
+	defer rt.Close()
+	ln, aerr := rt.Adopt(eventloop.Single(move tl))
+	if aerr != nil {
+		return aerr
+	}
+	var result error
+	var slot ?exec.Listener = move ln
+	if berr := rt.Block(async func() {
+		if x := mem.Take(&slot); x != nil {
+			result = await s.ServeOn(rt, move x)
+		}
+	}); berr != nil {
+		return berr
+	}
+	return result
+}
+
+// ListenAndServe listens on the TCP network address s.Addr and then
+// calls [Serve] to handle requests on incoming connections.
+//
+// If s.Addr is blank, ":http" is used.
+//
+// ListenAndServe always returns a non-nil error. After [Server.Shutdown] or [Server.Close],
+// the returned error is [ErrServerClosed].
+@blocking
+func (s *const Server) ListenAndServe() error {
+	if s.shuttingDown() {
+		return ErrServerClosed
+	}
+	addr := s.Addr
+	if addr == "" {
+		addr = ":http"
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return s.Serve(move ln)
+}
+
+// ListenAndServeTLS is not supported: goc has no TLS. It returns an error.
+func (s *const Server) ListenAndServeTLS(certFile, keyFile string) error {
+	return errTLSUnsupported
+}
+
+// ServeTLS is not supported: goc has no TLS. It returns an error.
+func (s *const Server) ServeTLS(move l net.Listener, certFile, keyFile string) error {
+	return errTLSUnsupported
+}
+
+// ParseAddr resolves a "host:port" listening address for ServePerCore
+// (goc only): an empty host is every IPv4 address, "localhost" is
+// 127.0.0.1, and the port may be a number or "http".
+func ParseAddr(addr string) (netip.AddrPort, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return netip.AddrPort{}, err
+	}
+	ip := netip.IPv4Unspecified()
+	if host == "localhost" {
+		ip = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	} else if host != "" {
+		a, perr := netip.ParseAddr(host)
+		if perr != nil {
+			return netip.AddrPort{}, perr
+		}
+		ip = a
+	}
+	p := 80
+	if port != "http" && port != "" {
+		n, aerr := strconv.Atoi(port)
+		if aerr != nil || n < 0 || n > 65535 {
+			return netip.AddrPort{}, errors.New("http: invalid port " + strconv.Quote(port))
+		}
+		p = n
+	}
+	return netip.AddrPortFrom(ip, uint16(p)), nil
+}
+
+// ServePerCore listens on addr and serves it with n event loops, one per
+// thread (normally one per core, exec.PerCore), sharing nothing: on loop
+// i, mk(rt, i) makes the loop's Server (its handler, and what the handler
+// holds, such as a sql.DB, belong to that loop). It returns when every
+// loop's server has stopped, with the first error one reported (goc
+// only). To stop them from another thread, call Stopper on each Server in
+// mk and keep the handles (they are Shareable), then Stop each.
+@blocking
+func ServePerCore(addr string, n int, mk func(rt exec.Rt, i int) Server & Shareable) error {
+	ap, err := ParseAddr(addr)
+	if err != nil {
+		return err
+	}
+	g, gerr := eventloop.NewGroup(ap, n)
+	if gerr != nil {
+		return gerr
+	}
+	first := sync.NewMutex[string]("")
+	perr := exec.PerCore(n, func(rt exec.Rt, i int) {
+		ln, lerr := rt.Listen(&g, i)
+		if lerr != nil {
+			first.With(func(m *string) {
+				if *m == "" {
+					*m = lerr.Error()
+				}
+			})
+			return
+		}
+		rt.Spawn(future.New(runServer(mk(rt, i), rt, move ln, first)))
+	})
+	g.Close()
+	if perr != nil {
+		return perr
+	}
+	msg := ""
+	first.With(func(m *string) { msg = *m })
+	if msg != "" {
+		return errors.New(msg)
+	}
+	return nil
+}
+
+async func runServer(move srv Server, rt exec.Rt, move ln exec.Listener, first sync.Mutex[string]) {
+	err := await srv.ServeOn(rt, move ln)
+	if err != nil && err != ErrServerClosed {
+		msg := err.Error()
+		first.With(func(m *string) {
+			if *m == "" {
+				*m = msg
+			}
+		})
+	}
+}

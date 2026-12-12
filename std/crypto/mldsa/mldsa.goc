@@ -1,0 +1,791 @@
+// Package mldsa implements the quantum-resistant digital signature algorithm
+// ML-DSA (Module-Lattice-Based Digital Signature Standard) as specified in
+// [NIST FIPS 204].
+//
+// [NIST FIPS 204]: https://doi.org/10.6028/NIST.FIPS.204
+//
+// Ported from Go's crypto/mldsa and crypto/internal/fips140/mldsa (BSD
+// license). goc differences: GenerateKey, NewPrivateKey, NewPublicKey
+// and PrivateKey.PublicKey return values (Go: pointers); Public returns a
+// borrow of the public key held in the private key; Sign's opts is a
+// non-optional *crypto.SignerOpts (crypto.Signer), SignDeterministic's is
+// ?*crypto.SignerOpts and Verify's ?*const Options (nil for the defaults).
+// Options are recognised by a type switch on the Options value type.
+package mldsa
+
+import (
+	"crypto"
+	"crypto/rand"
+	"crypto/sha3"
+	"crypto/subtle"
+	"errors"
+	"io"
+)
+
+const (
+	PrivateKeySize = 32
+
+	MLDSA44PublicKeySize = 1312
+	MLDSA65PublicKeySize = 1952
+	MLDSA87PublicKeySize = 2592
+
+	MLDSA44SignatureSize = 2420
+	MLDSA65SignatureSize = 3309
+	MLDSA87SignatureSize = 4627
+)
+
+// Parameters represents one of the fixed parameter sets defined in NIST FIPS 204.
+//
+// Most applications should use [MLDSA44].
+type Parameters struct {
+	name          string
+	publicKeySize int
+	signatureSize int
+}
+
+// MLDSA44 returns the ML-DSA-44 parameter set defined in NIST FIPS 204.
+func MLDSA44() Parameters {
+	return Parameters{name: "ML-DSA-44", publicKeySize: MLDSA44PublicKeySize, signatureSize: MLDSA44SignatureSize}
+}
+
+// MLDSA65 returns the ML-DSA-65 parameter set defined in NIST FIPS 204.
+func MLDSA65() Parameters {
+	return Parameters{name: "ML-DSA-65", publicKeySize: MLDSA65PublicKeySize, signatureSize: MLDSA65SignatureSize}
+}
+
+// MLDSA87 returns the ML-DSA-87 parameter set defined in NIST FIPS 204.
+func MLDSA87() Parameters {
+	return Parameters{name: "ML-DSA-87", publicKeySize: MLDSA87PublicKeySize, signatureSize: MLDSA87SignatureSize}
+}
+
+// PublicKeySize returns the size of public keys for this parameter set, in bytes.
+func (params Parameters) PublicKeySize() int {
+	return params.publicKeySize
+}
+
+// SignatureSize returns the size of signatures for this parameter set, in bytes.
+func (params Parameters) SignatureSize() int {
+	return params.signatureSize
+}
+
+// String returns the name of the parameter set, e.g. "ML-DSA-44".
+func (params Parameters) String() string {
+	return params.name
+}
+
+// Options contains additional options for signing and verifying ML-DSA signatures.
+type Options struct {
+	// Context, if not empty, is included in the signature and
+	// verification process. It must be at most 255 bytes long.
+	Context string
+}
+
+// HashFunc returns zero, to implement the [crypto.SignerOpts] interface.
+func (opts Options) HashFunc() crypto.Hash {
+	return 0
+}
+
+// params are the internal parameters of a parameter set (FIPS 204, Table 1).
+type params struct {
+	k, l   int // dimensions of A
+	eta    int // bound for secret coefficients
+	gamma1 int // log₂(γ₁), where [-γ₁+1, γ₁] is the bound of y
+	gamma2 int // denominator of γ₂ = (q - 1) / γ2
+	lambda int // collison strength
+	tau    int // number of non-zero coefficients in challenge
+	omega  int // max number of hints in MakeHint
+}
+
+func params44() params {
+	return params{k: 4, l: 4, eta: 2, gamma1: 17, gamma2: 88, lambda: 128, tau: 39, omega: 80}
+}
+
+func params65() params {
+	return params{k: 6, l: 5, eta: 4, gamma1: 19, gamma2: 32, lambda: 192, tau: 49, omega: 55}
+}
+
+func params87() params {
+	return params{k: 8, l: 7, eta: 2, gamma1: 19, gamma2: 32, lambda: 256, tau: 60, omega: 75}
+}
+
+func internalParams(p Parameters) ?params {
+	switch p.name {
+	case "ML-DSA-44":
+		if p.publicKeySize == MLDSA44PublicKeySize && p.signatureSize == MLDSA44SignatureSize {
+			return params44()
+		}
+	case "ML-DSA-65":
+		if p.publicKeySize == MLDSA65PublicKeySize && p.signatureSize == MLDSA65SignatureSize {
+			return params65()
+		}
+	case "ML-DSA-87":
+		if p.publicKeySize == MLDSA87PublicKeySize && p.signatureSize == MLDSA87SignatureSize {
+			return params87()
+		}
+	}
+	return nil
+}
+
+func pubKeySize(p params) int {
+	return 32 + p.k*n*10/8
+}
+
+func sigSize(p params) int {
+	return (p.lambda / 4) + p.l*n*(p.gamma1+1)/8 + p.omega + p.k
+}
+
+var errInvalidParameters = errors.New("mldsa: invalid parameters")
+var errInvalidSignerOpts = errors.New("mldsa: invalid SignerOpts")
+var errInvalidSeedLength = errors.New("mldsa: invalid seed length")
+var errInvalidPublicKeyLength = errors.New("mldsa: invalid public key length")
+var errContextTooLong = errors.New("mldsa: context too long")
+var errMessageHashLength = errors.New("mldsa: invalid message hash length")
+var errInvalidSignatureLength = errors.New("mldsa: invalid signature length")
+var errInvalidSignature = errors.New("mldsa: invalid signature")
+var errInvalidSignatureEncoding = errors.New("mldsa: invalid signature encoding")
+
+// pubKey is Go's fips140/mldsa.PublicKey.
+type pubKey struct {
+	raw Vec[byte]
+	p   params
+	tr  [64]byte // public key hash
+}
+
+func (pub pubKey) clone() pubKey {
+	c := pubKey{p: pub.p, tr: pub.tr}
+	c.raw = append(c.raw, pub.raw[:]...)
+	return c
+}
+
+func (pub pubKey) name() string {
+	switch pub.p.k {
+	case 4:
+		return "ML-DSA-44"
+	case 6:
+		return "ML-DSA-65"
+	case 8:
+		return "ML-DSA-87"
+	}
+	panic("mldsa: internal error: unknown parameters")
+}
+
+// privKey is Go's fips140/mldsa.PrivateKey, minus its public key.
+type privKey struct {
+	seed [32]byte
+	a    Vec[poly]
+	t1   Vec[poly] // NTT(t₁ ⋅ 2ᵈ)
+	s1   Vec[poly]
+	s2   Vec[poly]
+	t0   Vec[poly]
+	k    [32]byte
+}
+
+func computeMatrixA(rho []const byte, p params) Vec[poly] {
+	A := make(Vec[poly], p.k*p.l)
+	for r := 0; r < p.k; r++ {
+		for s := 0; s < p.l; s++ {
+			A[r*p.l+s] = sampleNTT(rho, byte(s), byte(r))
+		}
+	}
+	return A
+}
+
+func computePublicKeyHash(pk []const byte) [64]byte {
+	H := sha3.NewSHAKE256()
+	H.Write(pk)
+	var tr [64]byte
+	H.Read(tr[:])
+	return tr
+}
+
+func computeT1Hat(t1 *const Vec[[n]uint16]) Vec[poly] {
+	out := make(Vec[poly], len(t1))
+	for i := 0; i < len(t1); i++ {
+		var w poly
+		for j := 0; j < n; j++ {
+			z, _ := fieldToMontgomery(uint32(t1[i][j]) << 13)
+			w[j] = z
+		}
+		ntt(&w)
+		out[i] = w
+	}
+	return out
+}
+
+func pkEncode(rho []const byte, t1 *const Vec[[n]uint16], p params) Vec[byte] {
+	pk := make(Vec[byte], 0, pubKeySize(p))
+	pk = append(pk, rho...)
+	for r := 0; r < p.k; r++ {
+		for i := 0; i < n; i += 4 {
+			c0 := t1[r][i]
+			c1 := t1[r][i+1]
+			c2 := t1[r][i+2]
+			c3 := t1[r][i+3]
+			pk = append(pk, byte(c0>>0), byte((c0>>8)|(c1<<2)), byte((c1>>6)|(c2<<4)),
+				byte((c2>>4)|(c3<<6)), byte(c3>>2))
+		}
+	}
+	return pk
+}
+
+func pkDecode(pk []const byte, p params) Vec[[n]uint16] {
+	t1 := make(Vec[[n]uint16], p.k)
+	o := 32
+	for r := 0; r < p.k; r++ {
+		for i := 0; i < n; i += 4 {
+			b0, b1, b2, b3, b4 := pk[o], pk[o+1], pk[o+2], pk[o+3], pk[o+4]
+			t1[r][i+0] = uint16(b0>>0) | uint16(b1&0b0000_0011)<<8
+			t1[r][i+1] = uint16(b1>>2) | uint16(b2&0b0000_1111)<<6
+			t1[r][i+2] = uint16(b2>>4) | uint16(b3&0b0011_1111)<<4
+			t1[r][i+3] = uint16(b3>>6) | uint16(b4&0b1111_1111)<<2
+			o += 5
+		}
+	}
+	return t1
+}
+
+// newPrivateKey implements ML-DSA.KeyGen_internal (FIPS 204, Algorithm 6).
+func newPrivateKey(seed []const byte, p params, pub *pubKey) privKey {
+	k, l := p.k, p.l
+	var priv privKey
+	copy(priv.seed[:], seed)
+
+	xi := sha3.NewSHAKE256()
+	xi.Write(seed)
+	var kl [2]byte
+	kl[0] = byte(k)
+	kl[1] = byte(l)
+	xi.Write(kl[:])
+	var rho [32]byte
+	var rhos [64]byte
+	xi.Read(rho[:])
+	xi.Read(rhos[:])
+	xi.Read(priv.k[:])
+
+	priv.a = computeMatrixA(rho[:], p)
+
+	priv.s1 = make(Vec[poly], l)
+	for r := 0; r < l; r++ {
+		priv.s1[r] = sampleBoundedPoly(rhos[:], byte(r), p)
+		ntt(&priv.s1[r])
+	}
+	priv.s2 = make(Vec[poly], k)
+	for r := 0; r < k; r++ {
+		priv.s2[r] = sampleBoundedPoly(rhos[:], byte(l+r), p)
+		ntt(&priv.s2[r])
+	}
+
+	// ŝ₁ ← NTT(s₁); t ← NTT⁻¹(Â ∘ ŝ₁) + s₂
+	t1 := make(Vec[[n]uint16], k)
+	priv.t0 = make(Vec[poly], k)
+	for i := 0; i < k; i++ {
+		t := priv.s2[i]
+		for j := 0; j < l; j++ {
+			nttMulAcc(&t, &priv.a[i*l+j], &priv.s1[j])
+		}
+		inverseNTT(&t)
+		var w poly
+		for j := 0; j < n; j++ {
+			hi, lo := power2Round(t[j])
+			t1[i][j] = hi
+			w[j] = lo
+		}
+		ntt(&w)
+		priv.t0[i] = w
+	}
+
+	pub.p = p
+	pub.raw = pkEncode(rho[:], &t1, p)
+	pub.tr = computePublicKeyHash(pub.raw[:])
+	priv.t1 = computeT1Hat(&t1) // NTT(t₁ ⋅ 2ᵈ)
+	return priv
+}
+
+func computeMessageHash(tr []const byte, msg []const byte, context string) ([64]byte, error) {
+	var mu [64]byte
+	if len(context) > 255 {
+		return mu, errContextTooLong
+	}
+	H := sha3.NewSHAKE256()
+	H.Write(tr)
+	var hdr [2]byte
+	hdr[0] = 0 // ML-DSA / HashML-DSA domain separator
+	hdr[1] = byte(len(context))
+	H.Write(hdr[:])
+	H.Write([]const byte(context))
+	H.Write(msg)
+	H.Read(mu[:])
+	return mu, nil
+}
+
+func w1Encode(H *sha3.SHAKE, w *const [n]byte, p params) {
+	if p.gamma2 == 32 {
+		var buf [4 * n / 8]byte
+		for i := 0; i < n; i += 2 {
+			buf[i/2] = w[i] | w[i+1]<<4
+		}
+		H.Write(buf[:])
+		return
+	}
+	var buf [6 * n / 8]byte
+	for i := 0; i < n; i += 4 {
+		b0 := w[i]
+		b1 := w[i+1]
+		b2 := w[i+2]
+		b3 := w[i+3]
+		buf[3*i/4+0] = (b0 >> 0) | (b1 << 6)
+		buf[3*i/4+1] = (b1 >> 2) | (b2 << 4)
+		buf[3*i/4+2] = (b2 >> 4) | (b3 << 2)
+	}
+	H.Write(buf[:])
+}
+
+func coefficientsExceedBound(w *const poly, bound uint32) bool {
+	for i := 0; i < n; i++ {
+		if fieldInfinityNorm(w[i]) >= bound {
+			return true
+		}
+	}
+	return false
+}
+
+func lowBitsExceedBound(w *const poly, bound uint32, p params) bool {
+	for i := 0; i < n; i++ {
+		r0 := int32(0)
+		if p.gamma2 == 32 {
+			_, r0 = decompose32(w[i])
+		} else {
+			_, r0 = decompose88(w[i])
+		}
+		if abs32(r0) >= bound {
+			return true
+		}
+	}
+	return false
+}
+
+// signInternal implements ML-DSA.Sign_internal (FIPS 204, Algorithm 7).
+func signInternal(priv privKey, pub pubKey, mu []const byte, random []const byte) Vec[byte] {
+	p := pub.p
+	k, l := p.k, p.l
+	beta := p.tau * p.eta
+	gamma1 := uint32(1 << uint(p.gamma1))
+	gamma1beta := gamma1 - uint32(beta)
+	gamma2 := (q - 1) / uint32(p.gamma2)
+	gamma2beta := gamma2 - uint32(beta)
+
+	H := sha3.NewSHAKE256()
+	H.Write(priv.k[:])
+	H.Write(random)
+	H.Write(mu)
+	var nonce [64]byte
+	H.Read(nonce[:])
+
+	kappa := 0
+	for {
+		// Note that Go's compiler happily allocates these on the stack.
+		y := make(Vec[poly], l)
+		yHat := make(Vec[poly], l)
+		vlen := (p.gamma1 + 1) * n / 8
+		v := make(Vec[byte], vlen)
+		for r := 0; r < l; r++ {
+			var counter [2]byte
+			counter[0] = byte(kappa)
+			counter[1] = byte(kappa >> 8)
+			kappa++
+			H.Reset()
+			H.Write(nonce[:])
+			H.Write(counter[:])
+			H.Read(v[:])
+			y[r] = bitUnpack(v[:], p)
+			yHat[r] = y[r]
+			ntt(&yHat[r])
+		}
+
+		w := make(Vec[poly], k)
+		for i := 0; i < k; i++ {
+			var wHat poly
+			for j := 0; j < l; j++ {
+				nttMulAcc(&wHat, &priv.a[i*l+j], &yHat[j])
+			}
+			inverseNTT(&wHat)
+			w[i] = wHat
+		}
+
+		H.Reset()
+		H.Write(mu)
+		for i := 0; i < k; i++ {
+			hb := highBits(&w[i], p)
+			w1Encode(&*H, &hb, p)
+		}
+		ch := make(Vec[byte], p.lambda/4)
+		H.Read(ch[:])
+
+		c := sampleInBall(ch[:], p)
+		ntt(&c)
+
+		z := make(Vec[poly], l)
+		reject := false
+		for i := 0; i < l; i++ {
+			cs1 := nttMul(&c, &priv.s1[i])
+			inverseNTT(&cs1)
+			z[i] = polyAdd(&y[i], &cs1)
+			if coefficientsExceedBound(&z[i], gamma1beta) {
+				reject = true
+				break
+			}
+		}
+		if reject {
+			continue
+		}
+
+		cs2 := make(Vec[poly], k)
+		for i := 0; i < k; i++ {
+			cs2[i] = nttMul(&c, &priv.s2[i])
+			inverseNTT(&cs2[i])
+			r0 := polySub(&w[i], &cs2[i])
+			if lowBitsExceedBound(&r0, gamma2beta, p) {
+				reject = true
+				break
+			}
+		}
+		if reject {
+			continue
+		}
+
+		ct0 := make(Vec[poly], k)
+		for i := 0; i < k; i++ {
+			ct0[i] = nttMul(&c, &priv.t0[i])
+			inverseNTT(&ct0[i])
+			if coefficientsExceedBound(&ct0[i], gamma2) {
+				reject = true
+				break
+			}
+		}
+		if reject {
+			continue
+		}
+
+		count1s := 0
+		h := make(Vec[[n]byte], k)
+		for i := 0; i < k; i++ {
+			count1s += makeHint(&ct0[i], &w[i], &cs2[i], p, &h[i])
+		}
+		if count1s > p.omega {
+			continue
+		}
+		return sigEncode(ch[:], &z, &h, p)
+	}
+}
+
+func sigEncode(ch []const byte, z *const Vec[poly], h *const Vec[[n]byte], p params) Vec[byte] {
+	sig := make(Vec[byte], 0, sigSize(p))
+	sig = append(sig, ch...)
+	for i := 0; i < len(z); i++ {
+		sig = bitPack(sig, &z[i], p)
+	}
+	// HintBitPack (FIPS 204, Algorithm 20).
+	y := make(Vec[byte], p.omega+p.k)
+	idx := 0
+	for i := 0; i < p.k; i++ {
+		for j := 0; j < n; j++ {
+			if h[i][j] != 0 {
+				y[idx] = byte(j)
+				idx++
+			}
+		}
+		y[p.omega+i] = byte(idx)
+	}
+	sig = append(sig, y[:]...)
+	return sig
+}
+
+// hintDecode implements HintBitUnpack (FIPS 204, Algorithm 21).
+func hintDecode(y []const byte, h *Vec[[n]byte], p params) error {
+	omega, k := p.omega, p.k
+	if len(y) != omega+k {
+		return errors.New("mldsa: internal error: invalid signature hint length")
+	}
+	var idx byte
+	for i := 0; i < k; i++ {
+		limit := y[omega+i]
+		if limit < idx || limit > byte(omega) {
+			return errInvalidSignatureEncoding
+		}
+		first := idx
+		for idx < limit {
+			if idx > first && y[idx-1] >= y[idx] {
+				return errInvalidSignatureEncoding
+			}
+			h[i][y[idx]] = 1
+			idx++
+		}
+	}
+	for i := int(idx); i < omega; i++ {
+		if y[i] != 0 {
+			return errInvalidSignatureEncoding
+		}
+	}
+	return nil
+}
+
+// verifyInternal implements ML-DSA.Verify_internal (FIPS 204, Algorithm 8).
+func verifyInternal(pub pubKey, mu []const byte, sig []const byte) error {
+	p := pub.p
+	k, l := p.k, p.l
+	beta := p.tau * p.eta
+	gamma1 := uint32(1 << uint(p.gamma1))
+	gamma1beta := gamma1 - uint32(beta)
+
+	t1 := pkDecode(pub.raw[:], p)
+	A := computeMatrixA(pub.raw[:32], p)
+	t1Hat := computeT1Hat(&t1)
+
+	if len(sig) != sigSize(p) {
+		return errInvalidSignatureLength
+	}
+	ch := sig[:p.lambda/4]
+	zlen := (p.gamma1 + 1) * n / 8
+	z := make(Vec[poly], l)
+	for i := 0; i < l; i++ {
+		off := p.lambda/4 + i*zlen
+		z[i] = bitUnpack(sig[off:off+zlen], p)
+	}
+	h := make(Vec[[n]byte], k)
+	if err := hintDecode(sig[p.lambda/4+l*zlen:], &h, p); err != nil {
+		return err
+	}
+
+	c := sampleInBall(ch, p)
+	ntt(&c)
+	zHat := make(Vec[poly], l)
+	for i := 0; i < l; i++ {
+		zHat[i] = z[i]
+		ntt(&zHat[i])
+	}
+
+	H := sha3.NewSHAKE256()
+	H.Write(mu)
+	for i := 0; i < k; i++ {
+		var wHat poly
+		for j := 0; j < l; j++ {
+			nttMulAcc(&wHat, &A[i*l+j], &zHat[j])
+		}
+		ct1 := nttMul(&c, &t1Hat[i])
+		w := polySub(&wHat, &ct1)
+		inverseNTT(&w)
+		w1 := useHint(&w, &h[i], p)
+		w1Encode(&*H, &w1, p)
+	}
+	computedCH := make(Vec[byte], p.lambda/4)
+	H.Read(computedCH[:])
+
+	for i := 0; i < l; i++ {
+		if coefficientsExceedBound(&z[i], gamma1beta) {
+			return errInvalidSignature
+		}
+	}
+	if subtle.ConstantTimeCompare(ch, computedCH[:]) != 1 {
+		return errInvalidSignature
+	}
+	return nil
+}
+
+// PrivateKey is an in-memory ML-DSA private key. It implements [crypto.Signer]
+// and the informal extended [crypto.PrivateKey] interface.
+//
+// A PrivateKey is safe to use concurrently.
+type PrivateKey struct {
+	k   privKey
+	pub PublicKey
+}
+
+// GenerateKey generates a new random ML-DSA private key.
+func GenerateKey(params Parameters) (PrivateKey, error) {
+	p := internalParams(params)
+	if p == nil {
+		return PrivateKey{}, errInvalidParameters
+	}
+	var seed [32]byte
+	rand.Read(seed[:])
+	var sk PrivateKey
+	sk.k = newPrivateKey(seed[:], p, &sk.pub.p)
+	return sk, nil
+}
+
+// NewPrivateKey creates a new ML-DSA private key from the given seed.
+//
+// The seed must be exactly [PrivateKeySize] bytes long.
+func NewPrivateKey(params Parameters, seed []const byte) (PrivateKey, error) {
+	p := internalParams(params)
+	if p == nil {
+		return PrivateKey{}, errInvalidParameters
+	}
+	if len(seed) != 32 {
+		return PrivateKey{}, errInvalidSeedLength
+	}
+	var sk PrivateKey
+	sk.k = newPrivateKey(seed, p, &sk.pub.p)
+	return sk, nil
+}
+
+// Public returns the corresponding [PublicKey] for this private key.
+//
+// It implements the [crypto.Signer] interface.
+func (sk *const PrivateKey) Public() *const crypto.PublicKey {
+	return &sk.pub
+}
+
+// Equal reports whether sk and x are the same key (i.e. they are derived from
+// the same seed).
+//
+// If x is not a *PrivateKey, Equal returns false.
+func (sk PrivateKey) Equal(x crypto.PrivateKey) bool {
+	switch other := x.(type) {
+	case *const PrivateKey:
+		return sk.pub.p.p == other.pub.p.p &&
+			subtle.ConstantTimeCompare(sk.pub.p.raw[:], other.pub.p.raw[:]) == 1 &&
+			subtle.ConstantTimeCompare(sk.k.seed[:], other.k.seed[:]) == 1
+	default:
+	}
+	return false
+}
+
+// PublicKey returns the corresponding [PublicKey] for this private key.
+func (sk PrivateKey) PublicKey() PublicKey {
+	return PublicKey{p: sk.pub.p.clone()}
+}
+
+// Bytes returns the private key seed.
+func (sk PrivateKey) Bytes() Vec[byte] {
+	b := make(Vec[byte], 32)
+	copy(b[:], sk.k.seed[:])
+	return b
+}
+
+func (sk PrivateKey) sign(message []const byte, hf crypto.Hash, context string, deterministic bool) (Vec[byte], error) {
+	if sk.pub.p.p.k == 0 {
+		return Vec[byte]{}, errors.New("mldsa: zero private key")
+	}
+	var random [32]byte
+	if !deterministic {
+		rand.Read(random[:])
+	}
+	switch hf {
+	case 0:
+		mu, err := computeMessageHash(sk.pub.p.tr[:], message, context)
+		if err != nil {
+			return Vec[byte]{}, err
+		}
+		return signInternal(sk.k, sk.pub.p, mu[:], random[:]), nil
+	case crypto.MLDSAMu:
+		if len(message) != 64 {
+			return Vec[byte]{}, errMessageHashLength
+		}
+		return signInternal(sk.k, sk.pub.p, message, random[:]), nil
+	}
+	return Vec[byte]{}, errInvalidSignerOpts
+}
+
+// Sign returns a signature of the given message using this private key.
+//
+// If opts is a *[Options] value, its Context is used (zero Options mean
+// no context). opts.HashFunc() must return zero to sign the message itself,
+// or [crypto.MLDSAMu] to sign a pre-hashed μ message representative.
+//
+// The rand parameter is ignored, as hedged signatures always use the
+// system source.
+func (sk *PrivateKey) Sign(rand *io.Reader, message []const byte, opts *crypto.SignerOpts) (Vec[byte], error) {
+	return sk.signOpts(message, opts, false)
+}
+
+func (sk PrivateKey) signOpts(message []const byte, opts *crypto.SignerOpts, deterministic bool) (Vec[byte], error) {
+	context := ""
+	switch o := opts.(type) {
+	case *const Options:
+		context = o.Context
+	default:
+	}
+	return sk.sign(message, opts.HashFunc(), context, deterministic)
+}
+
+// SignDeterministic works like [PrivateKey.Sign], but the signature is
+// deterministic. opts may be nil.
+func (sk PrivateKey) SignDeterministic(message []const byte, opts ?*crypto.SignerOpts) (Vec[byte], error) {
+	if o := opts; o != nil {
+		return sk.signOpts(message, o, true)
+	}
+	return sk.sign(message, 0, "", true)
+}
+
+// PublicKey is an ML-DSA public key. It implements the informal extended
+// [crypto.PublicKey] interface.
+//
+// A PublicKey is safe to use concurrently.
+type PublicKey struct {
+	p pubKey
+}
+
+// NewPublicKey creates a new ML-DSA public key from the given encoding.
+func NewPublicKey(params Parameters, encoding []const byte) (PublicKey, error) {
+	p := internalParams(params)
+	if p == nil {
+		return PublicKey{}, errInvalidParameters
+	}
+	if len(encoding) != pubKeySize(p) {
+		return PublicKey{}, errInvalidPublicKeyLength
+	}
+	var pk PublicKey
+	pk.p.p = p
+	pk.p.raw = append(pk.p.raw, encoding...)
+	pk.p.tr = computePublicKeyHash(encoding)
+	return pk, nil
+}
+
+// Bytes returns the public key encoding.
+func (pk PublicKey) Bytes() Vec[byte] {
+	b := make(Vec[byte], 0, len(pk.p.raw))
+	b = append(b, pk.p.raw[:]...)
+	return b
+}
+
+// Equal reports whether pk and x are the same key (i.e. they have the same
+// encoding).
+//
+// If x is not a *PublicKey, Equal returns false.
+func (pk PublicKey) Equal(x crypto.PublicKey) bool {
+	switch other := x.(type) {
+	case *const PublicKey:
+		return pk.p.p == other.p.p && subtle.ConstantTimeCompare(pk.p.raw[:], other.p.raw[:]) == 1
+	default:
+	}
+	return false
+}
+
+// Parameters returns the parameters associated with this public key.
+func (pk PublicKey) Parameters() Parameters {
+	switch pk.p.name() {
+	case "ML-DSA-44":
+		return MLDSA44()
+	case "ML-DSA-65":
+		return MLDSA65()
+	}
+	return MLDSA87()
+}
+
+// Verify reports whether signature is a valid signature of message by pk.
+// If opts is nil, it's equivalent to the zero value of Options.
+func Verify(pk PublicKey, message []const byte, signature []const byte, opts ?*const Options) error {
+	if pk.p.p.k == 0 {
+		return errors.New("mldsa: zero public key")
+	}
+	context := ""
+	if o := opts; o != nil {
+		context = o.Context
+	}
+	mu, err := computeMessageHash(pk.p.tr[:], message, context)
+	if err != nil {
+		return err
+	}
+	return verifyInternal(pk.p, mu[:], signature)
+}

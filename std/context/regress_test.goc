@@ -1,0 +1,141 @@
+package context_test
+
+// goc-only regression tests (no Go counterpart): memory held by
+// context trees and their timers.
+
+import (
+	"context"
+	"os"
+	"sync"
+	"testing"
+	"time"
+)
+
+@runtime("goc_alloc_stats_live")
+func allocLive() int64
+
+unsafe @extern("getrusage")
+func cgetrusage(who int32, ru *[144]byte) int32
+
+// peakRSSMB returns the process's peak resident set size in MB
+// (ru_maxrss: bytes on Darwin, KB on Linux).
+func peakRSSMB() int64 {
+	var ru [144]byte
+	cgetrusage(0, &ru)
+	v := int64(0)
+	for i := 7; i >= 0; i-- {
+		v = v<<8 | int64(ru[32+i])
+	}
+	if _, err := os.Stat("/proc/self"); err == nil {
+		return v / 1024
+	}
+	return v / (1024 * 1024)
+}
+
+// WithTimeout + cancel must not leave its timer armed until the deadline.
+func TestWithTimeoutCancelReleasesTimer(t *testing.T) {
+	time.Sleep(10 * time.Millisecond)
+	base := peakRSSMB()
+	for i := 0; i < 5000; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		cancel()
+		wait(ctx)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if grew := peakRSSMB() - base; grew > 48 {
+		t.Fatalf("5000 canceled WithTimeout contexts grew the peak RSS by %d MB", grew)
+	}
+}
+
+func mutexWith() {
+	m := sync.NewMutex[int](1)
+	m.With(func(v *int) { *v++ })
+}
+
+// withLeaks reports whether Mutex.With leaks its mutex (a codegen bug,
+// a regression). Every context node is such a mutex, so
+// while it does no context can be freed and the test below cannot tell a
+// cycle from that leak.
+func withLeaks() bool {
+	mutexWith()
+	base := allocLive()
+	for i := 0; i < 10; i++ {
+		mutexWith()
+	}
+	return allocLive()-base >= 10
+}
+
+type key string
+
+func keep(move f Box[context.CancelFunc]) {}
+
+// An uncanceled parent and child, both dropped, are freed: the child holds
+// its parent but the parent holds only the child's cancel state, not a
+// strong reference back (once a parent <-> child cycle).
+func TestUncanceledContextsFreed(t *testing.T) {
+	if withLeaks() {
+		t.Skip("Mutex.With leaks (codegen bug): context nodes cannot be freed yet")
+		return
+	}
+	// A context value may cross threads, so it cannot be an Rc to watch;
+	// count live allocations instead.
+	tree := func() {
+		parent, cancelP := context.WithCancel(context.Background())
+		valued := context.WithValue(parent, key("k"), "payload")
+		child, cancelC := context.WithCancel(valued)
+		// (WithTimeout is left out: its armed timer stays allocated.)
+		grand, cancelG := context.WithCancel(child)
+		if grand.Err() != nil {
+			t.Fatalf("unexpected Err")
+		}
+		keep(move cancelP)
+		keep(move cancelC)
+		keep(move cancelG)
+	}
+	tree()
+	base := allocLive()
+	for i := 0; i < 10; i++ {
+		tree()
+	}
+	if grew := allocLive() - base; grew >= 10 {
+		t.Fatalf("10 dropped, uncanceled context trees left %d allocations alive", grew)
+	}
+}
+
+// Canceling a parent cancels children made before and after.
+func TestCancelPropagates(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	c1, cancel1 := context.WithCancel(parent)
+	c2, cancel2 := context.WithTimeout(context.WithValue(c1, key("a"), 1), time.Hour)
+	stop := context.AfterFunc(c2, new(func() {}))
+	cancel()
+	wait(c2)
+	if c1.Err() != context.Canceled || c2.Err() != context.Canceled {
+		t.Fatalf("children not canceled: %v %v", c1.Err(), c2.Err())
+	}
+	if stop() {
+		t.Fatalf("AfterFunc not started on cancel")
+	}
+	late, cancelLate := context.WithCancel(c2)
+	if late.Err() != context.Canceled {
+		t.Fatalf("child of canceled context not canceled")
+	}
+	cancel1()
+	cancel2()
+	cancelLate()
+}
+
+// A deadline cancels with DeadlineExceeded and its cause.
+func TestDeadlineFires(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	ctx, cancelT := context.WithTimeoutCause(parent, 5*time.Millisecond, os.ErrDeadlineExceeded)
+	wait(ctx)
+	if ctx.Err() != context.DeadlineExceeded || context.Cause(ctx) != os.ErrDeadlineExceeded {
+		t.Fatalf("got %v / %v", ctx.Err(), context.Cause(ctx))
+	}
+	if parent.Err() != nil {
+		t.Fatalf("parent canceled by child deadline")
+	}
+	cancelT()
+	cancel()
+}

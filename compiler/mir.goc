@@ -1,0 +1,1650 @@
+// Explicit CFG MIR: basic blocks, terminators, locals and temporaries, plus
+// the AST -> MIR lowering used by code generation and by the 0.6 ownership
+// analyses.
+//
+// The MIR is deliberately close to the source so that diagnostics can point
+// back at AST spans, while control flow, scope exit (defer + drop) and the
+// loop/switch skeletons are explicit enough for dataflow analysis.
+package main
+
+import (
+	"strconv"
+	"strings"
+)
+
+// MIR basic block terminator kinds. TermNone means the block has not been
+// terminated yet while it is being built.
+const (
+	TermNone        = 0
+	TermGoto        = 1
+	TermBranch      = 2
+	TermSwitch      = 3
+	TermReturn      = 4
+	TermUnreachable = 5
+	TermRangeNext   = 6
+	// An async function cancelled at a suspension point (34 AO7): the
+	// scope cleanup before it has run; the coroutine's end follows.
+	TermCancel = 7
+)
+
+// MIR instruction kinds. Instructions intentionally keep AST ids for
+// expressions: the code generator implements expression selection, while
+// MIR owns statement structure, scope exits and branch targets.
+const (
+	MirEval          = 0  // evaluate an expression for its effects
+	MirAssign        = 1  // assignment statement (plain, define, compound, multi)
+	MirIncDec        = 2  // x++ / x--
+	MirDecl          = 3  // var declaration
+	MirDefer         = 4  // evaluate a deferred call's arguments, schedule it
+	MirRunDefer      = 5  // run a scheduled deferred call
+	MirDropLocal     = 6  // drop one owned local
+	MirReturnPrep    = 7  // evaluate return values / store named results
+	MirRangeInit     = 8  // set up a range iterator before the loop
+	MirRangeBind     = 9  // bind the current range key/value
+	MirRangePost     = 10 // advance a range iterator
+	MirSwitchInit    = 11 // evaluate a switch tag / type-switch header
+	MirSwitchBind    = 12 // bind a type-switch case variable
+	MirRangeEnd      = 15 // leave a range loop: drop the value ranged over
+	MirViewLitEnd    = 16 // leave the block of a view literal (31 AK7): its array ends
+	MirScopeEnd      = 17 // a nested scope's local with nothing to drop goes out of scope (26 AF3): borrows of it end
+	MirOpaqueConst   = 18 // opaque T-dependent const region at definition site (Spec25.2.2)
+	MirConstEnter    = 19 // enter an expanded T-dependent const region in a mono function (Spec25.2.2)
+	MirConstLeave    = 20 // leave an expanded T-dependent const region in a mono function (Spec25.2.2)
+)
+
+type MirLocal struct {
+	ID          int
+	Name        string
+	Type        int
+	IsParam     bool
+	IsVarParam  bool
+	IsRecv      bool
+	IsConstRef  bool // read-only aggregate param passed by noalias readonly ptr
+	IsBorrowRef bool // read-only interior-mutable param passed by plain ptr
+	NeedsDrop   bool
+	// A by-value parameter the body changes: the callee's own copy,
+	// retained at entry and dropped at exit like a local.
+	OwnCopy     bool
+	ScopeDepth  int
+	Span        Span
+}
+
+type MirDropScope struct {
+	Parent   int
+	Locals   Vec[int] // Local IDs owned by this block scope (dropped in reverse order)
+	Defers   Vec[int] // AST Expr IDs of deferred calls in this block scope (LIFO)
+	DeferAt  Vec[int] // for each defer, how many of Locals were declared before it
+	IsLoop   bool
+	IsSwitch bool
+	BreakBB  int // MIR block id of the loop/switch exit
+	ContBB   int // MIR block id of the loop continue target
+	Label    string // `L:` on the loop or switch (break L / continue L)
+	BlockSID int    // the block statement this scope is, or NoNode
+	// A range loop's scope: its state number + 1 (0 for other scopes).
+	// Leaving the scope drops the value the loop ranges over.
+	RangeEnd int
+	// View literals `[]T{...}` evaluated in this scope (31 AK7): their
+	// arrays end with it.
+	ViewLits Vec[int]
+	// Locals of this scope that are not dropped: leaving the scope still
+	// ends them, for the borrow checker (MirScopeEnd).
+	Dead Vec[int]
+}
+
+// MirStmt is one MIR instruction. SID is the AST statement, expression or
+// declaration it lowers from; Aux/Aux2 hold a local id, a per-function
+// range/switch state number, or a case index depending on Kind.
+type MirStmt struct {
+	Kind            int
+	SID             int
+	Aux             int
+	Aux2            int
+	Span            Span
+	ConstOuterPlus1 int // >0 when inside an expanded T-dependent const region: outerLocalCount + 1
+}
+
+// MirTerm terminates a basic block. Targets for TermSwitch are
+// parallel to the AST statement's Cases vector; Default is the fallback
+// block (or the end block when there is no default).
+type MirTerm struct {
+	Kind    int
+	SID     int
+	Target  int // TermGoto
+	Cond    int // TermBranch: AST expression id
+	True    int // TermBranch / TermRangeNext
+	False   int // TermBranch / TermRangeNext
+	Default int
+	Targets Vec[int]
+	State   int
+	Span    Span
+	// Cancel: in an async function, the block (+ 1) that cancelling at an
+	// await in this block runs (34 AO7); 0 when the block has no await.
+	Cancel          int
+	ConstOuterPlus1 int
+}
+
+type MirBlock struct {
+	ID    int
+	Label string
+	Stmts Vec[MirStmt]
+	Term  MirTerm
+	Span  Span
+}
+
+type MirBody struct {
+	FuncID int
+	Entry  int
+	Blocks Vec[MirBlock]
+	Order  Vec[int]      // emission order of block ids (entry first)
+	// Locals bound to a move-only place through a borrow/pointer. They are
+	// read-only views of that place (no zeroing, no drop), checked by the
+	// borrow pass like any other borrow.
+	BorrowViews Vec[int]
+	// An async function: the block (+ 1) that cancelling it before it
+	// started runs (its owned parameters' cleanup), 0 otherwise.
+	InitCancel int
+}
+
+type MirFuncSummary struct {
+	FuncID      int
+	Locals      Vec[MirLocal]
+	Vtables     Vec[VtableRequest]
+	HasClosures bool
+}
+
+type VtableRequest struct {
+	ConcreteType int
+	IfaceType    int
+	Key          string
+}
+
+type MirProgram struct {
+	Funcs  Vec[MirFuncSummary]
+	Bodies Vec[MirBody]
+}
+
+// fnValRefParam reports whether a parameter of type t that is not `var`
+// is passed by pointer through a function value (callback, Box, closure,
+// async ramp): an interior-mutable type, which the parameter borrows
+// read-only, so the callee's changes are the caller's (04 G2).
+func fnValRefParam(tp *const TypePool, t int) bool {
+	var ti *const TypeInfo = &tp.Types[t]
+	return ti.HasIntMut && (ti.Kind == TKStruct || ti.Kind == TKCell || ti.Kind == TKRefCell)
+}
+
+// Builds MIR summaries and CFG bodies for every checked function.
+//
+// In particular, marks read-only aggregate value parameters that contain
+// no interior mutability as `IsConstRef = true`, enabling LLVM `noalias
+// readonly dereferenceable` attributes in codegen.
+func BuildMir(chk *Checker) MirProgram {
+	mp := MirProgram{}
+	closureFuncs := map[int]bool{}
+	for i := 0; i < len(chk.Closures); i++ {
+		closureFuncs[chk.Closures[i].FuncID] = true
+	}
+	nF := len(chk.Funcs)
+	for fid := 0; fid < nF; fid++ {
+		summary := MirFuncSummary{FuncID: fid}
+		body := MirBody{FuncID: fid, Entry: -1}
+		if chk.Funcs[fid].IsGeneric && !chk.Funcs[fid].IsDefCheck {
+			mp.Funcs = append(mp.Funcs, move summary)
+			mp.Bodies = append(mp.Bodies, move body)
+			continue
+		}
+		isClos := closureFuncs[fid]
+		nL := len(chk.Funcs[fid].Locals)
+		for lid := 0; lid < nL; lid++ {
+			li := chk.Funcs[fid].Locals[lid]
+			chk.TP.ComputeLayout(li.Type)
+			var ti *const TypeInfo = &chk.TP.Types[li.Type]
+			isConstRef := false
+			isBorrowRef := false
+			// Optimization: read-only aggregate value params (> 16 bytes,
+			// not `var`, not interior-mutable) pass as `ptr noalias readonly
+			// dereferenceable(S)` — matching Stage 0's MatmulIKJ optimization.
+			// read-only params with interior mutability (Cell/RefCell/atomic)
+			// pass as plain `ptr` so interior mutations affect the caller's value!
+			// A parameter the body changes is the callee's own copy, so
+			// it is passed by value instead of as a pointer to the caller's.
+			// The interior-mutable ones are a read-only borrow of the
+			// caller's object in every calling convention (04 G2), so
+			// closures and async functions take them by pointer too:
+			// function values pass them by pointer (fnValRefParam). The
+			// const-ref optimization is only for named sync functions: a
+			// function value passes those by value, and an async thunk
+			// cannot lend a pointer to its own stack past a suspension.
+			if li.IsParam && !li.IsVar && chk.Funcs[fid].ExternSym == "" {
+				if fnValRefParam(&chk.TP, li.Type) && (isClos || !li.Written) {
+					isBorrowRef = true
+				} else if !li.Written && !isClos && !chk.Funcs[fid].IsAsync && (ti.Kind == TKStruct || ti.Kind == TKVec || ti.Kind == TKArray) && !ti.HasIntMut && ti.Size > 16 {
+					isConstRef = true
+				}
+			}
+			needsDrop := ti.NeedsDrop && (!li.IsParam || li.IsVar)
+			ownCopy := li.IsParam && !li.IsVar && li.Written && !isConstRef && !isBorrowRef && ti.NeedsDrop && ti.NeedsCopy && !chk.TP.OwnsResource(li.Type)
+			summary.Locals = append(summary.Locals, MirLocal{
+				ID:          lid,
+				Name:        li.Name,
+				Type:        li.Type,
+				IsParam:     li.IsParam,
+				IsVarParam:  li.IsVar,
+				IsRecv:      li.IsRecv,
+				IsConstRef:  isConstRef,
+				IsBorrowRef: isBorrowRef,
+				NeedsDrop:   needsDrop,
+				OwnCopy:     ownCopy,
+				Span:        li.Span,
+			})
+		}
+		mp.Funcs = append(mp.Funcs, move summary)
+		mp.Bodies = append(mp.Bodies, move body)
+	}
+
+	// Lower bodies after every summary exists: lowering consults local types.
+	for fid := 0; fid < nF; fid++ {
+		if (chk.Funcs[fid].IsGeneric && !chk.Funcs[fid].IsDefCheck) || chk.Funcs[fid].Body == NoNode {
+			continue
+		}
+		localsCopy := Vec[MirLocal]{}
+		for _, ml := range mp.Funcs[fid].Locals {
+			localsCopy = append(localsCopy, ml)
+		}
+		mp.Bodies[fid] = MirBody{FuncID: fid, Entry: -1}
+		b := MirBuilder{
+			chk:          chk,
+			locals:       move localsCopy,
+			fid:          fid,
+			body:         &mp.Bodies[fid],
+			cur:          -1,
+			scopes:       Vec[MirDropScope]{},
+			curScope:     -1,
+			gotoMap:      map[string]int{},
+			labelMark:    map[string]Vec[int]{},
+			inOrder:      map[int]bool{},
+			fallTarget:   -1,
+			isAsync:      chk.Funcs[fid].IsAsync,
+			rangeStates:  0,
+			switchStates: 0,
+			bbCount:      0,
+		}
+		errs := lowerMirFunc(move b)
+		for i := 0; i < len(errs); i++ {
+			chk.errorAt(errs[i].At, errs[i].Msg)
+		}
+	}
+	return mp
+}
+
+// lowerMirFunc lowers one function and hands back its diagnostics.
+func lowerMirFunc(move b MirBuilder) Vec[BorrowOutErr] {
+	b.lowerFunc()
+	return move b.errs
+}
+
+// MirBuilder is the single-pass AST -> MIR lowerer.
+type MirBuilder struct {
+	// chk is read-only while lowering (26 AF4: a view of the syntax tree
+	// stays valid across a call that changes the builder); diagnostics
+	// go to errs and are reported after the function is lowered.
+	chk         *const Checker
+	errs        Vec[BorrowOutErr]
+	locals      Vec[MirLocal]
+	fid         int
+	body        *MirBody
+	cur         int
+	scopes      Vec[MirDropScope]
+	curScope    int
+	pendingLabel string
+	gotoMap     map[string]int
+	// labelMark: for a label already lowered, its scope and how many locals
+	// and defers that scope had there (a backward goto drops the rest).
+	labelMark map[string]Vec[int]
+	inOrder     map[int]bool
+	fallTarget  int
+	rangeStates      int
+	switchStates     int
+	bbCount          int
+	isAsync          bool // the function is async (34): awaits get cancel blocks
+	constRegionOuter int  // 0 outside T-dependent const region, else outerLocalCount + 1
+}
+
+func (b *MirBuilder) newBlock(prefix string, addOrder bool) int {
+	id := len(b.body.Blocks)
+	label := prefix + "." + strconv.Itoa(b.bbCount)
+	b.bbCount++
+	blk := MirBlock{ID: id, Label: label}
+	b.body.Blocks = append(b.body.Blocks, move blk)
+	if addOrder {
+		b.body.Order = append(b.body.Order, id)
+		b.inOrder[id] = true
+	}
+	return id
+}
+
+func (b *MirBuilder) ensureOrder(id int) {
+	if b.inOrder[id] {
+		return
+	}
+	b.inOrder[id] = true
+	b.body.Order = append(b.body.Order, id)
+}
+
+func (b *MirBuilder) moveBlockLast(id int) {
+	out := Vec[int]{}
+	for _, x := range b.body.Order {
+		if x != id {
+			out = append(out, x)
+		}
+	}
+	out = append(out, id)
+	b.body.Order = move out
+}
+
+func (b *MirBuilder) setBlock(id int) {
+	b.cur = id
+}
+
+func (b *const MirBuilder) closed() bool {
+	if b.cur < 0 || b.cur >= len(b.body.Blocks) {
+		return true
+	}
+	return b.body.Blocks[b.cur].Term.Kind != TermNone
+}
+
+func (b *MirBuilder) emitStmt(move ms MirStmt) {
+	if b.closed() {
+		return
+	}
+	ms.ConstOuterPlus1 = b.constRegionOuter
+	b.body.Blocks[b.cur].Stmts = append(b.body.Blocks[b.cur].Stmts, ms)
+}
+
+func (b *MirBuilder) terminate(move t MirTerm) {
+	if b.cur < 0 || b.cur >= len(b.body.Blocks) {
+		return
+	}
+	t.ConstOuterPlus1 = b.constRegionOuter
+	b.body.Blocks[b.cur].Term = move t
+}
+
+func (b *MirBuilder) pushScope(isLoop bool, isSwitch bool, breakBB int, contBB int, label string, blockSID int) int {
+	id := len(b.scopes)
+	if isLoop || isSwitch {
+		label = b.pendingLabel
+		b.pendingLabel = ""
+	}
+	b.scopes = append(b.scopes, MirDropScope{
+		Parent:   b.curScope,
+		IsLoop:   isLoop,
+		IsSwitch: isSwitch,
+		BreakBB:  breakBB,
+		ContBB:   contBB,
+		Label:    label,
+		BlockSID: blockSID,
+	})
+	b.curScope = id
+	return id
+}
+
+func (b *MirBuilder) popScope() {
+	if b.curScope >= 0 {
+		b.curScope = b.scopes[b.curScope].Parent
+	}
+}
+
+// localRegistered reports whether an enclosing scope (up the Parent chain,
+// not a sibling already closed) owns lid.
+func (b *const MirBuilder) localRegistered(lid int) bool {
+	for i := b.curScope; i >= 0 && i < len(b.scopes); i = b.scopes[i].Parent {
+		for j := 0; j < len(b.scopes[i].Locals); j++ {
+			if b.scopes[i].Locals[j] == lid {
+				return true
+			}
+		}
+		if b.scopes[i].Parent == i {
+			break
+		}
+	}
+	return false
+}
+
+// registerLocal records a freshly-defined owned local in the current scope.
+// It mirrors codegen's old drop plan: a local already owned by an active
+// scope (Go's `x, y := ...` reusing `x`) is not registered twice.
+func (b *MirBuilder) registerLocal(lid int, ty int) {
+	if lid < 0 || b.localRegistered(lid) {
+		return
+	}
+	if lid >= len(b.locals) {
+		return
+	}
+	// A named result is returned, not dropped: `a, err := f()` in the
+	// function's top scope assigns it (Go) and must not register it.
+	for _, rl := range b.chk.Funcs[b.fid].ResultLocals {
+		if rl == lid {
+			return
+		}
+	}
+	if b.locals[lid].NeedsDrop || b.chk.TP.Types[ty].NeedsDrop {
+		b.scopes[b.curScope].Locals = append(b.scopes[b.curScope].Locals, lid)
+	} else if b.scopes[b.curScope].Parent >= 0 && !intInVec(b.scopes[b.curScope].Dead, lid) {
+		// The function's root scope needs none: the frame ends with it.
+		b.scopes[b.curScope].Dead = append(b.scopes[b.curScope].Dead, lid)
+	}
+}
+
+func (b *const MirBuilder) findLocalByNameInFunc(name string) int {
+	for i := len(b.locals) - 1; i >= 0; i-- {
+		if b.locals[i].Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+// emitCleanup emits the scope-exit instructions from `from` up to (but not
+// including) `stopExclusive`. Deferred calls and owned locals of a scope
+// form one queue run in reverse (05 H6): a deferred call runs before the
+// variables declared ahead of it are destroyed, after the ones behind it.
+func (b *MirBuilder) emitCleanup(from int, stopExclusive int) {
+	sc := from
+	for sc >= 0 && sc != stopExclusive {
+		b.emitScopeTail(sc, 0, 0)
+		if b.scopes[sc].RangeEnd > 0 {
+			b.emitStmt(MirStmt{Kind: MirRangeEnd, SID: b.scopes[sc].BlockSID, Aux: b.scopes[sc].RangeEnd - 1})
+		}
+		for i := 0; i < len(b.scopes[sc].ViewLits); i++ {
+			b.emitStmt(MirStmt{Kind: MirViewLitEnd, SID: b.scopes[sc].ViewLits[i]})
+		}
+		for i := len(b.scopes[sc].Dead) - 1; i >= 0; i-- {
+			b.emitStmt(MirStmt{Kind: MirScopeEnd, SID: b.scopes[sc].Dead[i]})
+		}
+		sc = b.scopes[sc].Parent
+	}
+}
+
+func (b *MirBuilder) emitCleanupAll() {
+	b.emitCleanup(b.curScope, -1)
+}
+
+// emitScopeTail runs scope sc's deferred calls from index minDefer and
+// drops its locals from index minLocal, interleaved in reverse order of
+// declaration (05 H6).
+func (b *MirBuilder) emitScopeTail(sc int, minLocal int, minDefer int) {
+	j := len(b.scopes[sc].Defers) - 1
+	for i := len(b.scopes[sc].Locals) - 1; i >= minLocal-1; i-- {
+		for j >= minDefer && b.scopes[sc].DeferAt[j] > i {
+			b.emitStmt(MirStmt{Kind: MirRunDefer, SID: b.scopes[sc].Defers[j]})
+			j--
+		}
+		if i >= minLocal {
+			b.emitStmt(MirStmt{Kind: MirDropLocal, SID: b.scopes[sc].Locals[i]})
+		}
+	}
+	for ; j >= minDefer; j-- {
+		b.emitStmt(MirStmt{Kind: MirRunDefer, SID: b.scopes[sc].Defers[j]})
+	}
+}
+
+// cancelBlock builds, off the current path, the block that cancelling here
+// runs (34 AO7): the cleanup of every open scope, then TermCancel. It
+// returns the block's id + 1.
+func (b *MirBuilder) cancelBlock() int {
+	saved := b.cur
+	cb := b.newBlock("cancel", true)
+	b.setBlock(cb)
+	b.emitCleanupAll()
+	b.terminate(MirTerm{Kind: TermCancel})
+	b.setBlock(saved)
+	return cb + 1
+}
+
+// awaitBegin starts a statement that awaits (when has): it gets a block of
+// its own, so the cancel edge leaves right after it (for the borrow
+// checker's CFG), and the cancel block is built from the scopes as they
+// are before the statement (its new variables do not exist yet).
+func (b *MirBuilder) awaitBegin(has bool) int {
+	if !has || !b.isAsync || b.closed() {
+		return 0
+	}
+	if len(b.body.Blocks[b.cur].Stmts) > 0 {
+		nb := b.newBlock("await", true)
+		b.terminate(MirTerm{Kind: TermGoto, Target: nb})
+		b.setBlock(nb)
+	}
+	return b.cancelBlock()
+}
+
+// awaitEnd ends a statement begun by awaitBegin.
+func (b *MirBuilder) awaitEnd(cancel int) {
+	if cancel == 0 || b.closed() {
+		return
+	}
+	nb := b.newBlock("await.next", true)
+	b.terminate(MirTerm{Kind: TermGoto, Target: nb, Cancel: cancel})
+	b.setBlock(nb)
+}
+
+func (b *MirBuilder) lowerFunc() {
+	fnID := b.fid
+	entry := b.newBlock("entry", true)
+	b.body.Entry = entry
+	b.setBlock(entry)
+
+	// Function root scope owns `var` parameters and changed by-value
+	// parameters' copies. It is the body block's scope too (the body
+	// has NoScope, Go's top-level redeclaration rule), so a goto to a
+	// top-level label finds it and cleans up nothing it should keep.
+	b.pushScope(false, false, -1, -1, "", b.chk.Funcs[fnID].Body)
+	for lid := 0; lid < len(b.locals); lid++ {
+		ml := b.locals[lid]
+		if !ml.IsParam {
+			continue
+		}
+		if ml.IsVarParam || ml.OwnCopy {
+			b.registerLocal(lid, ml.Type)
+		}
+	}
+
+	if b.isAsync {
+		b.body.InitCancel = b.cancelBlock()
+	}
+	b.lowerStmt(b.chk.Funcs[fnID].Body)
+
+	if !b.closed() {
+		// Falling off the end: a bare return (named results are read there).
+		b.emitCleanupAll()
+		b.terminate(MirTerm{Kind: TermReturn, SID: NoNode})
+	}
+	b.popScope()
+}
+
+func (b *MirBuilder) lowerStmt(sid int) {
+	// After a return or goto the code is unreachable, except from a label
+	// a goto targets (`return 5; done: return -1`).
+	if sid == NoNode || (b.closed() && b.chk.Prog.Tree.Stmts[sid].Kind != StLabeled) {
+		return
+	}
+	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
+	switch st.Kind {
+	case StBlock:
+		savedReg := b.constRegionOuter
+		if b.constRegionOuter == 0 {
+			if ob, isReg := b.chk.MonoConstRegion[constChoiceKey(b.fid, sid)]; isReg {
+				b.constRegionOuter = ob
+			}
+		}
+		if st.NoScope {
+			for i := 0; i < len(st.Stmts); i++ {
+				if b.closed() && b.chk.Prog.Tree.Stmts[st.Stmts[i]].Kind != StLabeled {
+					continue
+				}
+				b.lowerStmt(st.Stmts[i])
+			}
+			b.constRegionOuter = savedReg
+			break
+		}
+		b.pushScope(false, false, -1, -1, "", sid)
+		for i := 0; i < len(st.Stmts); i++ {
+			if b.closed() && b.chk.Prog.Tree.Stmts[st.Stmts[i]].Kind != StLabeled {
+				continue
+			}
+			b.lowerStmt(st.Stmts[i])
+		}
+		if !b.closed() {
+			b.emitCleanup(b.curScope, b.scopes[b.curScope].Parent)
+		}
+		b.popScope()
+		b.constRegionOuter = savedReg
+	case StExpr:
+		b.noteViewLits(st.X)
+		cancel := b.awaitBegin(b.chk.exprHasAwait(st.X))
+		b.emitStmt(MirStmt{Kind: MirEval, SID: st.X, Span: st.Span})
+		b.awaitEnd(cancel)
+	case StDefer:
+		b.scopes[b.curScope].DeferAt = append(b.scopes[b.curScope].DeferAt, len(b.scopes[b.curScope].Locals))
+		b.scopes[b.curScope].Defers = append(b.scopes[b.curScope].Defers, st.X)
+		b.emitStmt(MirStmt{Kind: MirDefer, SID: st.X, Span: st.Span})
+	case StIncDec:
+		cancel := b.awaitBegin(b.chk.stmtHasAwait(sid))
+		b.emitStmt(MirStmt{Kind: MirIncDec, SID: sid, Span: st.Span})
+		b.awaitEnd(cancel)
+	case StDecl:
+		if st.DeclID != NoNode {
+			for _, v := range b.chk.Prog.Tree.Decls[st.DeclID].Values {
+				b.noteViewLits(v)
+			}
+		}
+		cancel := b.awaitBegin(b.chk.stmtHasAwait(sid))
+		b.emitStmt(MirStmt{Kind: MirDecl, SID: st.DeclID, Span: st.Span})
+		b.awaitEnd(cancel)
+		b.registerDeclLocals(st.DeclID)
+	case StAssign:
+		for _, r := range st.RHS {
+			b.noteViewLits(r)
+		}
+		cancel := b.awaitBegin(b.chk.stmtHasAwait(sid))
+		b.emitStmt(MirStmt{Kind: MirAssign, SID: sid, Span: st.Span})
+		b.awaitEnd(cancel)
+		b.registerAssignLocals(sid)
+	case StReturn:
+		// The value MirReturnPrep makes is consumed by the TermReturn of
+		// the same block: no awaitEnd split here; the return carries the
+		// cancel edge itself.
+		cancel := b.awaitBegin(b.chk.stmtHasAwait(sid))
+		b.emitStmt(MirStmt{Kind: MirReturnPrep, SID: sid, Span: st.Span})
+		b.emitCleanupAll()
+		b.terminate(MirTerm{Kind: TermReturn, SID: sid, Span: st.Span, Cancel: cancel})
+	case StIf:
+		b.lowerIf(sid)
+	case StConstIf:
+		b.lowerConstIf(sid)
+	case StFor:
+		b.lowerFor(sid)
+	case StForRange:
+		b.lowerForRange(sid)
+	case StSwitch:
+		b.lowerSwitch(sid)
+	case StConstSwitch:
+		b.lowerConstSwitch(sid)
+	case StConstFor:
+		// Rewritten to StBlock when unrolled; reaches here only when opaque
+		// (T-dependent const region at definition site, Spec25.2.2).
+		b.lowerOpaqueConst(sid)
+	case StBranch:
+		b.lowerBranch(sid)
+	case StLabeled:
+		b.lowerLabeled(sid)
+	}
+}
+
+// noteViewLits records the view literals `[]T{...}` in expression eid
+// (not inside function literals) as ending with the current scope (31 AK7).
+func (b *MirBuilder) noteViewLits(eid int) {
+	if eid == NoNode || b.curScope < 0 {
+		return
+	}
+	var e *const ExprNode = &b.chk.Prog.Tree.Exprs[eid]
+	if e.Kind == ExFuncLit {
+		return
+	}
+	if e.Kind == ExCompLit && len(e.Args) > 0 {
+		t := b.chk.getResIn(b.fid, eid).Type
+		if t > TInvalid && b.chk.TP.Types[b.chk.TP.Underlying(t)].Kind == TKSlice {
+			b.scopes[b.curScope].ViewLits = append(b.scopes[b.curScope].ViewLits, eid)
+		}
+	}
+	b.noteViewLits(e.X)
+	b.noteViewLits(e.Y)
+	b.noteViewLits(e.Z)
+	for _, a := range e.Args {
+		b.noteViewLits(a)
+	}
+}
+
+func (b *const MirBuilder) localIsBorrowRoot(lid int) bool {
+	if lid < 0 || lid >= len(b.locals) {
+		return false
+	}
+	if intInVec(b.body.BorrowViews, lid) {
+		return true
+	}
+	li := b.locals[lid]
+	if li.IsParam && !li.IsVarParam {
+		return true
+	}
+	// A closure's by-reference capture is the enclosing function's variable:
+	// reading it never moves it.
+	if cl := b.closureOfFunc(); cl >= 0 {
+		if ci := b.chk.captureOfLocal(cl, lid); ci >= 0 && b.chk.Closures[cl].Captures[ci].ByRef && !b.chk.Closures[cl].IsMove {
+			return true
+		}
+	}
+	u := b.chk.TP.Underlying(li.Type)
+	return b.chk.TP.Types[u].Kind == TKPtr || b.chk.TP.Types[u].Kind == TKUnsafePtr
+}
+
+// closureOfFunc gives the closure whose body is this function, or -1.
+func (b *const MirBuilder) closureOfFunc() int {
+	for i := 0; i < len(b.chk.Closures); i++ {
+		if b.chk.Closures[i].FuncID == b.fid {
+			return i
+		}
+	}
+	return -1
+}
+
+// mirPlaceBehind reports whether reading `eid` reads through a pointer or a
+// read-only parameter rather than moving out of an owned local.
+func (b *const MirBuilder) mirPlaceBehind(eid int) bool {
+	if eid == NoNode {
+		return false
+	}
+	var e *const ExprNode = &b.chk.Prog.Tree.Exprs[eid]
+	switch e.Kind {
+	case ExParen, ExUnsafe:
+		return b.mirPlaceBehind(e.X)
+	case ExUnary:
+		if e.Op == TokStar {
+			return true
+		}
+	case ExSelector, ExOptChain, ExIndex, ExSlice:
+		if e.Kind != ExSlice && b.mirPlaceBehind(e.X) {
+			return true
+		}
+		bt := b.chk.getResIn(b.fid, e.X).Type
+		u := b.chk.TP.Underlying(bt)
+		if b.chk.TP.Types[u].Kind == TKPtr || b.chk.TP.Types[u].Kind == TKUnsafePtr {
+			return true
+		}
+		if e.Kind == ExIndex && b.chk.TP.Types[u].Kind == TKSlice {
+			return true // an element of a slice belongs to whatever it views
+		}
+		if e.Kind == ExSlice {
+			return b.mirPlaceBehind(e.X)
+		}
+	case ExIdent:
+		r := b.chk.getResIn(b.fid, eid)
+		if r.Kind == ResLocal {
+			return b.localIsBorrowRoot(r.TargetID)
+		}
+	}
+	return false
+}
+
+func (b *const MirBuilder) isMoveOnlyLocalType(tid int) bool {
+	if tid < 0 || tid >= len(b.chk.TP.Types) {
+		return false
+	}
+	u := b.chk.TP.Underlying(tid)
+	var ti *const TypeInfo = &b.chk.TP.Types[u]
+	return ti.NeedsDrop && !ti.NeedsCopy && u != TString
+}
+
+func (b *MirBuilder) markBorrowView(lid int) {
+	if lid < 0 {
+		return
+	}
+	for i := 0; i < len(b.body.BorrowViews); i++ {
+		if b.body.BorrowViews[i] == lid {
+			return
+		}
+	}
+	b.body.BorrowViews = append(b.body.BorrowViews, lid)
+}
+
+// viewBindError: `x := p.f` of a move-only value behind a borrow neither
+// moves (it cannot: 12 T1) nor copies; the binding is an error asking for
+// the borrow to be written (`x := &p.f`). The local is still bound as a
+// view so that checking goes on.
+func (b *MirBuilder) viewBindError(rhs int) {
+	if b.chk.Prog.Tree.Exprs[rhs].MoveExpr {
+		return // `move p.f`: reported by the borrow checker as a move from behind a borrow
+	}
+	var fn *const FuncInfo = &b.chk.Funcs[b.fid]
+	if fn.IsMono && (len(fn.TypeParams) > 0 || len(fn.RecvTypeParams) > 0) && b.constRegionOuter == 0 {
+		return // already reported at definition site (Spec24.2.5)
+	}
+	rt := b.chk.getResIn(b.fid, rhs).Type
+	tn := b.chk.TP.TypeName(rt)
+	if rt > TInvalid && b.chk.TP.Types[b.chk.TP.Underlying(rt)].Kind == TKTypeParam {
+		b.errs = append(b.errs, BorrowOutErr{At: b.chk.exprStartSpan(rhs), Msg: "type parameter " + tn + " may not be Copy: add constraint Copy, or borrow it (`var x *const " + tn + " = &…`)"})
+		return
+	}
+	b.errs = append(b.errs, BorrowOutErr{At: b.chk.exprStartSpan(rhs), Msg: "this move-only value is behind a borrow: it cannot be moved out (12 T1); borrow it (`var x *const " + tn + " = &…`, or `x := &…` to change it), or take it with mem.Take or mem.Replace"})
+}
+
+func (b *MirBuilder) registerDeclLocals(did int) {
+	if did == NoNode || b.chk.Prog.Tree.Decls[did].Kind != DcVar {
+		return
+	}
+	var d *const DeclNode = &b.chk.Prog.Tree.Decls[did]
+	for i := 0; i < len(d.Names); i++ {
+		nm := d.Names[i]
+		lid := -1
+		if exact, ok := b.chk.DeclLocal[b.chk.subKey(b.fid, did, i)]; ok {
+			lid = exact
+		} else {
+			lid = b.findLocalByNameInFunc(nm)
+		}
+		if lid < 0 {
+			continue
+		}
+		ty := b.locals[lid].Type
+		isView := false
+		if i < len(d.Values) && b.isMoveOnlyLocalType(ty) && b.mirPlaceBehind(d.Values[i]) {
+			isView = true
+			b.markBorrowView(lid)
+			b.viewBindError(d.Values[i])
+		}
+		if !isView {
+			b.registerLocal(lid, ty)
+		}
+	}
+}
+
+func (b *MirBuilder) registerAssignLocals(sid int) {
+	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
+	if st.Op != TokDefine {
+		return
+	}
+	nL := len(st.LHS)
+	nR := len(st.RHS)
+	// A single multi-return call and comma-ok lookup both define every LHS.
+	for i := 0; i < len(st.LHS); i++ {
+		lhsID := st.LHS[i]
+		if b.chk.Prog.Tree.Exprs[lhsID].Kind == ExIdent && b.chk.Prog.Tree.Exprs[lhsID].Text == "_" {
+			continue
+		}
+		r := b.chk.getResIn(b.fid, lhsID)
+		if r.Kind != ResLocal {
+			continue
+		}
+		isView := false
+		if nR == nL && b.isMoveOnlyLocalType(r.Type) && b.mirPlaceBehind(st.RHS[i]) {
+			isView = true
+			b.markBorrowView(r.TargetID)
+			b.viewBindError(st.RHS[i])
+		}
+		// `v, ok := m[k]` of a move-only value: v views the map's entry,
+		// which stays in the map (a lookup does not take it out).
+		if i == 0 && nL == 2 && nR == 1 && b.chk.Prog.Tree.Exprs[st.RHS[0]].Kind == ExIndex &&
+			b.isMoveOnlyLocalType(r.Type) {
+			isView = true
+			b.markBorrowView(r.TargetID)
+		}
+		if !isView {
+			b.registerLocal(r.TargetID, r.Type)
+		}
+	}
+}
+
+func (b *MirBuilder) lowerIf(sid int) {
+	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
+	b.pushScope(false, false, -1, -1, "", sid)
+	if st.Init != NoNode {
+		b.lowerStmt(st.Init)
+	}
+	thenBB := b.newBlock("if.then", true)
+	elseBB := -1
+	if st.Else != NoNode {
+		elseBB = b.newBlock("if.else", true)
+	}
+	endBB := b.newBlock("if.end", true)
+	falseBB := endBB
+	if elseBB >= 0 {
+		falseBB = elseBB
+	}
+	b.lowerCond(st.Cond, thenBB, falseBB, st.Span)
+
+	b.setBlock(thenBB)
+	b.lowerStmt(st.Body)
+	if !b.closed() {
+		b.terminate(MirTerm{Kind: TermGoto, Target: endBB, Span: st.Span})
+	}
+
+	if elseBB >= 0 {
+		b.setBlock(elseBB)
+		b.lowerStmt(st.Else)
+		if !b.closed() {
+			b.terminate(MirTerm{Kind: TermGoto, Target: endBB, Span: st.Span})
+		}
+	}
+
+	b.setBlock(endBB)
+	if !b.closed() {
+		b.emitCleanup(b.curScope, b.scopes[b.curScope].Parent)
+	}
+	b.popScope()
+}
+
+// lowerCond branches on a condition: `a && b`, `a || b` and `!a` become
+// blocks of their own, so each operand is evaluated on the CFG edge where
+// it runs (the borrow pass and the code generator see the short circuit).
+func (b *MirBuilder) lowerCond(cond int, trueBB int, falseBB int, sp Span) {
+	var e *const ExprNode = &b.chk.Prog.Tree.Exprs[cond]
+	if e.Kind == ExParen {
+		b.lowerCond(e.X, trueBB, falseBB, sp)
+		return
+	}
+	if e.Kind == ExBinary && (e.Op == TokAndAnd || e.Op == TokOrOr) {
+		rhsBB := b.newBlock("cond.rhs", true)
+		if e.Op == TokAndAnd {
+			b.lowerCond(e.X, rhsBB, falseBB, sp)
+		} else {
+			b.lowerCond(e.X, trueBB, rhsBB, sp)
+		}
+		b.setBlock(rhsBB)
+		b.lowerCond(e.Y, trueBB, falseBB, sp)
+		return
+	}
+	if e.Kind == ExUnary && e.Op == TokBang {
+		b.lowerCond(e.X, falseBB, trueBB, sp)
+		return
+	}
+	cancel := 0
+	if b.isAsync && b.chk.exprHasAwait(cond) {
+		cancel = b.cancelBlock()
+	}
+	b.terminate(MirTerm{Kind: TermBranch, Cond: cond, True: trueBB, False: falseBB, Span: sp, Cancel: cancel})
+}
+
+func (b *MirBuilder) lowerConstIf(sid int) {
+	// The branch sema took (Checker.ConstChoice).
+	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
+	ch := b.constChoice(sid)
+	if ch == -2 {
+		b.lowerOpaqueConst(sid)
+		return
+	}
+	savedReg := b.constRegionOuter
+	if b.constRegionOuter == 0 {
+		if ob, isReg := b.chk.MonoConstRegion[constChoiceKey(b.fid, sid)]; isReg {
+			b.constRegionOuter = ob
+		}
+	}
+	if ch == 1 {
+		b.lowerStmt(st.Body)
+	} else if ch == 0 && st.Else != NoNode {
+		b.lowerStmt(st.Else)
+	}
+	b.constRegionOuter = savedReg
+}
+
+// lowerOpaqueConst lowers a T-dependent const statement at definition site:
+// emits MirOpaqueConst and wires syntactic return/break/continue/goto exits
+// into the CFG so borrow liveness across the region is sound (Spec25.2.2).
+func (b *MirBuilder) lowerOpaqueConst(sid int) {
+	sp := b.chk.Prog.Tree.Stmts[sid].Span
+	b.emitStmt(MirStmt{Kind: MirOpaqueConst, SID: sid, Span: sp})
+	hasRet := false
+	brks := Vec[string]{}
+	conts := Vec[string]{}
+	gotos := Vec[string]{}
+	b.scanOpaqueExits(sid, true, true, &hasRet, &brks, &conts, &gotos)
+	targets := Vec[int]{}
+	addTarget := func(bb int) {
+		if bb >= 0 && !intInVec(targets, bb) {
+			targets = append(targets, bb)
+		}
+	}
+	if hasRet {
+		retBB := b.newBlock("opaque.ret", false)
+		savedCur := b.cur
+		b.setBlock(retBB)
+		b.emitCleanupAll()
+		b.terminate(MirTerm{Kind: TermReturn, SID: sid, Span: sp})
+		b.setBlock(savedCur)
+		addTarget(retBB)
+	}
+	for i := 0; i < len(brks); i++ {
+		lbl := brks[i]
+		sc := b.curScope
+		for sc >= 0 && !((b.scopes[sc].IsLoop || b.scopes[sc].IsSwitch) && (lbl == "" || b.scopes[sc].Label == lbl)) {
+			sc = b.scopes[sc].Parent
+		}
+		if sc >= 0 && b.scopes[sc].BreakBB >= 0 {
+			addTarget(b.scopes[sc].BreakBB)
+		}
+	}
+	for i := 0; i < len(conts); i++ {
+		lbl := conts[i]
+		sc := b.curScope
+		for sc >= 0 && !(b.scopes[sc].IsLoop && (lbl == "" || b.scopes[sc].Label == lbl)) {
+			sc = b.scopes[sc].Parent
+		}
+		if sc >= 0 && b.scopes[sc].ContBB >= 0 {
+			addTarget(b.scopes[sc].ContBB)
+		}
+	}
+	for i := 0; i < len(gotos); i++ {
+		addTarget(b.gotoBlock(gotos[i]))
+	}
+	if len(targets) > 0 {
+		contBB := b.newBlock("opaque.cont", true)
+		b.terminate(MirTerm{Kind: TermSwitch, SID: NoNode, Targets: move targets, Default: contBB, Span: sp})
+		b.setBlock(contBB)
+	}
+}
+
+func (b *const MirBuilder) scanOpaqueExits(sid int, brkFree bool, contFree bool, hasRet *bool, brks *Vec[string], conts *Vec[string], gotos *Vec[string]) {
+	if sid == NoNode {
+		return
+	}
+	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
+	switch st.Kind {
+	case StReturn:
+		*hasRet = true
+		return
+	case StBranch:
+		if st.Op == TokBreak && (st.Label != "" || brkFree) {
+			*brks = append(*brks, st.Label)
+		} else if st.Op == TokContinue && (st.Label != "" || contFree) {
+			*conts = append(*conts, st.Label)
+		} else if st.Op == TokGoto && st.Label != "" {
+			*gotos = append(*gotos, st.Label)
+		}
+		return
+	case StFor, StForRange, StConstFor:
+		brkFree, contFree = false, false
+	case StSwitch, StConstSwitch:
+		brkFree = false
+	}
+	for i := 0; i < len(st.Stmts); i++ {
+		b.scanOpaqueExits(st.Stmts[i], brkFree, contFree, hasRet, brks, conts, gotos)
+	}
+	b.scanOpaqueExits(st.Body, brkFree, contFree, hasRet, brks, conts, gotos)
+	b.scanOpaqueExits(st.Else, brkFree, contFree, hasRet, brks, conts, gotos)
+	for ci := 0; ci < len(st.Cases); ci++ {
+		for bi := 0; bi < len(st.Cases[ci].Body); bi++ {
+			b.scanOpaqueExits(st.Cases[ci].Body[bi], brkFree, contFree, hasRet, brks, conts, gotos)
+		}
+	}
+}
+
+func (b *MirBuilder) lowerFor(sid int) {
+	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
+	condBB := b.newBlock("for.cond", true)
+	bodyBB := b.newBlock("for.body", true)
+	postBB := b.newBlock("for.post", true)
+	endBB := b.newBlock("for.end", true)
+
+	b.pushScope(true, false, endBB, postBB, "", sid)
+	if st.Init != NoNode {
+		b.lowerStmt(st.Init)
+	}
+	b.terminate(MirTerm{Kind: TermGoto, Target: condBB, Span: st.Span})
+
+	b.setBlock(condBB)
+	if st.Cond != NoNode {
+		b.lowerCond(st.Cond, bodyBB, endBB, st.Span)
+	} else {
+		b.terminate(MirTerm{Kind: TermGoto, Target: bodyBB, Span: st.Span})
+	}
+
+	b.setBlock(bodyBB)
+	b.lowerStmt(st.Body)
+	if !b.closed() {
+		b.terminate(MirTerm{Kind: TermGoto, Target: postBB, Span: st.Span})
+	}
+
+	b.setBlock(postBB)
+	if st.Post != NoNode {
+		b.lowerStmt(st.Post)
+	}
+	if !b.closed() {
+		b.terminate(MirTerm{Kind: TermGoto, Target: condBB, Span: st.Span})
+	}
+
+	b.setBlock(endBB)
+	if !b.closed() {
+		b.emitCleanup(b.curScope, b.scopes[b.curScope].Parent)
+	}
+	b.popScope()
+}
+
+// rangeElemInfo describes the key and value types of a range statement.
+func (b *const MirBuilder) rangeElemInfo(sid int) (int, int, int) {
+	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
+	xt := b.chk.TP.Underlying(b.chk.getResIn(b.fid, st.X).Type)
+	if b.chk.TP.Types[xt].Kind == TKPtr {
+		xt = b.chk.TP.Underlying(b.chk.TP.Types[xt].Elem)
+	}
+	xk := b.chk.TP.Types[xt].Kind
+	keyT := TInt
+	valT := xt
+	if xk == TKMap || xk == TKList || xk == TKVec || xk == TKSlice || xk == TKArray {
+		valT = b.chk.TP.Types[xt].Elem
+		if xk == TKMap {
+			keyT = b.chk.TP.Types[xt].Key
+			valT = b.chk.TP.Types[xt].Elem
+		}
+	}
+	if xt == TString {
+		valT = TUint8
+	}
+	return xk, keyT, valT
+}
+
+func (b *MirBuilder) registerRangeLocals(sid int) {
+	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
+	if !st.IsDefine {
+		return
+	}
+	xk, keyT, valT := b.rangeElemInfo(sid)
+	// Move-only container elements are borrowed views, not owned copies
+	// (the code generator stores them directly); do not drop them, and
+	// mark them as BorrowViews so the borrow checker forbids moving them.
+	valDrop := b.chk.TP.Types[valT].NeedsDrop
+	valBorrowView := false
+	if xk == TKMap || xk == TKList || xk == TKVec || xk == TKSlice || xk == TKArray {
+		if valDrop && !b.chk.TP.Types[valT].NeedsCopy {
+			valDrop = false
+			valBorrowView = true
+		}
+	}
+	if st.Key != NoNode {
+		if r := b.chk.getResIn(b.fid, st.Key); r.Kind == ResLocal && b.chk.TP.Types[keyT].NeedsDrop {
+			b.registerLocal(r.TargetID, keyT)
+		}
+	}
+	if st.Val != NoNode {
+		if r := b.chk.getResIn(b.fid, st.Val); r.Kind == ResLocal {
+			if valDrop {
+				b.registerLocal(r.TargetID, valT)
+			} else if valBorrowView {
+				b.markBorrowView(r.TargetID)
+			}
+		}
+	}
+}
+
+func (b *MirBuilder) lowerForRange(sid int) {
+	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
+	condBB := b.newBlock("rng.cond", true)
+	bodyBB := b.newBlock("rng.body", true)
+	postBB := b.newBlock("rng.post", true)
+	endBB := b.newBlock("rng.end", true)
+
+	rsc := b.pushScope(true, false, endBB, postBB, "", sid)
+	state := b.rangeStates
+	b.rangeStates++
+	b.scopes[rsc].RangeEnd = state + 1
+	rcancel := b.awaitBegin(b.chk.exprHasAwait(st.X))
+	b.emitStmt(MirStmt{Kind: MirRangeInit, SID: sid, Aux: state, Aux2: condBB, Span: st.Span})
+	b.awaitEnd(rcancel)
+	b.terminate(MirTerm{Kind: TermGoto, Target: condBB, Span: st.Span})
+
+	b.setBlock(condBB)
+	b.terminate(MirTerm{Kind: TermRangeNext, SID: sid, State: state, True: bodyBB, False: endBB, Span: st.Span})
+
+	b.setBlock(bodyBB)
+	iterSc := b.pushScope(false, false, -1, -1, "", NoNode)
+	b.emitStmt(MirStmt{Kind: MirRangeBind, SID: sid, Aux: state, Span: st.Span})
+	b.registerRangeLocals(sid)
+	b.lowerStmt(st.Body)
+	if !b.closed() {
+		b.emitCleanup(iterSc, b.scopes[iterSc].Parent)
+		b.terminate(MirTerm{Kind: TermGoto, Target: postBB, Span: st.Span})
+	}
+	b.popScope()
+
+	b.setBlock(postBB)
+	b.emitStmt(MirStmt{Kind: MirRangePost, SID: sid, Aux: state, Span: st.Span})
+	if !b.closed() {
+		b.terminate(MirTerm{Kind: TermGoto, Target: condBB, Span: st.Span})
+	}
+
+	b.setBlock(endBB)
+	if !b.closed() {
+		b.emitCleanup(b.curScope, b.scopes[b.curScope].Parent)
+	}
+	b.popScope()
+}
+
+func (b *MirBuilder) lowerSwitch(sid int) {
+	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
+	endBB := b.newBlock("sw.end", true)
+	sc := b.pushScope(false, true, endBB, -1, "", sid)
+	if st.Init != NoNode {
+		b.lowerStmt(st.Init)
+	}
+
+	nCases := len(st.Cases)
+	caseBBs := Vec[int]{}
+	for ci := 0; ci < nCases; ci++ {
+		caseBBs = append(caseBBs, b.newBlock("sw.body", true))
+	}
+	defBB := endBB
+	for ci := 0; ci < nCases; ci++ {
+		if st.Cases[ci].IsDefault {
+			defBB = caseBBs[ci]
+		}
+	}
+	state := b.switchStates
+	b.switchStates++
+	scancel := b.awaitBegin(b.chk.stmtHasAwait(sid))
+	b.emitStmt(MirStmt{Kind: MirSwitchInit, SID: sid, Aux: state, Span: st.Span})
+	b.awaitEnd(scancel)
+	targets := Vec[int]{}
+	for _, bb := range caseBBs {
+		targets = append(targets, bb)
+	}
+	// The case expressions are evaluated by the terminator: an await in
+	// one is cancelled into the same cleanup as the tag's (34 AO7).
+	b.terminate(MirTerm{Kind: TermSwitch, SID: sid, State: state, Targets: move targets, Default: defBB, Span: st.Span, Cancel: scancel})
+
+	savedFall := b.fallTarget
+	for ci := 0; ci < nCases; ci++ {
+		b.setBlock(caseBBs[ci])
+		caseSc := b.pushScope(false, false, -1, -1, "", -(sid*1024+ci+2))
+		fall := -1
+		if ci+1 < nCases {
+			fall = caseBBs[ci+1]
+		}
+		b.fallTarget = fall
+		_, whole := b.chk.CaseBindWhole[b.chk.subKey(b.fid, sid, ci)]
+		if st.IsTypeSwitch && st.BindName != "" && st.BindName != "_" && (whole || !st.Cases[ci].IsDefault && len(st.Cases[ci].Exprs) == 1) {
+			b.emitStmt(MirStmt{Kind: MirSwitchBind, SID: sid, Aux: state, Aux2: ci, Span: st.Span})
+			b.registerSwitchBindLocal(sid, ci)
+		}
+		for bi := 0; bi < len(st.Cases[ci].Body); bi++ {
+			// After a return or goto only a label is reachable.
+			if b.closed() && b.chk.Prog.Tree.Stmts[st.Cases[ci].Body[bi]].Kind != StLabeled {
+				continue
+			}
+			b.lowerStmt(st.Cases[ci].Body[bi])
+		}
+		if !b.closed() {
+			b.emitCleanup(caseSc, b.scopes[caseSc].Parent)
+			b.terminate(MirTerm{Kind: TermGoto, Target: endBB, Span: st.Span})
+		}
+		b.popScope()
+	}
+	b.fallTarget = savedFall
+	b.moveBlockLast(endBB)
+
+	b.setBlock(endBB)
+	if !b.closed() {
+		b.emitCleanup(sc, b.scopes[sc].Parent)
+	}
+	b.popScope()
+}
+
+func (b *MirBuilder) registerSwitchBindLocal(sid int, ci int) {
+	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
+	pt := TInvalid
+	if wt, whole := b.chk.CaseBindWhole[b.chk.subKey(b.fid, sid, ci)]; whole {
+		pt = wt
+	} else {
+		if ci >= len(st.Cases) || len(st.Cases[ci].Exprs) != 1 {
+			return
+		}
+		pt = b.chk.getResIn(b.fid, st.Cases[ci].Exprs[0]).Type
+	}
+	if pt == TInvalid || pt == TVoid {
+		return
+	}
+	lid := -1
+	if exact, ok := b.chk.CaseBindLocal[b.chk.subKey(b.fid, sid, ci)]; ok {
+		lid = exact
+	} else {
+		lid = b.findLocalByNameInFunc(st.BindName)
+	}
+	if lid < 0 {
+		return
+	}
+	// An enum's payload is viewed in place: the enum keeps owning it.
+	tagT := b.chk.getResIn(b.fid, st.X).Type
+	if tagT > TInvalid && b.chk.TP.Types[b.chk.TP.Underlying(tagT)].Kind == TKPtr {
+		tagT = b.chk.TP.Types[b.chk.TP.Underlying(tagT)].Elem
+	}
+	onEnum := tagT > TInvalid && b.chk.TP.Types[b.chk.TP.Underlying(tagT)].Kind == TKEnum
+	if b.chk.TP.Types[pt].NeedsCopy || b.chk.TP.Types[pt].Kind == TKBox && !onEnum {
+		// `case Box[T]:` owns the box it moved out of the switched value.
+		b.registerLocal(lid, pt)
+	} else if b.isMoveOnlyLocalType(pt) {
+		b.markBorrowView(lid)
+	}
+}
+
+// constChoice is the branch sema took of the const if or const switch sid
+// in this function (Checker.ConstChoice).
+func (b *const MirBuilder) constChoice(sid int) int {
+	ch, ok := b.chk.ConstChoice[constChoiceKey(b.fid, sid)]
+	if !ok {
+		if len(b.chk.Errors) > 0 {
+			return -1 // sema stopped before it (the program has errors)
+		}
+		panic("goc: internal error: no const choice for statement " + strconv.Itoa(sid))
+	}
+	return ch
+}
+
+func (b *MirBuilder) lowerConstSwitch(sid int) {
+	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
+	endBB := b.newBlock("csw.end", true)
+	cswSc := b.pushScope(false, true, endBB, -1, "", sid)
+	if st.Init != NoNode {
+		b.lowerStmt(st.Init)
+	}
+	chosen := b.constChoice(sid)
+	if chosen == -2 {
+		b.lowerOpaqueConst(sid)
+		if !b.closed() {
+			b.terminate(MirTerm{Kind: TermGoto, Target: endBB, Span: st.Span})
+		}
+		b.moveBlockLast(endBB)
+		b.setBlock(endBB)
+		if !b.closed() {
+			b.emitCleanup(cswSc, b.scopes[cswSc].Parent)
+		}
+		b.popScope()
+		return
+	}
+	savedReg := b.constRegionOuter
+	if b.constRegionOuter == 0 {
+		if ob, isReg := b.chk.MonoConstRegion[constChoiceKey(b.fid, sid)]; isReg {
+			b.constRegionOuter = ob
+		}
+	}
+	if chosen >= 0 {
+		caseSc := b.pushScope(false, false, -1, -1, "", -(sid*1024+chosen+2))
+		for bi := 0; bi < len(st.Cases[chosen].Body); bi++ {
+			// After a return or goto only a label is reachable.
+			if b.closed() && b.chk.Prog.Tree.Stmts[st.Cases[chosen].Body[bi]].Kind != StLabeled {
+				continue
+			}
+			b.lowerStmt(st.Cases[chosen].Body[bi])
+		}
+		if !b.closed() {
+			b.emitCleanup(caseSc, b.scopes[caseSc].Parent)
+		}
+		b.popScope()
+	}
+	b.constRegionOuter = savedReg
+	if !b.closed() {
+		b.terminate(MirTerm{Kind: TermGoto, Target: endBB, Span: st.Span})
+	}
+	b.moveBlockLast(endBB)
+	b.setBlock(endBB)
+	if !b.closed() {
+		b.emitCleanup(cswSc, b.scopes[cswSc].Parent)
+	}
+	b.popScope()
+}
+
+
+func (b *const MirBuilder) stmtHasDirectLabel(sid int, label string) bool {
+	cur := sid
+	for cur != NoNode && b.chk.Prog.Tree.Stmts[cur].Kind == StLabeled {
+		if b.chk.Prog.Tree.Stmts[cur].Label == label {
+			return true
+		}
+		cur = b.chk.Prog.Tree.Stmts[cur].Body
+	}
+	return false
+}
+
+// labelBlock finds the block statement under `sid` that directly holds the
+// statement labeled `label`, or NoNode. Mirrors the checker/codegen rule.
+func (b *const MirBuilder) labelBlock(sid int, label string) int {
+	if sid == NoNode {
+		return NoNode
+	}
+	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
+	for _, c := range st.Stmts {
+		if b.stmtHasDirectLabel(c, label) {
+			return sid
+		}
+	}
+	for _, c := range st.Stmts {
+		if r := b.labelBlock(c, label); r != NoNode {
+			return r
+		}
+	}
+	for _, c := range []int{st.Body, st.Else, st.Init, st.Post} {
+		if c != NoNode {
+			if r := b.labelBlock(c, label); r != NoNode {
+				return r
+			}
+		}
+	}
+	for ci := 0; ci < len(st.Cases); ci++ {
+		var cc *const CaseClause = &st.Cases[ci]
+		for _, c := range cc.Body {
+			if b.stmtHasDirectLabel(c, label) {
+				return -(sid*1024 + ci + 2)
+			}
+			if r := b.labelBlock(c, label); r != NoNode {
+				return r
+			}
+		}
+	}
+	return NoNode
+}
+
+func (b *MirBuilder) gotoBlock(label string) int {
+	if bb, ok := b.gotoMap[label]; ok {
+		return bb
+	}
+	bb := b.newBlock("lbl."+label, false)
+	b.gotoMap[label] = bb
+	return bb
+}
+
+func (b *MirBuilder) lowerLabeled(sid int) {
+	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
+	bb := b.gotoBlock(st.Label)
+	if !b.closed() {
+		b.terminate(MirTerm{Kind: TermGoto, Target: bb, Span: st.Span})
+	}
+	b.ensureOrder(bb)
+	b.setBlock(bb)
+	b.labelMark[st.Label] = Vec[int]{b.curScope, len(b.scopes[b.curScope].Locals), len(b.scopes[b.curScope].Defers)}
+	if st.Body != NoNode {
+		bk := b.chk.Prog.Tree.Stmts[st.Body].Kind
+		if bk == StFor || bk == StForRange || bk == StSwitch || bk == StConstSwitch {
+			b.pendingLabel = st.Label
+		}
+		b.lowerStmt(st.Body)
+		b.pendingLabel = ""
+	}
+}
+
+func (b *MirBuilder) lowerBranch(sid int) {
+	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
+	op := st.Op
+	label := st.Label
+	if op == TokGoto {
+		// Go forbids jumping into a block, so the label's block encloses the
+		// goto: run the cleanup of the scopes between them and branch.
+		body := b.chk.Funcs[b.fid].Body
+		target := b.labelBlock(body, label)
+		sc := b.curScope
+		for sc >= 0 && b.scopes[sc].BlockSID != target {
+			sc = b.scopes[sc].Parent
+		}
+		b.emitCleanup(b.curScope, sc)
+		m0, m1, m2 := -1, 0, 0
+		if mk := &b.labelMark[label]; mk != nil {
+			m0, m1, m2 = (*mk)[0], (*mk)[1], (*mk)[2]
+		}
+		if m0 >= 0 && sc >= 0 && m0 == sc {
+			// A backward goto in the label's own block: what was declared
+			// (and deferred) after the label goes out of scope too.
+			b.emitScopeTail(sc, m1, m2)
+		}
+		gotoBB := b.gotoBlock(label)
+		b.terminate(MirTerm{Kind: TermGoto, Target: gotoBB, Span: st.Span})
+		return
+	}
+	if op == TokFallthrough {
+		if b.fallTarget >= 0 {
+			sc := b.curScope
+			for sc >= 0 && !b.scopes[sc].IsSwitch {
+				sc = b.scopes[sc].Parent
+			}
+			b.emitCleanup(b.curScope, sc)
+			b.terminate(MirTerm{Kind: TermGoto, Target: b.fallTarget, Span: st.Span})
+		}
+		return
+	}
+	if op == TokBreak {
+		sc := b.curScope
+		for sc >= 0 && !((b.scopes[sc].IsLoop || b.scopes[sc].IsSwitch) && (label == "" || b.scopes[sc].Label == label)) {
+			sc = b.scopes[sc].Parent
+		}
+		if sc >= 0 && b.scopes[sc].BreakBB >= 0 {
+			b.emitCleanup(b.curScope, sc)
+			b.terminate(MirTerm{Kind: TermGoto, Target: b.scopes[sc].BreakBB, Span: st.Span})
+		}
+	} else if op == TokContinue {
+		sc := b.curScope
+		for sc >= 0 && !(b.scopes[sc].IsLoop && (label == "" || b.scopes[sc].Label == label)) {
+			sc = b.scopes[sc].Parent
+		}
+		if sc >= 0 && b.scopes[sc].ContBB >= 0 {
+			b.emitCleanup(b.curScope, sc)
+			b.terminate(MirTerm{Kind: TermGoto, Target: b.scopes[sc].ContBB, Span: st.Span})
+		}
+	}
+}
+
+// ---- MIR text dump (golden tests, `goc -emit-mir`) -------------------------
+
+func mirStmtKindName(k int) string {
+	switch k {
+	case MirEval:
+		return "eval"
+	case MirAssign:
+		return "assign"
+	case MirIncDec:
+		return "incdec"
+	case MirDecl:
+		return "decl"
+	case MirDefer:
+		return "defer"
+	case MirRunDefer:
+		return "run-defer"
+	case MirDropLocal:
+		return "drop"
+	case MirScopeEnd:
+		return "scope-end"
+	case MirReturnPrep:
+		return "return-prep"
+	case MirRangeInit:
+		return "range-init"
+	case MirRangeBind:
+		return "range-bind"
+	case MirRangePost:
+		return "range-post"
+	case MirSwitchInit:
+		return "switch-init"
+	case MirSwitchBind:
+		return "switch-bind"
+	case MirRangeEnd:
+		return "range-end"
+	case MirViewLitEnd:
+		return "view-lit-end"
+	}
+	return "stmt?" + strconv.Itoa(k)
+}
+
+func mirSpanText(sp Span) string {
+	if sp.Line <= 0 {
+		return "-"
+	}
+	return strconv.Itoa(sp.Line) + ":" + strconv.Itoa(sp.Col)
+}
+
+// mirLocalSid numbers statement ids in the order a function's dump first
+// shows them, so the dump does not depend on how many statements the
+// standard library has.
+func mirLocalSid(sids *map[int]int, sid int) string {
+	if n, ok := (*sids)[sid]; ok {
+		return strconv.Itoa(n)
+	}
+	n := len(*sids)
+	(*sids)[sid] = n
+	return strconv.Itoa(n)
+}
+
+// DumpMir renders the CFG of the main package's functions. It is stable
+// across unrelated standard-library changes: it prints source positions,
+// block labels, local names and case numbers rather than global AST ids.
+func DumpMir(chk *Checker, mp *MirProgram) string {
+	var b strings.Builder
+	b.WriteString("; MIR (explicit CFG) for package ")
+	if chk.Prog.MainPkg >= 0 && chk.Prog.MainPkg < len(chk.Prog.Packages) {
+		b.WriteString(chk.Prog.Packages[chk.Prog.MainPkg].Name)
+	} else {
+		b.WriteString("main")
+	}
+	b.WriteString("\n")
+	for fid := 0; fid < len(chk.Funcs); fid++ {
+		var fn *const FuncInfo = &chk.Funcs[fid]
+		if fn.IsGeneric || fn.Body == NoNode || fn.PkgID != chk.Prog.MainPkg {
+			continue
+		}
+		if fid >= len(mp.Bodies) {
+			continue
+		}
+		body := &mp.Bodies[fid]
+		sids := map[int]int{}
+		b.WriteString("\nfunc " + fn.Name + " locals=" + strconv.Itoa(len(mp.Funcs[fid].Locals)) + " blocks=" + strconv.Itoa(len(body.Blocks)))
+		if len(body.BorrowViews) > 0 {
+			b.WriteString(" views=")
+			for vi := 0; vi < len(body.BorrowViews); vi++ {
+				if vi > 0 {
+					b.WriteString(",")
+				}
+				lid := body.BorrowViews[vi]
+				if lid >= 0 && lid < len(mp.Funcs[fid].Locals) {
+					b.WriteString(mp.Funcs[fid].Locals[lid].Name)
+				}
+			}
+		}
+		b.WriteString("\n")
+		for oi := 0; oi < len(body.Order); oi++ {
+			var blk *const MirBlock = &body.Blocks[body.Order[oi]]
+			b.WriteString("  " + blk.Label + ":\n")
+			for si := 0; si < len(blk.Stmts); si++ {
+				ms := blk.Stmts[si]
+				b.WriteString("    " + mirStmtKindName(ms.Kind))
+				switch ms.Kind {
+				case MirEval, MirAssign, MirIncDec, MirDecl, MirDefer, MirRunDefer, MirReturnPrep, MirRangeInit, MirRangeBind, MirRangePost, MirRangeEnd, MirSwitchInit, MirSwitchBind:
+					b.WriteString(" @" + mirSpanText(ms.Span))
+					b.WriteString(" s" + mirLocalSid(&sids, ms.SID))
+					if ms.Kind == MirRangeInit || ms.Kind == MirRangeBind || ms.Kind == MirRangePost || ms.Kind == MirRangeEnd || ms.Kind == MirSwitchInit || ms.Kind == MirSwitchBind {
+						b.WriteString(" st" + strconv.Itoa(ms.Aux))
+					}
+					if ms.Kind == MirSwitchBind {
+						b.WriteString(" case" + strconv.Itoa(ms.Aux2))
+					}
+				case MirDropLocal, MirScopeEnd:
+					b.WriteString(" l" + strconv.Itoa(ms.SID))
+					if fid < len(mp.Funcs) && ms.SID >= 0 && ms.SID < len(mp.Funcs[fid].Locals) {
+						b.WriteString(" " + mp.Funcs[fid].Locals[ms.SID].Name)
+					}
+				}
+				b.WriteString("\n")
+			}
+			b.WriteString("    ")
+			dumpMirTerm(&b, body, blk.Term, &sids)
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
+func dumpMirTerm(b *strings.Builder, body *MirBody, t MirTerm, sids *map[int]int) {
+	switch t.Kind {
+	case TermGoto:
+		b.WriteString("goto " + body.Blocks[t.Target].Label)
+	case TermBranch:
+		b.WriteString("branch @" + mirSpanText(t.Span) + " ? " + body.Blocks[t.True].Label + " : " + body.Blocks[t.False].Label)
+	case TermSwitch:
+		b.WriteString("switch @" + mirSpanText(t.Span) + " default " + body.Blocks[t.Default].Label + " [")
+		for i := 0; i < len(t.Targets); i++ {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString("case" + strconv.Itoa(i) + "->" + body.Blocks[t.Targets[i]].Label)
+		}
+		b.WriteString("]")
+	case TermRangeNext:
+		b.WriteString("range-next @" + mirSpanText(t.Span) + " ? " + body.Blocks[t.True].Label + " : " + body.Blocks[t.False].Label)
+	case TermReturn:
+		if t.SID == NoNode {
+			b.WriteString("return")
+		} else {
+			b.WriteString("return @" + mirSpanText(t.Span) + " s" + mirLocalSid(sids, t.SID))
+		}
+	case TermUnreachable:
+		b.WriteString("unreachable")
+	default:
+		b.WriteString("unterminated")
+	}
+}

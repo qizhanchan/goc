@@ -1,0 +1,1159 @@
+// The contextual autoescaper. Ported from Go's html/template escape.go (BSD
+// license).
+//
+// goc: nodes have no identity and can't be changed in place, so the
+// edits Go keys by node pointer are keyed by template name and node
+// position, and commit rebuilds each edited tree and stores it back in the
+// text/template set.
+package template
+
+import (
+	"bytes"
+	"html"
+	"strconv"
+	tt "text/template"
+	"text/template/parse"
+)
+
+// filterFailsafe is an innocuous word that is emitted in place of unsafe values
+// by sanitizer functions. It is not a keyword in any programming language,
+// contains no special characters, is not empty, and when it appears in output
+// it is distinct enough that a developer can find the source of the problem
+// via a search engine.
+const filterFailsafe = "ZgotmplZ"
+
+func escFunc(move f func(args []const tt.Value) string & Owned & Sendable) Box[tt.Func] {
+	b := new(move f)
+	return new(move func(args []const tt.Value) (tt.Value, error) {
+		return tt.String(b(args)), nil
+	})
+}
+
+func evalArgsFunc(args []const tt.Value) (tt.Value, error) {
+	if len(args) == 1 {
+		if s := args[0].AsString(); s != nil {
+			if args[0].TypeName() == "string" {
+				return tt.String(s), nil
+			}
+		}
+	}
+	return tt.String(sprint(args)), nil
+}
+
+// funcMap maps command names to functions that render their inputs safe.
+func funcMap() tt.FuncMap {
+	return tt.FuncMap{
+		"_html_template_attrescaper":      escFunc(attrEscaper),
+		"_html_template_commentescaper":   escFunc(commentEscaper),
+		"_html_template_cssescaper":       escFunc(cssEscaper),
+		"_html_template_cssvaluefilter":   escFunc(cssValueFilter),
+		"_html_template_htmlnamefilter":   escFunc(htmlNameFilter),
+		"_html_template_htmlescaper":      escFunc(htmlEscaper),
+		"_html_template_jsregexpescaper":  escFunc(jsRegexpEscaper),
+		"_html_template_jsstrescaper":     escFunc(jsStrEscaper),
+		"_html_template_jstmpllitescaper": escFunc(jsTmplLitEscaper),
+		"_html_template_jsvalescaper":     escFunc(jsValEscaper),
+		"_html_template_nospaceescaper":   escFunc(htmlNospaceEscaper),
+		"_html_template_rcdataescaper":    escFunc(rcdataEscaper),
+		"_html_template_srcsetescaper":    escFunc(srcsetFilterAndEscaper),
+		"_html_template_urlescaper":       escFunc(urlEscaper),
+		"_html_template_urlfilter":        escFunc(urlFilter),
+		"_html_template_urlnormalizer":    escFunc(urlNormalizer),
+		"_eval_args_":                     new(evalArgsFunc),
+	}
+}
+
+// rangeContext holds information about the current range loop.
+type rangeContext struct {
+	breaks    Vec[context] // context at each break action
+	continues Vec[context] // context at each continue action
+}
+
+// escaper collects type inferences about templates and changes needed to make
+// templates injection safe.
+type escaper struct {
+	// text is a template of the name space, to look templates up in.
+	text tt.Template
+	// output[templateName] is the output context for a templateName that
+	// has been mangled to include its input context.
+	output map[string]context
+	// derived[c.mangle(name)] maps to a template derived from the template
+	// named name templateName for the start context c.
+	derived map[string]parse.Tree
+	// called[templateName] is a set of called mangled template names.
+	called map[string]bool
+	// xxxNodeEdits are the accumulated edits to apply during commit,
+	// keyed by template name and node position.
+	actionNodeEdits   map[string]Vec[string]
+	templateNodeEdits map[string]string
+	textNodeEdits     map[string]string
+	// ranges is the stack of enclosing range loops.
+	ranges Vec[rangeContext]
+	// cur is the name of the template being escaped.
+	cur string
+	// depth is the escaper's recursion depth (maxEscapeDepth).
+	depth int
+}
+
+// maxEscapeDepth bounds the escaper's recursion: each nested if, range or
+// with counts 1 and each template call 2 (its frames are about twice as
+// large). The escaper recurses on a coroutine stack of a fixed 256 KB at
+// up to ~5.5 KB per unit (arm64; a coroutine overran its stack at about 40
+// units). Parsing already limits the nesting within one template to 16.
+const maxEscapeDepth = 20
+
+// makeEscaper creates a blank escaper for the given set.
+func makeEscaper(text tt.Template) escaper {
+	return escaper{text: text}
+}
+
+func (e *escaper) key(pos parse.Pos) string {
+	return e.cur + "\x00" + strconv.Itoa(int(pos))
+}
+
+// loc returns the location of n in tr (Go: ErrorContext of the node).
+func loc(tr *const parse.Tree, n *const parse.Node) string {
+	l, _ := tr.ErrorContext(*n)
+	return l
+}
+
+// escape escapes a template node.
+// escape, escapeList and escapeBranch recurse over nested control
+// structures, on a coroutine stack of a fixed 256 KB: escape dispatches on
+// the node type and leaves the nodes that do not nest to escapeLeaf (two
+// call sites, so not inlined), keeping the recursive frames small.
+func (e *escaper) escape(c context, n *const parse.Node, tr *const parse.Tree) context {
+	switch n.Type() {
+	case parse.NodeText:
+		return e.escapeLeaf(c, n, tr)
+	case parse.NodeIf, parse.NodeList, parse.NodeRange, parse.NodeTemplate, parse.NodeWith:
+		return e.escapeNested(c, n, tr)
+	}
+	return e.escapeLeaf(c, n, tr)
+}
+
+func (e *escaper) escapeNested(c context, n *const parse.Node, tr *const parse.Tree) context {
+	switch x := (*n.Kind()).(type) {
+	case IfNode:
+		return e.escapeBranch(c, n, &x.BranchNode, "if", tr)
+	case ListNode:
+		return e.escapeList(c, &x, tr)
+	case RangeNode:
+		return e.escapeBranch(c, n, &x.BranchNode, "range", tr)
+	case TemplateNode:
+		return e.escapeTemplateNode(c, n, &x, tr)
+	case WithNode:
+		return e.escapeBranch(c, n, &x.BranchNode, "with", tr)
+	default:
+	}
+	panic("escaping " + n.String() + " is unimplemented")
+}
+
+func (e *escaper) escapeLeaf(c context, n *const parse.Node, tr *const parse.Tree) context {
+	switch x := (*n.Kind()).(type) {
+	case ActionNode:
+		return e.escapeAction(c, n, &x, tr)
+	case BreakNode:
+		var c2 = c
+		c2.nLoc = loc(tr, n)
+		c2.nLine = x.Line
+		if len(e.ranges) > 0 {
+			e.ranges[len(e.ranges)-1].breaks.push(c2)
+		}
+		return context{state: stateDead}
+	case CommentNode:
+		return c
+	case ContinueNode:
+		var c2 = c
+		c2.nLoc = loc(tr, n)
+		c2.nLine = x.Line
+		if len(e.ranges) > 0 {
+			e.ranges[len(e.ranges)-1].continues.push(c2)
+		}
+		return context{state: stateDead}
+	case TextNode:
+		return e.escapeText(c, &x)
+	default:
+	}
+	panic("escaping " + n.String() + " is unimplemented")
+}
+
+func isPredefinedEscaper(ident string) bool {
+	return ident == "html" || ident == "urlquery"
+}
+
+func firstIdent(c *const parse.CommandNode) ?string {
+	if len(c.Args) == 0 {
+		return nil
+	}
+	switch x := (*c.Args[0].Kind()).(type) {
+	case IdentifierNode:
+		return x.Ident
+	default:
+	}
+	return nil
+}
+
+// escapeAction escapes an action template node.
+func (e *escaper) escapeAction(c0 context, node *const parse.Node, n *const parse.ActionNode, tr *const parse.Tree) context {
+	if len(n.Pipe.Decl) != 0 {
+		// A local variable assignment, not an interpolation.
+		return c0
+	}
+	c := nudge(c0)
+	// Check for disallowed use of predefined escapers in the pipeline.
+	for pos := 0; pos < len(n.Pipe.Cmds); pos++ {
+		ident := firstIdent(&n.Pipe.Cmds[pos])
+		if ident == nil {
+			// A local variable assignment, not an interpolation.
+			continue
+		}
+		if isPredefinedEscaper(ident) {
+			if pos < len(n.Pipe.Cmds)-1 ||
+				c.state == stateAttr && c.delim == delimSpaceOrTagEnd && ident == "html" {
+				return context{
+					state: stateError,
+					err:   errorf(ErrPredefinedEscaper, loc(tr, node), node.String(), n.Line, "predefined escaper "+strconv.Quote(ident)+" disallowed in template"),
+				}
+			}
+		}
+	}
+	s := Vec[string]{}
+	switch c.state {
+	case stateError:
+		return c
+	case stateURL, stateCSSDqStr, stateCSSSqStr, stateCSSDqURL, stateCSSSqURL, stateCSSURL:
+		switch c.urlPart {
+		case urlPartNone:
+			s.push("_html_template_urlfilter")
+			if c.state == stateCSSDqStr || c.state == stateCSSSqStr {
+				s.push("_html_template_cssescaper")
+			} else {
+				s.push("_html_template_urlnormalizer")
+			}
+		case urlPartPreQuery:
+			if c.state == stateCSSDqStr || c.state == stateCSSSqStr {
+				s.push("_html_template_cssescaper")
+			} else {
+				s.push("_html_template_urlnormalizer")
+			}
+		case urlPartQueryOrFrag:
+			s.push("_html_template_urlescaper")
+		case urlPartUnknown:
+			return context{
+				state: stateError,
+				err:   errorf(ErrAmbigContext, loc(tr, node), node.String(), n.Line, node.String()+" appears in an ambiguous context within a URL"),
+			}
+		default:
+			panic(c.urlPart.String())
+		}
+	case stateMetaContent:
+		// Handled below in delim check.
+	case stateMetaContentURL:
+		s.push("_html_template_urlfilter")
+	case stateJS:
+		s.push("_html_template_jsvalescaper")
+		// A slash after a value starts a div operator.
+		c.jsCtx = jsCtxDivOp
+	case stateJSDqStr, stateJSSqStr:
+		s.push("_html_template_jsstrescaper")
+	case stateJSTmplLit:
+		s.push("_html_template_jstmpllitescaper")
+	case stateJSRegexp:
+		s.push("_html_template_jsregexpescaper")
+	case stateCSS:
+		s.push("_html_template_cssvaluefilter")
+	case stateText:
+		s.push("_html_template_htmlescaper")
+	case stateRCDATA:
+		s.push("_html_template_rcdataescaper")
+	case stateAttr:
+		// Handled below in delim check.
+	case stateAttrName, stateTag:
+		c.state = stateAttrName
+		s.push("_html_template_htmlnamefilter")
+	case stateSrcset:
+		s.push("_html_template_srcsetescaper")
+	default:
+		if isComment(c.state) {
+			s.push("_html_template_commentescaper")
+		} else {
+			panic("unexpected state " + c.state.String())
+		}
+	}
+	switch c.delim {
+	case delimNone:
+		// No extra-escaping needed for raw text content.
+	case delimSpaceOrTagEnd:
+		s.push("_html_template_nospaceescaper")
+	default:
+		s.push("_html_template_attrescaper")
+	}
+	e.editActionNode(n.Pos, move s)
+	return c
+}
+
+// ensurePipelineContains ensures that the pipeline ends with the commands with
+// the identifiers in s in order. If the pipeline ends with a predefined escaper
+// (i.e. "html" or "urlquery"), merge it with the identifiers in s.
+func ensurePipelineContains(p *const parse.PipeNode, s0 []const string) parse.PipeNode {
+	cmds := Vec[parse.CommandNode]{}
+	for i := 0; i < len(p.Cmds); i++ {
+		cmds.push(p.Cmds[i].CopyCommand())
+	}
+	decl := Vec[parse.VariableNode]{}
+	for _, d := range p.Decl {
+		ids := Vec[string]{}
+		for _, id := range d.Ident {
+			ids.push(id)
+		}
+		decl.push(parse.VariableNode{NodeType: d.NodeType, Pos: d.Pos, Ident: move ids})
+	}
+	if len(s0) == 0 {
+		return parse.PipeNode{NodeType: p.NodeType, Pos: p.Pos, Line: p.Line, IsAssign: p.IsAssign, Decl: decl, Cmds: cmds}
+	}
+	s := Vec[string]{}
+	for _, x := range s0 {
+		s.push(x)
+	}
+	// TODO: Remove this rewriting of the pipeline. We want to escape
+	// pipelines that contain predefined escapers.
+	pipelineLen := len(cmds)
+	if pipelineLen > 0 {
+		lastIdx := pipelineLen - 1
+		if esc := firstIdent(&cmds[lastIdx]); esc != nil {
+			if isPredefinedEscaper(esc) {
+				// Pipeline ends with a predefined escaper.
+				if len(cmds) == 1 && len(cmds[lastIdx].Args) > 1 {
+					// Special case: pipeline is of the form {{esc arg1 arg2 ... argN}},
+					// where esc is the predefined escaper, and arg1...argN are its arguments.
+					// Convert this into the equivalent form
+					// {{_eval_args_ arg1 arg2 ... argN | esc}}, so that esc can be easily
+					// merged with the escapers in s.
+					args := Vec[parse.Node]{}
+					id := parse.NewIdentifier("_eval_args_")
+					id.Pos = cmds[lastIdx].Args[0].Position()
+					args.push(parse.NewNode(parse.NodeKind.IdentifierNode(id)))
+					for j := 1; j < len(cmds[lastIdx].Args); j++ {
+						args.push(cmds[lastIdx].Args[j].Copy())
+					}
+					c2 := Vec[parse.CommandNode]{}
+					c2.push(parse.CommandNode{NodeType: parse.NodeCommand, Pos: cmds[lastIdx].Pos, Args: move args})
+					cmds = move c2
+					appendCmd(&cmds, newIdentCmd(esc, p.Pos))
+					pipelineLen++
+				}
+				// If any of the commands in s that we are about to insert is equivalent
+				// to the predefined escaper, use the predefined escaper instead.
+				dup := false
+				for i := 0; i < len(s); i++ {
+					if escFnsEq(esc, s[i]) {
+						s[i] = esc
+						dup = true
+					}
+				}
+				if dup {
+					// The predefined escaper will already be inserted along with the
+					// escapers in s, so do not copy it to the rewritten pipeline.
+					pipelineLen--
+				}
+			}
+		}
+	}
+	// Rewrite the pipeline, creating the escapers in s at the end of the pipeline.
+	newCmds := Vec[parse.CommandNode]{}
+	insertedIdents := map[string]bool{}
+	for i := 0; i < pipelineLen; i++ {
+		if id := firstIdent(&cmds[i]); id != nil {
+			insertedIdents[normalizeEscFn(id)] = true
+		}
+		newCmds.push(cmds[i].CopyCommand())
+	}
+	for _, name := range s {
+		if !insertedIdents[normalizeEscFn(name)] {
+			// When two templates share an underlying parse tree via the use of
+			// AddParseTree and one template is executed after the other, this check
+			// ensures that escapers that were already inserted into the pipeline on
+			// the first escaping pass do not get inserted again.
+			appendCmd(&newCmds, newIdentCmd(name, p.Pos))
+		}
+	}
+	return parse.PipeNode{NodeType: p.NodeType, Pos: p.Pos, Line: p.Line, IsAssign: p.IsAssign, Decl: decl, Cmds: newCmds}
+}
+
+// equivEscapers matches contextual escapers to equivalent predefined
+// template escapers.
+func equivEscapers(e string) string {
+	switch e {
+	case "_html_template_attrescaper", "_html_template_htmlescaper", "_html_template_rcdataescaper":
+		return "html"
+	case "_html_template_urlescaper", "_html_template_urlnormalizer":
+		return "urlquery"
+	}
+	return ""
+}
+
+// escFnsEq reports whether the two escaping functions are equivalent.
+func escFnsEq(a string, b string) bool {
+	return normalizeEscFn(a) == normalizeEscFn(b)
+}
+
+// normalizeEscFn(a) is equal to normalizeEscFn(b) for any pair of names of
+// escaper functions a and b that are equivalent.
+func normalizeEscFn(e string) string {
+	if norm := equivEscapers(e); norm != "" {
+		return norm
+	}
+	return e
+}
+
+// redundantFuncs[a][b] implies that funcMap[b](funcMap[a](x)) == funcMap[a](x)
+// for all x.
+func redundantFuncs(a string, b string) bool {
+	switch a {
+	case "_html_template_commentescaper":
+		return b == "_html_template_attrescaper" || b == "_html_template_htmlescaper"
+	case "_html_template_cssescaper", "_html_template_jsregexpescaper", "_html_template_jsstrescaper", "_html_template_jstmpllitescaper":
+		return b == "_html_template_attrescaper"
+	case "_html_template_urlescaper":
+		return b == "_html_template_urlnormalizer"
+	}
+	return false
+}
+
+// appendCmd appends the given command to the end of the command pipeline
+// unless it is redundant with the last command.
+func appendCmd(cmds *Vec[parse.CommandNode], move cmd parse.CommandNode) {
+	if n := len(*cmds); n != 0 {
+		last := firstIdent(&(*cmds)[n-1]) ?? ""
+		next := firstIdent(&cmd) ?? ""
+		if last != "" && next != "" && redundantFuncs(last, next) {
+			return
+		}
+	}
+	cmds.push(move cmd)
+}
+
+// newIdentCmd produces a command containing a single identifier node.
+func newIdentCmd(identifier string, pos parse.Pos) parse.CommandNode {
+	id := parse.NewIdentifier(identifier)
+	id.Pos = pos
+	args := Vec[parse.Node]{}
+	args.push(parse.NewNode(parse.NodeKind.IdentifierNode(id)))
+	return parse.CommandNode{NodeType: parse.NodeCommand, Args: args}
+}
+
+// nudge returns the context that would result from following empty string
+// transitions from the input context.
+func nudge(c0 context) context {
+	var c = c0
+	switch c.state {
+	case stateTag:
+		// In `<foo {{.}}`, the action should emit an attribute.
+		c.state = stateAttrName
+	case stateBeforeValue:
+		// In `<foo bar={{.}}`, the action is an undelimited value.
+		c.state = attrStartStates(c.attr)
+		c.delim = delimSpaceOrTagEnd
+		c.attr = attrNone
+	case stateAfterName:
+		// In `<foo bar {{.}}`, the action is an attribute name.
+		c.state = stateAttrName
+		c.attr = attrNone
+	}
+	return c
+}
+
+// join joins the two contexts of a branch template node. The result is an
+// error context if either of the input contexts are error contexts, or if the
+// input contexts differ.
+func join(a context, b context, nodeLoc string, nodeStr string, nodeName string) context {
+	if a.state == stateError {
+		return a
+	}
+	if b.state == stateError {
+		return b
+	}
+	if a.state == stateDead {
+		return b
+	}
+	if b.state == stateDead {
+		return a
+	}
+	if a.eq(b) {
+		return a
+	}
+
+	var c = a
+	c.urlPart = b.urlPart
+	if c.eq(b) {
+		// The contexts differ only by urlPart.
+		c.urlPart = urlPartUnknown
+		return c
+	}
+
+	c = a
+	c.jsCtx = b.jsCtx
+	if c.eq(b) {
+		// The contexts differ only by jsCtx.
+		c.jsCtx = jsCtxUnknown
+		return c
+	}
+
+	// Allow a nudged context to join with an unnudged one.
+	// This means that
+	//   <p title={{if .C}}{{.}}{{end}}
+	// ends in an unquoted value state even though the else branch
+	// ends in stateBeforeValue.
+	cn := nudge(a)
+	dn := nudge(b)
+	if !(cn.eq(a) && dn.eq(b)) {
+		if e := join(cn, dn, nodeLoc, nodeStr, nodeName); e.state != stateError {
+			return e
+		}
+	}
+
+	return context{
+		state: stateError,
+		err:   errorf(ErrBranchEnd, nodeLoc, nodeStr, 0, "{{"+nodeName+"}} branches end in different contexts: "+a.String()+", "+b.String()),
+	}
+}
+
+func withErrorInfo(err error, line int, prefix string) error {
+	info := errorInfo(err)
+	info.Line = line
+	info.Description = prefix + info.Description
+	return new(info)
+}
+
+// escapeBranch escapes a branch template node: "if", "range" and "with".
+func (e *escaper) escapeBranch(c context, node *const parse.Node, n *const parse.BranchNode, nodeName string, tr *const parse.Tree) context {
+	if e.depth+1 > maxEscapeDepth {
+		return e.tooDeep(tr, node, n.Line)
+	}
+	e.depth++
+	c2 := e.escapeBranch1(c, node, n, nodeName, tr)
+	e.depth--
+	return c2
+}
+
+// tooDeep returns the error context for escaping past maxEscapeDepth.
+func (e *escaper) tooDeep(tr *const parse.Tree, node *const parse.Node, line int) context {
+	return context{
+		state: stateError,
+		err:   errorf(ErrOutputContext, loc(tr, node), node.String(), line, "templates and control structures nest too deeply to escape"),
+	}
+}
+
+func (e *escaper) escapeBranch1(c context, node *const parse.Node, n *const parse.BranchNode, nodeName string, tr *const parse.Tree) context {
+	nl := loc(tr, node)
+	ns := node.String()
+	if nodeName == "range" {
+		e.ranges.push(rangeContext{})
+	}
+	c0 := e.escapeList(c.clone(), &n.List, tr)
+	if nodeName == "range" {
+		if c0.state != stateError {
+			c0 = e.joinRange(c0)
+		}
+		e.popRange()
+		if c0.state == stateError {
+			return c0
+		}
+		// The "true" branch of a "range" node can execute multiple times.
+		// We check that executing n.List once results in the same context
+		// as executing n.List twice.
+		e.ranges.push(rangeContext{})
+		c1, _ := e.escapeListConditionally(c0, &n.List, tr, nil)
+		c0 = join(c0, c1, nl, ns, nodeName)
+		if c0.state == stateError {
+			e.popRange()
+			// Make clear that this is a problem on loop re-entry
+			// since developers tend to overlook that branch when
+			// debugging templates.
+			c0.err = withErrorInfo(c0.err, n.Line, "on range loop re-entry: ")
+			return c0
+		}
+		c0 = e.joinRange(c0)
+		e.popRange()
+		if c0.state == stateError {
+			return c0
+		}
+	}
+	var c1 context
+	if n.ElseList != nil {
+		c1 = e.escapeList(c.clone(), n.ElseList.Ptr(), tr)
+	} else {
+		c1 = c.clone()
+	}
+	return join(c0, c1, nl, ns, nodeName)
+}
+
+func (e *escaper) popRange() {
+	n := len(e.ranges)
+	rs := Vec[rangeContext]{}
+	for i := 0; i < n-1; i++ {
+		rs.push(e.ranges[i].copyRange())
+	}
+	e.ranges = move rs
+}
+
+func (r rangeContext) copyRange() rangeContext {
+	b := Vec[context]{}
+	for _, c := range r.breaks {
+		b.push(c)
+	}
+	cs := Vec[context]{}
+	for _, c := range r.continues {
+		cs.push(c)
+	}
+	return rangeContext{breaks: b, continues: cs}
+}
+
+func (e *escaper) copyRanges() Vec[rangeContext] {
+	rs := Vec[rangeContext]{}
+	for _, r := range e.ranges {
+		rs.push(r.copyRange())
+	}
+	return rs
+}
+
+func (e *escaper) joinRange(c00 context) context {
+	var c0 = c00
+	rc := e.ranges[len(e.ranges)-1].copyRange()
+	for _, c := range rc.breaks {
+		c0 = join(c0, c, c.nLoc, "", "range")
+		if c0.state == stateError {
+			c0.err = withErrorInfo(c0.err, c.nLine, "at range loop break: ")
+			return c0
+		}
+	}
+	for _, c := range rc.continues {
+		c0 = join(c0, c, c.nLoc, "", "range")
+		if c0.state == stateError {
+			c0.err = withErrorInfo(c0.err, c.nLine, "at range loop continue: ")
+			return c0
+		}
+	}
+	return c0
+}
+
+// escapeList escapes a list template node.
+func (e *escaper) escapeList(c0 context, n *const parse.ListNode, tr *const parse.Tree) context {
+	var c = c0
+	for i := 0; i < len(n.Nodes); i++ {
+		c = e.escape(c, &n.Nodes[i], tr)
+		if c.state == stateDead {
+			break
+		}
+	}
+	return c
+}
+
+// escapeListConditionally escapes a list node but only preserves edits and
+// inferences in e if the inferences and output context satisfy filter.
+// It returns the best guess at an output context, and the result of the filter
+// which is the same as whether e was updated.
+// (goc: filter is the name of the template whose start context c must
+// be reproduced, "" for none; Go passes a closure.)
+func (e *escaper) escapeListConditionally(c0 context, n *const parse.ListNode, tr *const parse.Tree, filter ?*const tmplFilter) (context, bool) {
+	e1 := makeEscaper(e.text)
+	e1.ranges = e.copyRanges()
+	e1.cur = e.cur
+	e1.depth = e.depth
+	// Make type inferences available to f.
+	for k, v := range e.output {
+		e1.output[k] = v
+	}
+	c := e1.escapeList(c0, n, tr)
+	e.ranges = e1.copyRanges()
+	ok := false
+	if filter != nil {
+		ok = filter.accept(&e1, c)
+	}
+	if ok {
+		// Copy inferences and edits from e1 back into e.
+		for k, v := range e1.output {
+			e.output[k] = v
+		}
+		for k, v := range e1.derived {
+			e.derived[k] = v.Copy()
+		}
+		for k, v := range e1.called {
+			e.called[k] = v
+		}
+		for k, v := range e1.actionNodeEdits {
+			s := Vec[string]{}
+			for _, x := range v {
+				s.push(x)
+			}
+			e.actionNodeEdits[k] = move s
+		}
+		for k, v := range e1.templateNodeEdits {
+			e.templateNodeEdits[k] = v
+		}
+		for k, v := range e1.textNodeEdits {
+			e.textNodeEdits[k] = v
+		}
+	}
+	return c, ok
+}
+
+// tmplFilter is escapeTemplateBody's filter: accept unless the output
+// context is an error, or the template calls itself and doesn't end in
+// its start context.
+type tmplFilter struct {
+	name  string
+	start context
+}
+
+func (f tmplFilter) accept(e1 *const escaper, c1 context) bool {
+	if c1.state == stateError {
+		// Do not update the input escaper, e.
+		return false
+	}
+	if !e1.called[f.name] {
+		// If t is not recursively called, then c1 is an
+		// accurate output context.
+		return true
+	}
+	// c1 is accurate if it matches our assumed output context.
+	return f.start.eq(c1)
+}
+
+// escapeTemplateNode escapes a {{template}} call node.
+func (e *escaper) escapeTemplateNode(c0 context, node *const parse.Node, n *const parse.TemplateNode, tr *const parse.Tree) context {
+	c, name := e.escapeTree(c0, loc(tr, node), node.String(), n.Name, n.Line)
+	if name != n.Name {
+		e.editTemplateNode(n.Pos, name)
+	}
+	return c
+}
+
+// template returns a copy of the tree of the named template (Go: the
+// template), from the set or the derived templates.
+func (e *escaper) template(name string) ?parse.Tree {
+	if t := e.text.Lookup(name); t != nil {
+		return t.Copy()
+	}
+	if d := &e.derived[name]; d != nil {
+		return d.Copy()
+	}
+	return nil
+}
+
+func (e *escaper) hasTemplate(name string) bool {
+	if e.text.Lookup(name) != nil {
+		return true
+	}
+	if _, ok := e.derived[name]; ok {
+		return true
+	}
+	return false
+}
+
+// escapeTree escapes the named template starting in the given context as
+// necessary and returns its output context.
+func (e *escaper) escapeTree(c context, nodeLoc string, nodeStr string, name string, line int) (context, string) {
+	// Mangle the template name with the input context to produce a reliable
+	// identifier.
+	dname := c.mangle(name)
+	e.called[dname] = true
+	if out, ok := e.output[dname]; ok {
+		// Already escaped.
+		return out, dname
+	}
+	if !e.hasTemplate(name) {
+		// Two cases: The template exists but is empty, or has never been mentioned at
+		// all. Distinguish the cases in the error messages.
+		return context{
+			state: stateError,
+			err:   errorf(ErrNoSuchTemplate, nodeLoc, nodeStr, line, "no such template "+strconv.Quote(name)),
+		}, dname
+	}
+	if dname != name {
+		// Use any template derived during an earlier call to escapeTemplate
+		// with different top level templates, or clone if necessary.
+		if !e.hasTemplate(dname) {
+			t := e.template(name) ?? panic("html/template: internal error")
+			e.derived[dname] = derivedTree(t, dname)
+		}
+	}
+	if e.depth+2 > maxEscapeDepth {
+		return context{
+			state: stateError,
+			err:   errorf(ErrOutputContext, nodeLoc, nodeStr, line, "templates and control structures nest too deeply to escape"),
+		}, dname
+	}
+	e.depth += 2
+	out := e.computeOutCtx(c, dname)
+	e.depth -= 2
+	return out, dname
+}
+
+// derivedTree returns a copy of t named dname, keeping its text.
+func derivedTree(t parse.Tree, dname string) parse.Tree {
+	var d = t.Copy()
+	d.Name = dname
+	return d
+}
+
+// computeOutCtx takes a template and its start context and computes the output
+// context while storing any inferences in e.
+func (e *escaper) computeOutCtx(c context, name string) context {
+	// Propagate context over the body.
+	c1, ok := e.escapeTemplateBody(c, name)
+	if !ok {
+		// Look for a fixed point by assuming c1 as the output context.
+		if c2, ok2 := e.escapeTemplateBody(c1, name); ok2 {
+			c1 = c2
+			ok = true
+		}
+		// Use c1 as the error context if neither assumption worked.
+	}
+	if !ok && c1.state != stateError {
+		return context{
+			state: stateError,
+			err:   errorf(ErrOutputContext, "", "", 0, "cannot compute output context for template "+name),
+		}
+	}
+	return c1
+}
+
+// escapeTemplateBody escapes the given template assuming the given output
+// context, and returns the best guess at the output context and whether the
+// assumption was correct.
+func (e *escaper) escapeTemplateBody(c context, name string) (context, bool) {
+	t := e.template(name) ?? panic("html/template: internal error")
+	// We need to assume an output context so that recursive template calls
+	// take the fast path out of escapeTree instead of infinitely recurring.
+	// Naively assuming that the input context is the same as the output
+	// works >90% of the time.
+	e.output[name] = c
+	saved := e.cur
+	e.cur = name
+	f := tmplFilter{name: name, start: c}
+	c1, ok := e.escapeListConditionally(c, &t.Root, &t, &f)
+	e.cur = saved
+	return c1, ok
+}
+
+// delimEnds maps each delim to a string of characters that terminate it.
+func delimEnds(d delim) string {
+	switch d {
+	case delimDoubleQuote:
+		return "\""
+	case delimSingleQuote:
+		return "'"
+	case delimSpaceOrTagEnd:
+		// Determined empirically by running the below in various browsers.
+		// var div = document.createElement("DIV");
+		// for (move i = 0; i < 0x10000; ++i) {
+		//   div.innerHTML = "<span title=x" + String.fromCharCode(i) + "-bar>";
+		//   if (div.getElementsByTagName("SPAN")[0].title.indexOf("bar") < 0)
+		//     document.write("<p>U+" + i.toString(16));
+		// }
+		return " \t\n\f\r>"
+	}
+	return ""
+}
+
+// containsSpecialScriptTag reports whether s contains, case-insensitively,
+// "<script", "</script" or "<!--" (Go: a regexp).
+func specialScriptTagAt(s []const byte, i int) int {
+	if s[i] != '<' {
+		return 0
+	}
+	r := s[i+1:]
+	if len(r) >= 6 && bytes.EqualFold(r[:6], []const byte("script")) {
+		return 7
+	}
+	if len(r) >= 7 && bytes.EqualFold(r[:7], []const byte("/script")) {
+		return 8
+	}
+	if len(r) >= 3 && string(r[:3]) == "!--" {
+		return 4
+	}
+	return 0
+}
+
+func containsSpecialScriptTag(s []const byte) bool {
+	for i := 0; i < len(s); i++ {
+		if specialScriptTagAt(s, i) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// escapeSpecialScriptTags replaces "<" in such tags with "\x3C".
+func escapeSpecialScriptTags(s []const byte) Vec[byte] {
+	out := Vec[byte]{}
+	i := 0
+	for i < len(s) {
+		if n := specialScriptTagAt(s, i); n > 0 {
+			appendS(&out, "\\x3C")
+			out = append(out, s[i+1:i+n]...)
+			i += n
+			continue
+		}
+		out.push(s[i])
+		i++
+	}
+	return out
+}
+
+// escapeText escapes a text template node.
+func (e *escaper) escapeText(c0 context, n *const parse.TextNode) context {
+	var c = c0
+	s := n.Text[:]
+	written := 0
+	i := 0
+	b := Vec[byte]{}
+	for i != len(s) {
+		c1, nread := contextAfterText(c, s[i:])
+		i1 := i + nread
+		if c.state == stateText || c.state == stateRCDATA {
+			end := i1
+			if c1.state != c.state {
+				for j := end - 1; j >= i; j-- {
+					if s[j] == '<' {
+						end = j
+						break
+					}
+				}
+			}
+			for j := i; j < end; j++ {
+				if s[j] == '<' && !bytes.HasPrefix(bytes.ToUpper(s[j:])[:], []const byte("<!DOCTYPE")) {
+					b = append(b, s[written:j]...)
+					appendS(&b, "&lt;")
+					written = j + 1
+				}
+			}
+		} else if isComment(c.state) && c.delim == delimNone {
+			switch c.state {
+			case stateJSBlockCmt:
+				// https://es5.github.io/#x7.4:
+				// "Comments behave like white space and are
+				// discarded except that, if a MultiLineComment
+				// contains a line terminator character, then
+				// the entire comment is considered to be a
+				// LineTerminator for purposes of parsing by
+				// the syntactic grammar."
+				if bytes.ContainsAny(s[written:i1], "\n\r  ") {
+					b.push('\n')
+				} else {
+					b.push(' ')
+				}
+			case stateCSSBlockCmt:
+				b.push(' ')
+			}
+			written = i1
+		}
+		if c.state != c1.state && isComment(c1.state) && c1.delim == delimNone {
+			// Preserve the portion between written and the comment start.
+			cs := i1 - 2
+			if c1.state == stateHTMLCmt || c1.state == stateJSHTMLOpenCmt {
+				// "<!--" instead of "/*" or "//"
+				cs -= 2
+			} else if c1.state == stateJSHTMLCloseCmt {
+				// "-->" instead of "/*" or "//"
+				cs -= 1
+			}
+			b = append(b, s[written:cs]...)
+			written = i1
+		}
+		if isInScriptLiteral(c.state) && containsSpecialScriptTag(s[i:i1]) {
+			b = append(b, s[written:i]...)
+			esc := escapeSpecialScriptTags(s[i:i1])
+			b = append(b, esc[:]...)
+			written = i1
+		}
+		if i == i1 && c.state == c1.state {
+			panic("infinite loop from " + c.String() + " to " + c1.String() + " on " + q(s[:i]) + ".." + q(s[i:]))
+		}
+		c = c1
+		i = i1
+	}
+
+	if written != 0 && c.state != stateError {
+		if !isComment(c.state) || c.delim != delimNone {
+			b = append(b, n.Text[written:]...)
+		}
+		e.editTextNode(n.Pos, string(b))
+	}
+	return c
+}
+
+// contextAfterText starts in context c, consumes some tokens from the front of
+// s, then returns the context after those tokens and the unprocessed suffix.
+func contextAfterText(c context, s []const byte) (context, int) {
+	if c.delim == delimNone {
+		c1, i := tSpecialTagEnd(c, s)
+		if i == 0 {
+			// A special end tag (`</script>`) has been seen and
+			// all content preceding it has been consumed.
+			return c1, 0
+		}
+		// Consider all content up to any end tag.
+		return transitionFunc(c, s[:i])
+	}
+
+	// We are at the beginning of an attribute value.
+
+	i := bytes.IndexAny(s, delimEnds(c.delim))
+	if i == -1 {
+		i = len(s)
+	}
+	if c.delim == delimSpaceOrTagEnd {
+		// https://www.w3.org/TR/html5/syntax.html#attribute-value-(unquoted)-state
+		// lists the runes below as error characters.
+		// Error out because HTML parsers may differ on whether
+		// "<a id= onclick=f("     ends inside id's or onclick's value,
+		// "<a class=`foo "        ends inside a value,
+		// "<a style=font:'Arial'" needs open-quote fixup.
+		// IE treats '`' as a quotation character.
+		if j := bytes.IndexAny(s[:i], "\"'<=`"); j >= 0 {
+			return context{
+				state: stateError,
+				err:   errorf(ErrBadHTML, "", "", 0, q(s[j:j+1])+" in unquoted attr: "+q(s[:i])),
+			}, len(s)
+		}
+	}
+	if i == len(s) {
+		// Remain inside the attribute.
+		// Decode the value so non-HTML rules can easily handle
+		//     <button onclick="alert(&quot;Hi!&quot;)">
+		// without having to entity decode token boundaries.
+		var cc = c
+		u := Vec[byte](html.UnescapeString(string(s)))
+		k := 0
+		for k < len(u) {
+			c1, i1 := transitionFunc(cc, u[k:])
+			cc = c1
+			k += i1
+		}
+		return cc, len(s)
+	}
+
+	el := c.element
+	// If this is a non-JS "type" attribute inside "script" tag, do not treat the contents as JS.
+	if c.state == stateAttr && c.element == elementScript && c.attr == attrScriptType && !isJSType(string(s[:i])) {
+		el = elementNone
+	}
+
+	if c.delim != delimSpaceOrTagEnd {
+		// Consume any quote.
+		i++
+	}
+	// On exiting an attribute, we discard all state information
+	// except the state and element.
+	return context{state: stateTag, element: el}, i
+}
+
+// editActionNode records a change to an action pipeline for later commit.
+func (e *escaper) editActionNode(pos parse.Pos, move cmds Vec[string]) {
+	e.actionNodeEdits[e.key(pos)] = move cmds
+}
+
+// editTemplateNode records a change to a {{template}} callee for later commit.
+func (e *escaper) editTemplateNode(pos parse.Pos, callee string) {
+	e.templateNodeEdits[e.key(pos)] = callee
+}
+
+// editTextNode records a change to a text node for later commit.
+func (e *escaper) editTextNode(pos parse.Pos, text string) {
+	e.textNodeEdits[e.key(pos)] = text
+}
+
+// rewriteList rebuilds the list of the template name with the edits.
+func (e *escaper) rewriteList(l *const parse.ListNode, name string) parse.ListNode {
+	out := parse.ListNode{NodeType: l.NodeType, Pos: l.Pos}
+	for i := 0; i < len(l.Nodes); i++ {
+		out.Nodes.push(e.rewrite(&l.Nodes[i], name))
+	}
+	return out
+}
+
+func (e *escaper) rewriteBranch(b *const parse.BranchNode, name string) parse.BranchNode {
+	var el ?Box[parse.ListNode]
+	if b.ElseList != nil {
+		el = new(e.rewriteList(b.ElseList.Ptr(), name))
+	}
+	return b.WithLists(e.rewriteList(&b.List, name), el)
+}
+
+func (e *escaper) rewrite(n *const parse.Node, name string) parse.Node {
+	switch x := (*n.Kind()).(type) {
+	case ActionNode:
+		if s := &e.actionNodeEdits[name+"\x00"+strconv.Itoa(int(x.Pos))]; s != nil {
+			return parse.NewNode(parse.NodeKind.ActionNode(x.WithPipe(ensurePipelineContains(&x.Pipe, (*s)[:]))))
+		}
+	case TemplateNode:
+		if callee, ok := e.templateNodeEdits[name+"\x00"+strconv.Itoa(int(x.Pos))]; ok {
+			return parse.NewNode(parse.NodeKind.TemplateNode(x.WithName(callee)))
+		}
+	case TextNode:
+		if text, ok := e.textNodeEdits[name+"\x00"+strconv.Itoa(int(x.Pos))]; ok {
+			return parse.NewNode(parse.NodeKind.TextNode(parse.TextNode{NodeType: x.NodeType, Pos: x.Pos, Text: Vec[byte](text)}))
+		}
+	case IfNode:
+		return parse.NewNode(parse.NodeKind.IfNode(parse.IfNode{BranchNode: e.rewriteBranch(&x.BranchNode, name)}))
+	case RangeNode:
+		return parse.NewNode(parse.NodeKind.RangeNode(parse.RangeNode{BranchNode: e.rewriteBranch(&x.BranchNode, name)}))
+	case WithNode:
+		return parse.NewNode(parse.NodeKind.WithNode(parse.WithNode{BranchNode: e.rewriteBranch(&x.BranchNode, name)}))
+	case ListNode:
+		return parse.NewNode(parse.NodeKind.ListNode(e.rewriteList(&x, name)))
+	default:
+	}
+	return n.Copy()
+}
+
+// commit applies changes to actions and template calls needed to contextually
+// autoescape content and adds any derived templates to the set.
+func (e *escaper) commit() {
+	e.text = e.text.Funcs(funcMap())
+	// Any template from the name space works; we use the first one.
+	names := Vec[string]{}
+	for name, _ := range e.derived {
+		names.push(name)
+	}
+	for _, name := range names {
+		if e.text.Lookup(name) == nil {
+			d := &e.derived[name] ?? panic("html/template: internal error")
+			if _, err := e.text.AddParseTree(name, d.Copy()); err != nil {
+				panic("error adding derived template")
+			}
+		}
+	}
+	edited := map[string]bool{}
+	for k, _ := range e.actionNodeEdits {
+		edited[treeOfKey(k)] = true
+	}
+	for k, _ := range e.templateNodeEdits {
+		edited[treeOfKey(k)] = true
+	}
+	for k, _ := range e.textNodeEdits {
+		edited[treeOfKey(k)] = true
+	}
+	for name, _ := range edited {
+		t := e.text.Lookup(name) ?? panic("html/template: internal error: no template " + name)
+		var tr = t.Copy()
+		tr.Root = e.rewriteList(&tr.Root, name)
+		e.text.AddParseTree(name, move tr)
+	}
+	e.called = map[string]bool{}
+	e.actionNodeEdits = map[string]Vec[string]{}
+	e.templateNodeEdits = map[string]string{}
+	e.textNodeEdits = map[string]string{}
+}
+
+func treeOfKey(k string) string {
+	for i := len(k) - 1; i >= 0; i-- {
+		if k[i] == 0 {
+			return k[:i]
+		}
+	}
+	return k
+}

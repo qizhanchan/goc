@@ -1,0 +1,2675 @@
+// C/C++ header imports through the Clang helper (first slice).
+//
+// `import Cpp library "x.h"` is skipped by the Go-style loader.  Here every
+// such import is parsed by `bin/goc-clang` (libclang) into a small manifest of
+// C functions; calls such as `Cpp.abs(x)` are then resolved to synthesized
+// extern functions.  This covers the C ABI subset needed by the bridge and
+// simple C libraries; C++ classes/templates are a later slice.
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+type CppConst struct {
+	Name  string
+	CType string
+	Value int64
+}
+
+type CppFunc struct {
+	Header   string
+	Name     string
+	Ret      string
+	Params   Vec[string]
+	Variadic bool
+	FuncID   int
+	CSym     string // non-empty wrapper for a static/inline header function
+	IsConst  bool   // a const C++ method
+}
+
+// CppVirtual is a virtual method of a C++ class that `@implements` can
+// override: vtable slot Idx of the generated subclass.
+type CppVirtual struct {
+	Idx     int
+	Name    string
+	IsConst bool
+	Pure    bool
+	Ret     string
+	Params  Vec[string]
+}
+
+// CppClass is a C++ class or struct from a goc-clang manifest (`C|...`):
+// held by value in goc, built by its constructors, destroyed by its
+// destructor wrapper, with its methods, pointer conversion operators, and
+// the subclass behind `@implements(Cpp.T)`.
+type CppClass struct {
+	Name      string // dotted: geo.Shape
+	Size      int
+	Align     int
+	Flags     string
+	Header    string // the import that first showed it (32 2.16 #3)
+	NoMove    string // why memcpy would break it (goc-clang's `R|` line), or ""
+	Dtor      string
+	Ctors     Vec[CppFunc]
+	Methods   Vec[CppFunc]
+	ConvRet   Vec[string]
+	ConvSym   Vec[string]
+	ImplSize  int
+	ImplAlign int
+	ImplInit  string
+	ImplFini  string
+	Virtuals  Vec[CppVirtual]
+	TypeID    int
+	CtorIDs   Vec[int]
+	Fields    Vec[CppField]
+	BaseNames Vec[string] // public bases with an upcast wrapper
+	BaseSyms  Vec[string]
+	Delete    string // `delete p` wrapper, for Cpp.goc.Delete
+}
+
+// CppField is a public data member of a C++ class: read and written in
+// place at its byte offset.
+type CppField struct {
+	Name    string
+	Type    string
+	Offset  int
+	IsConst bool // a `const` member: assigning it is C++ UB (sema must reject writes)
+	// A `volatile` member: read and written only in unsafe(...), each a
+	// volatile access (32 2.2, 29 2.4).
+	IsVolatile bool
+}
+
+// CppArgConv is how an argument reaches a C++ parameter it does not match
+// by type: Kind 1 calls a conversion operator (Sym), Kind 2 wraps a goc
+// struct in its `@implements` subclass (Class), Kind 3 passes the array of
+// a `Cpp.goc.cstrs` value.
+type CppArgConv struct {
+	Kind   int
+	Sym    string
+	Class  int
+	Struct int
+	ArgPtr bool // the argument is a pointer to the class or struct
+}
+
+func splitCppParams(s string) Vec[string] {
+	out := Vec[string]{}
+	if s == "" {
+		return out
+	}
+	ps := strings.Split(s, ",")
+	for i := 0; i < len(ps); i++ {
+		out = append(out, ps[i])
+	}
+	return out
+}
+
+// cppTemplateRequests finds `Cpp.f[T, U](...)` calls in the program, so
+// goc-clang instantiates them: `-Tf=T,U` with goc scalar type names.
+func (c *const Checker) cppTemplateRequests() Vec[string] {
+	out := Vec[string]{}
+	seen := map[string]bool{}
+	for eid := 0; eid < len(c.Prog.Tree.Exprs); eid++ {
+		var e *const ExprNode = &c.Prog.Tree.Exprs[eid]
+		if e.Kind != ExCall || len(e.TypeArgs) == 0 {
+			continue
+		}
+		path, ok := c.cppPath(e.X)
+		if !ok {
+			continue
+		}
+		targs := ""
+		good := true
+		for ti := 0; ti < len(e.TypeArgs); ti++ {
+			var tn *const TypeNode = &c.Prog.Tree.Types[e.TypeArgs[ti]]
+			if tn.Kind != TyIdent {
+				good = false
+				break
+			}
+			if ti > 0 {
+				targs += ","
+			}
+			targs += tn.Name
+		}
+		if !good {
+			continue
+		}
+		req := "-T" + path + "=" + targs
+		if !seen[req] {
+			seen[req] = true
+			out = append(out, req)
+		}
+	}
+	return out
+}
+
+// cppNameRequests lists every `Cpp.x.y` name the program uses, in
+// expressions and in types, so goc-clang wraps those classes and functions
+// even outside the imported header: `-Nrocksdb.DB.Open`,
+// `-Nstd.unique_ptr[rocksdb.DB]`.
+func (c *const Checker) cppNameRequests() Vec[string] {
+	out := Vec[string]{}
+	seen := map[string]bool{}
+	for eid := 0; eid < len(c.Prog.Tree.Exprs); eid++ {
+		if c.Prog.Tree.Exprs[eid].Kind != ExSelector {
+			continue
+		}
+		if p, ok := c.cppPath(eid); ok && !seen[p] {
+			seen[p] = true
+			out.push("-N" + p)
+		}
+	}
+	for tid := 0; tid < len(c.Prog.Tree.Types); tid++ {
+		if p, ok := c.cppTypeNodeName(tid); ok && !seen[p] {
+			seen[p] = true
+			out.push("-N" + p)
+		}
+	}
+	return out
+}
+
+// cppTypeNodeName is the dotted C++ name of a type node `Cpp.ns.T` or
+// `Cpp.std.unique_ptr[Cpp.ns.T]` (class arguments only).
+func (c *const Checker) cppTypeNodeName(tid int) (string, bool) {
+	var tn *const TypeNode = &c.Prog.Tree.Types[tid]
+	if tn.Kind == TyQual && (tn.Pkg == "Cpp" || strings.HasPrefix(tn.Pkg, "Cpp.")) {
+		full := tn.Pkg + "." + tn.Name
+		return full[4:], true
+	}
+	if tn.Kind == TyGeneric {
+		base, ok := c.cppTypeNodeName(tn.Base)
+		if !ok {
+			return "", false
+		}
+		name := base + "["
+		for i := 0; i < len(tn.TypeArgs); i++ {
+			an, aok := c.cppTypeNodeName(tn.TypeArgs[i])
+			if !aok {
+				return "", false
+			}
+			if i > 0 {
+				name += ","
+			}
+			name += an
+		}
+		return name + "]", true
+	}
+	return "", false
+}
+
+// cppPath is the dotted C++ name an expression `Cpp.a.b.c` refers to.
+func (c *const Checker) cppPath(eid int) (string, bool) {
+	if eid < 0 || eid >= len(c.Prog.Tree.Exprs) {
+		return "", false
+	}
+	var e *const ExprNode = &c.Prog.Tree.Exprs[eid]
+	if e.Kind != ExSelector {
+		return "", false
+	}
+	var x *const ExprNode = &c.Prog.Tree.Exprs[e.X]
+	if x.Kind == ExIdent && x.Text == "Cpp" {
+		return e.Text, true
+	}
+	if base, ok := c.cppPath(e.X); ok {
+		return base + "." + e.Text, true
+	}
+	return "", false
+}
+
+// cppClassType is the goc type of a C++ class held by value.
+func (c *Checker) cppClassType(ci int) int {
+	var cl *const CppClass = &c.CppClasses[ci]
+	if cl.TypeID > TInvalid {
+		return cl.TypeID
+	}
+	tid := c.TP.Opaque(-1, "Cpp."+cl.Name)
+	c.TP.Types[tid].CppSize = cl.Size
+	c.TP.Types[tid].CppAlign = cl.Align
+	c.TP.Types[tid].CppDtor = cl.Dtor
+	c.TP.Types[tid].CppClass = ci + 1
+	if strings.Contains(cl.Flags, "t") {
+		c.TP.Types[tid].CppTrivial = true
+		c.TP.Types[tid].CppDtor = ""
+	}
+	c.TP.Types[tid].LayoutDone = false
+	c.CppClasses[ci].TypeID = tid
+	return tid
+}
+
+// cppCStrs is the type of `Cpp.goc.cstrs(names)`: an owned
+// `const char* const*` array, freed when it is dropped.
+func (c *Checker) cppCStrs() int {
+	if c.CppCStrsType == TInvalid {
+		c.CppCStrsType = c.TP.Opaque(-1, "Cpp.goc.CStrs")
+	}
+	return c.CppCStrsType
+}
+
+// cppSynthFunc builds the FuncInfo of a C++ entry point: a free function,
+// a constructor (result = the class), or a method (recvClass >= 0).
+func (c *Checker) cppSynthFunc(fn CppFunc, linkName string, recvClass int, ctorClass int) int {
+	paramTypes := Vec[int]{}
+	paramVars := Vec[int]{}
+	paramCStr := Vec[int]{}
+	paramAny := Vec[int]{}
+	for i := 0; i < len(fn.Params); i++ {
+		pt := c.cppType(fn.Params[i])
+		if pt < 0 {
+			return -1
+		}
+		paramTypes = append(paramTypes, pt)
+		paramVars = append(paramVars, 0)
+		if fn.Params[i] == "cstr" {
+			paramCStr = append(paramCStr, 1)
+		} else {
+			paramCStr = append(paramCStr, 0)
+		}
+		if fn.Params[i] == "ptr:void" {
+			paramAny = append(paramAny, 1)
+		} else if fn.Params[i] == "cptr:void" {
+			paramAny = append(paramAny, 2)
+		} else {
+			paramAny = append(paramAny, 0)
+		}
+	}
+	results := Vec[int]{}
+	resultCStr := false
+	if ctorClass >= 0 {
+		results = append(results, c.cppClassType(ctorClass))
+	} else if fn.Ret != "void" {
+		rt := c.cppType(fn.Ret)
+		if rt < 0 || (strings.HasPrefix(fn.Ret, "val:") && c.TP.Types[rt].CppSize <= 0) {
+			return -1
+		}
+		results = append(results, rt)
+		resultCStr = fn.Ret == "cstr"
+	}
+	ft := c.TP.FuncOf(paramTypes, paramVars, results, false)
+	id := len(c.Funcs)
+	fi := FuncInfo{
+		ID:          id,
+		PkgID:       c.Prog.MainPkg,
+		Name:        fn.Name,
+		LinkName:    linkName,
+		ExternSym:   fn.CSym,
+		ParamTypes:  move paramTypes,
+		ParamIsVar:  move paramVars,
+		ResultTypes: move results,
+		ParamCStr:   move paramCStr,
+		ParamAnyPtr: move paramAny,
+		ResultCStr:  resultCStr,
+		IsUnsafe:    c.cppFuncIsUnsafe(fn) || (ctorClass >= 0 && c.cppCtorKeepsImpl(fn)),
+		IsCppImport: true,
+		CppTrustKey: c.cppSynthTrustKey(fn.Name, recvClass, ctorClass),
+		CppCtor:     ctorClass >= 0 || strings.HasPrefix(fn.Ret, "val:"),
+		FuncType:    ft,
+		Body:        NoNode,
+		Checked:     true,
+	}
+	if recvClass >= 0 {
+		ct := c.cppClassType(recvClass)
+		fi.RecvType = c.TP.Ptr(ct, fn.IsConst)
+		fi.RecvBaseType = ct
+		fi.RecvIsPtr = true
+	} else {
+		fi.RecvType = TInvalid
+		fi.RecvBaseType = TInvalid
+	}
+	qname := fn.Name
+	if recvClass >= 0 {
+		qname = c.CppClasses[recvClass].Name + "." + fn.Name
+	}
+	c.cppApplyLifetime(&fi, qname, &fn.Params)
+	c.Funcs = append(c.Funcs, move fi)
+	return id
+}
+
+// synthCppClasses gives every imported C++ class its goc type, its
+// constructors, and its methods (registered like goc methods).
+func (c *Checker) synthCppClasses() {
+	for ci := 0; ci < len(c.CppClasses); ci++ {
+		ct := c.cppClassType(ci)
+		for k := 0; k < len(c.CppClasses[ci].Ctors); k++ {
+			var fn *const CppFunc = &c.CppClasses[ci].Ctors[k]
+			id := c.cppSynthFunc(*fn, "goc_cpp_ctor_"+strconv.Itoa(ci)+"_"+strconv.Itoa(k), -1, ci)
+			if id >= 0 {
+				c.CppClasses[ci].CtorIDs = append(c.CppClasses[ci].CtorIDs, id)
+			}
+		}
+		for k := 0; k < len(c.CppClasses[ci].Methods); k++ {
+			var fn *const CppFunc = &c.CppClasses[ci].Methods[k]
+			key := strconv.Itoa(ct) + ":" + fn.Name
+			id := c.cppSynthFunc(*fn, "goc_cpp_m_"+strconv.Itoa(ci)+"_"+strconv.Itoa(k), ci, -1)
+			if id < 0 {
+				continue
+			}
+			if _, dup := c.Methods[key]; !dup {
+				c.Methods[key] = id
+			}
+			// Overloads are chosen at the call (cppPickOverload).
+			nv := Vec[int]{}
+			nOld := len(c.CppMethodOverloads[key])
+			for oi := 0; oi < nOld; oi++ {
+				nv.push(c.CppMethodOverloads[key][oi])
+			}
+			nv.push(id)
+			c.CppMethodOverloads[key] = move nv
+		}
+	}
+}
+
+// registerCppImpls checks `@implements(Cpp.T)` struct declarations: T is an
+// imported polymorphic class, and every pure virtual method has a goc
+// method of the same name and signature.
+func (c *Checker) registerCppImpls() {
+	for did := 0; did < len(c.Prog.Tree.Decls); did++ {
+		if c.Prog.Tree.Decls[did].Kind != DcType {
+			continue
+		}
+		for ai := 0; ai < len(c.Prog.Tree.Decls[did].Attrs); ai++ {
+			if c.Prog.Tree.Decls[did].Attrs[ai].Name != "implements" || len(c.Prog.Tree.Decls[did].Attrs[ai].Args) == 0 {
+				continue
+			}
+			arg := strings.TrimSpace(c.Prog.Tree.Decls[did].Attrs[ai].Args[0])
+			if !strings.HasPrefix(arg, "Cpp.") {
+				c.errorAt(c.Prog.Tree.Decls[did].Attrs[ai].Span, "@implements needs a C++ class: Cpp.T")
+				continue
+			}
+			ci, ok := c.CppClassIndex[arg[4:]]
+			if !ok {
+				c.errorAt(c.Prog.Tree.Decls[did].Attrs[ai].Span, "unknown C++ class "+arg)
+				continue
+			}
+			if c.CppClasses[ci].ImplInit == "" {
+				c.errorAt(c.Prog.Tree.Decls[did].Attrs[ai].Span, "C++ class "+arg+" cannot be implemented in goc (no virtual destructor, or virtual methods with unsupported types)")
+				continue
+			}
+			st := TInvalid
+			for pid := 0; pid < len(c.Prog.Packages) && st == TInvalid; pid++ {
+				if tid, tok := c.PkgTypes[pid][c.Prog.Tree.Decls[did].Name]; tok && c.TP.Types[tid].DeclID == did {
+					st = tid
+				}
+			}
+			if st == TInvalid {
+				continue
+			}
+			good := true
+			for vi := 0; vi < len(c.CppClasses[ci].Virtuals); vi++ {
+				fid, has := c.Methods[strconv.Itoa(st)+":"+c.CppClasses[ci].Virtuals[vi].Name]
+				if !has {
+					if c.CppClasses[ci].Virtuals[vi].Pure {
+						c.errorAt(c.Prog.Tree.Decls[did].Attrs[ai].Span, c.Prog.Tree.Decls[did].Name+" must implement "+c.CppClasses[ci].Virtuals[vi].Name+" of "+arg)
+						good = false
+					}
+					continue
+				}
+				if c.CppClasses[ci].Virtuals[vi].Ret == "cstr" {
+					// The C++ caller keeps the `const char*`; a goc string
+					// result has nothing to keep it alive.
+					c.errorAt(c.Prog.Tree.Decls[did].Attrs[ai].Span, "method "+c.Prog.Tree.Decls[did].Name+"."+c.CppClasses[ci].Virtuals[vi].Name+" cannot implement "+arg+"."+c.CppClasses[ci].Virtuals[vi].Name+": a C++ `const char*` result cannot come from a goc string (implement it in C++)")
+					good = false
+				} else if why := c.cppVirtualByValueBlocker(c.CppClasses[ci].Virtuals[vi], fid); why != "" {
+					c.errorAt(c.Prog.Tree.Decls[did].Attrs[ai].Span, "method "+c.Prog.Tree.Decls[did].Name+"."+c.CppClasses[ci].Virtuals[vi].Name+" takes a C++ object by value, which contains "+why+" and cannot be copied with memcpy: take *const T")
+					good = false
+				} else if !c.cppVirtualMatches(ci, vi, fid) {
+					c.errorAt(c.Prog.Tree.Decls[did].Attrs[ai].Span, "method "+c.Prog.Tree.Decls[did].Name+"."+c.CppClasses[ci].Virtuals[vi].Name+" does not match the C++ virtual "+arg+"."+c.CppClasses[ci].Virtuals[vi].Name)
+					good = false
+				}
+			}
+			if good {
+				c.CppImpls[strconv.Itoa(st)+":"+strconv.Itoa(ci)] = ci
+			}
+		}
+	}
+}
+
+// cppVirtualMatches compares a goc method with a C++ virtual method:
+// the same parameter and result types; `int` stands for any 64-bit C
+// integer of the same signedness.
+// cppVirtualMatches: does method fid match virtual vi of C++ class ci?
+func (c *Checker) cppVirtualMatches(ci int, vi int, fid int) bool {
+	if len(c.Funcs[fid].ParamTypes) != len(c.CppClasses[ci].Virtuals[vi].Params) {
+		return false
+	}
+	for i := 0; i < len(c.CppClasses[ci].Virtuals[vi].Params); i++ {
+		vt := c.cppType(c.CppClasses[ci].Virtuals[vi].Params[i])
+		if c.cppScalarSame(vt, c.Funcs[fid].ParamTypes[i]) {
+			continue
+		}
+		// `const T&` (or T by value): the goc method takes T or *const T.
+		if strings.HasPrefix(c.CppClasses[ci].Virtuals[vi].Params[i], "cref:name:") && vt > TInvalid && c.TP.Types[vt].Elem == c.Funcs[fid].ParamTypes[i] {
+			continue
+		}
+		return false
+	}
+	if c.CppClasses[ci].Virtuals[vi].Ret == "void" {
+		return len(c.Funcs[fid].ResultTypes) == 0
+	}
+	return len(c.Funcs[fid].ResultTypes) == 1 && c.cppScalarSame(c.cppType(c.CppClasses[ci].Virtuals[vi].Ret), c.Funcs[fid].ResultTypes[0])
+}
+
+// cppVirtualByValueBlocker: an override that takes a C++ `const T&` as T
+// gets a bitwise copy of the object, which is wrong for a class memcpy
+// cannot move; why, or "".
+func (c *const Checker) cppVirtualByValueBlocker(v CppVirtual, fid int) string {
+	var fn *const FuncInfo = &c.Funcs[fid]
+	for i := 0; i < len(v.Params) && i < len(fn.ParamTypes); i++ {
+		if !strings.HasPrefix(v.Params[i], "cref:name:") {
+			continue
+		}
+		if why := c.CppNoMoveIn(fn.ParamTypes[i]); why != "" {
+			return why
+		}
+	}
+	return ""
+}
+
+func (c *const Checker) cppScalarSame(ct int, gt int) bool {
+	if ct < 0 {
+		return false
+	}
+	if ct == gt {
+		return true
+	}
+	return (ct == TInt64 && gt == TInt) || (ct == TInt && gt == TInt64) ||
+		(ct == TUint64 && gt == TUint) || (ct == TUint && gt == TUint64)
+}
+
+// cppArgConv decides how an argument of type at reaches a C++ parameter of
+// type pt it does not match: a conversion operator (1), an `@implements`
+// subclass for the call (2), a `cstrs` array (3), a goc string as a
+// temporary `const T&` built by T's (pointer, length) constructor (4), a
+// pointer upcast to a public base (5), or an owned `Cpp.goc.Object`
+// (6).  ok is false for an ordinary argument.
+func (c *Checker) cppArgConv(at int, pt int) (CppArgConv, bool) {
+	var none CppArgConv
+	if at <= TInvalid || pt <= TInvalid {
+		return none, false
+	}
+	if at == c.CppCStrsType && at != TInvalid && pt == c.cppType("cptr:cstr") {
+		return CppArgConv{Kind: 3}, true
+	}
+	if c.TP.Types[pt].Kind != TKPtr && c.TP.Types[pt].Kind != TKUnsafePtr {
+		return none, false
+	}
+	// A raw C++ pointer parameter (the call is unsafe) converts the same
+	// way: through a conversion operator, an upcast, a subclass.
+	ptConst := c.TP.Types[pt].Kind == TKUnsafePtr || c.TP.Types[pt].IsConst
+	want := c.TP.Types[pt].Elem
+	if (at == TString || at == TUntypedString) && c.TP.Types[pt].Kind == TKPtr && c.TP.Types[pt].IsConst {
+		if wc := c.TP.Types[want].CppClass; wc > 0 {
+			if sym := c.cppStringCtor(wc - 1); sym != "" {
+				return CppArgConv{Kind: 4, Sym: sym, Class: wc - 1}, true
+			}
+		}
+		return none, false
+	}
+	src := at
+	isPtr := false
+	if c.TP.Types[at].Kind == TKPtr {
+		src = c.TP.Types[at].Elem
+		isPtr = true
+	}
+	if src == want {
+		return none, false
+	}
+	if oc := c.cppObjectClass(src); oc >= 0 && isPtr {
+		// An owned object is its C++ class at offset 0; then upcast.
+		if c.CppClasses[oc].TypeID == want {
+			return CppArgConv{Kind: 6, Class: oc, ArgPtr: true}, true
+		}
+		if path := c.cppUpcastPath(oc, want); path != "" {
+			return CppArgConv{Kind: 6, Class: oc, Sym: path, ArgPtr: true}, true
+		}
+		return none, false
+	}
+	if sc := c.TP.Types[src].CppClass; sc > 0 && isPtr && (ptConst || !c.TP.Types[at].IsConst) {
+		if path := c.cppUpcastPath(sc-1, want); path != "" {
+			return CppArgConv{Kind: 5, Sym: path, ArgPtr: true}, true
+		}
+	}
+	if ci := c.TP.Types[src].CppClass; ci > 0 {
+		clID := ci-1
+		for k := 0; k < len(c.CppClasses[clID].ConvRet); k++ {
+			rt := c.cppType(c.CppClasses[clID].ConvRet[k])
+			if rt == pt || (rt > TInvalid && c.TP.Types[rt].Kind == TKPtr && c.TP.Types[rt].Elem == want && (ptConst || !c.TP.Types[rt].IsConst)) {
+				return CppArgConv{Kind: 1, Sym: c.CppClasses[clID].ConvSym[k], ArgPtr: isPtr}, true
+			}
+		}
+		return none, false
+	}
+	if wc := c.TP.Types[want].CppClass; wc > 0 {
+		// `const T&` takes the struct or any pointer to it; `T&` (the C++
+		// side may call mutating overrides) takes a mutable pointer.
+		writable := isPtr && !c.TP.Types[at].IsConst
+		if _, ok := c.CppImpls[strconv.Itoa(src)+":"+strconv.Itoa(wc-1)]; ok && (ptConst || writable) {
+			return CppArgConv{Kind: 2, Class: wc - 1, Struct: src, ArgPtr: isPtr}, true
+		}
+	}
+	return none, false
+}
+
+func parseCppInt(s string) (int64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if s[0] == '-' {
+		neg = true
+		i = 1
+	} else if s[0] == '+' {
+		i = 1
+	}
+	if i >= len(s) {
+		return 0, false
+	}
+	var v int64 = 0
+	for ; i < len(s); i++ {
+		ch := s[i]
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		v = v*10 + int64(ch-'0')
+	}
+	if neg {
+		v = -v
+	}
+	return v, true
+}
+
+func (c *Checker) cppOpaque(name string) int {
+	if strings.HasPrefix(name, "struct ") {
+		name = name[7:]
+	} else if strings.HasPrefix(name, "union ") {
+		name = name[6:]
+	} else if strings.HasPrefix(name, "enum ") {
+		name = name[5:]
+	}
+	if ci, ok := c.CppClassIndex[name]; ok {
+		return c.cppClassType(ci)
+	}
+	return c.TP.Opaque(-1, "Cpp."+name)
+}
+
+// cppType is the goc type an imported C/C++ type is used as (32 2.2): a
+// reference (`ref:`, `cref:`) is a borrow, a pointer (`ptr:`, `cptr:`) is
+// an unsafe.Ptr, `const char*` (`cstr`) is a string.
+func (c *Checker) cppType(t string) int {
+	return c.cppTypeAs(t, true)
+}
+
+// cppTypeAs: with raw false a pointer is a borrow `*T` as a contract may
+// write it (2.13): what a contract's types are checked against.
+func (c *Checker) cppTypeAs(t string, raw bool) int {
+	if strings.HasPrefix(t, "ref:") || strings.HasPrefix(t, "cref:") {
+		isConst := strings.HasPrefix(t, "cref:")
+		rest := t[4:]
+		if isConst {
+			rest = t[5:]
+		}
+		el := -1
+		if strings.HasPrefix(rest, "name:") {
+			el = c.cppOpaque(rest[5:])
+		} else {
+			el = c.cppTypeAs(rest, raw)
+		}
+		if el < 0 || el == TVoid {
+			return -1
+		}
+		return c.TP.Ptr(el, isConst)
+	}
+	if raw && (strings.HasPrefix(t, "ptr:") || strings.HasPrefix(t, "cptr:")) {
+		rest := t[4:]
+		if strings.HasPrefix(t, "cptr:") {
+			rest = t[5:]
+		}
+		el := -1
+		if rest == "cstr" {
+			el = c.TP.GenUnary(TKUnsafePtr, "unsafe.Ptr", TUint8)
+		} else if strings.HasPrefix(rest, "name:") {
+			el = c.cppOpaque(rest[5:])
+		} else {
+			el = c.cppTypeAs(rest, raw)
+		}
+		if el < 0 || el == TVoid {
+			el = TUint8
+		}
+		return c.TP.GenUnary(TKUnsafePtr, "unsafe.Ptr", el)
+	}
+	if strings.HasPrefix(t, "val:name:") {
+		return c.cppOpaque(t[9:]) // a C++ class result by value
+	}
+	switch t {
+	case "void":
+		return TVoid
+	case "bool":
+		return TBool
+	case "i8":
+		return TInt8
+	case "u8":
+		return TUint8
+	case "i16":
+		return TInt16
+	case "u16":
+		return TUint16
+	case "i32":
+		return TInt32
+	case "u32":
+		return TUint32
+	case "i64":
+		return TInt64
+	case "u64":
+		return TUint64
+	case "f32":
+		return TFloat32
+	case "f64":
+		return TFloat64
+	case "cstr":
+		return TString
+	case "fnptr":
+		ptrT2 := c.TP.Ptr(TUint8, false)
+		return c.TP.OptOf(ptrT2)
+	}
+	if strings.HasPrefix(t, "ptr:") || strings.HasPrefix(t, "cptr:") {
+		isConst := strings.HasPrefix(t, "cptr:")
+		rest := t[4:]
+		if isConst {
+			rest = t[5:]
+		}
+		if rest == "cstr" {
+			ptrT := c.TP.Ptr(TUint8, false)
+			return c.TP.Ptr(ptrT, isConst)
+		}
+		if strings.HasPrefix(rest, "name:") {
+			cppOpaque2 := c.cppOpaque(rest[5:])
+			return c.TP.Ptr(cppOpaque2, isConst)
+		}
+		if strings.HasPrefix(rest, "ptr:name:") {
+			cppOpaque := c.cppOpaque(rest[9:])
+			inner := c.TP.Ptr(cppOpaque, false)
+			optOfT := c.TP.OptOf(inner)
+			return c.TP.Ptr(optOfT, false)
+		}
+		el := c.cppTypeAs(rest, raw)
+		if el < 0 {
+			el = TUint8
+		} else if el == TVoid {
+			el = TUint8
+		}
+		return c.TP.Ptr(el, isConst)
+	}
+	return -1
+}
+
+// cppTypeIsUnsafe implements the table of 32 2.2: scalars, `cstr` and C++
+// references are safe; every pointer (an unsafe.Ptr), function pointers,
+// unknown types, and by-value structs containing pointers require
+// `unsafe(...)` or `unsafe @contract`.
+func (c *const Checker) cppTypeIsUnsafe(t string) bool {
+	if t == "?" || t == "fnptr" {
+		return true
+	}
+	if strings.HasPrefix(t, "name:") {
+		return c.CppStructHasPtr[t[5:]]
+	}
+	if strings.HasPrefix(t, "ref:") || strings.HasPrefix(t, "cref:") {
+		return false // a borrow for the call, or one of `this` (2.5)
+	}
+	// Every pointer without an annotation: an unsafe.Ptr (32 2.2). The
+	// signature cannot tell one object from an array, or say who owns it.
+	return strings.HasPrefix(t, "ptr:") || strings.HasPrefix(t, "cptr:")
+}
+
+// cppCtorKeepsImpl: a constructor that takes a pointer or reference to a
+// class goc can implement (`@implements`) almost always keeps it (an
+// observer, a comparator), and nothing checks that the goc object -- or
+// the temporary subclass a struct argument is wrapped in for the call --
+// outlives the new C++ object. Such a constructor needs unsafe(...).
+func (c *const Checker) cppCtorKeepsImpl(fn CppFunc) bool {
+	for i := 0; i < len(fn.Params); i++ {
+		p := fn.Params[i]
+		name := ""
+		if strings.HasPrefix(p, "ptr:name:") || strings.HasPrefix(p, "ref:name:") {
+			name = p[9:]
+		} else if strings.HasPrefix(p, "cptr:name:") || strings.HasPrefix(p, "cref:name:") {
+			name = p[10:]
+		}
+		if name == "" {
+			continue
+		}
+		if ci, ok := c.CppClassIndex[name]; ok && c.CppClasses[ci].ImplInit != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// cppPhysicallyReadOnly: a const method of a standard container that
+// changes nothing a reference it or another method returned can reach
+// (32 2.4, the toolchain's list): its reference result does not keep the
+// object borrowed exclusively (2.5).
+func (c *const Checker) cppPhysicallyReadOnly(fn *const FuncInfo) bool {
+	if fn.RecvBaseType <= TInvalid || fn.RecvBaseType >= len(c.TP.Types) {
+		return false
+	}
+	cls := c.TP.Types[fn.RecvBaseType].Name
+	if !strings.HasPrefix(cls, "std.") && !strings.HasPrefix(cls, "Cpp.std.") {
+		return false
+	}
+	switch fn.Name {
+	case "size", "empty", "data", "c_str", "length", "capacity", "at", "operator[]", "front", "back":
+		return fn.RecvType > TInvalid && c.TP.Types[fn.RecvType].IsConst
+	}
+	return false
+}
+
+// cppApplyLifetime gives fi (the FuncInfo of C++ entry point qname with
+// manifest parameters params) what its annotations say (32 2.2): a
+// reference result borrows only from the [[clang::lifetimebound]]
+// parameters; a parameter [[clang::lifetime_capture_by(this)]] keeps its
+// borrow in the receiver. Any other capture (by another parameter, or of
+// a value the wrapper copies) is not one goc can follow: the function
+// is unsafe.
+func (c *const Checker) cppApplyLifetime(fi *FuncInfo, qname string, params *const Vec[string]) {
+	key := qname + "|" + strings.Join((*params)[:], ",")
+	lb, hasLB := c.CppLifetime["LB|"+key]
+	cb, hasCB := c.CppLifetime["CB|"+key]
+	if !hasLB && !hasCB {
+		return
+	}
+	fi.ParamNames = Vec[string]{}
+	for i := 0; i < len(fi.ParamTypes); i++ {
+		fi.ParamNames.push("p" + strconv.Itoa(i))
+	}
+	if hasLB {
+		fi.FromParams = Vec[string]{}
+		for _, ix := range strings.Split(lb, ",") {
+			fi.FromParams.push("p" + ix)
+		}
+	}
+	if hasCB {
+		fi.CppCapture = Vec[int]{}
+		for i := 0; i < len(fi.ParamTypes); i++ {
+			fi.CppCapture.push(0)
+		}
+		for _, one := range strings.Split(cb, ",") {
+			colon := strings.Index(one, ":")
+			if colon < 0 {
+				continue
+			}
+			ix, ok := parseCppInt(one[:colon])
+			i := int(ix)
+			if !ok || i < 0 || i >= len(fi.ParamTypes) || i >= len(*params) {
+				continue
+			}
+			p := (*params)[i]
+			isRef := strings.HasPrefix(p, "ref:") || strings.HasPrefix(p, "cref:")
+			if one[colon+1:] == "this" && isRef && fi.RecvType != TInvalid {
+				fi.CppCapture[i] = 1
+			} else {
+				fi.IsUnsafe = true
+			}
+		}
+	}
+}
+
+func (c *const Checker) cppSynthTrustKey(name string, recvClass int, ctorClass int) string {
+	if recvClass >= 0 {
+		return "C:" + c.CppClasses[recvClass].Name
+	}
+	if ctorClass >= 0 {
+		return "C:" + c.CppClasses[ctorClass].Name
+	}
+	return "F:" + name
+}
+
+// cppStdListed is the toolchain's list for the C library and POSIX
+// (32 2.4): 1 = safe, 2 = checked (an argument range checked before the
+// call, panicking outside it), 0 = not listed (an unsafe func). Every
+// entry is safe by its signature too: a pointer parameter still makes the
+// function unsafe.
+func cppStdListed(name string) int {
+	switch name {
+	case "strlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "strnlen", "strcoll",
+		"abs", "labs", "llabs", "puts", "putchar", "getpid", "getppid", "getuid", "geteuid", "getgid", "getegid",
+		"sqrt", "sqrtf", "cbrt", "cbrtf", "hypot", "hypotf", "pow", "powf", "exp", "expf", "exp2", "exp2f", "expm1",
+		"log", "logf", "log2", "log2f", "log10", "log10f", "log1p",
+		"sin", "sinf", "cos", "cosf", "tan", "tanf", "asin", "asinf", "acos", "acosf", "atan", "atanf", "atan2", "atan2f",
+		"sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+		"floor", "floorf", "ceil", "ceilf", "round", "roundf", "trunc", "truncf", "fabs", "fabsf",
+		"fmod", "fmodf", "fmin", "fminf", "fmax", "fmaxf", "copysign", "copysignf", "nan", "erf", "erfc", "tgamma", "lgamma":
+		return 1
+	case "toupper", "tolower", "isalpha", "isdigit", "isalnum", "isspace", "isupper", "islower",
+		"isxdigit", "ispunct", "isprint", "iscntrl", "isgraph", "isblank":
+		return 2 // the argument is EOF or an unsigned char
+	}
+	return 0
+}
+
+// cppCallUnsafe: whether using imported function fid needs unsafe(...) in
+// the package being checked. Safe by signature is not enough: the import
+// that shows it must be `unsafe @trust` (32 2.3), and a function of the C
+// library must be on the toolchain's list instead (2.4). The C++ standard
+// classes goc imports (std.string, std.unique_ptr) have a fixed set of
+// members: that set is the list.
+func (c *const Checker) cppCallUnsafe(fid int) bool {
+	var fn *const FuncInfo = &c.Funcs[fid]
+	if fn.IsUnsafe {
+		return true
+	}
+	if !fn.IsCppImport || fn.CppTrustKey == "" {
+		return false
+	}
+	if strings.HasPrefix(fn.CppTrustKey, "F:") && c.CppSystem[fn.CppTrustKey[2:]] {
+		return cppStdListed(fn.CppTrustKey[2:]) == 0
+	}
+	if strings.HasPrefix(fn.CppTrustKey, "C:std.") {
+		return false
+	}
+	_, ok := c.CppTrust[strconv.Itoa(c.curPkg)+"|"+fn.CppTrustKey]
+	return !ok
+}
+
+// auditTrust classifies, for goc audit, a member of key ("F:name",
+// "C:class") that is safe by its signature: whether the main package may
+// call it outside unsafe, and on what grounds.
+func (c *const Checker) auditTrust(key string) (bool, string) {
+	if strings.HasPrefix(key, "F:") && c.CppSystem[key[2:]] {
+		switch cppStdListed(key[2:]) {
+		case 1:
+			return false, " (list)"
+		case 2:
+			return false, " (list, checked)"
+		}
+		return true, " (C library, not listed)"
+	}
+	if strings.HasPrefix(key, "C:std.") {
+		return false, " (list)"
+	}
+	if _, ok := c.CppTrust[strconv.Itoa(c.Prog.MainPkg)+"|"+key]; ok {
+		return false, " (@trust)"
+	}
+	return true, " (no @trust)"
+}
+
+// cppTrustHint explains why a function safe by its signature is unsafe.
+func (c *const Checker) cppTrustHint(fid int) string {
+	k := c.Funcs[fid].CppTrustKey
+	if strings.HasPrefix(k, "F:") && c.CppSystem[k[2:]] {
+		return ": a C library function not on the toolchain's list (32 2.4)"
+	}
+	return ": its import is not `unsafe @trust` in this package (32 2.3)"
+}
+
+func (c *const Checker) cppFuncIsUnsafe(fn CppFunc) bool {
+	if fn.Variadic {
+		return true
+	}
+	for i := 0; i < len(fn.Params); i++ {
+		if c.cppTypeIsUnsafe(fn.Params[i]) {
+			return true
+		}
+	}
+	return c.cppTypeIsUnsafe(fn.Ret)
+}
+
+// cppBuildConfig merges every package's `//goc:cflags` -D, -U and -std=,
+// and `//goc:cxxstdlib`, into the build's one C/C++ configuration (32 2.16
+// #1, #4): a macro given two values, defined in one package and undefined
+// in another, two standards or two C++ libraries are errors naming both
+// packages, and the toolchain's own macros are reserved. The result is in
+// a fixed order, whatever order the packages come in.
+func (c *Checker) cppBuildConfig(filePkg *map[int]int) Vec[string] {
+	val := map[string]string{} // macro -> "D=value", "D" or "U"
+	who := map[string]string{} // macro -> the package that set it
+	std := ""
+	stdWho := ""
+	lib := ""
+	libWho := ""
+	for fid := 0; fid < len(c.Prog.Tree.Files); fid++ {
+		pkg := c.Prog.Packages[(*filePkg)[fid]].ImportPath
+		at := c.cppDirectiveSpan(fid)
+		for dj := 0; dj < len(c.Prog.Tree.Files[fid].Directives); dj++ {
+			d := c.Prog.Tree.Files[fid].Directives[dj]
+			if strings.HasPrefix(d, "cxxstdlib ") {
+				v := strings.TrimSpace(d[10:])
+				if lib != "" && lib != v && libWho != pkg {
+					c.errorAt(at, "//goc:cxxstdlib "+v+" in "+pkg+", but "+lib+" in "+libWho+": one C++ library per build (32 2.16)")
+				} else if lib == "" {
+					lib = v
+					libWho = pkg
+				}
+				continue
+			}
+			if !strings.HasPrefix(d, "cflags ") {
+				continue
+			}
+			fs := strings.Fields(strings.TrimSpace(d[7:]))
+			for fi := 0; fi < len(fs); fi++ {
+				f := fs[fi]
+				if strings.HasPrefix(f, "-std=") {
+					if std != "" && std != f && stdWho != pkg {
+						c.errorAt(at, f+" in "+pkg+", but "+std+" in "+stdWho+": one language standard per build (32 2.16)")
+					} else if std == "" {
+						std = f
+						stdWho = pkg
+					}
+					continue
+				}
+				if !strings.HasPrefix(f, "-D") && !strings.HasPrefix(f, "-U") {
+					continue
+				}
+				body := f[2:]
+				name := body
+				setting := "D"
+				if f[1] == 'U' {
+					setting = "U"
+				} else if eq := strings.Index(body, "="); eq >= 0 {
+					name = body[:eq]
+					setting = "D=" + body[eq+1:]
+				}
+				if name == "" {
+					continue
+				}
+				if strings.HasPrefix(name, "_LIBCPP_") || strings.HasPrefix(name, "_GLIBCXX_") || strings.HasPrefix(name, "__") {
+					c.errorAt(at, f+" in "+pkg+": the toolchain configures the C++ library; "+name+" is reserved (32 2.16)")
+					continue
+				}
+				if old, ok := val[name]; ok && old != setting {
+					c.errorAt(at, "macro "+name+" is "+cppMacroSetting(setting)+" in "+pkg+" but "+cppMacroSetting(old)+" in "+who[name]+": one configuration per build (32 2.16)")
+					continue
+				}
+				val[name] = setting
+				if _, ok := who[name]; !ok {
+					who[name] = pkg
+				}
+			}
+		}
+	}
+	names := Vec[string]{}
+	for n := range val {
+		names.push(n)
+	}
+	sortStrings(&names)
+	out := Vec[string]{}
+	for i := 0; i < len(names); i++ {
+		s := val[names[i]]
+		if s == "U" {
+			out.push("-U" + names[i])
+		} else if s == "D" {
+			out.push("-D" + names[i])
+		} else {
+			out.push("-D" + names[i] + "=" + s[2:])
+		}
+	}
+	// The standard reaches goc-clang as its own flag: a C++ one applies to
+	// the headers parsed as C++, a C one to those parsed as C.
+	if std != "" {
+		out.push("--goc-std=" + std[5:])
+	}
+	return out
+}
+
+func cppMacroSetting(s string) string {
+	if s == "U" {
+		return "undefined"
+	}
+	if s == "D" {
+		return "defined"
+	}
+	return "defined as " + s[2:]
+}
+
+// cppDirectiveSpan: where to report a file's build directives, its first
+// `import Cpp` (or its first declaration).
+func (c *const Checker) cppDirectiveSpan(fid int) Span {
+	var sp Span
+	for di := 0; di < len(c.Prog.Tree.Files[fid].Decls); di++ {
+		did := c.Prog.Tree.Files[fid].Decls[di]
+		if di == 0 {
+			sp = c.Prog.Tree.Decls[did].Span
+		}
+		if c.Prog.Tree.Decls[did].Kind == DcImport {
+			for ii := 0; ii < len(c.Prog.Tree.Decls[did].Imports); ii++ {
+				if c.Prog.Tree.Decls[did].Imports[ii].IsCpp {
+					return c.Prog.Tree.Decls[did].Imports[ii].Span
+				}
+			}
+		}
+	}
+	return sp
+}
+
+func (c *Checker) loadCppImports() {
+	c.CppFuncs = Vec[CppFunc]{}
+	c.CppFuncIndex = map[string]int{}
+	c.CppFuncIDs = map[string]int{}
+	c.CppConsts = map[string]CppConst{}
+	c.CppStructHasPtr = map[string]bool{}
+	helper := findRepoAsset("bin/goc-clang")
+	bridgeDir := findRepoAsset("bridge/llvm")
+	filePkg := map[int]int{}
+	for pi := 0; pi < len(c.Prog.Packages); pi++ {
+		for fi := 0; fi < len(c.Prog.Packages[pi].FileIDs); fi++ {
+			filePkg[c.Prog.Packages[pi].FileIDs[fi]] = pi
+		}
+	}
+	buildFlags := c.cppBuildConfig(&filePkg)
+	for fid := 0; fid < len(c.Prog.Tree.Files); fid++ {
+		dir := filepath.Dir(c.Prog.Tree.Files[fid].Path)
+		nDecls := len(c.Prog.Tree.Files[fid].Decls)
+		for di := 0; di < nDecls; di++ {
+			did := c.Prog.Tree.Files[fid].Decls[di]
+			if c.Prog.Tree.Decls[did].Kind != DcImport {
+				continue
+			}
+			for ii := 0; ii < len(c.Prog.Tree.Decls[did].Imports); ii++ {
+				spec := c.Prog.Tree.Decls[did].Imports[ii]
+				if !spec.IsCpp {
+					continue
+				}
+				if k, _ := targetKind(c.Prog.Target); isWasmKind(k) {
+					// goc-clang reads headers with the host's layouts; C++ on
+					// WebAssembly comes later (docs/spec 33 6).
+					c.errorAt(c.Prog.Tree.Decls[did].Span, "import Cpp is not supported on a WebAssembly target yet (33 6)")
+					continue
+				}
+				header := spec.Path
+				if !filepath.IsAbs(header) {
+					header = filepath.Join(dir, header)
+				}
+				if _, serr := os.Stat(header); serr != nil {
+					alt := findRepoAsset(spec.Path)
+					if _, aerr := os.Stat(alt); aerr == nil {
+						header = alt
+					}
+				}
+				args := Vec[string]{filepath.Join(dir)}
+				trusted := false
+				for ai := 0; ai < len(c.Prog.Tree.Decls[did].Attrs); ai++ {
+					if c.Prog.Tree.Decls[did].Attrs[ai].Name == "trust" {
+						trusted = true
+					}
+				}
+				pkgKey := strconv.Itoa(filePkg[fid]) + "|"
+				for ai := 0; ai < len(c.Prog.Tree.Decls[did].Attrs); ai++ {
+					if c.Prog.Tree.Decls[did].Attrs[ai].Name == "relocatable" {
+						// `unsafe @relocatable(Cpp.ns.T)`: the program vouches
+						// that memcpy moves this C++ class (15 X3).
+						for _, a := range c.Prog.Tree.Decls[did].Attrs[ai].Args {
+							args = append(args, "-R"+strings.TrimPrefix(strings.TrimSpace(a), "Cpp."))
+						}
+					}
+				}
+				for dj := 0; dj < len(c.Prog.Tree.Files[fid].Directives); dj++ {
+					d := c.Prog.Tree.Files[fid].Directives[dj]
+					if strings.HasPrefix(d, "cflags ") {
+						fs := strings.Fields(strings.TrimSpace(d[7:]))
+						for ai := 0; ai < len(fs); ai++ {
+							args = append(args, fs[ai])
+						}
+					} else if strings.HasPrefix(d, "relocatable ") {
+						// `//goc:relocatable ns.T`: the program vouches that
+						// memcpy moves this C++ class (goc-clang would
+						// otherwise refuse it, conservatively).
+						fs := strings.Fields(strings.TrimSpace(d[12:]))
+						for ai := 0; ai < len(fs); ai++ {
+							args = append(args, "-R"+strings.TrimPrefix(fs[ai], "Cpp."))
+						}
+					} else if strings.HasPrefix(d, "pkg-config ") {
+						name := strings.TrimSpace(d[11:])
+						if !validPkgConfigName(name) {
+							c.errorAt(spec.Span, "//goc:pkg-config "+strconv.Quote(name)+": not a package name")
+							continue
+						}
+						pc := exec.Command("pkg-config", "--cflags", "--", name)
+						if bridgeDir != "" {
+							pcPath := bridgeDir
+							if existing := os.Getenv("PKG_CONFIG_PATH"); existing != "" {
+								pcPath = bridgeDir + ":" + existing
+							}
+							pc.SetEnv("PKG_CONFIG_PATH", pcPath)
+						}
+						if pcout, pcerr := pc.OutputString(); pcerr != nil {
+							c.errorAt(spec.Span, "pkg-config --cflags "+name+": "+pcerr.Error()+"\n"+pcout)
+						} else {
+							fs := strings.Fields(strings.TrimSpace(pcout))
+							for ai := 0; ai < len(fs); ai++ {
+								args = append(args, fs[ai])
+							}
+						}
+					}
+				}
+				// The build's one configuration (32 2.16 #1) after the
+				// package's own flags: the same -D, -U and -std= everywhere.
+				for bi := 0; bi < len(buildFlags); bi++ {
+					args = append(args, buildFlags[bi])
+				}
+				cmdArgs := Vec[string]{}
+				for ai := 0; ai < len(args); ai++ {
+					a := args[ai]
+					if ai == 0 {
+						cmdArgs = append(cmdArgs, "-I"+a)
+					} else {
+						cmdArgs = append(cmdArgs, a)
+					}
+				}
+				cmd := exec.Command(helper, header)
+				cmd.AddArgs(cmdArgs)
+				cmd.AddArgs(c.cppTemplateRequests())
+				cmd.AddArgs(c.cppNameRequests())
+				out, err := cmd.OutputString()
+				if err != nil {
+					c.errorAt(spec.Span, "C++ import failed: "+err.Error()+"\n"+out)
+					continue
+				}
+				lines := strings.Split(out, "\n")
+				for li := 0; li < len(lines); li++ {
+					line := lines[li]
+					if line == "" {
+						continue
+					}
+					parts := strings.Split(line, "|")
+					if len(parts) < 2 {
+						continue
+					}
+					if parts[0] == "R" && len(parts) >= 3 {
+						if ci, ok := c.CppClassIndex[parts[1]]; ok {
+							c.CppClasses[ci].NoMove = parts[2]
+						}
+					} else if parts[0] == "L" && len(parts) >= 2 {
+						c.Prog.Tree.Files[fid].Directives = append(c.Prog.Tree.Files[fid].Directives, "libpath "+parts[1])
+					} else if parts[0] == "W" && len(parts) >= 2 {
+						c.Prog.Tree.Files[fid].Directives = append(c.Prog.Tree.Files[fid].Directives, "bitcode "+parts[1])
+					} else if parts[0] == "Y" {
+						c.CppSystem[parts[1]] = true
+					} else if parts[0] == "H" && len(parts) >= 3 {
+						// One name, one definition in the build (32 2.16 #3).
+						if old, seen := c.CppDefHash[parts[1]]; !seen {
+							c.CppDefHash[parts[1]] = parts[2] + "|" + spec.Path
+						} else if bar := strings.Index(old, "|"); bar > 0 && old[:bar] != parts[2] && old[bar+1:] != spec.Path {
+							c.errorAt(spec.Span, parts[1][2:]+" is defined differently by "+old[bar+1:]+" and "+spec.Path+": one definition per build (32 2.16)")
+						}
+					} else if (parts[0] == "LB" || parts[0] == "CB") && len(parts) >= 4 {
+						c.CppLifetime[parts[0]+"|"+parts[1]+"|"+parts[2]] = parts[3]
+					} else if parts[0] == "C" && len(parts) >= 5 {
+						if trusted {
+							c.CppTrust[pkgKey+"C:"+parts[1]] = true
+						}
+						sz, _ := parseCppInt(parts[2])
+						al, _ := parseCppInt(parts[3])
+						if old, dup := c.CppClassIndex[parts[1]]; !dup {
+							c.CppClassIndex[parts[1]] = len(c.CppClasses)
+							c.CppClasses = append(c.CppClasses, CppClass{Name: parts[1], Size: int(sz), Align: int(al), Flags: parts[4], Header: spec.Path, TypeID: TInvalid})
+						} else if c.CppClasses[old].Size != int(sz) || c.CppClasses[old].Align != int(al) || c.CppClasses[old].Flags != parts[4] {
+							// One name, one definition in the whole build (32
+							// 2.16 #3): two layouts are an ODR violation.
+							c.errorAt(spec.Span, "C++ class "+parts[1]+" is defined differently by "+c.CppClasses[old].Header+" and "+spec.Path+" (32 2.16)")
+						}
+					} else if (parts[0] == "K" || parts[0] == "D" || parts[0] == "X" || parts[0] == "O" || parts[0] == "B" || parts[0] == "I" || parts[0] == "G" || parts[0] == "U" || parts[0] == "Z") && len(parts) >= 3 {
+						ci, cok := c.CppClassIndex[parts[1]]
+						if cok {
+							c.addCppMember(ci, parts, spec.Path)
+						}
+					} else if parts[0] == "S" && len(parts) >= 3 {
+						hasPtr := false
+						if parts[2] != "" {
+							fs := strings.Split(parts[2], ",")
+							for fi := 0; fi < len(fs); fi++ {
+								colon := strings.Index(fs[fi], ":")
+								if colon >= 0 {
+									ft := fs[fi][colon+1:]
+									if strings.HasPrefix(ft, "ptr:") || strings.HasPrefix(ft, "cptr:") || ft == "cstr" || ft == "fnptr" {
+										hasPtr = true
+									}
+								}
+							}
+						}
+						c.CppStructHasPtr[parts[1]] = hasPtr
+					} else if parts[0] == "E" && len(parts) >= 3 {
+						// Enumerators are integer constants: `Cpp.ORT_LOGGING_LEVEL_WARNING`.
+						evs := strings.Split(parts[2], ",")
+						for ei := 0; ei < len(evs); ei++ {
+							eq := strings.Index(evs[ei], "=")
+							if eq <= 0 {
+								continue
+							}
+							en := evs[ei][:eq]
+							if v, vok := parseCppInt(evs[ei][eq+1:]); vok {
+								if _, dup := c.CppConsts[en]; !dup {
+									c.CppConsts[en] = CppConst{Name: en, CType: "int", Value: v}
+								}
+							}
+						}
+					} else if parts[0] == "M" && len(parts) >= 3 {
+						v, vok := parseCppInt(parts[2])
+						if vok {
+							if prev, had := c.CppConsts[parts[1]]; had && prev.Value != v {
+								c.errorAt(spec.Span, "C constant "+parts[1]+" has two values in the imported headers")
+							}
+							c.CppConsts[parts[1]] = CppConst{Name: parts[1], CType: "int", Value: v}
+						}
+					} else if parts[0] == "V" && len(parts) >= 4 {
+						v, vok := parseCppInt(parts[3])
+						if vok {
+							if prev, had := c.CppConsts[parts[1]]; had && prev.Value != v {
+								c.errorAt(spec.Span, "C constant "+parts[1]+" has two values in the imported headers")
+							}
+							c.CppConsts[parts[1]] = CppConst{Name: parts[1], CType: parts[2], Value: v}
+						}
+					} else if parts[0] == "F" && len(parts) >= 5 {
+						if trusted {
+							c.CppTrust[pkgKey+"F:"+parts[1]] = true
+						}
+						var fn CppFunc
+						fn.Header = spec.Path
+						fn.Name = parts[1]
+						fn.Ret = parts[2]
+						if parts[3] != "" {
+							ps := strings.Split(parts[3], ",")
+							for pi := 0; pi < len(ps); pi++ {
+								fn.Params = append(fn.Params, ps[pi])
+							}
+						}
+						fn.Variadic = parts[4] == "1"
+						if len(parts) >= 6 {
+							fn.CSym = parts[5]
+						}
+						fn.FuncID = -1
+						key := fn.Name
+						if _, exists := c.CppFuncIndex[key]; !exists {
+							c.CppFuncIndex[key] = len(c.CppFuncs)
+							c.CppFuncs = append(c.CppFuncs, move fn)
+							c.CppOverloads[key] = Vec[int]{c.CppFuncIndex[key]}
+						} else if fn.CSym != "" && strings.HasPrefix(fn.CSym, "gocw_cx") {
+							// A C++ overload: same name, another signature.
+							nOv := len(c.CppOverloads[key])
+							nv := Vec[int]{}
+							dup := false
+							for oi := 0; oi < nOv; oi++ {
+								x := c.CppOverloads[key][oi]
+								nv.push(x)
+								if c.CppFuncs[x].CSym == fn.CSym {
+									dup = true
+								}
+							}
+							if !dup {
+								nv.push(len(c.CppFuncs))
+								c.CppOverloads[key] = move nv
+								c.CppFuncs = append(c.CppFuncs, move fn)
+							}
+						} else if old := &c.CppFuncs[c.CppFuncIndex[key]]; old.Header != fn.Header && (old.Ret != fn.Ret || strings.Join(old.Params[:], ",") != strings.Join(fn.Params[:], ",")) {
+							// One program-wide C namespace: two headers may
+							// share a declaration, not shadow one (05 P2).
+							msg := "C function " + key + " is declared differently by " + old.Header + " and " + fn.Header
+							c.errorAt(spec.Span, msg)
+						}
+					}
+				}
+			}
+		}
+	}
+	c.synthCppClasses()
+}
+
+// addCppMember records one class member line of a goc-clang manifest.
+func (c *Checker) addCppMember(ci int, parts Vec[string], header string) {
+	switch parts[0] {
+	case "K":
+		if len(parts) >= 4 {
+			var fn CppFunc
+			fn.Header = header
+			fn.Name = c.CppClasses[ci].Name
+			fn.Ret = "void"
+			fn.Params = splitCppParams(parts[2])
+			fn.CSym = parts[3]
+			c.CppClasses[ci].Ctors.push(move fn)
+		}
+	case "D":
+		c.CppClasses[ci].Dtor = parts[2]
+	case "Z":
+		c.CppClasses[ci].Delete = parts[2]
+	case "G":
+		if len(parts) >= 5 {
+			off, _ := parseCppInt(parts[4])
+			fl := ""
+			if len(parts) >= 6 {
+				fl = parts[5]
+			}
+			c.CppClasses[ci].Fields.push(CppField{Name: parts[2], Type: parts[3], Offset: int(off), IsConst: strings.Contains(fl, "c"), IsVolatile: strings.Contains(fl, "v")})
+		}
+	case "U":
+		if len(parts) >= 4 {
+			c.CppClasses[ci].BaseNames.push(parts[2])
+			c.CppClasses[ci].BaseSyms.push(parts[3])
+		}
+	case "X":
+		if len(parts) >= 7 {
+			var fn CppFunc
+			fn.Header = header
+			fn.Name = parts[2]
+			fn.IsConst = parts[3] == "c"
+			fn.Ret = parts[4]
+			fn.Params = splitCppParams(parts[5])
+			fn.CSym = parts[6]
+			c.CppClasses[ci].Methods.push(move fn)
+		}
+	case "O":
+		if len(parts) >= 4 {
+			c.CppClasses[ci].ConvRet.push(parts[2])
+			c.CppClasses[ci].ConvSym.push(parts[3])
+		}
+	case "B":
+		if len(parts) >= 6 {
+			sz, _ := parseCppInt(parts[2])
+			al, _ := parseCppInt(parts[3])
+			c.CppClasses[ci].ImplSize = int(sz)
+			c.CppClasses[ci].ImplAlign = int(al)
+			c.CppClasses[ci].ImplInit = parts[4]
+			c.CppClasses[ci].ImplFini = parts[5]
+		}
+	case "I":
+		if len(parts) >= 8 {
+			idx, _ := parseCppInt(parts[2])
+			var v CppVirtual
+			v.Idx = int(idx)
+			v.Name = parts[3]
+			v.IsConst = parts[4] == "c"
+			v.Pure = parts[5] == "1"
+			v.Ret = parts[6]
+			v.Params = splitCppParams(parts[7])
+			c.CppClasses[ci].Virtuals.push(move v)
+		}
+	}
+}
+
+// RunAudit prints the C/C++ interop audit for the checked package:
+// every Clang-imported function with its safety classification, plus
+// every `unsafe func` the package declares.  A function is safe when its
+// parameters and result are only scalars, bool, or `const char*` (which the
+// compiler converts to a NUL-terminated copy); raw pointers and variadics are
+// unsafe because the callee's bounds are outside the checker.
+func RunAudit(chk *Checker) {
+	safe := 0
+	unsafeN := 0
+	// Every `unsafe @trust` import is an unsafe: what it lets through is
+	// marked "(@trust)" below (32 2.3).
+	for fid := 0; fid < len(chk.Prog.Tree.Files); fid++ {
+		for di := 0; di < len(chk.Prog.Tree.Files[fid].Decls); di++ {
+			did := chk.Prog.Tree.Files[fid].Decls[di]
+			if chk.Prog.Tree.Decls[did].Kind != DcImport {
+				continue
+			}
+			for ai := 0; ai < len(chk.Prog.Tree.Decls[did].Attrs); ai++ {
+				if chk.Prog.Tree.Decls[did].Attrs[ai].Name == "trust" {
+					for ii := 0; ii < len(chk.Prog.Tree.Decls[did].Imports); ii++ {
+						fmt.Println("unsafe @trust at " + filepath.Base(chk.Prog.Tree.Files[fid].Path) + ": import Cpp " + strconv.Quote(chk.Prog.Tree.Decls[did].Imports[ii].Path) + " (its functions take no pointer, view or reference past the call and have no precondition beyond their signature)")
+					}
+				}
+			}
+		}
+	}
+	lastHeader := ""
+	for i := 0; i < len(chk.CppFuncs); i++ {
+		if chk.CppFuncs[i].Header != lastHeader {
+			fmt.Println("C import:", chk.CppFuncs[i].Header)
+			lastHeader = chk.CppFuncs[i].Header
+		}
+		cid, contracted := chk.CppContracts[chk.CppFuncs[i].Name]
+		// A contract still holding raw pointers is unsafe to call too.
+		bad := (!contracted && chk.cppFuncIsUnsafe(chk.CppFuncs[i])) || (contracted && chk.Funcs[cid].IsUnsafe)
+		sig := chk.CppFuncs[i].Ret + " " + chk.CppFuncs[i].Name + "("
+		for pi := 0; pi < len(chk.CppFuncs[i].Params); pi++ {
+			if pi > 0 {
+				sig += ", "
+			}
+			sig += chk.CppFuncs[i].Params[pi]
+		}
+		sig += ")"
+		why := ""
+		if !bad && !contracted {
+			bad, why = chk.auditTrust("F:"+chk.CppFuncs[i].Name)
+		}
+		if bad {
+			unsafeN++
+			fmt.Println("  unsafe"+why, sig)
+		} else if contracted {
+			safe++
+			fmt.Println("  safe   (contract)", sig)
+		} else {
+			safe++
+			fmt.Println("  safe  "+why, sig)
+		}
+	}
+	// The C++ classes the program uses: constructors, methods, data members
+	// it may write pointers into, `Cpp.goc.Delete`, and the subclasses
+	// behind `@implements` and `Cpp.goc.Object`.
+	for ci := 0; ci < len(chk.CppClasses); ci++ {
+		var cl *const CppClass = &chk.CppClasses[ci]
+		if cl.TypeID <= TInvalid {
+			continue
+		}
+		head := "C++ class: " + cl.Name
+		if cl.NoMove != "" {
+			head += " (held in place: contains " + cl.NoMove + ")"
+		}
+		fmt.Println(head)
+		for k := 0; k < len(cl.Ctors); k++ {
+			sig := "ctor " + cl.Name + "(" + strings.Join(cl.Ctors[k].Params, ", ") + ")"
+			if chk.cppFuncIsUnsafe(cl.Ctors[k]) || chk.cppCtorKeepsImpl(cl.Ctors[k]) {
+				unsafeN++
+				fmt.Println("  unsafe", sig)
+			} else if bad, why := chk.auditTrust("C:" + cl.Name); bad {
+				unsafeN++
+				fmt.Println("  unsafe"+why, sig)
+			} else {
+				safe++
+				fmt.Println("  safe  "+why, sig)
+			}
+		}
+		for k := 0; k < len(cl.Methods); k++ {
+			var m *const CppFunc = &cl.Methods[k]
+			sig := "method " + m.Ret + " " + cl.Name + "." + m.Name + "(" + strings.Join(m.Params, ", ") + ")"
+			if chk.cppFuncIsUnsafe(*m) {
+				unsafeN++
+				fmt.Println("  unsafe", sig)
+			} else if bad, why := chk.auditTrust("C:" + cl.Name); bad {
+				unsafeN++
+				fmt.Println("  unsafe"+why, sig)
+			} else {
+				safe++
+				fmt.Println("  safe  "+why, sig)
+			}
+		}
+		for k := 0; k < len(cl.Fields); k++ {
+			f := cl.Fields[k]
+			if strings.HasPrefix(f.Type, "ptr:") || strings.HasPrefix(f.Type, "cptr:") {
+				fmt.Println("  unsafe field", cl.Name+"."+f.Name, f.Type, "(storing a pointer needs unsafe)")
+			}
+		}
+		if cl.Delete != "" {
+			fmt.Println("  unsafe Cpp.goc.Delete(*Cpp." + cl.Name + ")")
+		}
+	}
+	impls := Vec[string]{}
+	for key, ci := range chk.CppImpls {
+		colon := strings.Index(key, ":")
+		if colon < 0 {
+			continue
+		}
+		st, _ := strconv.Atoi(key[:colon])
+		impls.push("@implements: " + chk.TP.TypeName(st) + " -> Cpp." + chk.CppClasses[ci].Name)
+	}
+	for i := 1; i < len(impls); i++ {
+		for j := i; j > 0 && impls[j] < impls[j-1]; j-- {
+			impls[j], impls[j-1] = impls[j-1], impls[j]
+		}
+	}
+	for i := 0; i < len(impls); i++ {
+		fmt.Println(impls[i])
+	}
+	if len(chk.CppContracts) > 0 {
+		for i := 0; i < len(chk.CppFuncs); i++ {
+			id, cok := chk.CppContracts[chk.CppFuncs[i].Name]
+			if !cok {
+				continue
+			}
+			var fi *const FuncInfo = &chk.Funcs[id]
+			sig := "contract: Cpp." + chk.CppFuncs[i].Name + "("
+			if fi.IsUnsafe {
+				sig = "contract (unsafe to call: raw pointers): Cpp." + chk.CppFuncs[i].Name + "("
+			}
+			for pi := 0; pi < len(fi.ParamTypes); pi++ {
+				if pi > 0 {
+					sig += ", "
+				}
+				sig += chk.TP.TypeName(fi.ParamTypes[pi])
+			}
+			sig += ")"
+			if len(fi.ResultTypes) == 1 {
+				sig += " " + chk.TP.TypeName(fi.ResultTypes[0])
+			}
+			fmt.Println(sig)
+		}
+	}
+	// Report unsafe @assume(...) declarations on the audited package's
+	// types (the standard library's are not the program's to answer for).
+	for did := 0; did < len(chk.Prog.Tree.Decls); did++ {
+		var d *const DeclNode = &chk.Prog.Tree.Decls[did]
+		if d.Kind != DcType {
+			continue
+		}
+		if d.Span.File >= 0 && d.Span.File < len(chk.Prog.Tree.Files) && !chk.isMainPkgFile(d.Span.File) {
+			continue
+		}
+		for ai := 0; ai < len(d.Attrs); ai++ {
+			if d.Attrs[ai].Name == "assume" {
+				fmt.Println("unsafe @assume:", d.Name)
+			}
+		}
+	}
+	nsafe := 0
+	for i := 0; i < len(chk.Funcs); i++ {
+		if chk.Funcs[i].IsUnsafe && !strings.HasPrefix(chk.Funcs[i].LinkName, "goc_cpp_") {
+			// Only count user/std unsafe funcs, not auto-synthesized C imports (already counted above).
+			if chk.Funcs[i].PkgID == chk.Prog.MainPkg {
+				nsafe++
+				fmt.Println("unsafe func:", chk.Funcs[i].Name)
+			}
+		}
+		if chk.Funcs[i].ExternSym != "" && !strings.HasPrefix(chk.Funcs[i].LinkName, "goc_cpp_") && chk.Funcs[i].PkgID == chk.Prog.MainPkg {
+			if chk.Funcs[i].IsAsm {
+				fmt.Println("asm func:", chk.Funcs[i].Name, "->", chk.Funcs[i].ExternSym)
+			} else {
+				fmt.Println("extern func:", chk.Funcs[i].Name, "->", chk.Funcs[i].ExternSym)
+			}
+		}
+		if chk.Funcs[i].ExportSym != "" && !chk.Funcs[i].IsMono && chk.Funcs[i].PkgID == chk.Prog.MainPkg {
+			// 31 1.4: an exported function is an entry C may call at any time.
+			fmt.Println("export func:", chk.Funcs[i].Name, "->", chk.Funcs[i].ExportSym)
+		}
+	}
+	nexpr := 0
+	seenUnsafe := map[string]bool{}
+	for eid := 0; eid < len(chk.Prog.Tree.Exprs); eid++ {
+		if chk.Prog.Tree.Exprs[eid].Kind != ExUnsafe {
+			continue
+		}
+		sp := chk.Prog.Tree.Exprs[eid].Span
+		if sp.File >= 0 && sp.File < len(chk.Prog.Tree.Files) {
+			if !chk.isMainPkgFile(sp.File) {
+				continue
+			}
+		}
+		path := ""
+		if sp.File >= 0 && sp.File < len(chk.Prog.Tree.Files) {
+			path = filepath.Base(chk.Prog.Tree.Files[sp.File].Path)
+		}
+		key := path + ":" + strconv.Itoa(sp.Line) + ":" + strconv.Itoa(sp.Col)
+		if seenUnsafe[key] {
+			continue
+		}
+		seenUnsafe[key] = true
+		fmt.Println("unsafe at", key)
+		nexpr++
+	}
+	auditUnsafeFields(chk)
+	fmt.Println("audit:", safe, "safe C functions,", unsafeN, "unsafe C functions,", nsafe, "unsafe funcs,", nexpr, "unsafe expressions")
+}
+
+// auditUnsafeFields lists the fields read inside unsafe(...) in the audited
+// package, and every place the package writes them (29 1.7: an unsafe
+// that relies on a field's invariant puts all writes of that field in the
+// audit).
+func auditUnsafeFields(chk *Checker) {
+	inUnsafe := map[int]bool{}
+	for eid := 0; eid < len(chk.Prog.Tree.Exprs); eid++ {
+		if chk.Prog.Tree.Exprs[eid].Kind == ExUnsafe && auditMainExpr(chk, eid) {
+			markSubExprs(chk, chk.Prog.Tree.Exprs[eid].X, &inUnsafe, 0)
+		}
+	}
+	// The field each selector names, from any function's resolution.
+	fieldOf := map[int]string{}
+	for key, r := range chk.Res {
+		eid := key & 0xffffffff
+		if eid < 0 || eid >= len(chk.Prog.Tree.Exprs) {
+			continue
+		}
+		if r.Kind == ResField && r.ExtraID > TInvalid && chk.Prog.Tree.Exprs[eid].Kind == ExSelector {
+			fieldOf[eid] = chk.TP.TypeName(chk.TP.Underlying(r.ExtraID)) + "." + chk.Prog.Tree.Exprs[eid].Text
+		}
+	}
+	read := map[string]bool{}
+	names := Vec[string]{}
+	for eid, f := range fieldOf {
+		if inUnsafe[eid] && !read[f] {
+			read[f] = true
+			names.push(f)
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	sortStrings(&names)
+	// field + "\x00" + place: every write of a field read in unsafe.
+	wl := Vec[string]{}
+	note := func(f string, sp Span, how string) {
+		if !read[f] || sp.File < 0 || sp.File >= len(chk.Prog.Tree.Files) {
+			return
+		}
+		wl.push(f + "\x00" + how + " at " + filepath.Base(chk.Prog.Tree.Files[sp.File].Path) + ":" + strconv.Itoa(sp.Line) + ":" + strconv.Itoa(sp.Col))
+	}
+	for sid := 0; sid < len(chk.Prog.Tree.Stmts); sid++ {
+		var st *const StmtNode = &chk.Prog.Tree.Stmts[sid]
+		if st.Span.File < 0 || st.Span.File >= len(chk.Prog.Tree.Files) || !chk.isMainPkgFile(st.Span.File) {
+			continue
+		}
+		if st.Kind == StAssign {
+			for _, l := range st.LHS {
+				if f, ok := fieldOf[l]; ok {
+					note(f, chk.Prog.Tree.Exprs[l].Span, "written")
+				}
+			}
+		} else if st.Kind == StIncDec && st.X != NoNode {
+			if f, ok := fieldOf[st.X]; ok {
+				note(f, chk.Prog.Tree.Exprs[st.X].Span, "written")
+			}
+		}
+	}
+	// A field changed in place: through a method or a built-in that writes
+	// its receiver, or by taking a writable pointer to it.
+	for key, r := range chk.Res {
+		eid := key & 0xffffffff
+		if eid < 0 || eid >= len(chk.Prog.Tree.Exprs) || !auditMainExpr(chk, eid) {
+			continue
+		}
+		var e *const ExprNode = &chk.Prog.Tree.Exprs[eid]
+		if e.Kind == ExSelector && e.X != NoNode {
+			f, isField := fieldOf[e.X]
+			if !isField {
+				continue
+			}
+			writesRecv := false
+			if r.Kind == ResMethod && r.TargetID >= 0 && r.TargetID < len(chk.Funcs) {
+				rt := chk.Funcs[r.TargetID].RecvType
+				writesRecv = chk.Funcs[r.TargetID].RecvIsPtr && rt > TInvalid && !chk.TP.Types[rt].IsConst
+			} else if r.Kind == ResBuiltin {
+				switch r.Name {
+				case "Vec.push", "Vec.Pop", "Vec.Insert", "Vec.Remove", "Vec.Truncate", "Vec.Clear", "Vec.Grow", "map.Delete", "map.Take", "map.Clear":
+					writesRecv = true
+				}
+			}
+			if writesRecv {
+				note(f, e.Span, "changed")
+			}
+		} else if e.Kind == ExUnary && e.X != NoNode && r.Type > TInvalid && chk.TP.Types[r.Type].Kind == TKPtr && !chk.TP.Types[r.Type].IsConst {
+			if f, isField := fieldOf[e.X]; isField {
+				note(f, e.Span, "borrowed writable")
+			}
+		}
+	}
+	for key, r := range chk.Res {
+		eid := key & 0xffffffff
+		if eid < 0 || eid >= len(chk.Prog.Tree.Exprs) || chk.Prog.Tree.Exprs[eid].Kind != ExCompLit || !auditMainExpr(chk, eid) {
+			continue
+		}
+		u := chk.TP.Underlying(r.Type)
+		if r.Type <= TInvalid || chk.TP.Types[u].Kind != TKStruct {
+			continue
+		}
+		for i := 0; i < len(chk.Prog.Tree.Exprs[eid].Args); i++ {
+			a := chk.Prog.Tree.Exprs[eid].Args[i]
+			fi := i
+			if chk.Prog.Tree.Exprs[a].Kind == ExKeyValue {
+				fi = chk.getResIn(int(key>>32)-1, a).TargetID
+			}
+			if fi >= 0 && fi < len(chk.TP.Types[u].Fields) {
+				note(chk.TP.TypeName(u)+"."+chk.TP.Types[u].Fields[fi].Name, chk.Prog.Tree.Exprs[a].Span, "set")
+			}
+		}
+	}
+	sortStrings(&wl)
+	for _, f := range names {
+		fmt.Println("unsafe reads field:", f)
+		last := ""
+		for _, line := range wl {
+			if strings.HasPrefix(line, f+"\x00") && line != last {
+				fmt.Println("  " + line[len(f)+1:])
+			}
+			last = line
+		}
+	}
+}
+
+func auditMainExpr(chk *Checker, eid int) bool {
+	sp := chk.Prog.Tree.Exprs[eid].Span
+	return sp.File >= 0 && sp.File < len(chk.Prog.Tree.Files) && chk.isMainPkgFile(sp.File)
+}
+
+func markSubExprs(chk *Checker, eid int, set *map[int]bool, depth int) {
+	if eid == NoNode || eid < 0 || eid >= len(chk.Prog.Tree.Exprs) || depth > 200 {
+		return
+	}
+	(*set)[eid] = true
+	var e *const ExprNode = &chk.Prog.Tree.Exprs[eid]
+	if e.Kind == ExFuncLit {
+		return
+	}
+	markSubExprs(chk, e.X, set, depth+1)
+	markSubExprs(chk, e.Y, set, depth+1)
+	markSubExprs(chk, e.Z, set, depth+1)
+	for i := 0; i < len(e.Args); i++ {
+		markSubExprs(chk, e.Args[i], set, depth+1)
+	}
+}
+
+func sortStrings(v *Vec[string]) {
+	for i := 1; i < len(*v); i++ {
+		for j := i; j > 0 && (*v)[j] < (*v)[j-1]; j-- {
+			t := (*v)[j]
+			(*v)[j] = (*v)[j-1]
+			(*v)[j-1] = t
+		}
+	}
+}
+
+func (c *const Checker) isMainPkgFile(fid int) bool {
+	if c.Prog.MainPkg < 0 || c.Prog.MainPkg >= len(c.Prog.Packages) {
+		return true
+	}
+	for i := 0; i < len(c.Prog.Packages[c.Prog.MainPkg].FileIDs); i++ {
+		if c.Prog.Packages[c.Prog.MainPkg].FileIDs[i] == fid {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Checker) cppContractTypeMatches(gocT int, cStr string) bool {
+	u := c.TP.Underlying(gocT)
+	if u == TInvalid {
+		return false
+	}
+	if cStr == "cstr" && u == TString {
+		return true
+	}
+	if cStr == "fnptr" {
+		uk := c.TP.Types[u].Kind
+		if uk == TKPtr || uk == TKOpt || uk == TKUnsafePtr || u == TInt || u == TInt64 || u == TUintptr {
+			return true
+		}
+		return false
+	}
+	if c.TP.Types[u].Kind == TKUnsafePtr && (strings.HasPrefix(cStr, "ptr:") || strings.HasPrefix(cStr, "cptr:")) {
+		return true // a raw pointer stays one: the contract is an unsafe func
+	}
+	if cStr == "ptr:void" || cStr == "cptr:void" {
+		uk := c.TP.Types[u].Kind
+		if cStr == "ptr:void" && c.cppContractPtrIsConst(u) {
+			return false // C may write through a `void*`: not a read-only pointer
+		}
+		return uk == TKPtr || uk == TKOpt || uk == TKUnsafePtr
+	}
+	mt := c.cppTypeAs(cStr, false)
+	if mt < 0 {
+		return false
+	}
+	if u == mt {
+		return true
+	}
+	if (mt == TInt && u == TInt64) || (mt == TInt64 && u == TInt) ||
+		(mt == TUint && u == TUint64) || (mt == TUint64 && u == TUint) {
+		return true
+	}
+	// Allow ?*T to match *T (nullable pointer out-param or handle). A
+	// read-only goc pointer binds only a `const` C pointer: C writes
+	// through a plain one.
+	if c.TP.Types[u].Kind == TKOpt && c.TP.Types[mt].Kind == TKPtr {
+		inner := c.TP.Underlying(c.TP.Types[u].Elem)
+		if inner == mt {
+			return true
+		}
+		if c.TP.Types[inner].Kind == TKPtr && c.TP.Types[mt].Elem == c.TP.Types[inner].Elem &&
+			(!c.TP.Types[inner].IsConst || c.TP.Types[mt].IsConst) {
+			return true
+		}
+	}
+	// *T binds `T*` and `const T*`; *const T binds only `const T*`.
+	if c.TP.Types[u].Kind == TKPtr && c.TP.Types[mt].Kind == TKPtr {
+		if c.TP.Types[u].Elem == c.TP.Types[mt].Elem && (!c.TP.Types[u].IsConst || c.TP.Types[mt].IsConst) {
+			return true
+		}
+		// `char**` and the like: **int8 / **uint8, the same way down.
+		ue := c.TP.Underlying(c.TP.Types[u].Elem)
+		me := c.TP.Underlying(c.TP.Types[mt].Elem)
+		if c.TP.Types[ue].Kind == TKPtr && c.TP.Types[me].Kind == TKPtr &&
+			(!c.TP.Types[u].IsConst || c.TP.Types[mt].IsConst) &&
+			(!c.TP.Types[ue].IsConst || c.TP.Types[me].IsConst) {
+			a := c.TP.Underlying(c.TP.Types[ue].Elem)
+			b := c.TP.Underlying(c.TP.Types[me].Elem)
+			if a == b || ((a == TInt8 || a == TUint8) && (b == TInt8 || b == TUint8)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// cppContractPtrIsConst: a read-only goc pointer (or ?*const T).
+func (c *const Checker) cppContractPtrIsConst(u int) bool {
+	if c.TP.Types[u].Kind == TKOpt {
+		u = c.TP.Underlying(c.TP.Types[u].Elem)
+	}
+	return c.TP.Types[u].Kind == TKPtr && c.TP.Types[u].IsConst
+}
+
+// cppContractTypeIsRaw: a contract parameter or result the contract cannot
+// type: a C function pointer, an UnsafePtr, a pointer to a pointer (`char**`
+// out-params), or a byte pointer standing for C `void*` (a callback's
+// context). A contract with one is unsafe to call: a typed `*T` (one
+// T, or an opaque C handle) is what the contract vouches for.
+func (c *const Checker) cppContractTypeIsRaw(t int, cStr string) bool {
+	if cStr == "fnptr" || cStr == "?" {
+		return true
+	}
+	u := c.TP.Underlying(t)
+	if u <= TInvalid {
+		return false
+	}
+	k := c.TP.Types[u].Kind
+	if k == TKUnsafePtr {
+		return true
+	}
+	if k == TKOpt {
+		u = c.TP.Underlying(c.TP.Types[u].Elem)
+		k = c.TP.Types[u].Kind
+	}
+	if k != TKPtr {
+		return false
+	}
+	e := c.TP.Underlying(c.TP.Types[u].Elem)
+	if e <= TInvalid {
+		return true
+	}
+	ek := c.TP.Types[e].Kind
+	if ek == TKOpt {
+		// `*?*T`: an out-parameter for one handle (`sqlite3**`), the
+		// contract's 2.13 reading of each `T*` in turn. A byte or a
+		// pointer behind it is still a buffer or an array.
+		inner := c.TP.Underlying(c.TP.Types[e].Elem)
+		if inner > TInvalid && c.TP.Types[inner].Kind == TKPtr {
+			h := c.TP.Underlying(c.TP.Types[inner].Elem)
+			hk := c.TP.Types[h].Kind
+			return h <= TInvalid || hk == TKPtr || hk == TKUnsafePtr || hk == TKOpt || h == TUint8 || h == TInt8
+		}
+		return true
+	}
+	if ek == TKPtr || ek == TKUnsafePtr {
+		return true
+	}
+	return (cStr == "ptr:void" || cStr == "cptr:void") && (e == TUint8 || e == TInt8)
+}
+
+// registerCppContract handles `unsafe @contract func Cpp.f(p []const T) R`.
+// The slice lowers to the C `const T*` and `size_t`/`int` pair, so the ordinary
+// extern wrapper (which already marshals slices) can call the C symbol.  The
+// declaration is checked against the Clang manifest before it is accepted.
+func (c *Checker) registerCppContract(did int, sym string) {
+	isContract := false
+	isUnsafe := c.Prog.Tree.Decls[did].IsUnsafe
+	for ai := 0; ai < len(c.Prog.Tree.Decls[did].Attrs); ai++ {
+		var attr *const Attr = &c.Prog.Tree.Decls[did].Attrs[ai]
+		if attr.Name == "contract" {
+			isContract = true
+			if attr.IsUnsafe {
+				isUnsafe = true
+			}
+		}
+	}
+	if !isUnsafe {
+		c.errorAt(c.Prog.Tree.Decls[did].Span, "@contract must be unsafe")
+	}
+	if !isContract {
+		c.errorAt(c.Prog.Tree.Decls[did].Span, "a Cpp.function declaration needs @contract")
+		return
+	}
+	idx, ok := c.CppFuncIndex[sym]
+	if !ok {
+		c.errorAt(c.Prog.Tree.Decls[did].Span, "contract for unknown C function "+sym)
+		return
+	}
+	// An index, not a view: an element moved out of CppFuncs would be lost.
+	manifestID := idx
+	if c.CppFuncs[manifestID].Variadic {
+		c.errorAt(c.Prog.Tree.Decls[did].Span, "contract cannot bind variadic C function "+sym)
+		return
+	}
+	csym := sym
+	if c.CppFuncs[manifestID].CSym != "" {
+		csym = c.CppFuncs[manifestID].CSym
+	}
+	fi := FuncInfo{
+		ID:        len(c.Funcs),
+		PkgID:     c.curPkg,
+		FileID:    c.curFile,
+		DeclID:    did,
+		Name:      sym,
+		LinkName:  "goc_cpp_contract_" + csym,
+		ExternSym: csym,
+		Body:      NoNode,
+		Checked:   true,
+	}
+	c.populateFuncSig(&fi, did)
+	cCount := 0
+	for pi := 0; pi < len(fi.ParamTypes); pi++ {
+		if c.TP.Types[fi.ParamTypes[pi]].Kind == TKSlice {
+			cCount += 2
+		} else {
+			cCount++
+		}
+	}
+	// A C++ overload set: the overload with that many parameters whose
+	// types match the contract's best; two equally good ones are ambiguous
+	// (the first one with the count used to be taken).
+	// `_, has` then an index: a stage-0 seed's `v, ok := m[k]` of a Vec
+	// emptied the entry, losing the overloads for the next call.
+	if _, has := c.CppOverloads[sym]; has && len(c.CppOverloads[sym]) > 1 {
+		nOv := len(c.CppOverloads[sym])
+		best := -1
+		bestScore := -1
+		tie := false
+		for oi := 0; oi < nOv; oi++ {
+			ov := c.CppOverloads[sym][oi]
+			if len(c.CppFuncs[ov].Params) != cCount || c.CppFuncs[ov].Variadic {
+				continue
+			}
+			score := c.contractScore(&fi, ov)
+			if score > bestScore {
+				best, bestScore, tie = ov, score, false
+			} else if score == bestScore {
+				tie = true
+			}
+		}
+		if tie {
+			c.errorAt(c.Prog.Tree.Decls[did].Span, "contract for "+sym+" matches several C++ overloads with "+strconv.Itoa(cCount)+" parameters equally well; give the parameter types exactly")
+			return
+		}
+		if best >= 0 {
+			manifestID = best
+			if c.CppFuncs[manifestID].CSym != "" {
+				fi.ExternSym = c.CppFuncs[manifestID].CSym
+				fi.LinkName = "goc_cpp_contract_" + c.CppFuncs[manifestID].CSym
+			}
+		}
+	}
+	if cCount != len(c.CppFuncs[manifestID].Params) {
+		c.errorAt(c.Prog.Tree.Decls[did].Span, "contract parameter count does not match C function "+sym)
+		return
+	}
+	fi.ParamCStr = Vec[int]{}
+	fi.ParamLenBits = Vec[int]{}
+	mIdx := 0
+	for pi := 0; pi < len(fi.ParamTypes); pi++ {
+		pt := fi.ParamTypes[pi]
+		if c.TP.Types[pt].Kind == TKSlice {
+			pC := c.CppFuncs[manifestID].Params[mIdx]
+			lenC := c.CppFuncs[manifestID].Params[mIdx+1]
+			isConstSlice := c.TP.Types[pt].IsConst
+			isCPtr := strings.HasPrefix(pC, "ptr:")
+			isCCPtr := strings.HasPrefix(pC, "cptr:") || pC == "cstr"
+			if !isCPtr && !isCCPtr {
+				c.errorAt(c.Prog.Tree.Decls[did].Span, "contract slice parameter does not match C pointer in "+sym)
+				return
+			}
+			if isConstSlice && isCPtr {
+				// C may write through `T*`: a read-only view cannot bind it
+				// (a writable []T may bind `const T*`).
+				c.errorAt(c.Prog.Tree.Decls[did].Span, "read-only slice in @contract cannot bind writable C pointer in "+sym)
+				return
+			}
+			// Check element type against C pointee (unless C pointee is void)
+			cElemStr := "u8"
+			if isCPtr {
+				cElemStr = pC[4:]
+			} else if strings.HasPrefix(pC, "cptr:") {
+				cElemStr = pC[5:]
+			}
+			if cElemStr != "void" {
+				cElemT := c.cppType(cElemStr)
+				gocElemT := c.TP.Underlying(c.TP.Types[pt].Elem)
+				okElem := gocElemT == cElemT ||
+					(cElemT == TInt64 && gocElemT == TInt) || (cElemT == TInt && gocElemT == TInt64) ||
+					(cElemT == TUint64 && gocElemT == TUint) || (cElemT == TUint && gocElemT == TUint64) ||
+					(cElemT == TInt8 && gocElemT == TUint8) || (cElemT == TUint8 && gocElemT == TInt8)
+				if !okElem {
+					c.errorAt(c.Prog.Tree.Decls[did].Span, "contract slice element type does not match C function "+sym)
+					return
+				}
+			}
+			lenBits := 64
+			if lenC == "i32" || lenC == "u32" {
+				lenBits = 32
+			} else if lenC != "i64" && lenC != "u64" {
+				c.errorAt(c.Prog.Tree.Decls[did].Span, "contract slice length parameter must match C integer length in "+sym)
+				return
+			}
+			fi.ParamCStr = append(fi.ParamCStr, 0)
+			fi.ParamLenBits = append(fi.ParamLenBits, lenBits)
+			mIdx += 2
+			continue
+		}
+		if !c.cppContractTypeMatches(pt, c.CppFuncs[manifestID].Params[mIdx]) {
+			c.errorAt(c.Prog.Tree.Decls[did].Span, "contract parameter "+strconv.Itoa(pi+1)+" does not match C function "+sym)
+			return
+		}
+		if c.cppContractTypeIsRaw(pt, c.CppFuncs[manifestID].Params[mIdx]) {
+			fi.IsUnsafe = true
+		}
+		cs := 0
+		if mIdx < len(c.CppFuncs[manifestID].Params) && c.CppFuncs[manifestID].Params[mIdx] == "cstr" && pt == TString {
+			cs = 1
+		}
+		fi.ParamCStr = append(fi.ParamCStr, cs)
+		fi.ParamLenBits = append(fi.ParamLenBits, 0)
+		mIdx++
+	}
+	resCStr := false
+	if c.CppFuncs[manifestID].Ret != "void" {
+		rt := TInvalid
+		if len(fi.ResultTypes) == 1 {
+			rt = fi.ResultTypes[0]
+		}
+		if len(fi.ResultTypes) == 1 && rt == TString && (c.CppFuncs[manifestID].Ret == "cstr" || c.CppFuncs[manifestID].Ret == "cptr:u8" || c.CppFuncs[manifestID].Ret == "cptr:i8") {
+			resCStr = true
+		} else if len(fi.ResultTypes) != 1 || !c.cppContractTypeMatches(rt, c.CppFuncs[manifestID].Ret) {
+			c.errorAt(c.Prog.Tree.Decls[did].Span, "contract result does not match C function "+sym)
+			return
+		}
+	} else if len(fi.ResultTypes) != 0 {
+		c.errorAt(c.Prog.Tree.Decls[did].Span, "contract result does not match C function "+sym)
+		return
+	}
+	fi.ResultCStr = resCStr
+	if !resCStr && len(fi.ResultTypes) == 1 && c.cppContractTypeIsRaw(fi.ResultTypes[0], c.CppFuncs[manifestID].Ret) {
+		fi.IsUnsafe = true
+	}
+	if !c.Prog.Tree.Decls[did].IsUnsafe {
+		// 30 3.5: a contract whose signature has unsafe.Ptr says so itself.
+		hasRaw := false
+		for pi := 0; pi < len(fi.ParamTypes); pi++ {
+			if pt := fi.ParamTypes[pi]; pt > TInvalid && c.TP.Types[c.TP.Underlying(pt)].Kind == TKUnsafePtr {
+				hasRaw = true
+			}
+		}
+		for ri := 0; ri < len(fi.ResultTypes); ri++ {
+			if rt := fi.ResultTypes[ri]; rt > TInvalid && c.TP.Types[c.TP.Underlying(rt)].Kind == TKUnsafePtr {
+				hasRaw = true
+			}
+		}
+		if hasRaw {
+			c.errorAt(c.Prog.Tree.Decls[did].Span, "a contract whose signature has unsafe.Ptr is declared unsafe func (30 3.5)")
+		}
+	}
+	fiID := len(c.Funcs)
+	fi.ID = fiID
+	c.Funcs = append(c.Funcs, move fi)
+	c.CppContracts[sym] = fiID
+}
+
+// cppFuncID synthesizes (once) a FuncInfo for a manifest function.
+func (c *Checker) cppFuncID(name string) int {
+	if id, ok := c.CppContracts[name]; ok {
+		return id
+	}
+	if id, ok := c.CppFuncIDs[name]; ok {
+		return id
+	}
+	idx, ok := c.CppFuncIndex[name]
+	if !ok {
+		return -1
+	}
+	return c.cppFuncIDAt(idx, name)
+}
+
+// cppFuncIDAt is the FuncInfo of manifest function CppFuncs[idx], made on
+// first use; key caches it (a name, or name#idx for an overload).
+func (c *Checker) cppFuncIDAt(idx int, key string) int {
+	if id, ok := c.CppFuncIDs[key]; ok {
+		return id
+	}
+	name := key
+	if c.CppFuncs[idx].Variadic {
+		return -1
+	}
+	paramTypes := Vec[int]{}
+	paramVars := Vec[int]{}
+	paramCStr := Vec[int]{}
+	paramAny := Vec[int]{}
+	for i := 0; i < len(c.CppFuncs[idx].Params); i++ {
+		pt := c.cppType(c.CppFuncs[idx].Params[i])
+		if pt < 0 {
+			return -1
+		}
+		if c.CppFuncs[idx].Params[i] == "ptr:void" {
+			paramAny = append(paramAny, 1)
+		} else if c.CppFuncs[idx].Params[i] == "cptr:void" {
+			paramAny = append(paramAny, 2)
+		} else {
+			paramAny = append(paramAny, 0)
+		}
+		paramTypes = append(paramTypes, pt)
+		paramVars = append(paramVars, 0)
+		if c.CppFuncs[idx].Params[i] == "cstr" {
+			paramCStr = append(paramCStr, 1)
+		} else {
+			paramCStr = append(paramCStr, 0)
+		}
+	}
+	results := Vec[int]{}
+	resultCStr := false
+	if c.CppFuncs[idx].Ret != "void" {
+		rt := c.cppType(c.CppFuncs[idx].Ret)
+		if rt < 0 || (strings.HasPrefix(c.CppFuncs[idx].Ret, "val:") && c.TP.Types[rt].CppSize <= 0) {
+			return -1
+		}
+		results = append(results, rt)
+		resultCStr = c.CppFuncs[idx].Ret == "cstr"
+	}
+	ft := c.TP.FuncOf(paramTypes, paramVars, results, false)
+	id := len(c.Funcs)
+	extSym := c.CppFuncs[idx].Name
+	if c.CppFuncs[idx].CSym != "" {
+		extSym = c.CppFuncs[idx].CSym
+	}
+	fi := FuncInfo{
+		ID:          id,
+		PkgID:       c.curPkg,
+		Name:        c.CppFuncs[idx].Name,
+		LinkName:    "goc_cpp_wrap_" + cppLinkSafe(c.CppFuncs[idx].Name, idx),
+		ExternSym:   extSym,
+		ParamTypes:  move paramTypes,
+		ParamIsVar:  move paramVars,
+		ResultTypes: move results,
+		ParamCStr:   move paramCStr,
+		ParamAnyPtr: move paramAny,
+		CppCtor:     strings.HasPrefix(c.CppFuncs[idx].Ret, "val:"),
+		ResultCStr:  resultCStr,
+		IsUnsafe:    c.cppFuncIsUnsafe(c.CppFuncs[idx]),
+		IsCppImport: true,
+		CppTrustKey: "F:" + c.CppFuncs[idx].Name,
+		FuncType:    ft,
+		Body:        NoNode,
+		Checked:     true,
+	}
+	c.cppApplyLifetime(&fi, c.CppFuncs[idx].Name, &c.CppFuncs[idx].Params)
+	c.Funcs = append(c.Funcs, move fi)
+	c.CppFuncIDs[name] = id
+	return id
+}
+
+// cppLinkSafe makes an LLVM-safe symbol part from a C++ name such as
+// `geo.TotalArea` or `twice[int32]`; overloads get their manifest index.
+func cppLinkSafe(name string, idx int) string {
+	out := ""
+	plain := true
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
+			out += name[i : i+1]
+		} else {
+			out += "_"
+			if ch != '.' {
+				plain = false
+			}
+		}
+	}
+	if !plain || strings.Contains(name, ".") {
+		out += "_" + strconv.Itoa(idx)
+	}
+	return out
+}
+
+// cppNameKnown reports whether `Cpp.<path>` names something imported.
+func (c *const Checker) cppNameKnown(path string) bool {
+	if _, ok := c.CppFuncIndex[path]; ok {
+		return true
+	}
+	if _, ok := c.CppContracts[path]; ok {
+		return true
+	}
+	if _, ok := c.CppConsts[path]; ok {
+		return true
+	}
+	return path == "goc.cstrs" || path == "goc.Object" || path == "goc.Delete" || c.cppCtorClass(path) >= 0
+}
+
+// checkCppBuiltin checks `Cpp.goc.Object(v)` (an owned C++ object for a
+// struct value that implements a C++ class) and `Cpp.goc.Delete(p)`
+// (`delete p` for a pointer C++ handed over, in unsafe).
+func (c *Checker) checkCppBuiltin(eid int, path string) int {
+	funID := c.Prog.Tree.Exprs[eid].X
+	sp := c.Prog.Tree.Exprs[eid].Span
+	if len(c.Prog.Tree.Exprs[eid].Args) != 1 {
+		c.errorAt(sp, "Cpp."+path+" takes one argument")
+		return TInvalid
+	}
+	ax := c.Prog.Tree.Exprs[eid].Args[0]
+	at := c.checkExpr(ax, TInvalid)
+	if path == "goc.Delete" {
+		if !c.unsafeOK() {
+			c.errorAt(sp, "Cpp.goc.Delete outside unsafe(...)")
+		}
+		cls := -1
+		if at > TInvalid && c.TP.Types[at].Kind == TKPtr {
+			if ci := c.TP.Types[c.TP.Types[at].Elem].CppClass; ci > 0 && c.CppClasses[ci-1].Delete != "" {
+				cls = ci - 1
+			}
+		}
+		if cls < 0 {
+			c.errorAt(sp, "Cpp.goc.Delete needs a pointer to a C++ class with a public destructor")
+			return TInvalid
+		}
+		c.setRes(funID, ExprResolution{Kind: ResBuiltin, Type: TVoid, Name: "cpp.delete", ExtraID: cls})
+		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TVoid, Name: "cpp.delete", ExtraID: cls})
+		return TVoid
+	}
+	cls := -1
+	n := 0
+	for ci := 0; ci < len(c.CppClasses); ci++ {
+		if _, ok := c.CppImpls[strconv.Itoa(at)+":"+strconv.Itoa(ci)]; ok {
+			cls = ci
+			n++
+		}
+	}
+	if n != 1 {
+		c.errorAt(sp, "Cpp.goc.Object needs a value of a struct with exactly one @implements(Cpp.T)")
+		return TInvalid
+	}
+	t := c.cppObjectType(at, cls)
+	c.setRes(funID, ExprResolution{Kind: ResBuiltin, Type: t, Name: "cpp.object", ExtraID: cls})
+	c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: t, Name: "cpp.object", ExtraID: cls})
+	return t
+}
+
+// cppCtorClass is the class `Cpp.ns.T.T` constructs, or -1.
+func (c *const Checker) cppCtorClass(path string) int {
+	dot := strings.LastIndex(path, ".")
+	if dot < 0 {
+		return -1
+	}
+	cls := path[:dot]
+	ci, ok := c.CppClassIndex[cls]
+	if !ok {
+		return -1
+	}
+	unq := cls
+	if d2 := strings.LastIndex(cls, "."); d2 >= 0 {
+		unq = cls[d2+1:]
+	}
+	if path[dot+1:] != unq {
+		return -1
+	}
+	return ci
+}
+
+// cppCallee picks the function a call of `Cpp.<path>` with nArgs arguments
+// means (nArgs < 0: any): a C function or contract, a C++ overload with
+// that many parameters, or a constructor.  C++ overloads are told apart by
+// their number of parameters; the first declared wins a tie.
+func (c *Checker) cppCallee(path string, nArgs int) int {
+	if ci := c.cppCtorClass(path); ci >= 0 {
+		var ids *const Vec[int] = &c.CppClasses[ci].CtorIDs
+		for k := 0; k < len(ids); k++ {
+			if nArgs < 0 || len(c.Funcs[ids[k]].ParamTypes) == nArgs {
+				return ids[k]
+			}
+		}
+		return -1
+	}
+	nOv := len(c.CppOverloads[path])
+	if nOv > 1 && nArgs >= 0 {
+		cands := Vec[int]{}
+		for oi := 0; oi < nOv; oi++ {
+			idx := c.CppOverloads[path][oi]
+			if len(c.CppFuncs[idx].Params) == nArgs {
+				if id := c.cppFuncIDAt(idx, path+"#"+strconv.Itoa(idx)); id >= 0 {
+					cands.push(id)
+				}
+			}
+		}
+		if len(cands) == 1 {
+			return cands[0]
+		}
+		if len(cands) > 1 && c.cppCallEid >= 0 {
+			return c.cppPickOverload(c.cppCallEid, cands)
+		}
+		if len(cands) > 1 {
+			return cands[0]
+		}
+	}
+	return c.cppFuncID(path)
+}
+
+// cppPickOverload chooses among C++ overloads with the call's number of
+// arguments by how well each argument fits: the same type, the same bits
+// (`int` for `int64_t`), an untyped constant, then a C++ conversion (a
+// string for `const Slice&`).  The first declared wins a tie.
+func (c *Checker) cppPickOverload(eid int, cands Vec[int]) int {
+	nArgs := len(c.Prog.Tree.Exprs[eid].Args)
+	argTs := Vec[int]{}
+	// The arguments are checked again against the chosen overload's
+	// parameters; an error found here would be reported twice (05 P2).
+	nErr := len(c.Errors)
+	for i := 0; i < nArgs; i++ {
+		argTs.push(c.checkExpr(c.Prog.Tree.Exprs[eid].Args[i], TInvalid))
+	}
+	if len(c.Errors) > nErr {
+		kept := Vec[string]{}
+		for i := 0; i < nErr; i++ {
+			kept = append(kept, c.Errors[i])
+		}
+		c.Errors = move kept
+	}
+	best := -1
+	bestScore := -1
+	for k := 0; k < len(cands); k++ {
+		if len(c.Funcs[cands[k]].ParamTypes) != nArgs {
+			continue
+		}
+		score := 0
+		ok := true
+		for i := 0; i < nArgs && ok; i++ {
+			at := argTs[i]
+			pt := c.Funcs[cands[k]].ParamTypes[i]
+			_, convOK := c.cppArgConv(at, pt) // stage 0 has no `else if x := ...;`
+			if at == pt {
+				score += 4
+			} else if c.cppScalarSame(pt, at) {
+				score += 3
+			} else if c.TP.IsUntyped(at) && c.basicKind(pt) != TInvalid && at != TUntypedString {
+				// `f(2.5)` prefers f(double) to f(int): a constant of the
+				// parameter's own kind scores higher.
+				score += 2
+				if (at == TUntypedFloat) == c.TP.IsFloat(pt) {
+					score++
+				}
+			} else if convOK {
+				score += 1
+			} else if i < len(c.Funcs[cands[k]].ParamAnyPtr) && c.Funcs[cands[k]].ParamAnyPtr[i] != 0 && c.anyPtrArgOK(at, c.Funcs[cands[k]].ParamAnyPtr[i] == 2) {
+				score += 1
+			} else if at > TInvalid && c.assignableTo(c.Prog.Tree.Exprs[eid].Args[i], at, pt) {
+				score += 2
+			} else {
+				ok = false
+			}
+		}
+		if ok && score > bestScore {
+			best = cands[k]
+			bestScore = score
+		}
+	}
+	if best < 0 {
+		return cands[0]
+	}
+	return best
+}
+
+// checkCppCall checks a call of `Cpp.<path>(...)` that needs C++
+// resolution; handled is false for an ordinary C call.
+func (c *Checker) checkCppCall(eid int, path string) (int, bool) {
+	funID := c.Prog.Tree.Exprs[eid].X
+	nArgs := len(c.Prog.Tree.Exprs[eid].Args)
+	nTArgs := len(c.Prog.Tree.Exprs[eid].TypeArgs)
+	if path == "goc.cstrs" {
+		if nArgs != 1 {
+			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "Cpp.goc.cstrs takes one []string")
+			return TInvalid, true
+		}
+		ax := c.Prog.Tree.Exprs[eid].Args[0]
+		want := c.TP.Slice(TString, true)
+		xt := c.checkExpr(ax, want)
+		c.checkAssign(ax, xt, want, "argument")
+		t := c.cppCStrs()
+		c.setRes(funID, ExprResolution{Kind: ResBuiltin, Type: t, Name: "cpp.cstrs"})
+		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: t, Name: "cpp.cstrs"})
+		return t, true
+	}
+	if path == "goc.Object" || path == "goc.Delete" {
+		return c.checkCppBuiltin(eid, path), true
+	}
+	name := path
+	if nTArgs > 0 {
+		name += "["
+		for ti := 0; ti < nTArgs; ti++ {
+			var tn *const TypeNode = &c.Prog.Tree.Types[c.Prog.Tree.Exprs[eid].TypeArgs[ti]]
+			if ti > 0 {
+				name += ","
+			}
+			name += tn.Name
+		}
+		name += "]"
+	}
+	if nTArgs == 0 && len(c.CppOverloads[path]) <= 1 && c.cppCtorClass(path) < 0 {
+		return TInvalid, false
+	}
+	c.cppCallEid = eid
+	fid := c.cppCallee(name, nArgs)
+	c.cppCallEid = -1
+	if fid < 0 {
+		if nTArgs > 0 {
+			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "no C++ instantiation Cpp."+name+" (template arguments must be scalar types)")
+		} else {
+			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "no C++ overload or constructor Cpp."+path+" takes "+strconv.Itoa(nArgs)+" arguments")
+		}
+		return TInvalid, true
+	}
+	c.setRes(funID, ExprResolution{Kind: ResFunc, Type: c.Funcs[fid].FuncType, TargetID: fid})
+	return c.checkDirectCallArgs(eid, fid, ResFunc), true
+}
+
+// cppDefaultCtor is the wrapper of class type tid's default constructor,
+// or "".
+func (c *const Checker) cppDefaultCtor(tid int) string {
+	ci := c.TP.Types[tid].CppClass
+	if ci <= 0 {
+		return ""
+	}
+	n := len(c.CppClasses[ci-1].Ctors)
+	for k := 0; k < n; k++ {
+		if len(c.CppClasses[ci-1].Ctors[k].Params) == 0 {
+			return c.CppClasses[ci-1].Ctors[k].CSym
+		}
+	}
+	return ""
+}
+
+// contractScore counts the contract's parameters whose types are the C++
+// overload ov's (a slice stands for a pointer and a length).
+func (c *Checker) contractScore(fi *FuncInfo, ov int) int {
+	score := 0
+	mi := 0
+	for pi := 0; pi < len(fi.ParamTypes) && mi < len(c.CppFuncs[ov].Params); pi++ {
+		pt := fi.ParamTypes[pi]
+		if c.TP.Types[pt].Kind == TKSlice {
+			mi += 2
+			continue
+		}
+		ct := c.cppType(c.CppFuncs[ov].Params[mi])
+		if ct >= 0 && (ct == pt || c.cppScalarSame(ct, pt) || c.sameType(c.TP.Underlying(pt), c.TP.Underlying(ct))) {
+			score++
+		}
+		mi++
+	}
+	return score
+}
+
+// cppZeroIsValue: a C struct or union (no constructor at all): its zero
+// value is all zero bytes (32 2.6).
+func (c *const Checker) cppZeroIsValue(tid int) bool {
+	ci := c.TP.Types[tid].CppClass
+	return ci > 0 && c.TP.Types[tid].CppTrivial && len(c.CppClasses[ci-1].Ctors) == 0
+}
+
+// cppNeedsCtor reports whether a zero value of tid holds a C++ object with
+// a default constructor to run (directly, in a struct field or an array).
+func (c *const Checker) cppNeedsCtor(tid int, depth int) bool {
+	if tid <= TInvalid || tid >= len(c.TP.Types) || depth > 32 || len(c.CppClasses) == 0 {
+		return false
+	}
+	u := c.TP.Underlying(tid)
+	if c.TP.Types[u].CppClass > 0 {
+		return c.cppDefaultCtor(u) != ""
+	}
+	switch c.TP.Types[u].Kind {
+	case TKStruct:
+		for fi := 0; fi < len(c.TP.Types[u].Fields); fi++ {
+			if c.cppNeedsCtor(c.TP.Types[u].Fields[fi].Type, depth+1) {
+				return true
+			}
+		}
+	case TKArray:
+		return c.TP.Types[u].ArrayLen > 0 && c.cppNeedsCtor(c.TP.Types[u].Elem, depth+1)
+	}
+	return false
+}
+
+// cppStringCtor is the wrapper of class ci's (const char*, size_t)
+// constructor, through which a goc string becomes a `const T&`.
+func (c *const Checker) cppStringCtor(ci int) string {
+	n := len(c.CppClasses[ci].Ctors)
+	for k := 0; k < n; k++ {
+		var ps *const Vec[string] = &c.CppClasses[ci].Ctors[k].Params
+		if len(ps) == 2 && (ps[0] == "cstr" || ps[0] == "cptr:i8" || ps[0] == "cptr:u8") && ps[1] == "u64" {
+			return c.CppClasses[ci].Ctors[k].CSym
+		}
+	}
+	return ""
+}
+
+// cppUpcastPath is the chain of upcast wrappers from class ci to the class
+// type want ("sym1,sym2"), or "" when want is not a public base.
+func (c *Checker) cppUpcastPath(ci int, want int) string {
+	return c.cppUpcastFrom(ci, want, 0)
+}
+
+func (c *Checker) cppUpcastFrom(ci int, want int, depth int) string {
+	if depth > 16 {
+		return ""
+	}
+	nb := len(c.CppClasses[ci].BaseNames)
+	for b := 0; b < nb; b++ {
+		bi, ok := c.CppClassIndex[c.CppClasses[ci].BaseNames[b]]
+		if !ok {
+			continue
+		}
+		sym := c.CppClasses[ci].BaseSyms[b]
+		if c.cppClassType(bi) == want {
+			return sym
+		}
+		if rest := c.cppUpcastFrom(bi, want, depth+1); rest != "" {
+			return sym + "," + rest
+		}
+	}
+	return ""
+}
+
+// cppIsStdString reports whether t is C++ std::string or a pointer to it.
+func (c *const Checker) cppIsStdString(t int) bool {
+	if t <= TInvalid {
+		return false
+	}
+	if c.TP.Types[t].Kind == TKPtr {
+		t = c.TP.Types[t].Elem
+	}
+	ci := c.TP.Types[t].CppClass
+	return ci > 0 && c.CppClasses[ci-1].Name == "std.string"
+}
+
+// cppObjectType is the type of `Cpp.goc.Object(v)` for a struct type st
+// that implements C++ class ci: the C++ subclass object, then the goc
+// value it calls into, then the live byte.  CppSize covers both parts.
+func (c *Checker) cppObjectType(st int, ci int) int {
+	name := "Cpp.goc.Object[" + c.TP.TypeName(st) + "]"
+	tid := c.TP.Opaque(-1, name)
+	if c.TP.Types[tid].CppClass != 0 {
+		return tid
+	}
+	c.TP.ComputeLayout(st)
+	var cl *const CppClass = &c.CppClasses[ci]
+	sa := c.TP.Types[st].Align
+	if sa < 1 {
+		sa = 1
+	}
+	al := cl.ImplAlign
+	if sa > al {
+		al = sa
+	}
+	off := (cl.ImplSize + sa - 1) / sa * sa
+	size := (off + c.TP.Types[st].Size + al - 1) / al * al
+	c.TP.Types[tid].CppSize = size
+	c.TP.Types[tid].CppAlign = al
+	c.TP.Types[tid].CppDtor = cl.ImplFini
+	c.TP.Types[tid].CppClass = -(ci + 1) // negative: an owned object, not the class itself
+	c.TP.Types[tid].Elem = st
+	c.TP.Types[tid].ArrayLen = off // where the goc value is
+	c.TP.Types[tid].LayoutDone = false
+	return tid
+}
+
+// cppObjectClass is the C++ class an owned object type implements, or -1.
+func (c *const Checker) cppObjectClass(t int) int {
+	if t <= TInvalid || c.TP.Types[t].Kind != TKOpaque || c.TP.Types[t].CppClass >= 0 {
+		return -1
+	}
+	return -c.TP.Types[t].CppClass - 1
+}
+
+// CppNoMoveIn says why a value of type t cannot be moved with memcpy: the
+// NoMove reason of a C++ class held by value anywhere inside it, through
+// named types, struct fields, arrays, tuples, optionals, enum payloads,
+// Cell / RefCell, and the containers that move their elements with memcpy
+// as they grow or hand them over (Vec, map keys and values, channels,
+// Mutex, List, Arena); for `Cpp.goc.Object(v)`, its C++ base and the
+// goc value inside. "" when none: pointers, Box, Rc, slices, interfaces
+// and closures only point at their contents. For the borrow checker and
+// the type checker: a move, a by-value parameter or result, or a
+// container of such a type is an error when this is not "".
+func (c *const Checker) CppNoMoveIn(t int) string {
+	seen := map[int]bool{}
+	return c.cppNoMoveIn(t, &seen, 0)
+}
+
+func (c *const Checker) cppNoMoveIn(t int, seen *map[int]bool, depth int) string {
+	if t <= TInvalid || t >= len(c.TP.Types) || depth > 64 || (*seen)[t] {
+		return ""
+	}
+	(*seen)[t] = true
+	kind := c.TP.Types[t].Kind
+	switch kind {
+	case TKOpaque:
+		if ci := c.TP.Types[t].CppClass - 1; ci >= 0 && ci < len(c.CppClasses) {
+			return c.CppClasses[ci].NoMove
+		}
+		if ci := c.cppObjectClass(t); ci >= 0 && ci < len(c.CppClasses) {
+			if c.CppClasses[ci].NoMove != "" {
+				return c.CppClasses[ci].NoMove
+			}
+			return c.cppNoMoveIn(c.TP.Types[t].Elem, seen, depth+1)
+		}
+		return ""
+	case TKNamed:
+		return c.cppNoMoveIn(c.TP.Types[t].Underlying, seen, depth+1)
+	case TKStruct:
+		for i := 0; i < len(c.TP.Types[t].Fields); i++ {
+			if why := c.cppNoMoveIn(c.TP.Types[t].Fields[i].Type, seen, depth+1); why != "" {
+				return why
+			}
+		}
+	case TKEnum:
+		for i := 0; i < len(c.TP.Types[t].Variants); i++ {
+			if why := c.cppNoMoveIn(c.TP.Types[t].Variants[i].Payload, seen, depth+1); why != "" {
+				return why
+			}
+		}
+	case TKTuple:
+		for i := 0; i < len(c.TP.Types[t].Results); i++ {
+			if why := c.cppNoMoveIn(c.TP.Types[t].Results[i], seen, depth+1); why != "" {
+				return why
+			}
+		}
+	case TKMap:
+		if why := c.cppNoMoveIn(c.TP.Types[t].Key, seen, depth+1); why != "" {
+			return why
+		}
+		return c.cppNoMoveIn(c.TP.Types[t].Elem, seen, depth+1)
+	case TKArray, TKOpt, TKVec, TKCell, TKRefCell, TKMutex, TKList, TKArena:
+		return c.cppNoMoveIn(c.TP.Types[t].Elem, seen, depth+1)
+	}
+	return ""
+}

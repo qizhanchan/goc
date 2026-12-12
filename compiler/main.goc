@@ -1,0 +1,333 @@
+// goc: the self-hosted goc compiler driver.
+//
+//	goc build [-o out] [-O level] [-debug] [-emit-ir] [-S] [-target triple] [-std dir] <path>
+//	goc run [-debug] [-target triple] [-std dir] <path>
+//	goc test [-v] [-run regexp] [-count n] <path>
+//	goc bench [-bench regexp] [-benchtime d] [-benchmem] <path>
+//	goc audit <path>
+//	goc fmt [-l] [paths]    (goc_format.goc)
+//	goc vet [paths]         (goc_vet.goc)
+//	goc version
+//	goc lsp                 (language server on stdin/stdout)
+//	goc debug [-script f] [path] [-- args]   (lldb with goc's formatters)
+//	goc -dump-ast <path>
+//	goc -check [-std dir] <path>
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+)
+
+func main() {
+	args := os.Args()
+	if len(args) < 2 {
+		fmt.Fprintln(&os.Stderr(), "usage: goc <build|run> [flags] <path>")
+		os.Exit(1)
+	}
+	cmd := args[1]
+	subArgs := args[1:]
+	switch cmd {
+	case "fmt":
+		runFmt(args[2:])
+		return
+	case "vet":
+		runVet(args[2:])
+		return
+	case "version":
+		fmt.Println(gocVersion)
+		return
+	case "symbolize":
+		os.Exit(runSymbolize(args[2:]))
+		return
+	case "lsp":
+		stdRoot := findRepoAsset("std")
+		os.Exit(runLsp(stdRoot))
+		return
+	case "debug":
+		os.Exit(runDebug(args[2:]))
+		return
+	}
+	if cmd == "build" || cmd == "run" || cmd == "test" || cmd == "bench" || cmd == "audit" {
+		subArgs = args[2:]
+	} else {
+		cmd = "build"
+	}
+
+	fs := flag.NewFlagSet("goc")
+	fs.Bool("dump-ast", false, "parse and print AST summary")
+	fs.Bool("check", false, "run type checker and print summary")
+	fs.Bool("emit-ir", false, "write LLVM IR to output (or stdout)")
+	fs.Bool("emit-mir", false, "write the explicit CFG MIR to output (or stdout)")
+	fs.Bool("S", false, "write the target's assembly (LLVM MC syntax) to output (or stdout)")
+	fs.String("target", "", "target triple: wasm32-wasip1, wasm32-wasip2, wasm32-unknown-unknown, a bare-metal triple (default: the host or //goc:target)")
+	fs.Bool("debug", false, "debug build (-O0, DWARF)")
+	fs.Bool("pcln", true, "embed the location table for tracebacks and profiles (Spec34.2)")
+	fs.Int("O", 2, "optimization level (0-3)")
+	fs.String("sanitize", "", "clang sanitizer list (address, undefined, thread)")
+	fs.String("o", "", "output binary or IR path")
+	fs.String("std", "", "standard library root directory")
+	fs.String("rt", "", "path to libgoc_rt.a")
+	fs.Bool("v", false, "test: print every test")
+	fs.String("run", "", "test: run only matching tests")
+	fs.String("bench", ".", "bench: run only matching benchmarks")
+	fs.String("benchtime", "1s", "bench: time per benchmark, or Nx")
+	fs.Int("count", 1, "test/bench: run each n times")
+	fs.Bool("benchmem", false, "bench: print allocations")
+	fs.Bool("isolate", false, "test: run each test in a process of its own")
+	fs.String("cpuprofile", "", "run/test: write a CPU profile to this file (GOCPROF, Spec34.9.5)")
+	fs.String("memprofile", "", "run/test: write a heap profile to this file (GOCPROF, Spec34.9.5)")
+	fs.String("tags", "", "build tags, comma-separated (15 X6)")
+
+	if err := fs.Parse(subArgs); err != nil {
+		fmt.Fprintln(&os.Stderr(), "goc:", err.Error())
+		os.Exit(1)
+	}
+	dot := Vec[string]{"."}
+	rest := fs.Args()
+	if len(rest) == 0 {
+		if cmd == "test" || cmd == "bench" {
+			rest = dot[:]
+		} else {
+			fmt.Fprintln(&os.Stderr(), "goc: missing input path")
+			os.Exit(1)
+		}
+	}
+
+	SetBuildTags(fs.GetString("tags"))
+	SetTarget(fs.GetString("target"))
+	stdRoot := fs.GetString("std")
+	if stdRoot == "" {
+		stdRoot = findRepoAsset("std")
+	}
+	sanitize := fs.GetString("sanitize")
+	rtLib := fs.GetString("rt")
+	if rtLib == "" {
+		lib, rerr := findRuntimeLib(sanitize)
+		if rerr != nil {
+			if sanitize != "" {
+				// No silent fallback to the uninstrumented runtime.
+				fmt.Fprintln(&os.Stderr(), "goc:", rerr.Error())
+				os.Exit(1)
+			}
+			// Reported by the link if one is needed (a bare-metal
+			// target has its own runtime).
+			lib = findRepoAsset("runtime/cabi/libgoc_rt.a")
+		}
+		rtLib = lib
+	}
+	if cmd == "test" || cmd == "bench" {
+		optLevel := fs.GetInt("O")
+		if fs.GetBool("debug") {
+			optLevel = 0
+		}
+		code := runTestMode(TestOptions{
+			bench:     cmd == "bench",
+			path:      rest[0],
+			stdRoot:   stdRoot,
+			rtLib:     rtLib,
+			out:       fs.GetString("o"),
+			optLevel:  optLevel,
+			debug:     fs.GetBool("debug"),
+			sanitize:  sanitize,
+			verbose:   fs.GetBool("v"),
+			runPat:    fs.GetString("run"),
+			benchPat:  fs.GetString("bench"),
+			benchTime: fs.GetString("benchtime"),
+			count:     fs.GetInt("count"),
+			benchmem:  fs.GetBool("benchmem"),
+			isolate:   fs.GetBool("isolate"),
+			gocprof:    gocprofSpec(fs.GetString("cpuprofile"), fs.GetString("memprofile")),
+		})
+		os.Exit(code)
+	}
+
+	prog := LoadProgram(rest[0], stdRoot, false)
+	if len(prog.Errors) > 0 {
+		for _, e := range prog.Errors {
+			fmt.Fprintln(&os.Stderr(), e)
+		}
+		os.Exit(1)
+	}
+	if fs.GetBool("dump-ast") {
+		fmt.Printf("loaded %d package(s), %d file(s), %d decls, %d stmts, %d exprs, %d types\n",
+			len(prog.Packages), len(prog.Tree.Files), len(prog.Tree.Decls),
+			len(prog.Tree.Stmts), len(prog.Tree.Exprs), len(prog.Tree.Types))
+		return
+	}
+
+	chk := CheckProgram(&prog)
+	// Run the MIR borrow pass even when the checker already found an error:
+	// the fail tests want every independent diagnostic on its source line.
+	mir := BuildMir(&chk)
+	CheckBorrows(&chk, &mir)
+	for _, w := range chk.Warnings {
+		fmt.Fprintln(&os.Stderr(), w)
+	}
+	if len(chk.Errors) > 0 {
+		for _, e := range chk.Errors {
+			fmt.Fprintln(&os.Stderr(), e)
+		}
+		os.Exit(1)
+	}
+	if cmd == "audit" {
+		RunAudit(&chk)
+		return
+	}
+	if fs.GetBool("check") {
+		fmt.Printf("checked ok: %d types, %d funcs, %d globals, %d closures\n",
+			len(chk.TP.Types), len(chk.Funcs), len(chk.Globals), len(chk.Closures))
+		return
+	}
+	if fs.GetBool("emit-mir") {
+		text := DumpMir(&chk, &mir)
+		if outPath := fs.GetString("o"); outPath != "" {
+			if err := os.WriteFile(outPath, text, 0644); err != nil {
+				fmt.Fprintln(&os.Stderr(), "goc:", err.Error())
+				os.Exit(1)
+			}
+		} else {
+			fmt.Print(text)
+		}
+		return
+	}
+	debug := fs.GetBool("debug")
+	optLevel := fs.GetInt("O")
+	if debug {
+		optLevel = 0
+	}
+	// The location table (Spec34.2): host builds through the bridge;
+	// not for IR or assembly output, nor sanitizer builds (compiled by clang).
+	tk, _ := targetKind(chk.Prog.Target)
+	pcln := fs.GetBool("pcln") && tk == tkHost && !fs.GetBool("emit-ir") && !fs.GetBool("S") &&
+		fs.GetString("sanitize") == ""
+	ir := GenerateLLVMIR(&chk, &mir, debug, pcln)
+
+	outPath := fs.GetString("o")
+	if fs.GetBool("emit-ir") {
+		if outPath == "" {
+			fmt.Print(ir)
+		} else {
+			if err := os.WriteFile(outPath, ir, 0644); err != nil {
+				fmt.Fprintln(&os.Stderr(), "goc:", err.Error())
+				os.Exit(1)
+			}
+		}
+		return
+	}
+
+	tmpDir, err := os.MkdirTemp("", "goc-*")
+	if err != nil {
+		fmt.Fprintln(&os.Stderr(), "goc:", err.Error())
+		os.Exit(1)
+	}
+	if fs.GetBool("S") {
+		// The target's assembly (docs/spec 33 3.1): to -o, or to stdout.
+		asmPath := outPath
+		if asmPath == "" {
+			asmPath = filepath.Join(tmpDir, "out.s")
+		}
+		aerr := EmitAsmToFile(withStackScale(ir, optLevel, prog.Target), optLevel, prog.Target, asmPath)
+		if aerr == nil && outPath == "" {
+			text, rerr := os.ReadFileString(asmPath)
+			aerr = rerr
+			fmt.Print(text)
+		}
+		if aerr != nil {
+			os.WriteFile(filepath.Join(tmpDir, "failed.ll"), ir, 0644)
+			fmt.Fprintln(&os.Stderr(), "goc: llvm compile failed (IR saved to "+filepath.Join(tmpDir, "failed.ll")+"):\n"+aerr.Error())
+			os.Exit(1)
+		}
+		os.RemoveAll(tmpDir)
+		return
+	}
+
+	binPath := outPath
+	if binPath == "" {
+		if cmd == "run" {
+			binPath = filepath.Join(tmpDir, "a.out")
+		} else {
+			binPath = "a.out"
+		}
+	}
+	bopts := BuildOptions{optLevel: optLevel, debug: debug, pcln: pcln, sanitize: sanitize, rtLib: rtLib}
+	if lerr := CompileAndLink(ir, &prog, &bopts, tmpDir, binPath); lerr != nil {
+		if !strings.HasPrefix(lerr.Error(), "llvm compile failed") {
+			os.RemoveAll(tmpDir)
+		}
+		fmt.Fprintln(&os.Stderr(), "goc:", lerr.Error())
+		os.Exit(1)
+	}
+
+	// The object file and any IR live in tmpDir; `goc build` writes the
+	// binary elsewhere, so the directory goes in every case.
+	if cmd == "run" {
+		// Run the binary by its path: `-o name` is not looked up on $PATH.
+		if ab, aerr := filepath.Abs(binPath); aerr == nil {
+			binPath = ab
+		}
+		rcmd, rerr := RunnerCommand(&prog, binPath, ".")
+		if rerr != nil {
+			os.RemoveAll(tmpDir)
+			fmt.Fprintln(&os.Stderr(), "goc:", rerr.Error())
+			os.Exit(1)
+		}
+		for ai := 1; ai < len(rest); ai++ {
+			rcmd.Arg(rest[ai])
+		}
+		if gp := gocprofSpec(fs.GetString("cpuprofile"), fs.GetString("memprofile")); gp != "" {
+			rcmd.SetEnv("GOCPROF", gp)
+		}
+		err := runForeground(&rcmd)
+		os.RemoveAll(tmpDir)
+		if err != nil {
+			// The program's own status, e.g. 2 for a panic.
+			code := rcmd.ExitCode()
+			if code < 0 {
+				// It did not start (or was killed by a signal): say why.
+				fmt.Fprintln(&os.Stderr(), "goc: running "+binPath+": "+err.Error())
+			}
+			if code <= 0 {
+				code = 1
+			}
+			os.Exit(code)
+		}
+		return
+	}
+	os.RemoveAll(tmpDir)
+}
+
+// gocprofSpec: -cpuprofile and -memprofile as a GOCPROF value, with paths
+// made absolute (a test runs in its package's directory).
+func gocprofSpec(cpu string, mem string) string {
+	parts := Vec[string]{}
+	if cpu != "" {
+		if a, err := filepath.Abs(cpu); err == nil {
+			cpu = a
+		}
+		parts.push("cpu=" + cpu)
+	}
+	if mem != "" {
+		if a, err := filepath.Abs(mem); err == nil {
+			mem = a
+		}
+		parts.push("heap=" + mem)
+	}
+	return strings.Join(parts[:], ",")
+}
+
+// runForeground runs a child in the foreground: Ctrl+C reaches it (same
+// process group) and stops it, while goc ignores the interrupt so that it
+// still removes its temporary files afterwards. The child gets
+// every signal back at its default (os.StartProcess).
+func runForeground(cmd *exec.Cmd) error {
+	signal.Ignore(os.Interrupt)
+	err := cmd.Run()
+	signal.Reset(os.Interrupt)
+	return err
+}

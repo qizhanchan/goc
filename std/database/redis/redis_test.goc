@@ -1,0 +1,343 @@
+// Tests against a fake server in the same program: a task that speaks
+// enough RESP to answer the client (a map for the keys; NEST answers a
+// nested array, and AUTH checks the password).
+package redis_test
+
+import (
+	"cell"
+	"database/redis"
+	"eventloop"
+	"exec"
+	"fmt"
+	"future"
+	"net/netip"
+	"rc"
+	"strconv"
+	"time"
+)
+
+type server struct {
+	kv       map[string]Vec[byte]
+	password string
+}
+
+func bulk(out *Vec[byte], b []const byte) {
+	*out = append(*out, '$')
+	*out = append(*out, []const byte(strconv.Itoa(len(b)))...)
+	*out = append(*out, '\r', '\n')
+	*out = append(*out, b...)
+	*out = append(*out, '\r', '\n')
+}
+
+func line(out *Vec[byte], s string) {
+	*out = append(*out, []const byte(s)...)
+	*out = append(*out, '\r', '\n')
+}
+
+func readLine(b []const byte, pos *int) (string, bool) {
+	for i := *pos; i+1 < len(b); i++ {
+		if b[i] == '\r' && b[i+1] == '\n' {
+			s := string(b[*pos:i])
+			*pos = i + 2
+			return s, true
+		}
+	}
+	return "", false
+}
+
+// parse reads one command (an array of bulk strings) from b, or reports
+// that b does not hold a whole one yet.
+func parse(b []const byte) (Vec[string], int, bool) {
+	pos := 0
+	h, ok := readLine(b, &pos)
+	if !ok || len(h) < 2 || h[0] != '*' {
+		return Vec[string]{}, 0, false
+	}
+	n, _ := strconv.Atoi(h[1:])
+	args := Vec[string]{}
+	for i := 0; i < n; i++ {
+		l, ok := readLine(b, &pos)
+		if !ok {
+			return Vec[string]{}, 0, false
+		}
+		m, _ := strconv.Atoi(l[1:])
+		if pos+m+2 > len(b) {
+			return Vec[string]{}, 0, false
+		}
+		args.push(string(b[pos : pos+m]))
+		pos += m + 2
+	}
+	return args, pos, true
+}
+
+func (s *server) answer(args []const string, out *Vec[byte], authed *bool) {
+	cmd := args[0]
+	if s.password != "" && !*authed && cmd != "AUTH" {
+		line(out, "-NOAUTH Authentication required.")
+		return
+	}
+	switch cmd {
+	case "AUTH":
+		if args[len(args)-1] != s.password {
+			line(out, "-WRONGPASS invalid username-password pair")
+			return
+		}
+		*authed = true
+		line(out, "+OK")
+	case "SELECT", "PING":
+		if cmd == "PING" {
+			line(out, "+PONG")
+		} else {
+			line(out, "+OK")
+		}
+	case "SET":
+		v := Vec[byte]{}
+		v = append(v, []const byte(args[2])...)
+		s.kv[args[1]] = move v
+		line(out, "+OK")
+	case "GET":
+		if v := &s.kv[args[1]]; v != nil {
+			bulk(out, (*v)[:])
+		} else {
+			line(out, "$-1")
+		}
+	case "DEL", "EXISTS":
+		n := 0
+		for _, k := range args[1:] {
+			if v := &s.kv[k]; v != nil {
+				n++
+			}
+			if cmd == "DEL" {
+				delete(s.kv, k)
+			}
+		}
+		line(out, ":"+strconv.Itoa(n))
+	case "INCR", "INCRBY":
+		by := int64(1)
+		if cmd == "INCRBY" {
+			by, _ = strconv.ParseInt(args[2], 10, 64)
+		}
+		cur := int64(0)
+		if v := &s.kv[args[1]]; v != nil {
+			x, err := strconv.ParseInt(string((*v)[:]), 10, 64)
+			if err != nil {
+				line(out, "-ERR value is not an integer or out of range")
+				return
+			}
+			cur = x
+		}
+		cur += by
+		s.kv[args[1]] = Vec[byte](strconv.FormatInt(cur, 10))
+		line(out, ":"+strconv.FormatInt(cur, 10))
+	case "PEXPIRE":
+		if v := &s.kv[args[1]]; v != nil {
+			line(out, ":1")
+		} else {
+			line(out, ":0")
+		}
+	case "MGET":
+		line(out, "*"+strconv.Itoa(len(args)-1))
+		for _, k := range args[1:] {
+			if v := &s.kv[k]; v != nil {
+				bulk(out, (*v)[:])
+			} else {
+				line(out, "$-1")
+			}
+		}
+	case "NEST":
+		// [1, [a, [], nil], -ERR in an array, *-1]
+		line(out, "*4")
+		line(out, ":1")
+		line(out, "*3")
+		bulk(out, []const byte("a"))
+		line(out, "*0")
+		line(out, "$-1")
+		line(out, "-ERR inner")
+		line(out, "*-1")
+	default:
+		line(out, "-ERR unknown command '"+cmd+"'")
+	}
+}
+
+// shared is the server's state, shared by its connection tasks.
+type shared struct {
+	s rc.Rc[cell.RefCell[server]]
+}
+
+async func serveConn(move sh shared, move c exec.Conn) {
+	defer c.Close()
+	buf := make(Vec[byte], 0)
+	tmp := make(Vec[byte], 512)
+	authed := false
+	for {
+		n, err := await c.Read(tmp[:])
+		if err != nil || n == 0 {
+			return
+		}
+		buf = append(buf, tmp[:n]...)
+		for {
+			args, used, ok := parse(buf[:])
+			if !ok {
+				break
+			}
+			rest := Vec[byte]{}
+			rest = append(rest, buf[used:]...)
+			buf = move rest
+			out := Vec[byte]{}
+			sh.s.With(func(cs *const cell.RefCell[server]) {
+				cs.With(func(s *server) { s.answer(args[:], &out, &authed) })
+			})
+			// Answer in two writes: the client reads a reply in pieces.
+			half := len(out) / 2
+			if err := await c.WriteAll(out[:half]); err != nil {
+				return
+			}
+			if err := await c.WriteAll(out[half:]); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func show(v ?Vec[byte]) string {
+	if v != nil {
+		return strconv.Quote(string(v[:]))
+	}
+	return "nil"
+}
+
+func showReply(r *const redis.Reply) string {
+	switch r.Kind {
+	case redis.KindNil:
+		return "nil"
+	case redis.KindStatus:
+		return "+" + r.String()
+	case redis.KindInt:
+		return strconv.FormatInt(r.Int, 10)
+	case redis.KindBulk:
+		return strconv.Quote(r.String())
+	}
+	out := "["
+	for i := 0; i < len(r.Array); i++ {
+		if i > 0 {
+			out += " "
+		}
+		out += showReply(&r.Array[i])
+	}
+	return out + "]"
+}
+
+async func clientTests(ex exec.Rt, addr netip.AddrPort) {
+	rdb := redis.NewClient(ex, redis.Options{Addr: addr, Password: "pw", DB: 2, MaxIdle: 2})
+	defer rdb.Close()
+	fmt.Println(await rdb.Ping())
+	v, err := await rdb.Get("k")
+	fmt.Println(show(v), err)
+	fmt.Println(await rdb.Set("k", []const byte("v\r\n*1"), 10*time.Second))
+	v, err = await rdb.Get("k")
+	fmt.Println(show(v), err)
+	n, err := await rdb.Incr("n")
+	fmt.Println(n, err)
+	n, err = await rdb.IncrBy("n", 41)
+	fmt.Println(n, err)
+	_, err = await rdb.Incr("k")
+	fmt.Println(err)
+	vs, err := await rdb.MGet("k", "nope", "n")
+	fmt.Println(len(vs), show(vs[0]), show(vs[1]), show(vs[2]), err)
+	ok, err := await rdb.Expire("k", time.Minute)
+	fmt.Println(ok, err)
+	n, err = await rdb.Exists("k", "n", "x")
+	fmt.Println(n, err)
+	n, err = await rdb.Del("k", "x")
+	fmt.Println(n, err)
+	r, err := await rdb.Do("NEST")
+	fmt.Println(showReply(&r), err)
+	_, err = await rdb.Do("BOGUS", "x")
+	fmt.Println(err)
+	// tasks of one thread share the pool
+	a, b := await future.Join(async func() int64 {
+		x, _ := await rdb.Incr("j")
+		return x
+	}, async func() int64 {
+		x, _ := await rdb.Incr("j")
+		return x
+	})
+	fmt.Println(a+b)
+	// a connection with its own commands
+	c, err := await rdb.Conn()
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println(await c.Set("c", []const byte("1"), 0))
+	cv, err := await c.Get("c")
+	fmt.Println(show(cv), err)
+	rdb.Put(move c)
+	// a wrong password
+	bad := redis.NewClient(ex, redis.Options{Addr: addr, Password: "nope"})
+	fmt.Println(await bad.Ping())
+	bad.Close()
+	none := redis.NewClient(ex, redis.Options{Addr: addr})
+	fmt.Println(await none.Ping())
+	none.Close()
+}
+
+// accept serves each connection on a task of its own.
+async func accept(ex exec.Rt, ln *exec.Listener, sh *const shared) int {
+	for {
+		c, err := await ln.Accept()
+		if err != nil {
+			return 0
+		}
+		ex.Spawn(future.New(serveConn(*sh, move c)))
+	}
+}
+
+func Example_client() {
+	ex, err := exec.New()
+	if err != nil {
+		panic(err.Error())
+	}
+	g, err := eventloop.NewGroup(netip.MustParseAddrPort("127.0.0.1:0"), 1)
+	if err != nil {
+		panic(err.Error())
+	}
+	ln, err := ex.Listen(&g, 0)
+	if err != nil {
+		panic(err.Error())
+	}
+	addr := g.Addr()
+	var st cell.RefCell[server]
+	st.Set(server{kv: map[string]Vec[byte]{}, password: "pw"})
+	sh := shared{s: rc.New[cell.RefCell[server]](move st)}
+	err = ex.Block(async func() {
+		// The accept loop is cancelled when the client tests end; the
+		// connection tasks end when the clients close their connections.
+		_ = await future.Race(async func() int { return await accept(ex, &ln, &sh) }, async func() int {
+			await clientTests(ex, addr)
+			return 1
+		})
+	})
+	fmt.Println(err)
+	ex.Close()
+	// Output:
+	// <nil>
+	// nil <nil>
+	// <nil>
+	// "v\r\n*1" <nil>
+	// 1 <nil>
+	// 42 <nil>
+	// redis: ERR value is not an integer or out of range
+	// 3 "v\r\n*1" nil "42" <nil>
+	// true <nil>
+	// 2 <nil>
+	// 1 <nil>
+	// [1 ["a" [] nil] +ERR inner nil] <nil>
+	// redis: ERR unknown command 'BOGUS'
+	// 3
+	// <nil>
+	// "1" <nil>
+	// redis: WRONGPASS invalid username-password pair
+	// redis: NOAUTH Authentication required.
+	// <nil>
+}

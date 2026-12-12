@@ -1,0 +1,472 @@
+// Package mlkem implements the quantum-resistant key encapsulation method
+// ML-KEM (formerly known as Kyber), as specified in [NIST FIPS 203].
+//
+// Most applications should use the ML-KEM-768 parameter set, as implemented by
+// [DecapsulationKey768] and [EncapsulationKey768].
+//
+// [NIST FIPS 203]: https://doi.org/10.6028/NIST.FIPS.203
+//
+// Ported from Go's crypto/mlkem and crypto/internal/fips140/mlkem (BSD
+// license). One implementation serves both parameter sets (k = 3 and 4).
+// goc differences: constructors return the keys by value (Go: pointers);
+// Encapsulator returns Box[crypto.Encapsulator].
+package mlkem
+
+import (
+	"crypto"
+	"crypto/rand"
+	"crypto/sha3"
+	"crypto/subtle"
+	"errors"
+)
+
+const (
+	n = 256
+	q = 3329
+
+	// ML-KEM global constants.
+	encodingSize12 = n * 12 / 8
+	encodingSize4  = n * 4 / 8
+	encodingSize1  = n * 1 / 8
+
+	messageSize = encodingSize1
+)
+
+const (
+	// SharedKeySize is the size of a shared key produced by ML-KEM.
+	SharedKeySize = 32
+
+	// SeedSize is the size of a seed used to generate a decapsulation key.
+	SeedSize = 64
+
+	// CiphertextSize768 is the size of a ciphertext produced by ML-KEM-768.
+	CiphertextSize768 = 1088
+
+	// EncapsulationKeySize768 is the size of an ML-KEM-768 encapsulation key.
+	EncapsulationKeySize768 = 1184
+
+	// CiphertextSize1024 is the size of a ciphertext produced by ML-KEM-1024.
+	CiphertextSize1024 = 1568
+
+	// EncapsulationKeySize1024 is the size of an ML-KEM-1024 encapsulation key.
+	EncapsulationKeySize1024 = 1568
+)
+
+// params are the parameters of one ML-KEM parameter set.
+type params struct {
+	k      int
+	du, dv uint8
+}
+
+func params768() params  { return params{k: 3, du: 10, dv: 4} }
+func params1024() params { return params{k: 4, du: 11, dv: 5} }
+
+func (p params) ciphertextSize() int {
+	return p.k*n*int(p.du)/8 + n*int(p.dv)/8
+}
+
+func (p params) encapsulationKeySize() int {
+	return p.k*encodingSize12 + 32
+}
+
+// encKey is an encapsulation key of either parameter set.
+type encKey struct {
+	p   params
+	rho [32]byte  // sampleNTT seed for A
+	h   [32]byte  // H(ek)
+	t   Vec[poly] // ByteDecode₁₂(ek[:384k])
+	a   Vec[poly] // A[i*k+j] = sampleNTT(ρ, j, i)
+}
+
+// decKey is a decapsulation key of either parameter set.
+type decKey struct {
+	d  [32]byte // decapsulation key seed
+	z  [32]byte // implicit rejection sampling seed
+	ek encKey
+	s  Vec[poly] // ByteDecode₁₂(dk[:decryptionKeySize])
+}
+
+func (ek encKey) clone() encKey {
+	c := encKey{p: ek.p, rho: ek.rho, h: ek.h}
+	c.t = append(c.t, ek.t[:]...)
+	c.a = append(c.a, ek.a[:]...)
+	return c
+}
+
+func (ek encKey) bytes() Vec[byte] {
+	b := make(Vec[byte], 0, ek.p.encapsulationKeySize())
+	for i := 0; i < len(ek.t); i++ {
+		b = polyByteEncode(b, &ek.t[i])
+	}
+	b = append(b, ek.rho[:]...)
+	return b
+}
+
+func expandA(ek *encKey) {
+	k := ek.p.k
+	ek.a = make(Vec[poly], k*k)
+	for i := 0; i < k; i++ {
+		for j := 0; j < k; j++ {
+			ek.a[i*k+j] = sampleNTT(ek.rho[:], byte(j), byte(i))
+		}
+	}
+}
+
+// kemKeyGen generates a decapsulation key, according to FIPS 203,
+// Algorithm 16 (and the K-PKE.KeyGen of Algorithm 13).
+func kemKeyGen(p params, d []const byte, z []const byte) decKey {
+	var dk decKey
+	copy(dk.d[:], d)
+	copy(dk.z[:], z)
+	dk.ek.p = p
+	k := p.k
+
+	g := sha3.New512()
+	g.Write(d)
+	var kb [1]byte
+	kb[0] = byte(k) // Module dimension as a domain separator.
+	g.Write(kb[:])
+	G := g.Sum(Vec[byte]{})
+	copy(dk.ek.rho[:], G[:32])
+	sigma := G[32:]
+
+	expandA(&dk.ek)
+
+	var N byte
+	dk.s = make(Vec[poly], k)
+	for i := 0; i < k; i++ {
+		dk.s[i] = samplePolyCBD(sigma, N)
+		ntt(&dk.s[i])
+		N++
+	}
+	e := make(Vec[poly], k)
+	for i := 0; i < k; i++ {
+		e[i] = samplePolyCBD(sigma, N)
+		ntt(&e[i])
+		N++
+	}
+
+	dk.ek.t = make(Vec[poly], k)
+	for i := 0; i < k; i++ { // t = A ◦ s + e
+		t := e[i]
+		for j := 0; j < k; j++ {
+			nttMulAcc(&t, &dk.ek.a[i*k+j], &dk.s[j])
+		}
+		dk.ek.t[i] = t
+	}
+
+	ekb := dk.ek.bytes()
+	dk.ek.h = sha3.Sum256(ekb[:])
+	return dk
+}
+
+// generateKey generates a new decapsulation key from the system source.
+func generateKey(p params) decKey {
+	var d, z [32]byte
+	rand.Read(d[:])
+	rand.Read(z[:])
+	return kemKeyGen(p, d[:], z[:])
+}
+
+func newKeyFromSeed(p params, seed []const byte) (decKey, error) {
+	if len(seed) != SeedSize {
+		return decKey{}, errors.New("mlkem: invalid seed length")
+	}
+	return kemKeyGen(p, seed[:32], seed[32:]), nil
+}
+
+// parseEK parses an encapsulation key from its encoded form, according to
+// FIPS 203, Algorithm 17 (and the input validation of Section 7.2).
+func parseEK(p params, ekPKE []const byte) (encKey, error) {
+	if len(ekPKE) != p.encapsulationKeySize() {
+		return encKey{}, errors.New("mlkem: invalid encapsulation key length")
+	}
+	var ek encKey
+	ek.p = p
+	ek.h = sha3.Sum256(ekPKE)
+	ek.t = make(Vec[poly], p.k)
+	for i := 0; i < p.k; i++ {
+		if err := polyByteDecode(&ek.t[i], ekPKE[i*encodingSize12:(i+1)*encodingSize12]); err != nil {
+			return encKey{}, err
+		}
+	}
+	copy(ek.rho[:], ekPKE[p.k*encodingSize12:])
+	expandA(&ek)
+	return ek, nil
+}
+
+// pkeEncrypt encrypt a plaintext message, according to FIPS 203,
+// Algorithm 14.
+func pkeEncrypt(ek encKey, m []const byte, rnd []const byte) Vec[byte] {
+	k := ek.p.k
+	var N byte
+	r := make(Vec[poly], k)
+	for i := 0; i < k; i++ {
+		r[i] = samplePolyCBD(rnd, N)
+		ntt(&r[i])
+		N++
+	}
+	e1 := make(Vec[poly], k)
+	for i := 0; i < k; i++ {
+		e1[i] = samplePolyCBD(rnd, N)
+		N++
+	}
+	e2 := samplePolyCBD(rnd, N)
+
+	c := make(Vec[byte], 0, ek.p.ciphertextSize())
+	for i := 0; i < k; i++ { // u = NTT⁻¹(AT ◦ r) + e1
+		var uHat poly
+		for j := 0; j < k; j++ {
+			nttMulAcc(&uHat, &ek.a[j*k+i], &r[j])
+		}
+		inverseNTT(&uHat)
+		u := polyAdd(&e1[i], &uHat)
+		c = ringCompressAndEncode(c, &u, ek.p.du)
+	}
+
+	mu := ringDecodeAndDecompress1(m)
+
+	var vNTT poly // t⊺ ◦ r
+	for i := 0; i < k; i++ {
+		nttMulAcc(&vNTT, &ek.t[i], &r[i])
+	}
+	inverseNTT(&vNTT)
+	v1 := polyAdd(&vNTT, &e2)
+	v := polyAdd(&v1, &mu)
+	c = ringCompressAndEncode(c, &v, ek.p.dv)
+	return c
+}
+
+// pkeDecrypt decrypts a ciphertext, according to FIPS 203, Algorithm 15.
+func pkeDecrypt(dk decKey, c []const byte) Vec[byte] {
+	p := dk.ek.p
+	k := p.k
+	uSize := n * int(p.du) / 8
+	var mask poly // s⊺ ◦ NTT(u)
+	for i := 0; i < k; i++ {
+		u := ringDecodeAndDecompress(c[uSize*i:uSize*(i+1)], p.du)
+		ntt(&u)
+		nttMulAcc(&mask, &dk.s[i], &u)
+	}
+	v := ringDecodeAndDecompress(c[uSize*k:], p.dv)
+	inverseNTT(&mask)
+	w := polySub(&v, &mask)
+	return ringCompressAndEncode1(Vec[byte]{}, &w)
+}
+
+// kemEncaps generates a shared key and an associated ciphertext, according
+// to FIPS 203, Algorithm 17.
+func kemEncaps(ek encKey, m []const byte) (Vec[byte], Vec[byte]) {
+	g := sha3.New512()
+	g.Write(m)
+	g.Write(ek.h[:])
+	G := g.Sum(Vec[byte]{})
+	K := make(Vec[byte], SharedKeySize)
+	copy(K[:], G[:SharedKeySize])
+	c := pkeEncrypt(ek, m, G[SharedKeySize:])
+	return K, c
+}
+
+func encapsulate(ek encKey) (Vec[byte], Vec[byte]) {
+	var m [messageSize]byte
+	rand.Read(m[:])
+	return kemEncaps(ek, m[:])
+}
+
+// kemDecaps produces a shared key from a ciphertext, according to FIPS 203,
+// Algorithm 18.
+func kemDecaps(dk decKey, c []const byte) Vec[byte] {
+	m := pkeDecrypt(dk, c)
+	g := sha3.New512()
+	g.Write(m[:])
+	g.Write(dk.ek.h[:])
+	G := g.Sum(Vec[byte]{})
+	// Two read-only views of G (two mutable ones would alias).
+	var Kprime []const byte = G[:SharedKeySize]
+	var r []const byte = G[SharedKeySize:]
+
+	J := sha3.NewSHAKE256()
+	J.Write(dk.z[:])
+	J.Write(c)
+	Kout := make(Vec[byte], SharedKeySize)
+	J.Read(Kout[:])
+
+	c1 := pkeEncrypt(dk.ek, m[:], r)
+	subtle.ConstantTimeCopy(subtle.ConstantTimeCompare(c, c1[:]), Kout[:], Kprime)
+	return Kout
+}
+
+func seedBytes(dk decKey) Vec[byte] {
+	b := make(Vec[byte], 0, SeedSize)
+	b = append(b, dk.d[:]...)
+	b = append(b, dk.z[:]...)
+	return b
+}
+
+// A DecapsulationKey768 is the secret key used to decapsulate a shared key
+// from a ciphertext. It includes various precomputed values.
+type DecapsulationKey768 struct {
+	key decKey
+}
+
+// GenerateKey768 generates a new decapsulation key, drawing random bytes from
+// the default crypto/rand source. The decapsulation key must be kept secret.
+func GenerateKey768() (DecapsulationKey768, error) {
+	return DecapsulationKey768{key: generateKey(params768())}, nil
+}
+
+// NewDecapsulationKey768 expands a decapsulation key from a 64-byte seed in the
+// "d || z" form. The seed must be uniformly random.
+func NewDecapsulationKey768(seed []const byte) (DecapsulationKey768, error) {
+	key, err := newKeyFromSeed(params768(), seed)
+	if err != nil {
+		return DecapsulationKey768{}, err
+	}
+	return DecapsulationKey768{key: key}, nil
+}
+
+// Bytes returns the decapsulation key as a 64-byte seed in the "d || z" form.
+//
+// The decapsulation key must be kept secret.
+func (dk DecapsulationKey768) Bytes() Vec[byte] {
+	return seedBytes(dk.key)
+}
+
+// Decapsulate generates a shared key from a ciphertext and a decapsulation
+// key. If the ciphertext is not valid, Decapsulate returns an error.
+//
+// The shared key must be kept secret.
+func (dk DecapsulationKey768) Decapsulate(ciphertext []const byte) (Vec[byte], error) {
+	if len(ciphertext) != CiphertextSize768 {
+		return Vec[byte]{}, errors.New("mlkem: invalid ciphertext length")
+	}
+	return kemDecaps(dk.key, ciphertext), nil
+}
+
+// EncapsulationKey returns the public encapsulation key necessary to produce
+// ciphertexts.
+func (dk DecapsulationKey768) EncapsulationKey() EncapsulationKey768 {
+	return EncapsulationKey768{key: dk.key.ek.clone()}
+}
+
+// Encapsulator returns the encapsulation key, like
+// [DecapsulationKey768.EncapsulationKey].
+//
+// It implements [crypto.Decapsulator].
+func (dk DecapsulationKey768) Encapsulator() Box[crypto.Encapsulator] {
+	var b Box[crypto.Encapsulator] = new(dk.EncapsulationKey())
+	return b
+}
+
+// An EncapsulationKey768 is the public key used to produce ciphertexts to be
+// decapsulated by the corresponding DecapsulationKey768.
+type EncapsulationKey768 struct {
+	key encKey
+}
+
+// NewEncapsulationKey768 parses an encapsulation key from its encoded form. If
+// the encapsulation key is not valid, NewEncapsulationKey768 returns an error.
+func NewEncapsulationKey768(encapsulationKey []const byte) (EncapsulationKey768, error) {
+	key, err := parseEK(params768(), encapsulationKey)
+	if err != nil {
+		return EncapsulationKey768{}, err
+	}
+	return EncapsulationKey768{key: key}, nil
+}
+
+// Bytes returns the encapsulation key as a byte slice.
+func (ek EncapsulationKey768) Bytes() Vec[byte] {
+	return ek.key.bytes()
+}
+
+// Encapsulate generates a shared key and an associated ciphertext from an
+// encapsulation key, drawing random bytes from the default crypto/rand source.
+//
+// The shared key must be kept secret.
+func (ek EncapsulationKey768) Encapsulate() (Vec[byte], Vec[byte]) {
+	return encapsulate(ek.key)
+}
+
+// A DecapsulationKey1024 is the secret key used to decapsulate a shared key
+// from a ciphertext. It includes various precomputed values.
+type DecapsulationKey1024 struct {
+	key decKey
+}
+
+// GenerateKey1024 generates a new decapsulation key, drawing random bytes from
+// the default crypto/rand source. The decapsulation key must be kept secret.
+func GenerateKey1024() (DecapsulationKey1024, error) {
+	return DecapsulationKey1024{key: generateKey(params1024())}, nil
+}
+
+// NewDecapsulationKey1024 expands a decapsulation key from a 64-byte seed in the
+// "d || z" form. The seed must be uniformly random.
+func NewDecapsulationKey1024(seed []const byte) (DecapsulationKey1024, error) {
+	key, err := newKeyFromSeed(params1024(), seed)
+	if err != nil {
+		return DecapsulationKey1024{}, err
+	}
+	return DecapsulationKey1024{key: key}, nil
+}
+
+// Bytes returns the decapsulation key as a 64-byte seed in the "d || z" form.
+//
+// The decapsulation key must be kept secret.
+func (dk DecapsulationKey1024) Bytes() Vec[byte] {
+	return seedBytes(dk.key)
+}
+
+// Decapsulate generates a shared key from a ciphertext and a decapsulation
+// key. If the ciphertext is not valid, Decapsulate returns an error.
+//
+// The shared key must be kept secret.
+func (dk DecapsulationKey1024) Decapsulate(ciphertext []const byte) (Vec[byte], error) {
+	if len(ciphertext) != CiphertextSize1024 {
+		return Vec[byte]{}, errors.New("mlkem: invalid ciphertext length")
+	}
+	return kemDecaps(dk.key, ciphertext), nil
+}
+
+// EncapsulationKey returns the public encapsulation key necessary to produce
+// ciphertexts.
+func (dk DecapsulationKey1024) EncapsulationKey() EncapsulationKey1024 {
+	return EncapsulationKey1024{key: dk.key.ek.clone()}
+}
+
+// Encapsulator returns the encapsulation key, like
+// [DecapsulationKey1024.EncapsulationKey].
+//
+// It implements [crypto.Decapsulator].
+func (dk DecapsulationKey1024) Encapsulator() Box[crypto.Encapsulator] {
+	var b Box[crypto.Encapsulator] = new(dk.EncapsulationKey())
+	return b
+}
+
+// An EncapsulationKey1024 is the public key used to produce ciphertexts to be
+// decapsulated by the corresponding DecapsulationKey1024.
+type EncapsulationKey1024 struct {
+	key encKey
+}
+
+// NewEncapsulationKey1024 parses an encapsulation key from its encoded form. If
+// the encapsulation key is not valid, NewEncapsulationKey1024 returns an error.
+func NewEncapsulationKey1024(encapsulationKey []const byte) (EncapsulationKey1024, error) {
+	key, err := parseEK(params1024(), encapsulationKey)
+	if err != nil {
+		return EncapsulationKey1024{}, err
+	}
+	return EncapsulationKey1024{key: key}, nil
+}
+
+// Bytes returns the encapsulation key as a byte slice.
+func (ek EncapsulationKey1024) Bytes() Vec[byte] {
+	return ek.key.bytes()
+}
+
+// Encapsulate generates a shared key and an associated ciphertext from an
+// encapsulation key, drawing random bytes from the default crypto/rand source.
+//
+// The shared key must be kept secret.
+func (ek EncapsulationKey1024) Encapsulate() (Vec[byte], Vec[byte]) {
+	return encapsulate(ek.key)
+}

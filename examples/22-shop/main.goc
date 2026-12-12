@@ -1,0 +1,508 @@
+// shop: a small e-commerce API (products and orders, CRUD) on MySQL with a
+// Redis cache for point lookups — a check that a micro web service can be
+// written in goc with async/await (docs/spec 34).
+//
+//	GET    /health
+//	GET    /products?limit=&offset=     POST /products
+//	GET    /products/{id}  (cached)     PUT  /products/{id}   DELETE /products/{id}
+//	GET    /orders?limit=&offset=       POST /orders          (takes stock in a transaction)
+//	GET    /orders/{id}    (cached)     PUT  /orders/{id}     DELETE /orders/{id}
+//
+// Point lookups read Redis first and fill it from MySQL (cache-aside, 60 s);
+// every write deletes the entries it makes stale. Responses to cached reads
+// carry X-Cache: HIT or MISS.
+//
+// One event loop per core (std/exec), each with its own database handle
+// (std database/sql over the database/mysql driver: a connection pool of
+// that core) and Redis client (database/redis); the port is shared through
+// an eventloop.Group.
+//
+// Configuration (environment): SHOP_ADDR (127.0.0.1:8080), SHOP_LOOPS
+// (number of cores), MYSQL_ADDR (127.0.0.1:3306), MYSQL_USER, MYSQL_PASSWORD,
+// MYSQL_DB, REDIS_ADDR (127.0.0.1:6379), REDIS_PASSWORD. Passwords come
+// only from the environment. run.sh starts private MySQL and Redis servers
+// and runs the end-to-end test.
+package main
+
+import (
+	"encoding/json"
+	"eventloop"
+	"exec"
+	"exec/web"
+	"fmt"
+	"future"
+	"net/netip"
+	"os"
+	"database/mysql"
+	"database/redis"
+	"strconv"
+	"thread"
+)
+
+type App struct {
+	db    DB
+	cache redis.Client
+}
+
+type productInput struct {
+	Name       string `json:"name"`
+	PriceCents int64  `json:"price_cents"`
+	Stock      int64  `json:"stock"`
+}
+
+type orderInput struct {
+	ProductID int64 `json:"product_id"`
+	Quantity  int64 `json:"quantity"`
+}
+
+type statusInput struct {
+	Status string `json:"status"`
+}
+
+type created struct {
+	ID int64 `json:"id"`
+}
+
+// --- validation: every field of a request is checked before it is used ---
+
+func validProduct(in *const productInput) string {
+	if len(in.Name) == 0 || len(in.Name) > 200 {
+		return "name must be 1 to 200 bytes"
+	}
+	for i := 0; i < len(in.Name); i++ {
+		if in.Name[i] < 0x20 {
+			return "name must not contain control characters"
+		}
+	}
+	if in.PriceCents < 0 || in.PriceCents > 100_000_000_00 {
+		return "price_cents must be between 0 and 10000000000"
+	}
+	if in.Stock < 0 || in.Stock > 1_000_000_000 {
+		return "stock must be between 0 and 1000000000"
+	}
+	return ""
+}
+
+// parseID accepts a positive decimal id of at most 18 digits.
+func parseID(s string) (int64, bool) {
+	if len(s) == 0 || len(s) > 18 {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// paging reads limit (1–100, default 20) and offset (0–1000000).
+func paging(req *const web.Request) (int64, int64, bool) {
+	limit := int64(20)
+	offset := int64(0)
+	if s := req.QueryValue("limit"); s != "" {
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || n < 1 || n > 100 {
+			return 0, 0, false
+		}
+		limit = n
+	}
+	if s := req.QueryValue("offset"); s != "" {
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || n < 0 || n > 1_000_000 {
+			return 0, 0, false
+		}
+		offset = n
+	}
+	return limit, offset, true
+}
+
+func fail(w *web.Response, err error) {
+	// The details go to the log, not to the client.
+	fmt.Fprintln(&os.Stderr(), "shop: internal error:", err)
+	w.Error(500, "internal error")
+}
+
+// --- routing ---
+
+async func (a *const App) Serve(req *web.Request, w *web.Response) {
+	if req.Path == "/health" {
+		w.Text(200, "ok")
+		return
+	}
+	await route(&a.db, &a.cache, req, w)
+}
+
+async func route(db *const DB, cache *const redis.Client, req *web.Request, w *web.Response) {
+	if req.Path == "/products" {
+		switch req.Method {
+		case "GET":
+			await getProducts(db, req, w)
+		case "POST":
+			await postProduct(db, req, w)
+		default:
+			w.Error(405, "method not allowed")
+		}
+		return
+	}
+	if req.Path == "/orders" {
+		switch req.Method {
+		case "GET":
+			await getOrders(db, req, w)
+		case "POST":
+			await postOrder(db, cache, req, w)
+		default:
+			w.Error(405, "method not allowed")
+		}
+		return
+	}
+	if s, ok := web.Tail(req.Path, "/products/"); ok {
+		id, okID := parseID(s)
+		if !okID {
+			w.Error(400, "invalid product id")
+			return
+		}
+		switch req.Method {
+		case "GET":
+			await getProduct(db, cache, id, w)
+		case "PUT":
+			await putProduct(db, cache, id, req, w)
+		case "DELETE":
+			st, err := await deleteProduct(db, cache, id)
+			if err != nil {
+				fail(w, err)
+			} else if st == 409 {
+				w.Error(409, "the product has orders")
+			} else if st == 404 {
+				w.Error(404, "product not found")
+			} else {
+				w.Status = 204
+			}
+		default:
+			w.Error(405, "method not allowed")
+		}
+		return
+	}
+	if s, ok := web.Tail(req.Path, "/orders/"); ok {
+		id, okID := parseID(s)
+		if !okID {
+			w.Error(400, "invalid order id")
+			return
+		}
+		switch req.Method {
+		case "GET":
+			await getOrder(db, cache, id, w)
+		case "PUT":
+			await putOrder(db, cache, id, req, w)
+		case "DELETE":
+			st, err := await deleteOrder(db, cache, id)
+			if err != nil {
+				fail(w, err)
+			} else if st == 409 {
+				w.Error(409, "only pending or cancelled orders can be deleted")
+			} else if st == 404 {
+				w.Error(404, "order not found")
+			} else {
+				w.Status = 204
+			}
+		default:
+			w.Error(405, "method not allowed")
+		}
+		return
+	}
+	w.Error(404, "not found")
+}
+
+// --- products ---
+
+async func getProducts(db *const DB, req *web.Request, w *web.Response) {
+	limit, offset, ok := paging(req)
+	if !ok {
+		w.Error(400, "limit must be 1-100 and offset 0-1000000")
+		return
+	}
+	ps, err := await listProducts(db, limit, offset)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	web.JSON(w, 200, &ps)
+}
+
+async func getProduct(db *const DB, cache *const redis.Client, id int64, w *web.Response) {
+	body := Vec[byte]{}
+	found, hit, err := await productJSON(db, cache, id, &body)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if !found {
+		w.Error(404, "product not found")
+		return
+	}
+	setCache(w, hit)
+	w.Raw(200, "application/json", body[:])
+}
+
+func setCache(w *web.Response, hit bool) {
+	if hit {
+		w.SetHeader("X-Cache", "HIT")
+	} else {
+		w.SetHeader("X-Cache", "MISS")
+	}
+}
+
+async func postProduct(db *const DB, req *web.Request, w *web.Response) {
+	var in productInput
+	if err := json.Unmarshal(req.Body[:], &in); err != nil {
+		w.Error(400, "invalid JSON")
+		return
+	}
+	if why := validProduct(&in); why != "" {
+		w.Error(422, why)
+		return
+	}
+	id, err := await createProduct(db, &in)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	p, err2 := await loadProduct(db, id)
+	if err2 != nil || p == nil {
+		c := created{ID: id}
+		web.JSON(w, 201, &c)
+		return
+	}
+	web.JSON(w, 201, &p)
+}
+
+async func putProduct(db *const DB, cache *const redis.Client, id int64, req *web.Request, w *web.Response) {
+	var in productInput
+	if err := json.Unmarshal(req.Body[:], &in); err != nil {
+		w.Error(400, "invalid JSON")
+		return
+	}
+	if why := validProduct(&in); why != "" {
+		w.Error(422, why)
+		return
+	}
+	found, err := await updateProduct(db, cache, id, &in)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if !found {
+		w.Error(404, "product not found")
+		return
+	}
+	p, err2 := await loadProduct(db, id)
+	if err2 != nil || p == nil {
+		fail(w, err2)
+		return
+	}
+	web.JSON(w, 200, &p)
+}
+
+// --- orders ---
+
+async func getOrders(db *const DB, req *web.Request, w *web.Response) {
+	limit, offset, ok := paging(req)
+	if !ok {
+		w.Error(400, "limit must be 1-100 and offset 0-1000000")
+		return
+	}
+	os, err := await listOrders(db, limit, offset)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	web.JSON(w, 200, &os)
+}
+
+async func getOrder(db *const DB, cache *const redis.Client, id int64, w *web.Response) {
+	body := Vec[byte]{}
+	found, hit, err := await orderJSON(db, cache, id, &body)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if !found {
+		w.Error(404, "order not found")
+		return
+	}
+	setCache(w, hit)
+	w.Raw(200, "application/json", body[:])
+}
+
+async func postOrder(db *const DB, cache *const redis.Client, req *web.Request, w *web.Response) {
+	var in orderInput
+	if err := json.Unmarshal(req.Body[:], &in); err != nil {
+		w.Error(400, "invalid JSON")
+		return
+	}
+	if in.ProductID <= 0 {
+		w.Error(422, "product_id must be a positive id")
+		return
+	}
+	if in.Quantity < 1 || in.Quantity > 1000 {
+		w.Error(422, "quantity must be between 1 and 1000")
+		return
+	}
+	id, st, err := await placeOrder(db, cache, in.ProductID, in.Quantity)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	switch st {
+	case 404:
+		w.Error(404, "product not found")
+		return
+	case 409:
+		w.Error(409, "not enough stock")
+		return
+	}
+	o, err2 := await loadOrder(db, id)
+	if err2 != nil || o == nil {
+		c := created{ID: id}
+		web.JSON(w, 201, &c)
+		return
+	}
+	web.JSON(w, 201, &o)
+}
+
+async func putOrder(db *const DB, cache *const redis.Client, id int64, req *web.Request, w *web.Response) {
+	var in statusInput
+	if err := json.Unmarshal(req.Body[:], &in); err != nil {
+		w.Error(400, "invalid JSON")
+		return
+	}
+	if in.Status != "paid" && in.Status != "shipped" && in.Status != "cancelled" {
+		w.Error(422, "status must be paid, shipped or cancelled")
+		return
+	}
+	st, err := await setOrderStatus(db, cache, id, in.Status)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if st == 404 {
+		w.Error(404, "order not found")
+		return
+	}
+	if st == 409 {
+		w.Error(409, "the order cannot move to "+in.Status)
+		return
+	}
+	o, err2 := await loadOrder(db, id)
+	if err2 != nil || o == nil {
+		fail(w, err2)
+		return
+	}
+	web.JSON(w, 200, &o)
+}
+
+// --- startup ---
+
+type settings struct {
+	addr  netip.AddrPort
+	loops int
+	db    mysql.Config
+	redis redis.Options
+}
+
+func env(name string, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
+}
+
+func loadSettings() (settings, error) {
+	addr, err := netip.ParseAddrPort(env("SHOP_ADDR", "127.0.0.1:8080"))
+	if err != nil {
+		return _, err
+	}
+	dbAddr, err2 := netip.ParseAddrPort(env("MYSQL_ADDR", "127.0.0.1:3306"))
+	if err2 != nil {
+		return _, err2
+	}
+	rAddr, err3 := netip.ParseAddrPort(env("REDIS_ADDR", "127.0.0.1:6379"))
+	if err3 != nil {
+		return _, err3
+	}
+	loops := thread.NumCPU()
+	if s := os.Getenv("SHOP_LOOPS"); s != "" {
+		n, err4 := strconv.Atoi(s)
+		if err4 != nil || n < 1 || n > 256 {
+			return _, fmt.Errorf("SHOP_LOOPS must be 1-256")
+		}
+		loops = n
+	}
+	cfg := mysql.Config{Addr: dbAddr, User: env("MYSQL_USER", "shop"), Password: os.Getenv("MYSQL_PASSWORD"), DB: env("MYSQL_DB", "shop")}
+	ropts := redis.Options{Addr: rAddr, Password: os.Getenv("REDIS_PASSWORD"), MaxIdle: 64}
+	return settings{addr: addr, loops: loops, db: move cfg, redis: ropts}, nil
+}
+
+// migrate creates the tables once, before serving: code that is not async
+// runs the async database calls with exec.Rt.Block.
+func setup(st *const settings) {
+	ex, err := exec.New()
+	if err != nil {
+		fmt.Fprintln(&os.Stderr(), "shop:", err)
+		os.Exit(1)
+		return
+	}
+	db := mysql.OpenDB(ex, st.db)
+	var merr error
+	if err := ex.Block(async func() { merr = await migrate(&db) }); err != nil {
+		merr = err
+	}
+	db.Close()
+	ex.Close()
+	if merr != nil {
+		fmt.Fprintln(&os.Stderr(), "shop: cannot set up the database:", merr)
+		os.Exit(1)
+		return
+	}
+}
+
+// startLoop sets up one core: its pools and its share of the port, served
+// by tasks on that core's executor (exec.PerCore runs it).
+func startLoop(ex exec.Rt, g *const eventloop.Group, i int, st *const settings) {
+	ln, err := ex.Listen(g, i)
+	if err != nil {
+		fmt.Fprintln(&os.Stderr(), "shop: loop", i, err)
+		return
+	}
+	db := mysql.OpenDB(ex, st.db)
+	db.SetMaxIdleConns(64)
+	db.SetMaxOpenConns(64)
+	app := App{db: move db, cache: redis.NewClient(ex, st.redis)}
+	ex.Spawn(future.New(web.Serve[App](ex, move ln, move app)))
+}
+
+func main() {
+	st, err := loadSettings()
+	if err != nil {
+		fmt.Fprintln(&os.Stderr(), "shop:", err)
+		os.Exit(2)
+		return
+	}
+	setup(&st)
+
+	g, err3 := eventloop.NewGroup(st.addr, st.loops)
+	if err3 != nil {
+		fmt.Fprintln(&os.Stderr(), "shop: listen:", err3)
+		os.Exit(1)
+		return
+	}
+	fmt.Println("shop: listening on", g.Addr().String(), "with", st.loops, "loops")
+	if err := exec.PerCore(st.loops, func(ex exec.Rt, i int) { startLoop(ex, &g, i, &st) }); err != nil {
+		fmt.Fprintln(&os.Stderr(), "shop:", err)
+		os.Exit(1)
+	}
+}

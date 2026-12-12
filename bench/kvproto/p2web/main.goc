@@ -1,0 +1,260 @@
+// Workload B, P2: one thread, one event loop, callbacks. Each HTTP
+// connection gets its own KV connection (as in P1), both nonblocking and in
+// the same loop. A request's handling is split at every round trip into
+// states, and the locals that live across a round trip (the id, the first
+// value) move into the connection's state: this is the shape async/await
+// would generate.
+//
+//   PORT (default 8092), KVPORT (default 6401)
+package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+)
+
+const (
+	stIdle      = 0 // reading a request
+	stWantUser  = 1 // GET user:<id> sent
+	stWantStats = 2 // GET stats:<id> sent
+)
+
+// hconn is an HTTP connection and its KV connection, and the state of the
+// request in progress.
+type hconn struct {
+	open  bool
+	kvfd  int32
+	in    Vec[byte] // HTTP input [0, n)
+	n     int
+	out   Vec[byte] // HTTP output [sent, len)
+	sent  int
+	kvin  Vec[byte] // KV replies [0, kn)
+	kn    int
+	kvout Vec[byte] // KV requests [kvsent, len)
+	kvsent int
+	state int
+	used  int       // bytes of `in` the request in progress takes
+	id    Vec[byte] // the request's id
+	user  Vec[byte] // the first value, kept for the response
+}
+
+type server struct {
+	loop  Loop
+	lfd   int32
+	kvp   int
+	conns Vec[hconn] // by HTTP descriptor
+	owner Vec[int32] // KV descriptor -> HTTP descriptor (+1; 0: none)
+}
+
+func (s *server) accept() {
+	for {
+		fd := Accept(s.lfd)
+		if fd < 0 {
+			return
+		}
+		kv := DialTCP4(s.kvp)
+		if kv < 0 {
+			Close(fd)
+			continue
+		}
+		for len(s.conns) <= int(fd) {
+			s.conns = append(s.conns, hconn{})
+		}
+		for len(s.owner) <= int(kv) {
+			s.owner = append(s.owner, 0)
+		}
+		s.owner[kv] = fd + 1
+		c := &s.conns[fd]
+		c.open = true
+		c.kvfd = kv
+		if len(c.in) == 0 {
+			c.in = make(Vec[byte], 8192)
+			c.kvin = make(Vec[byte], 4096)
+		}
+		c.n, c.sent, c.kn, c.kvsent, c.state, c.used = 0, 0, 0, 0, stIdle, 0
+		c.out.Clear()
+		c.kvout.Clear()
+		s.loop.WatchRead(fd)
+		s.loop.WatchRead(kv)
+	}
+}
+
+func (s *server) close(fd int32) {
+	c := &s.conns[fd]
+	if !c.open {
+		return
+	}
+	c.open = false
+	s.owner[c.kvfd] = 0
+	Close(c.kvfd)
+	Close(fd)
+}
+
+// flushTo writes buf[*sent:] to fd: true when all is written, false when
+// the socket is full (watch writability) or failed (closed).
+func (s *server) flushTo(fd int32, owner int32, buf *Vec[byte], sent *int) bool {
+	for *sent < len(*buf) {
+		n := Write(fd, (*buf)[*sent:])
+		if n == -1 {
+			s.loop.WatchWrite(fd, true)
+			return false
+		}
+		if n < 0 {
+			s.close(owner)
+			return false
+		}
+		*sent += n
+	}
+	buf.Clear()
+	*sent = 0
+	return true
+}
+
+func (s *server) flushHTTP(fd int32) bool {
+	c := &s.conns[fd]
+	return s.flushTo(fd, fd, &c.out, &c.sent)
+}
+
+func (s *server) flushKV(fd int32) bool {
+	c := &s.conns[fd]
+	return s.flushTo(c.kvfd, fd, &c.kvout, &c.kvsent)
+}
+
+// startRequest begins the next request in `in`, if a whole one is there.
+func (s *server) startRequest(fd int32) {
+	c := &s.conns[fd]
+	if c.state != stIdle {
+		return
+	}
+	used, lo, hi := parseRequest(c.in[:c.n])
+	if used < 0 {
+		s.close(fd)
+		return
+	}
+	if used == 0 {
+		return
+	}
+	c.used = used
+	c.id.Clear()
+	c.id = append(c.id, c.in[lo:hi]...)
+	appendGet(&c.kvout, "user:", c.id[:])
+	c.state = stWantUser
+	s.flushKV(fd)
+}
+
+func (s *server) httpReadable(fd int32) {
+	c := &s.conns[fd]
+	if c.n == len(c.in) {
+		if c.state == stIdle {
+			s.close(fd) // a request larger than the buffer
+		}
+		return
+	}
+	n := Read(fd, c.in[c.n:])
+	if n == -1 {
+		return
+	}
+	if n <= 0 {
+		s.close(fd)
+		return
+	}
+	c.n += n
+	s.startRequest(fd)
+}
+
+func (s *server) kvReadable(kv int32) {
+	fd := s.owner[kv] - 1
+	c := &s.conns[fd]
+	n := Read(kv, c.kvin[c.kn:])
+	if n == -1 {
+		return
+	}
+	if n <= 0 {
+		s.close(fd)
+		return
+	}
+	c.kn += n
+	for c.kn > 0 {
+		m, lo, hi := parseBulk(c.kvin[:c.kn])
+		if m < 0 || c.state == stIdle {
+			s.close(fd)
+			return
+		}
+		if m == 0 {
+			return
+		}
+		if c.state == stWantUser {
+			c.user.Clear()
+			c.user = append(c.user, c.kvin[lo:hi]...)
+			appendGet(&c.kvout, "stats:", c.id[:])
+			c.state = stWantStats
+		} else {
+			appendResponse(&c.out, c.user[:], c.kvin[lo:hi])
+			copy(c.in[:], c.in[c.used:c.n])
+			c.n -= c.used
+			c.state = stIdle
+		}
+		copy(c.kvin[:], c.kvin[m:c.kn])
+		c.kn -= m
+		if c.state == stWantStats {
+			if !s.flushKV(fd) && !s.conns[fd].open {
+				return
+			}
+		} else {
+			if !s.flushHTTP(fd) && !s.conns[fd].open {
+				return
+			}
+			s.startRequest(fd) // a pipelined request
+			return
+		}
+		c = &s.conns[fd]
+	}
+}
+
+func main() {
+	port := 8092
+	if p, err := strconv.Atoi(os.Getenv("PORT")); err == nil {
+		port = p
+	}
+	kvp := 6401
+	if p, err := strconv.Atoi(os.Getenv("KVPORT")); err == nil {
+		kvp = p
+	}
+	lfd := ListenTCP4(port)
+	if lfd < 0 {
+		fmt.Println("listen failed")
+		return
+	}
+	fmt.Println("p2web listening on port", port)
+	s := server{loop: newLoop(), lfd: lfd, kvp: kvp}
+	s.loop.WatchRead(lfd)
+	for {
+		n := s.loop.Wait()
+		for i := 0; i < n; i++ {
+			fd, isWrite, _ := s.loop.Event(i)
+			if fd == lfd {
+				s.accept()
+				continue
+			}
+			if int(fd) < len(s.owner) && s.owner[fd] != 0 {
+				owner := s.owner[fd] - 1
+				if isWrite {
+					if s.flushKV(owner) {
+						s.loop.WatchWrite(fd, false)
+					}
+				} else {
+					s.kvReadable(fd)
+				}
+			} else if int(fd) < len(s.conns) && s.conns[fd].open {
+				if isWrite {
+					if s.flushHTTP(fd) {
+						s.loop.WatchWrite(fd, false)
+					}
+				} else {
+					s.httpReadable(fd)
+				}
+			}
+		}
+	}
+}

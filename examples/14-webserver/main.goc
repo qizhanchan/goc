@@ -1,0 +1,272 @@
+// web server demo 的新语法版。与 main.go 逐函数对应。
+//
+// 行尾标记：
+//   [改]      写法和 Go 不同，原因是所有权或只读规则
+//   [独占]    独占规则不允许 Go 的写法，结构被迫调整
+//   [暂定]    用了还没定的写法
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"prof"
+	"queue"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"thread"
+	"time"
+)
+
+// Body 借用读缓冲区，所以 Request 不能活得比缓冲区久。
+// 结构体上不写标注，整个结构体共用一个隐含的借用期限。 [暂定]
+type Request struct {
+	Method, Path string
+	Headers      map[string]string
+	Body         []const byte // [改] 只读视图
+}
+
+type Response struct {
+	Status int
+	Body   string
+}
+
+// 值参数是只读借用，不需要写成指针。
+// 处理函数由多个工作线程同时调用，所以类型上写明 Shareable：
+// 它只能只读地捕获可共享的东西，要改的状态放在原子量或 sync.Mutex 里。
+type Handler = func(req Request) Response & Shareable // [改]
+
+// 多个线程同时持有 Stats 的只读借用，计数器是原子类型（和 Go 版一样）。
+type Stats struct {
+	hits, errors atomic.Int64
+}
+
+// Server 借用 Stats，路由表拥有各个处理函数。
+type Server struct {
+	routes map[string]Box[Handler] // [改] 拥有的动态闭包  [暂定]
+	stats  *const Stats            // [改] 只读借用
+}
+
+// 返回值借自 stats（省略规则）。
+func NewServer(stats *const Stats) Server { // [改] 按值返回
+	return Server{routes: map[string]Box[Handler]{}, stats: stats}
+}
+
+// 调用处直接传闭包字面量，装箱（分配）写在这里，看得见。
+// h 是 var 参数：调用后 s 持有 h 里的借用，h 借用的东西必须活得比 s 久。
+func (s *Server) Handle(path string, move h Handler) { // [改]
+	s.routes[path] = new(move h)
+}
+
+var ErrBadRequest = errors.New("bad request")
+
+// 返回的 Request 借自 b（省略规则）。
+func parseRequest(b []const byte) (Request, error) { // [改] 按值返回
+	head, body, ok := bytes.Cut(b, []const byte("\r\n\r\n"))
+	if !ok {
+		return Request{}, ErrBadRequest // [改] 不能返回 nil
+	}
+	lines := strings.Split(string(head), "\r\n")
+	parts := strings.Fields(lines[0])
+	if len(parts) != 3 {
+		return Request{}, fmt.Errorf("request line %q: %w", lines[0], ErrBadRequest) // [改]
+	}
+	req := Request{Method: parts[0], Path: parts[1], Headers: map[string]string{}, Body: body}
+	for _, line := range lines[1:] {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			return Request{}, fmt.Errorf("header %q: %w", line, ErrBadRequest) // [改]
+		}
+		req.Headers[strings.ToLower(k)] = strings.TrimSpace(v)
+	}
+	return req, nil
+}
+
+func statusText(code int) string {
+	switch code {
+	case 200:
+		return "OK"
+	case 400:
+		return "Bad Request"
+	case 404:
+		return "Not Found"
+	}
+	return "Unknown"
+}
+
+// *io.Writer 是借用的动态接口，不分配。
+func writeResponse(w *io.Writer, resp Response) error { // [改]
+	_, err := fmt.Fprintf(w, "HTTP/1.0 %d %s\r\nContent-Length: %d\r\n\r\n%s",
+		resp.Status, statusText(resp.Status), len(resp.Body), resp.Body)
+	return err
+}
+
+// s 是只读借用，多个线程可以同时持有。conn 被消耗，函数返回时自动关闭。
+func (s Server) serveConn(move conn net.Conn) { // [改] 不需要 defer conn.Close()
+	buf := make(Vec[byte], 4096) // [改]
+	n, err := conn.Read(buf[:])  // [改]
+	if err != nil {
+		s.stats.errors.Add(1)
+		return
+	}
+	req, err := parseRequest(buf[:n]) // req 借用 buf
+	if err != nil {
+		s.stats.errors.Add(1)
+		writeResponse(&conn, Response{400, err.Error()})
+		return
+	}
+	s.stats.hits.Add(1)
+	// 路由表的值是只能移动的 Box，不能像 Go 那样拷贝出来，只能借用。
+	// 键不存在时得到 nil。这和"不能取 map 元素地址"的默认规则冲突。
+	h := &s.routes[req.Path] // [改]  [暂定]
+	if h == nil {
+		writeResponse(&conn, Response{404, "not found: " + req.Path})
+		return
+	}
+	writeResponse(&conn, (*h)(req))
+}
+
+// 语言里没有 go 语句（docs/spec 23）。Go 原版每个连接起一个 goroutine；
+// 这里是一个接受连接的线程加几个工作线程，连接经一个有界队列交过去。
+// 工作线程要借用 s，所以用 thread.Both / thread.Parallel：它们返回前
+// 所有线程都已结束，回调可以像普通回调一样借用，不需要 unsafe。
+func (s Server) Serve(ln *net.Listener) error {
+	var result error
+	conns := queue.New[net.Conn](64)
+	thread.Both(func() { // [改]
+		thread.Parallel(workers, func(i int) {
+			for conn := range conns.Iter() {
+				s.serveConn(move conn)
+			}
+		})
+	}, func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				result = err
+				break
+			}
+			conns.Send(move conn) // 队列满了就等，慢的处理会让接受连接变慢
+		}
+		conns.Close() // 工作线程处理完队列里剩下的连接后结束
+	})
+	return result
+}
+
+const workers = 4
+
+// Registers /debug/pprof/heap and profile (CPU, 200ms).
+func handleProfiles(s *Server) {
+	s.Handle("/debug/pprof/heap", func(req Request) Response {
+		var b strings.Builder
+		prof.WriteHeap(&b)
+		return Response{200, b.String()}
+	})
+	s.Handle("/debug/pprof/profile", func(req Request) Response {
+		p, err := prof.StartCPU()
+		if err != nil {
+			return Response{500, err.Error()}
+		}
+		// Other connections are served while this one sleeps.
+		time.Sleep(200 * time.Millisecond)
+		var b strings.Builder
+		p.Stop(&b)
+		return Response{200, b.String()}
+	})
+}
+
+// With GOC_PPROF_DIR set, fetches each profile from the running server
+// into that directory.
+func saveProfiles(addr string) {
+	dir := os.Getenv("GOC_PPROF_DIR")
+	if dir == "" {
+		return
+	}
+	for _, name := range []string{"heap", "profile"} {
+		conn, err := net.Dial(addr)
+		if err != nil {
+			fmt.Fprintln(&os.Stderr(), err.Error())
+			return
+		}
+		conn.Write([]const byte("GET /debug/pprof/" + name + " HTTP/1.0\r\n\r\n"))
+		out, _ := io.ReadAll(&conn)
+		text := string(out)
+		_, body, _ := strings.Cut(text, "\r\n\r\n")
+		os.WriteFile(dir+"/"+name+".prof", body, 0644)
+	}
+}
+
+func fetch(addr, raw string) string {
+	conn, err := net.Dial(addr)
+	if err != nil {
+		return err.Error()
+	}
+	conn.Write([]const byte(raw)) // 把 string 看成字节视图，不拷贝
+	out, _ := io.ReadAll(&conn)   // [改]
+	text := string(out)
+	status, _, _ := strings.Cut(text, "\r\n")
+	_, body, _ := strings.Cut(text, "\r\n\r\n")
+	return status + " | " + body
+} // conn 在这里自动关闭
+
+func main() {
+	stats := Stats{} // [改] 值，不是指针
+	// Go 原版把 greeting 声明在 s 之后。这里处理函数借用 greeting 并存进 s，
+	// 所以 greeting 必须比 s 活得久，声明要挪到 s 前面。
+	greeting := "hello"    // [改] 声明顺序
+	s := NewServer(&stats) // s 借用 stats，stats 也必须先声明
+	// 闭包按使用方式捕获：只读用到的变量按只读借用捕获，和 Go 的语义一致。 [暂定]
+	s.Handle("/hello", func(req Request) Response { // [改] 参数类型
+		name := req.Headers["x-name"]
+		if name == "" {
+			name = "world"
+		}
+		return Response{200, greeting + ", " + name}
+	})
+	s.Handle("/echo", func(req Request) Response { // [改]
+		return Response{200, string(req.Body)}
+	})
+	s.Handle("/stats", func(req Request) Response { // [改]
+		return Response{200, "hits=" + strconv.Itoa(int(stats.hits.Load()))}
+	})
+
+	// Profiles of the running server, like Go's net/http/pprof.
+	// Not in main.go; the requests below don't use them.
+	handleProfiles(&s)
+
+	ln, err := net.Listen("127.0.0.1:0")
+	if err != nil {
+		fmt.Println("listen:", err)
+		return
+	}
+	addr := ln.Addr()
+	// Go 原版用 go s.Serve(ln)，靠进程退出丢弃协程。
+	// 这里 Serve 借用了 s 和 ln，必须在它们的作用域内结束：另一个线程
+	// 用监听器的 Stopper 让 Accept 返回错误，Serve 随之结束。
+	stop, serr := ln.Stopper()
+	if serr != nil {
+		fmt.Println("listen:", serr)
+		return
+	}
+	thread.Both(func() { // [改]
+		s.Serve(&ln)
+	}, func() {
+		requests := []string{
+			"GET /hello HTTP/1.0\r\nX-Name: gopher\r\n\r\n",
+			"POST /echo HTTP/1.0\r\n\r\nping",
+			"GET /missing HTTP/1.0\r\n\r\n",
+			"garbage\r\n\r\n",
+			"GET /stats HTTP/1.0\r\n\r\n",
+		}
+		for _, raw := range requests {
+			fmt.Println(fetch(addr, raw))
+		}
+		saveProfiles(addr)
+		stop.Stop() // [改] 让 Accept 返回错误，Serve 结束
+	})
+	fmt.Println("hits:", stats.hits.Load(), "errors:", stats.errors.Load())
+}

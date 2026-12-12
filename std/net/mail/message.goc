@@ -1,0 +1,1039 @@
+// Package mail implements parsing of mail messages.
+//
+// For the most part, this package follows the syntax as specified by RFC
+// 5322 and extended by RFC 6532. Notable divergences:
+//   - Obsolete address formats are not parsed, including addresses with
+//     embedded route information.
+//   - The full range of spacing (the CFWS syntax element) is not supported,
+//     such as breaking addresses across lines.
+//   - No unicode normalization is performed.
+//   - A leading From line is permitted, as in mbox format (RFC 4155).
+//
+// Ported from Go's net/mail (BSD license), adapted to goc:
+//   - ParseAddress and AddressParser.Parse return an Address value (Go:
+//     *Address); ParseAddressList, AddressParser.ParseList and
+//     Header.AddressList return Vec[Address] (Go: []*Address).
+//   - Header is map[string]Vec[string].
+//   - ReadMessage reads from a *bufio.Reader (Go: io.Reader, which it wraps
+//     in a bufio.Reader); Message.Body is that reader, positioned after the
+//     header.
+//   - There is no mime package yet: RFC 2047 encoded-words are encoded and
+//     decoded here (utf-8, iso-8859-1 and us-ascii, as mime.WordDecoder
+//     does), and AddressParser.WordDecoder is an optional charset converter
+//     for other charsets (Go: *mime.WordDecoder, whose CharsetReader plays
+//     that role).
+package mail
+
+import (
+	"bufio"
+	"encoding/base64"
+	"errors"
+	"io"
+	"net/netip"
+	"net/textproto"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// A Message represents a parsed mail message.
+type Message struct {
+	Header Header
+	Body   *bufio.Reader
+}
+
+// ReadMessage reads a message from r. The headers are parsed, and the body
+// of the message will be available for reading from msg.Body.
+func ReadMessage(r *bufio.Reader) (Message, error) {
+	hdr, err := readHeader(r)
+	if err != nil && (err != io.EOF || len(hdr) == 0) {
+		return Message{Header: Header{}, Body: r}, err
+	}
+	return Message{Header: hdr, Body: r}, nil
+}
+
+// readHeader reads the message headers from r. This is like
+// textproto.ReadMIMEHeader, but doesn't validate. The fix for issue #53188
+// tightened up net/textproto to enforce restrictions of RFC 7230. This
+// package implements RFC 5322, which does not have those restrictions.
+// This function copies the relevant code from net/textproto, simplified
+// for RFC 5322.
+func readHeader(br *bufio.Reader) (Header, error) {
+	m := Header{}
+	r := textproto.NewReader(br)
+
+	// The first line cannot start with a leading space.
+	if buf, err := r.R.Peek(1); err == nil && (buf[0] == ' ' || buf[0] == '\t') {
+		line, lerr := r.ReadLine()
+		if lerr != nil {
+			return m, lerr
+		}
+		return m, errors.New("malformed initial line: " + strconv.Quote(line))
+	}
+
+	for {
+		kv, err := r.ReadContinuedLine()
+		if kv == "" {
+			return m, err
+		}
+
+		// Key ends at first colon.
+		k, v, ok := strings.Cut(kv, ":")
+		if !ok {
+			return m, errors.New("malformed header line: " + strconv.Quote(kv))
+		}
+		key := textproto.CanonicalMIMEHeaderKey(k)
+
+		// Permit empty key, because that is what we did in the past.
+		if key == "" {
+			continue
+		}
+
+		// Skip initial spaces in value.
+		value := strings.TrimLeft(v, " \t")
+
+		m[key] = append(m[key], value)
+
+		if err != nil {
+			return m, err
+		}
+	}
+}
+
+// dateLayouts lists the layouts ParseDate tries, built from the parts of
+// RFC 5322's date-time.
+func dateLayouts() Vec[string] {
+	// Generate layouts based on RFC 5322, section 3.3.
+	dows := []string{"", "Mon, "}            // day-of-week
+	days := []string{"2", "02"}              // day = 1*2DIGIT
+	years := []string{"2006", "06"}          // year = 4*DIGIT / 2*DIGIT
+	seconds := []string{":05", ""}           // second
+	zones := []string{"-0700", "MST", "UT"} // zone = (("+" / "-") 4DIGIT) / "UT" / "GMT" / ...
+	layouts := Vec[string]{}
+	for _, dow := range dows {
+		for _, day := range days {
+			for _, year := range years {
+				for _, second := range seconds {
+					for _, zone := range zones {
+						s := dow + day + " Jan " + year + " 15:04" + second + " " + zone
+						layouts = append(layouts, s)
+					}
+				}
+			}
+		}
+	}
+	return layouts
+}
+
+// ParseDate parses an RFC 5322 date string.
+func ParseDate(date string) (time.Time, error) {
+	// CR and LF must match and are tolerated anywhere in the date field.
+	date = strings.ReplaceAll(date, "\r\n", "")
+	if strings.Contains(date, "\r") {
+		return time.Time{}, errors.New("mail: header has a CR without LF")
+	}
+	// Re-using some addrParser methods which support obsolete text, i.e. non-printable ASCII
+	p := addrParser{s: date}
+	p.skipSpace()
+
+	// RFC 5322: zone = (FWS ( "+" / "-" ) 4DIGIT) / obs-zone
+	// zone length is always 5 chars unless obsolete (obs-zone)
+	if ind := strings.IndexAny(p.s, "+-"); ind != -1 && len(p.s) >= ind+5 {
+		date = p.s[:ind+5]
+		p.s = p.s[ind+5:]
+	} else {
+		ind := strings.Index(p.s, "T")
+		if ind == 0 {
+			// In this case we have the following date formats:
+			// * Thu, 20 Nov 1997 09:55:06 MDT
+			// * Thu, 20 Nov 1997 09:55:06 MDT (MDT)
+			// * Thu, 20 Nov 1997 09:55:06 MDT (This comment)
+			ind = strings.Index(p.s[1:], "T")
+			if ind != -1 {
+				ind++
+			}
+		}
+
+		if ind != -1 && len(p.s) >= ind+5 {
+			// The last letter T of the obsolete time zone is checked when no standard time zone is found.
+			// If T is misplaced, the date to parse is garbage.
+			date = p.s[:ind+1]
+			p.s = p.s[ind+1:]
+		}
+	}
+	if !p.skipCFWS() {
+		return time.Time{}, errors.New("mail: misformatted parenthetical comment")
+	}
+	for _, layout := range dateLayouts() {
+		t, err := time.Parse(layout, date)
+		if err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, errors.New("mail: header could not be parsed")
+}
+
+// A Header represents the key-value pairs in a mail message header.
+type Header map[string]Vec[string]
+
+// Get gets the first value associated with the given key. It is case
+// insensitive; CanonicalMIMEHeaderKey is used to canonicalize the provided
+// key. If there are no values associated with the key, Get returns "". To
+// access multiple values of a key, or to use non-canonical keys, access
+// the map directly.
+func (h Header) Get(key string) string {
+	k := textproto.CanonicalMIMEHeaderKey(key)
+	if len(h[k]) == 0 {
+		return ""
+	}
+	return h[k][0]
+}
+
+// Date parses the Date header field.
+func (h Header) Date() (time.Time, error) {
+	hdr := h.Get("Date")
+	if hdr == "" {
+		return time.Time{}, ErrHeaderNotPresent
+	}
+	return ParseDate(hdr)
+}
+
+// ErrHeaderNotPresent is returned by AddressList when the header is not
+// present.
+var ErrHeaderNotPresent = errors.New("mail: header not in message")
+
+// AddressList parses the named header field as a list of addresses.
+func (h Header) AddressList(key string) (Vec[Address], error) {
+	hdr := h.Get(key)
+	if hdr == "" {
+		return Vec[Address]{}, ErrHeaderNotPresent
+	}
+	return ParseAddressList(hdr)
+}
+
+// Address represents a single mail address. An address such as "Barry
+// Gibbs <bg@example.com>" is represented as Address{Name: "Barry Gibbs",
+// Address: "bg@example.com"}.
+type Address struct {
+	Name    string // Proper name; may be empty.
+	Address string // user@domain
+}
+
+// ParseAddress parses a single RFC 5322 address, e.g. "Barry Gibbs
+// <bg@example.com>"
+func ParseAddress(address string) (Address, error) {
+	p := addrParser{s: address}
+	return p.parseSingleAddress()
+}
+
+// ParseAddressList parses the given string as a list of addresses.
+func ParseAddressList(list string) (Vec[Address], error) {
+	p := addrParser{s: list}
+	return p.parseAddressList()
+}
+
+// An AddressParser is an RFC 5322 address parser.
+type AddressParser struct {
+	// WordDecoder converts the decoded bytes of an RFC 2047 encoded-word in
+	// a charset other than utf-8, iso-8859-1 and us-ascii to UTF-8; the
+	// charset is given in lower case. If nil, such words are an error.
+	WordDecoder ?Box[func(charset string, input []const byte) (string, error)]
+}
+
+// Parse parses a single RFC 5322 address of the form "Gogh Fir
+// <gf@example.com>" or "foo@example.com".
+func (p *const AddressParser) Parse(address string) (Address, error) {
+	a := addrParser{s: address, ap: p}
+	return a.parseSingleAddress()
+}
+
+// ParseList parses the given string as a list of comma-separated addresses
+// of the form "Gogh Fir <gf@example.com>" or "foo@example.com".
+func (p *const AddressParser) ParseList(list string) (Vec[Address], error) {
+	a := addrParser{s: list, ap: p}
+	return a.parseAddressList()
+}
+
+// String formats the address as a valid RFC 5322 address. If the
+// address's name contains non-ASCII characters the name will be rendered
+// according to RFC 2047.
+func (a Address) String() string {
+	// Format address local@domain
+	at := strings.LastIndex(a.Address, "@")
+	local := ""
+	domain := ""
+	if at < 0 {
+		// This is a malformed address ("@" is required in addr-spec);
+		// treat the whole address as local-part.
+		local = a.Address
+	} else {
+		local = a.Address[:at]
+		domain = a.Address[at+1:]
+	}
+
+	// Add quotes if needed
+	quoteLocal := false
+	for i, r := range local {
+		if isAtext(r, false) {
+			continue
+		}
+		if r == '.' {
+			// Dots are okay if they are surrounded by atext.
+			// We only need to check that the previous byte is
+			// not a dot, and this isn't the end of the string.
+			if i > 0 && local[i-1] != '.' && i < len(local)-1 {
+				continue
+			}
+		}
+		quoteLocal = true
+		break
+	}
+	if quoteLocal {
+		local = quoteString(local)
+	}
+
+	s := "<" + local + "@" + domain + ">"
+
+	if a.Name == "" {
+		return s
+	}
+
+	// If every character is printable ASCII, quoting is simple.
+	allPrintable := true
+	for _, r := range a.Name {
+		// isWSP here should actually be isFWS,
+		// but we don't support folding yet.
+		if !isVchar(r) && !isWSP(r) || isMultibyte(r) {
+			allPrintable = false
+			break
+		}
+	}
+	if allPrintable {
+		return quoteString(a.Name) + " " + s
+	}
+
+	// Text in an encoded-word in a display-name must not contain certain
+	// characters like quotes or parentheses (see RFC 2047 section 5.3).
+	// When this is the case encode the name using base64 encoding.
+	if strings.ContainsAny(a.Name, "\"#$%&'(),.:;<>@[]^`{|}~") {
+		return encodeWord('b', "utf-8", a.Name) + " " + s
+	}
+	return encodeWord('q', "utf-8", a.Name) + " " + s
+}
+
+type addrParser struct {
+	s   string
+	ap  ?*const AddressParser // its WordDecoder decodes other charsets; may be nil
+}
+
+func (p *addrParser) parseAddressList() (Vec[Address], error) {
+	list := Vec[Address]{}
+	for {
+		p.skipSpace()
+
+		// allow skipping empty entries (RFC5322 obs-addr-list)
+		if p.consume(',') {
+			continue
+		}
+
+		addrs, err := p.parseAddress(true)
+		if err != nil {
+			return Vec[Address]{}, err
+		}
+		for _, a := range addrs {
+			list = append(list, a)
+		}
+
+		if !p.skipCFWS() {
+			return Vec[Address]{}, errors.New("mail: misformatted parenthetical comment")
+		}
+		if p.empty() {
+			break
+		}
+		if p.peek() != ',' {
+			return Vec[Address]{}, errors.New("mail: expected comma")
+		}
+
+		// Skip empty entries for obs-addr-list.
+		for p.consume(',') {
+			p.skipSpace()
+		}
+		if p.empty() {
+			break
+		}
+	}
+	return list, nil
+}
+
+func (p *addrParser) parseSingleAddress() (Address, error) {
+	addrs, err := p.parseAddress(true)
+	if err != nil {
+		return Address{}, err
+	}
+	if !p.skipCFWS() {
+		return Address{}, errors.New("mail: misformatted parenthetical comment")
+	}
+	if !p.empty() {
+		return Address{}, errors.New("mail: expected single address, got " + strconv.Quote(p.s))
+	}
+	if len(addrs) == 0 {
+		return Address{}, errors.New("mail: empty group")
+	}
+	if len(addrs) > 1 {
+		return Address{}, errors.New("mail: group with multiple addresses")
+	}
+	return addrs[0], nil
+}
+
+// parseAddress parses a single RFC 5322 address at the start of p.
+func (p *addrParser) parseAddress(handleGroup bool) (Vec[Address], error) {
+	p.skipSpace()
+	if p.empty() {
+		return Vec[Address]{}, errors.New("mail: no address")
+	}
+
+	// address = mailbox / group
+	// mailbox = name-addr / addr-spec
+	// group = display-name ":" [group-list] ";" [CFWS]
+
+	// addr-spec has a more restricted grammar than name-addr,
+	// so try parsing it first, and fallback to name-addr.
+	// TODO(dsymonds): Is this really correct?
+	spec, err := p.consumeAddrSpec()
+	if err == nil {
+		displayName := ""
+		p.skipSpace()
+		if !p.empty() && p.peek() == '(' {
+			d, cerr := p.consumeDisplayNameComment()
+			if cerr != nil {
+				return Vec[Address]{}, cerr
+			}
+			displayName = d
+		}
+
+		return Vec[Address]{Address{Name: displayName, Address: spec}}, nil
+	}
+
+	// display-name
+	displayName := ""
+	if p.peek() != '<' {
+		d, perr := p.consumePhrase()
+		if perr != nil {
+			return Vec[Address]{}, perr
+		}
+		displayName = d
+	}
+
+	p.skipSpace()
+	if handleGroup {
+		if p.consume(':') {
+			return p.consumeGroupList()
+		}
+	}
+	// angle-addr = "<" addr-spec ">"
+	if !p.consume('<') {
+		atext := true
+		for _, r := range displayName {
+			if !isAtext(r, true) {
+				atext = false
+				break
+			}
+		}
+		if atext {
+			// The input is like "foo.bar"; it's possible the input
+			// meant to be "foo.bar@domain", or "foo.bar <...>".
+			return Vec[Address]{}, errors.New("mail: missing '@' or angle-addr")
+		}
+		// The input is like "Full Name", which couldn't possibly be a
+		// valid email address if followed by "@domain"; the input
+		// likely meant to be "Full Name <...>".
+		return Vec[Address]{}, errors.New("mail: no angle-addr")
+	}
+	spec2, serr := p.consumeAddrSpec()
+	if serr != nil {
+		return Vec[Address]{}, serr
+	}
+	if !p.consume('>') {
+		return Vec[Address]{}, errors.New("mail: unclosed angle-addr")
+	}
+
+	return Vec[Address]{Address{Name: displayName, Address: spec2}}, nil
+}
+
+func (p *addrParser) consumeGroupList() (Vec[Address], error) {
+	group := Vec[Address]{}
+	// handle empty group.
+	p.skipSpace()
+	if p.consume(';') {
+		if !p.skipCFWS() {
+			return Vec[Address]{}, errors.New("mail: misformatted parenthetical comment")
+		}
+		return group, nil
+	}
+
+	for {
+		p.skipSpace()
+		// embedded groups not allowed.
+		addrs, err := p.parseAddress(false)
+		if err != nil {
+			return Vec[Address]{}, err
+		}
+		for _, a := range addrs {
+			group = append(group, a)
+		}
+
+		if !p.skipCFWS() {
+			return Vec[Address]{}, errors.New("mail: misformatted parenthetical comment")
+		}
+		if p.consume(';') {
+			if !p.skipCFWS() {
+				return Vec[Address]{}, errors.New("mail: misformatted parenthetical comment")
+			}
+			break
+		}
+		if !p.consume(',') {
+			return Vec[Address]{}, errors.New("mail: expected comma")
+		}
+	}
+	return group, nil
+}
+
+// consumeAddrSpec parses a single RFC 5322 addr-spec at the start of p.
+// On error p is left as it was.
+func (p *addrParser) consumeAddrSpec() (string, error) {
+	orig := p.s
+	spec, err := p.addrSpec()
+	if err != nil {
+		p.s = orig
+	}
+	return spec, err
+}
+
+func (p *addrParser) addrSpec() (string, error) {
+	localPart := ""
+	p.skipSpace()
+	if p.empty() {
+		return "", errors.New("mail: no addr-spec")
+	}
+	if p.peek() == '"' {
+		// quoted-string
+		q, err := p.consumeQuotedString()
+		if err != nil {
+			return "", err
+		}
+		if q == "" {
+			return "", errors.New("mail: empty quoted string in addr-spec")
+		}
+		localPart = q
+	} else {
+		// dot-atom
+		a, err := p.consumeAtom(true, false)
+		if err != nil {
+			return "", err
+		}
+		localPart = a
+	}
+
+	if !p.consume('@') {
+		return "", errors.New("mail: missing @ in addr-spec")
+	}
+
+	// domain = dot-atom / domain-literal
+	domain := ""
+	p.skipSpace()
+	if p.empty() {
+		return "", errors.New("mail: no domain in addr-spec")
+	}
+
+	if p.peek() == '[' {
+		// domain-literal
+		d, err := p.consumeDomainLiteral()
+		if err != nil {
+			return "", err
+		}
+		domain = d
+	} else {
+		// dot-atom
+		d, err := p.consumeAtom(true, false)
+		if err != nil {
+			return "", err
+		}
+		domain = d
+	}
+
+	return localPart + "@" + domain, nil
+}
+
+// consumePhrase parses the RFC 5322 phrase at the start of p.
+func (p *addrParser) consumePhrase() (string, error) {
+	// phrase = 1*word
+	words := Vec[string]{}
+	sb := strings.Builder{}
+	var err error
+	for {
+		// obs-phrase allows CFWS after one word
+		if len(words) > 0 {
+			if !p.skipCFWS() {
+				return "", errors.New("mail: misformatted parenthetical comment")
+			}
+		}
+		// word = atom / quoted-string
+		word := ""
+		p.skipSpace()
+		if p.empty() {
+			break
+		}
+		isEncoded := false
+		if p.peek() == '"' {
+			// quoted-string
+			w, qerr := p.consumeQuotedString()
+			word = w
+			err = qerr
+		} else {
+			// atom
+			// We actually parse dot-atom here to be more permissive
+			// than what RFC 5322 specifies.
+			w, aerr := p.consumeAtom(true, true)
+			word = w
+			err = aerr
+			if err == nil {
+				w2, enc, derr := p.decodeRFC2047Word(word)
+				word = w2
+				isEncoded = enc
+				err = derr
+			}
+		}
+
+		if err != nil {
+			break
+		}
+		if isEncoded {
+			sb.WriteString(word)
+		} else if sb.Len() > 0 {
+			words = append(words, sb.String())
+			sb.Reset()
+			words = append(words, word)
+		} else {
+			words = append(words, word)
+		}
+	}
+	if sb.Len() > 0 {
+		words = append(words, sb.String())
+	}
+	// Ignore any error if we got at least one word.
+	if err != nil && len(words) == 0 {
+		return "", errors.New("mail: missing word in phrase: " + err.Error())
+	}
+	return strings.Join(words[:], " "), nil
+}
+
+// consumeQuotedString parses the quoted string at the start of p.
+func (p *addrParser) consumeQuotedString() (string, error) {
+	// Assume first byte is '"'.
+	i := 1
+	qsb := Vec[byte]{}
+
+	escaped := false
+
+	for {
+		r, size := utf8.DecodeRuneInString(p.s[i:])
+
+		if size == 0 {
+			return "", errors.New("mail: unclosed quoted-string")
+		} else if size == 1 && r == utf8.RuneError {
+			return "", errors.New("mail: invalid utf-8 in quoted-string: " + strconv.Quote(p.s))
+		} else if escaped {
+			//  quoted-pair = ("\" (VCHAR / WSP))
+			if !isVchar(r) && !isWSP(r) {
+				return "", errors.New("mail: bad character in quoted-string: " + strconv.QuoteRune(r))
+			}
+			qsb = utf8.AppendRune(qsb, r)
+			escaped = false
+		} else if isQtext(r) || isWSP(r) {
+			// qtext (printable US-ASCII excluding " and \), or
+			// FWS (almost; we're ignoring CRLF)
+			qsb = utf8.AppendRune(qsb, r)
+		} else if r == '"' {
+			break
+		} else if r == '\\' {
+			escaped = true
+		} else {
+			return "", errors.New("mail: bad character in quoted-string: " + strconv.QuoteRune(r))
+		}
+
+		i += size
+	}
+	p.s = p.s[i+1:]
+	return string(qsb), nil
+}
+
+// consumeAtom parses an RFC 5322 atom at the start of p. If dot is true,
+// consumeAtom parses an RFC 5322 dot-atom instead. If permissive is true,
+// consumeAtom will not fail on: - leading/trailing/double dots in the atom
+// (see golang.org/issue/4938)
+func (p *addrParser) consumeAtom(dot bool, permissive bool) (string, error) {
+	i := 0
+
+	for {
+		r, size := utf8.DecodeRuneInString(p.s[i:])
+		if size == 1 && r == utf8.RuneError {
+			return "", errors.New("mail: invalid utf-8 in address: " + strconv.Quote(p.s))
+		} else if size == 0 || !isAtext(r, dot) {
+			break
+		} else {
+			i += size
+		}
+	}
+
+	if i == 0 {
+		return "", errors.New("mail: invalid string")
+	}
+	atom := p.s[:i]
+	p.s = p.s[i:]
+	if !permissive {
+		if strings.HasPrefix(atom, ".") {
+			return "", errors.New("mail: leading dot in atom")
+		}
+		if strings.Contains(atom, "..") {
+			return "", errors.New("mail: double dot in atom")
+		}
+		if strings.HasSuffix(atom, ".") {
+			return "", errors.New("mail: trailing dot in atom")
+		}
+	}
+	return atom, nil
+}
+
+// parseIP is net.ParseIP's validity check: an IPv4 or IPv6 address
+// without a zone. It returns whether s is one, and whether it is an IPv4
+// (or IPv4-mapped) address (net.IP.To4() != nil).
+func parseIP(s string) (bool, bool) {
+	a, err := netip.ParseAddr(s)
+	if err != nil || a.Zone() != "" {
+		return false, false
+	}
+	return true, a.Is4() || a.Is4In6()
+}
+
+// consumeDomainLiteral parses an RFC 5322 domain-literal at the start of
+// p.
+func (p *addrParser) consumeDomainLiteral() (string, error) {
+	// Skip the leading [
+	if !p.consume('[') {
+		return "", errors.New(`mail: missing "[" in domain-literal`)
+	}
+
+	// Parse the dtext
+	dtext := p.s
+	dtextLen := 0
+	for {
+		if p.empty() {
+			return "", errors.New("mail: unclosed domain-literal")
+		}
+		if p.peek() == ']' {
+			break
+		}
+
+		r, size := utf8.DecodeRuneInString(p.s)
+		if size == 1 && r == utf8.RuneError {
+			return "", errors.New("mail: invalid utf-8 in domain-literal: " + strconv.Quote(p.s))
+		}
+		if !isDtext(r) {
+			return "", errors.New("mail: bad character in domain-literal: " + strconv.QuoteRune(r))
+		}
+
+		dtextLen += size
+		p.s = p.s[size:]
+	}
+	dtext = dtext[:dtextLen]
+
+	// Skip the trailing ]
+	if !p.consume(']') {
+		return "", errors.New("mail: unclosed domain-literal")
+	}
+
+	// Check if the domain literal is an IP address
+	if addr, ok := strings.CutPrefix(dtext, "IPv6:"); ok {
+		if valid, _ := parseIP(addr); !valid {
+			return "", errors.New("mail: invalid IPv6 address in domain-literal: " + strconv.Quote(dtext))
+		}
+	} else if _, is4 := parseIP(dtext); !is4 {
+		return "", errors.New("mail: invalid IP address in domain-literal: " + strconv.Quote(dtext))
+	}
+
+	return "[" + dtext + "]", nil
+}
+
+func (p *addrParser) consumeDisplayNameComment() (string, error) {
+	if !p.consume('(') {
+		return "", errors.New("mail: comment does not start with (")
+	}
+	comment, ok := p.consumeComment()
+	if !ok {
+		return "", errors.New("mail: misformatted parenthetical comment")
+	}
+
+	// TODO(stapelberg): parse quoted-string within comment
+	words := strings.FieldsFunc(comment, func(r rune) bool { return r == ' ' || r == '\t' })
+	for idx := 0; idx < len(words); idx++ {
+		decoded, isEncoded, err := p.decodeRFC2047Word(words[idx])
+		if err != nil {
+			return "", err
+		}
+		if isEncoded {
+			words[idx] = decoded
+		}
+	}
+
+	return strings.Join(words[:], " "), nil
+}
+
+func (p *addrParser) consume(c byte) bool {
+	if p.empty() || p.peek() != c {
+		return false
+	}
+	p.s = p.s[1:]
+	return true
+}
+
+// skipSpace skips the leading space and tab characters.
+func (p *addrParser) skipSpace() {
+	p.s = strings.TrimLeft(p.s, " \t")
+}
+
+func (p *addrParser) peek() byte {
+	return p.s[0]
+}
+
+func (p *addrParser) empty() bool {
+	return p.len() == 0
+}
+
+func (p *addrParser) len() int {
+	return len(p.s)
+}
+
+// skipCFWS skips CFWS as defined in RFC5322.
+func (p *addrParser) skipCFWS() bool {
+	p.skipSpace()
+
+	for {
+		if !p.consume('(') {
+			break
+		}
+
+		if _, ok := p.consumeComment(); !ok {
+			return false
+		}
+
+		p.skipSpace()
+	}
+
+	return true
+}
+
+func (p *addrParser) consumeComment() (string, bool) {
+	// '(' already consumed.
+	depth := 1
+
+	comment := strings.Builder{}
+	for {
+		if p.empty() || depth == 0 {
+			break
+		}
+
+		if p.peek() == '\\' && p.len() > 1 {
+			p.s = p.s[1:]
+		} else if p.peek() == '(' {
+			depth++
+		} else if p.peek() == ')' {
+			depth--
+		}
+		if depth > 0 {
+			comment.WriteByte(p.s[0])
+		}
+		p.s = p.s[1:]
+	}
+
+	return comment.String(), depth == 0
+}
+
+// decodeRFC2047Word decodes s if it is an RFC 2047 encoded-word. A word in
+// an unsupported charset is an error (charsetError) unless p.ap.WordDecoder converts
+// it; any other malformed word is returned as it is, not encoded.
+func (p *addrParser) decodeRFC2047Word(s string) (string, bool, error) {
+	if len(s) < 8 || !strings.HasPrefix(s, "=?") || !strings.HasSuffix(s, "?=") || strings.Count(s, "?") != 4 {
+		return s, false, nil
+	}
+	word := s[2 : len(s)-2]
+
+	// split word "UTF-8?q?text" into "UTF-8", 'q', and "text"
+	charset, text, _ := strings.Cut(word, "?")
+	if charset == "" {
+		return s, false, nil
+	}
+	encoding, text2, _ := strings.Cut(text, "?")
+	if len(encoding) != 1 {
+		return s, false, nil
+	}
+
+	content, err := decodeContent(encoding[0], text2)
+	if err != nil {
+		return s, false, nil
+	}
+
+	b := strings.Builder{}
+	if strings.EqualFold("utf-8", charset) {
+		b.Write(content[:])
+	} else if strings.EqualFold("iso-8859-1", charset) {
+		for _, c := range content {
+			b.WriteRune(rune(c))
+		}
+	} else if strings.EqualFold("us-ascii", charset) {
+		for _, c := range content {
+			if c >= utf8.RuneSelf {
+				b.WriteRune(utf8.RuneError)
+			} else {
+				b.WriteByte(c)
+			}
+		}
+	} else {
+		ap := p.ap
+		if ap == nil {
+			return s, true, new(charsetError(strings.ToLower(charset)))
+		}
+		if ap.WordDecoder == nil {
+			return s, true, new(charsetError(strings.ToLower(charset)))
+		}
+		out, cerr := ap.WordDecoder(strings.ToLower(charset), content[:])
+		if cerr != nil {
+			return s, true, cerr
+		}
+		b.WriteString(out)
+	}
+	return b.String(), true, nil
+}
+
+func decodeContent(encoding byte, text string) (Vec[byte], error) {
+	switch encoding {
+	case 'B', 'b':
+		return base64.StdEncoding.DecodeString(text)
+	case 'Q', 'q':
+		return qDecode(text)
+	}
+	return Vec[byte]{}, errInvalidWord
+}
+
+var errInvalidWord = errors.New("mime: invalid RFC 2047 encoded-word")
+
+// qDecode decodes a Q encoded string.
+func qDecode(s string) (Vec[byte], error) {
+	dec := Vec[byte]{}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '_' {
+			dec = append(dec, ' ')
+		} else if c == '=' {
+			if i+2 >= len(s) {
+				return Vec[byte]{}, errInvalidWord
+			}
+			hb := fromHex(s[i+1])
+			lb := fromHex(s[i+2])
+			if hb < 0 || lb < 0 {
+				return Vec[byte]{}, errInvalidWord
+			}
+			dec = append(dec, byte(hb<<4|lb))
+			i += 2
+		} else if (c <= '~' && c >= ' ') || c == '\n' || c == '\r' || c == '\t' {
+			dec = append(dec, c)
+		} else {
+			return Vec[byte]{}, errInvalidWord
+		}
+	}
+	return dec, nil
+}
+
+func fromHex(b byte) int {
+	if b >= '0' && b <= '9' {
+		return int(b - '0')
+	}
+	if b >= 'A' && b <= 'F' {
+		return int(b-'A') + 10
+	}
+	if b >= 'a' && b <= 'f' {
+		return int(b-'a') + 10
+	}
+	return -1
+}
+
+type charsetError string
+
+func (e charsetError) Error() string {
+	return "charset not supported: " + strconv.Quote(string(e))
+}
+
+// isAtext reports whether r is an RFC 5322 atext character. If dot is
+// true, period is included.
+func isAtext(r rune, dot bool) bool {
+	switch r {
+	case '.':
+		return dot
+	// RFC 5322 3.2.3. specials
+	case '(', ')', '<', '>', '[', ']', ':', ';', '@', '\\', ',', '"': // RFC 5322 3.2.3. specials
+		return false
+	}
+	return isVchar(r)
+}
+
+// isQtext reports whether r is an RFC 5322 qtext character.
+func isQtext(r rune) bool {
+	// Printable US-ASCII, excluding backslash or quote.
+	if r == '\\' || r == '"' {
+		return false
+	}
+	return isVchar(r)
+}
+
+// quoteString renders a string as an RFC 5322 quoted-string.
+func quoteString(s string) string {
+	b := strings.Builder{}
+	b.WriteByte('"')
+	for _, r := range s {
+		if isQtext(r) || isWSP(r) {
+			b.WriteRune(r)
+		} else if isVchar(r) {
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// isVchar reports whether r is an RFC 5322 VCHAR character.
+func isVchar(r rune) bool {
+	// Visible (printing) characters.
+	return '!' <= r && r <= '~' || isMultibyte(r)
+}
+
+// isMultibyte reports whether r is a multi-byte UTF-8 character as
+// supported by RFC 6532.
+func isMultibyte(r rune) bool {
+	return r >= utf8.RuneSelf
+}
+
+// isWSP reports whether r is a WSP (white space). WSP is a space or
+// horizontal tab (RFC 5234 Appendix B).
+func isWSP(r rune) bool {
+	return r == ' ' || r == '\t'
+}
+
+// isDtext reports whether r is an RFC 5322 dtext character.
+func isDtext(r rune) bool {
+	// Printable US-ASCII, excluding "[", "]", or "\".
+	if r == '[' || r == ']' || r == '\\' {
+		return false
+	}
+	return isVchar(r)
+}

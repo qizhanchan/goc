@@ -1,0 +1,2479 @@
+// Recursive-descent parser for goc.
+package main
+
+import (
+	"strconv"
+	"strings"
+)
+
+type Parser struct {
+	tree         *Tree
+	fileID       int
+	path         string
+	toks         Vec[Token]
+	pos          int
+	allowCompLit bool
+	Errors       Vec[string]
+	moveExprs    Vec[int] // operands of `move`, checked by checkMovePositions
+}
+
+func ParseFile(tree *Tree, path string, src string) (int, Vec[string]) {
+	lex := Lex(src)
+	fileID := len(tree.Files)
+	file := FileAST{Path: path}
+	pkgLine := 0
+	for _, t := range lex.Tokens {
+		if t.Kind == TokPackage {
+			pkgLine = t.Line
+			break
+		}
+	}
+	dirErrs := Vec[string]{}
+	nBuild := 0
+	for _, c := range lex.Comments {
+		if strings.HasPrefix(c.Text, "//goc:") {
+			d := strings.TrimSpace(c.Text[len("//goc:"):])
+			name := d
+			if sp := strings.IndexByte(d, ' '); sp >= 0 {
+				name = d[:sp]
+			}
+			where := path + ":" + strconv.Itoa(c.Line) + ":1: "
+			if pkgLine > 0 && c.Line > pkgLine {
+				dirErrs = append(dirErrs, where+"//goc:"+name+" must be in the file header, before the package clause (15 X4)")
+			} else if name == "relocatable" {
+				dirErrs = append(dirErrs, where+"//goc:relocatable is now the attribute unsafe @relocatable(Cpp.T, …) on the import Cpp (15 X3)")
+			} else if !knownDirective(name) {
+				dirErrs = append(dirErrs, where+"unknown directive //goc:"+name+" (15 X5)")
+			} else if name == "build" {
+				nBuild++
+				if nBuild > 1 {
+					dirErrs = append(dirErrs, where+"a file has at most one //goc:build (03 2.3): join the conditions with && or ||")
+				}
+			}
+			file.Directives = append(file.Directives, d)
+		}
+	}
+	file.Comments = move lex.Comments
+	tree.Files = append(tree.Files, move file)
+
+	p := Parser{
+		tree:         tree,
+		fileID:       fileID,
+		path:         path,
+		toks:         move lex.Tokens,
+		pos:          0,
+		allowCompLit: true,
+		Errors:       move lex.Errors,
+	}
+	for _, e := range dirErrs {
+		p.Errors = append(p.Errors, e)
+	}
+	firstExpr := len(tree.Exprs)
+	firstStmt := len(tree.Stmts)
+	firstDecl := len(tree.Decls)
+	p.parseFile()
+	p.checkMovePositions(firstExpr, firstStmt, firstDecl)
+	return fileID, p.Errors
+}
+
+func (p *const Parser) cur() Token {
+	if p.pos >= len(p.toks) {
+		return p.toks[len(p.toks)-1]
+	}
+	return p.toks[p.pos]
+}
+
+func (p *const Parser) peek(offset int) Token {
+	idx := p.pos + offset
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(p.toks) {
+		return p.toks[len(p.toks)-1]
+	}
+	return p.toks[idx]
+}
+
+// checkDeclName: nil, true, false and iota cannot be declared again in any
+// scope, nor the seven upper-case predeclared names (09 M4).
+func (p *Parser) checkDeclName(t Token) {
+	p.checkDeclNameAt(t.Text, p.spanOf(t))
+}
+
+func (p *Parser) checkDeclNameAt(name string, sp Span) {
+	switch name {
+	case "nil", "true", "false", "iota", "Vec", "Box", "Copy", "Zero", "Owned", "Sendable", "Shareable":
+		p.Errors = append(p.Errors, p.path+":"+strconv.Itoa(sp.Line)+":"+strconv.Itoa(sp.Col)+": "+name+" is predeclared and cannot be declared again (09 M4)")
+	}
+}
+
+func (p *const Parser) prevKind() int {
+	if p.pos == 0 {
+		return TokEOF
+	}
+	return p.toks[p.pos-1].Kind
+}
+
+func (p *Parser) advance() Token {
+	t := p.cur()
+	if p.pos < len(p.toks)-1 {
+		p.pos++
+	}
+	return t
+}
+
+func (p *const Parser) spanOf(t Token) Span {
+	return Span{File: p.fileID, Pos: t.Pos, End: t.End, Line: t.Line, Col: t.Col}
+}
+
+func (p *Parser) errorf(t Token, msg string) {
+	if isNoSyntaxTok(t.Kind) {
+		p.noSyntaxErr(t, false)
+		return
+	}
+	p.Errors = append(p.Errors, p.path+":"+strconv.Itoa(t.Line)+":"+strconv.Itoa(t.Col)+": "+msg+" (got '"+t.Text+"')")
+}
+
+// isNoSyntaxTok: go, chan and select are reserved words with no syntax,
+// and `<-` is a token with no syntax (23 AN1, 09 M1). Wherever the parser
+// meets one it reports noSyntaxErr instead of a generic error. (async and
+// await have syntax, 34.)
+func isNoSyntaxTok(k int) bool {
+	return k == TokGo || k == TokChan || k == TokSelect || k == TokArrow
+}
+
+func (p *Parser) noSyntaxErr(t Token, binary bool) {
+	msg := ""
+	switch t.Kind {
+	case TokGo:
+		msg = "go is a reserved word with no syntax: there is no go statement; concurrency comes from libraries such as std/thread (23 AN1)"
+	case TokChan:
+		msg = "chan is a reserved word with no syntax: there are no channel types; pass values between threads with a library queue such as std/queue (23 AN1)"
+	case TokSelect:
+		msg = "select is a reserved word with no syntax: there is no select statement (23 AN1)"
+	case TokAsync:
+		msg = "async must be followed by func (34 AO1)"
+	default:
+		msg = "<- has no syntax: there are no channels; pass values between threads with a library queue such as std/queue (23 AN1)"
+		if binary {
+			msg += "; x<-1 is not x < -1"
+		}
+	}
+	e := p.path + ":" + strconv.Itoa(t.Line) + ":" + strconv.Itoa(t.Col) + ": " + msg
+	if n := len(p.Errors); n > 0 && p.Errors[n-1] == e {
+		return // the same token reached twice (`var chan int`)
+	}
+	p.Errors = append(p.Errors, e)
+}
+
+// skipNoSyntaxStmt skips the rest of a statement that starts with a
+// reserved word with no syntax: up to the next `;`, or the bracket that
+// closes the enclosing one, outside any brackets it opens itself.
+func (p *Parser) skipNoSyntaxStmt() {
+	depth := 0
+	for {
+		k := p.cur().Kind
+		if k == TokEOF {
+			return
+		}
+		if depth == 0 && (k == TokSemi || k == TokRBrace || k == TokRParen || k == TokRBrack) {
+			return
+		}
+		switch k {
+		case TokLParen, TokLBrack, TokLBrace:
+			depth++
+		case TokRParen, TokRBrack, TokRBrace:
+			depth--
+		}
+		p.advance()
+	}
+}
+
+func (p *Parser) expect(kind int, what string) Token {
+	t := p.cur()
+	if t.Kind != kind {
+		p.errorf(t, "expected "+what)
+		return t
+	}
+	return p.advance()
+}
+
+func (p *Parser) eatSemi() {
+	if p.cur().Kind == TokSemi {
+		p.advance()
+	}
+}
+
+func (p *Parser) parseFile() {
+	if p.cur().Kind == TokPackage {
+		p.advance()
+		name := p.expect(TokIdent, "package name")
+		p.tree.Files[p.fileID].Package = name.Text
+		p.eatSemi()
+	} else {
+		p.errorf(p.cur(), "expected 'package'")
+	}
+
+	for p.cur().Kind != TokEOF {
+		if p.cur().Kind == TokSemi {
+			p.advance()
+			continue
+		}
+		attrs := p.parseAttrs()
+		startPos := p.pos
+		switch p.cur().Kind {
+		case TokImport:
+			d := p.parseImportDecl()
+			p.tree.Decls[d].Attrs = move attrs // `unsafe @trust`, `unsafe @relocatable(…)` (15 X2, X3)
+			p.tree.Files[p.fileID].Decls = append(p.tree.Files[p.fileID].Decls, d)
+		case TokType:
+			ds := p.parseTypeDecls(move attrs)
+			for _, d := range ds {
+				p.tree.Files[p.fileID].Decls = append(p.tree.Files[p.fileID].Decls, d)
+			}
+		case TokFunc:
+			d := p.parseFuncDecl(move attrs, false)
+			p.tree.Files[p.fileID].Decls = append(p.tree.Files[p.fileID].Decls, d)
+		case TokAsync:
+			// `async func f(…)`, `async func (r T) M(…)` (34 AO1)
+			if p.peek(1).Kind != TokFunc {
+				p.noSyntaxErr(p.cur(), false)
+				p.advance()
+				break
+			}
+			p.advance()
+			d := p.parseFuncDecl(move attrs, false)
+			p.tree.Decls[d].IsAsync = true
+			p.tree.Files[p.fileID].Decls = append(p.tree.Files[p.fileID].Decls, d)
+		case TokUnsafe:
+			if p.peek(1).Kind == TokAsync && p.peek(2).Kind == TokFunc {
+				p.advance()
+				p.advance()
+				d := p.parseFuncDecl(move attrs, true)
+				p.tree.Decls[d].IsAsync = true
+				p.tree.Files[p.fileID].Decls = append(p.tree.Files[p.fileID].Decls, d)
+			} else if p.peek(1).Kind == TokFunc {
+				p.advance()
+				d := p.parseFuncDecl(move attrs, true)
+				p.tree.Files[p.fileID].Decls = append(p.tree.Files[p.fileID].Decls, d)
+			} else {
+				p.errorf(p.cur(), "unexpected 'unsafe' at top level")
+				p.advance()
+			}
+		case TokVar:
+			ds := p.parseVarOrConstDecls(DcVar, move attrs)
+			for _, d := range ds {
+				p.tree.Files[p.fileID].Decls = append(p.tree.Files[p.fileID].Decls, d)
+			}
+		case TokConst:
+			ds := p.parseVarOrConstDecls(DcConst, move attrs)
+			for _, d := range ds {
+				p.tree.Files[p.fileID].Decls = append(p.tree.Files[p.fileID].Decls, d)
+			}
+		case TokIdent:
+			if p.cur().Text == "drop" && p.peek(1).Kind == TokLParen {
+				// `drop (x *T) { … }` (22 AD4): drop is a keyword only here.
+				d := p.parseDropDecl(move attrs)
+				p.tree.Files[p.fileID].Decls = append(p.tree.Files[p.fileID].Decls, d)
+				break
+			}
+			p.errorf(p.cur(), "expected top-level declaration")
+			p.advance()
+		default:
+			p.errorf(p.cur(), "expected top-level declaration")
+			p.advance()
+		}
+		if p.pos == startPos {
+			p.advance()
+		}
+		p.eatSemi()
+	}
+}
+
+func (p *Parser) parseAttrs() Vec[Attr] {
+	attrs := Vec[Attr]{}
+	for {
+		isUnsafe := false
+		if p.cur().Kind == TokUnsafe && p.peek(1).Kind == TokAt {
+			isUnsafe = true
+			p.advance()
+		}
+		if p.cur().Kind != TokAt {
+			break
+		}
+		at := p.advance()
+		name := p.expect(TokIdent, "attribute name")
+		a := Attr{Name: name.Text, IsUnsafe: isUnsafe, Span: p.spanOf(at)}
+		if p.cur().Kind == TokLParen {
+			p.advance()
+			depth := 1
+			curArg := ""
+			for p.cur().Kind != TokEOF && depth > 0 {
+				t := p.advance()
+				if t.Kind == TokLParen {
+					depth++
+					curArg += t.Text
+				} else if t.Kind == TokRParen {
+					depth--
+					if depth == 0 {
+						if curArg != "" {
+							a.Args = append(a.Args, curArg)
+						}
+						break
+					}
+					curArg += t.Text
+				} else if t.Kind == TokComma && depth == 1 {
+					a.Args = append(a.Args, curArg)
+					curArg = ""
+				} else {
+					curArg += t.Text
+				}
+			}
+		}
+		attrs = append(attrs, move a)
+		p.eatSemi()
+	}
+	return attrs
+}
+
+func (p *Parser) parseImportDecl() int {
+	kw := p.expect(TokImport, "'import'")
+	d := DeclNode{Kind: DcImport, Span: p.spanOf(kw), TypeID: NoNode, RecvType: NoNode, Body: NoNode}
+	if p.cur().Kind == TokIdent && p.cur().Text == "Cpp" {
+		p.advance()
+		if p.cur().Kind == TokIdent && p.cur().Text == "library" {
+			p.advance()
+		}
+		s := p.expect(TokString, "C++ header path")
+		path := p.unquoteTok(s)
+		d.Imports = append(d.Imports, ImportSpec{Path: path, IsCpp: true, Span: p.spanOf(s)})
+		return p.tree.AddDecl(d)
+	}
+	if p.cur().Kind == TokLParen {
+		p.advance()
+		for p.cur().Kind != TokRParen && p.cur().Kind != TokEOF {
+			if p.cur().Kind == TokSemi {
+				p.advance()
+				continue
+			}
+			startPos := p.pos
+			d.Imports = append(d.Imports, p.parseImportSpec())
+			p.eatSemi()
+			if p.pos == startPos {
+				p.advance()
+			}
+		}
+		p.expect(TokRParen, "')'")
+	} else {
+		d.Imports = append(d.Imports, p.parseImportSpec())
+	}
+	return p.tree.AddDecl(d)
+}
+
+func (p *Parser) parseImportSpec() ImportSpec {
+	t := p.cur()
+	alias := ""
+	if t.Kind == TokIdent || t.Kind == TokDot {
+		alias = p.advance().Text
+	}
+	s := p.expect(TokString, "import path")
+	return ImportSpec{Alias: alias, Path: p.unquoteTok(s), Span: p.spanOf(t)}
+}
+
+func (p *Parser) parseTypeDecls(move attrs Vec[Attr]) Vec[int] {
+	p.expect(TokType, "'type'")
+	out := Vec[int]{}
+	if p.cur().Kind == TokLParen {
+		p.advance()
+		for p.cur().Kind != TokRParen && p.cur().Kind != TokEOF {
+			if p.cur().Kind == TokSemi {
+				p.advance()
+				continue
+			}
+			out = append(out, p.parseTypeSpec(Vec[Attr]{}))
+			p.eatSemi()
+		}
+		p.expect(TokRParen, "')'")
+	} else {
+		out = append(out, p.parseTypeSpec(move attrs))
+	}
+	return out
+}
+
+func (p *Parser) parseTypeSpec(move attrs Vec[Attr]) int {
+	nameTok := p.expect(TokIdent, "type name")
+	p.checkDeclName(nameTok)
+	d := DeclNode{
+		Kind:     DcType,
+		Span:     p.spanOf(nameTok),
+		Attrs:    move attrs,
+		Name:     nameTok.Text,
+		TypeID:   NoNode,
+		RecvType: NoNode,
+		Body:     NoNode,
+	}
+	// `type T[P any] ...` has type parameters; `type T []E` is a slice and
+	// `type T [N]E` an array.
+	if p.cur().Kind == TokLBrack && p.peek(1).Kind == TokIdent && p.looksLikeTypeParams() {
+		d.TypeParams = p.parseTypeParams()
+	}
+	if p.cur().Kind == TokAssign {
+		p.advance()
+		d.IsAlias = true
+		d.TypeID = p.parseType()
+		return p.tree.AddDecl(d)
+	}
+	if p.cur().Kind == TokStruct {
+		p.advance()
+		d.IsStruct = true
+		d.Fields = p.parseStructFields()
+		return p.tree.AddDecl(d)
+	}
+	if p.cur().Kind == TokIdent && p.cur().Text == "enum" {
+		p.advance()
+		d.IsEnum = true
+		d.Variants = p.parseEnumVariants()
+		return p.tree.AddDecl(d)
+	}
+	if p.cur().Kind == TokInterface {
+		p.advance()
+		d.IsInterface = true
+		d.IfaceMethods = p.parseInterfaceMethods()
+		return p.tree.AddDecl(d)
+	}
+	d.TypeID = p.parseType()
+	return p.tree.AddDecl(d)
+}
+
+func (p *Parser) parseTypeParams() Vec[TypeParam] {
+	p.expect(TokLBrack, "'['")
+	out := Vec[TypeParam]{}
+	for p.cur().Kind != TokRBrack && p.cur().Kind != TokEOF {
+		names := Vec[Token]{}
+		names = append(names, p.expect(TokIdent, "type parameter name"))
+		p.checkDeclName(names[0])
+		// Right after a name, a comma continues the group whatever the
+		// constraint looks like (`[A, B []int]`, `[K, V *T]`).
+		for p.cur().Kind == TokComma && p.peek(1).Kind == TokIdent {
+			p.advance()
+			names = append(names, p.expect(TokIdent, "type parameter name"))
+		}
+		constraint := p.parseConstraintType()
+		for _, nt := range names {
+			out = append(out, TypeParam{Name: nt.Text, Constraint: constraint, Span: p.spanOf(nt)})
+		}
+		if p.cur().Kind == TokComma {
+			p.advance()
+		} else {
+			break
+		}
+	}
+	p.expect(TokRBrack, "']'")
+	return out
+}
+
+func (p *Parser) parseConstraintType() int {
+	t := p.parseType()
+	if p.cur().Kind == TokAmp {
+		// `A & B`: each term an interface or predeclared constraint name;
+		// not mixed with `|` (10 Q2).
+		terms := Vec[int]{t}
+		for p.cur().Kind == TokAmp {
+			p.advance()
+			terms = append(terms, p.parseType())
+		}
+		if p.cur().Kind == TokPipe {
+			p.errorf(p.cur(), "a constraint uses either | or &, not both: declare the type set as an interface (10 Q2)")
+		}
+		return p.tree.AddType(TypeNode{
+			Kind:       TyConj,
+			Span:       p.tree.Types[t].Span,
+			Elem:       NoNode,
+			Key:        NoNode,
+			LenExpr:    NoNode,
+			Base:       NoNode,
+			UnionTerms: terms,
+		})
+	}
+	if p.cur().Kind != TokPipe {
+		return t
+	}
+	terms := Vec[int]{t}
+	for p.cur().Kind == TokPipe {
+		p.advance()
+		terms = append(terms, p.parseType())
+	}
+	if p.cur().Kind == TokAmp {
+		p.errorf(p.cur(), "a constraint uses either | or &, not both: declare the type set as an interface (10 Q2)")
+	}
+	return p.tree.AddType(TypeNode{
+		Kind:       TyUnion,
+		Span:       p.tree.Types[t].Span,
+		Elem:       NoNode,
+		Key:        NoNode,
+		LenExpr:    NoNode,
+		Base:       NoNode,
+		UnionTerms: terms,
+	})
+}
+
+func (p *Parser) parseStructFields() Vec[Field] {
+	p.expect(TokLBrace, "'{'")
+	fields := Vec[Field]{}
+	for p.cur().Kind != TokRBrace && p.cur().Kind != TokEOF {
+		if p.cur().Kind == TokSemi {
+			p.advance()
+			continue
+		}
+		startTok := p.cur()
+		fattrs := Vec[Attr]{}
+		if p.cur().Kind == TokAt || (p.cur().Kind == TokUnsafe && p.peek(1).Kind == TokAt) {
+			fattrs = p.parseAttrs()
+		}
+		if p.embeddedFieldAhead() {
+			// 07: an embedded field `T`, `pkg.T`, `T[A]` (or `*T`, refused
+			// by the checker, K1). Its name is the type's name.
+			ty := p.parseType()
+			tag := ""
+			if p.cur().Kind == TokRawString || p.cur().Kind == TokString {
+				tok2 := p.advance()
+				tag = p.unquoteTok(tok2)
+			}
+			names := Vec[string]{}
+			names = append(names, p.embeddedName(ty))
+			fields = append(fields, Field{Names: move names, Type: ty, Tag: tag, Span: p.spanOf(startTok), Embedded: true, Attrs: move fattrs})
+			p.eatSemi()
+			continue
+		}
+		names := Vec[string]{}
+		names = append(names, p.expect(TokIdent, "field name").Text)
+		for p.cur().Kind == TokComma {
+			p.advance()
+			names = append(names, p.expect(TokIdent, "field name").Text)
+		}
+		ty := p.parseType()
+		tag := ""
+		if p.cur().Kind == TokRawString || p.cur().Kind == TokString {
+			tok := p.advance()
+			tag = p.unquoteTok(tok)
+		}
+		fields = append(fields, Field{Names: move names, Type: ty, Tag: tag, Span: p.spanOf(startTok), Attrs: move fattrs})
+		p.eatSemi()
+	}
+	p.expect(TokRBrace, "'}'")
+	return fields
+}
+
+// embeddedFieldAhead reports whether the field declaration at the cursor
+// is an embedded field (07): `T`, `pkg.T`, `T[A]`, `pkg.T[A]`, `*T`, each
+// followed by a tag or the end of the declaration.
+func (p *const Parser) embeddedFieldAhead() bool {
+	i := 0
+	if p.peek(0).Kind == TokStar {
+		i = 1
+		if p.peek(1).Kind == TokConst {
+			i = 2
+		}
+	}
+	if p.peek(i).Kind != TokIdent {
+		return false
+	}
+	i++
+	if p.peek(i).Kind == TokDot {
+		if p.peek(i+1).Kind != TokIdent {
+			return false
+		}
+		i += 2
+	}
+	if p.peek(i).Kind == TokLBrack {
+		depth := 0
+		for {
+			k := p.peek(i).Kind
+			if k == TokEOF {
+				return false
+			}
+			if k == TokLBrack {
+				depth++
+			} else if k == TokRBrack {
+				depth--
+				if depth == 0 {
+					i++
+					break
+				}
+			}
+			i++
+		}
+		if i == 0 {
+			return false
+		}
+	}
+	k := p.peek(i).Kind
+	return k == TokSemi || k == TokRBrace || k == TokString || k == TokRawString
+}
+
+// embeddedName is an embedded field's name: its type's name without the
+// package and the type arguments (07 K1).
+func (p *const Parser) embeddedName(ty int) string {
+	t := ty
+	for t != NoNode {
+		switch p.tree.Types[t].Kind {
+		case TyPtr, TyConstPtr:
+			t = p.tree.Types[t].Elem
+			continue
+		case TyGeneric:
+			t = p.tree.Types[t].Base
+			continue
+		case TyIdent, TyQual:
+			return p.tree.Types[t].Name
+		}
+		break
+	}
+	return "_"
+}
+
+func (p *Parser) parseEnumVariants() Vec[EnumVariant] {
+	p.expect(TokLBrace, "'{'")
+	out := Vec[EnumVariant]{}
+	for p.cur().Kind != TokRBrace && p.cur().Kind != TokEOF {
+		if p.cur().Kind == TokSemi {
+			p.advance()
+			continue
+		}
+		isDefault := false
+		if p.cur().Kind == TokDefault {
+			// `default V`: the enum's zero value (06 J2).
+			isDefault = true
+			p.advance()
+		}
+		nt := p.expect(TokIdent, "enum variant")
+		payload := NoNode
+		if p.cur().Kind != TokSemi && p.cur().Kind != TokRBrace && p.cur().Kind != TokRawString && p.cur().Kind != TokString {
+			payload = p.parseType()
+		}
+		tag := ""
+		if p.cur().Kind == TokRawString || p.cur().Kind == TokString {
+			tok := p.advance()
+			tag = p.unquoteTok(tok)
+		}
+		if isDefault {
+			for i := 0; i < len(out); i++ {
+				if out[i].IsDefault {
+					p.errorf(nt, "only one variant can be marked default (06 J2)")
+				}
+			}
+		}
+		for i := 0; i < len(out); i++ {
+			if out[i].Name == nt.Text {
+				p.errorf(nt, "variant "+nt.Text+" is declared twice (06 J1)")
+			}
+		}
+		out = append(out, EnumVariant{Name: nt.Text, Payload: payload, Tag: tag, Span: p.spanOf(nt), IsDefault: isDefault})
+		p.eatSemi()
+	}
+	p.expect(TokRBrace, "'}'")
+	// The default variant is stored first, so its tag is 0 and the zero
+	// value (all zero bytes) is it.
+	for i := 1; i < len(out); i++ {
+		if out[i].IsDefault {
+			d := out[i]
+			for j := i; j > 0; j-- {
+				out[j] = out[j-1]
+			}
+			out[0] = d
+			break
+		}
+	}
+	return out
+}
+
+func (p *Parser) parseInterfaceMethods() Vec[IfaceMethod] {
+	p.expect(TokLBrace, "'{'")
+	out := Vec[IfaceMethod]{}
+	for p.cur().Kind != TokRBrace && p.cur().Kind != TokEOF {
+		if p.cur().Kind == TokSemi {
+			p.advance()
+			continue
+		}
+		startTok := p.cur()
+		if startTok.Kind == TokTilde {
+			ty := p.parseConstraintType()
+			out = append(out, IfaceMethod{EmbedType: ty, Span: p.spanOf(startTok)})
+			p.eatSemi()
+			continue
+		}
+		isAsync := false
+		if startTok.Kind == TokAsync {
+			isAsync = true
+			p.advance()
+		}
+		isMut := false
+		if p.cur().Kind == TokStar {
+			isMut = true
+			p.advance()
+		}
+		if p.cur().Kind == TokIdent && (p.peek(1).Kind == TokLParen || p.peek(1).Kind == TokLBrack) {
+			nameTok := p.advance()
+			name := nameTok.Text
+			if p.cur().Kind == TokLBrack {
+				p.errorf(p.cur(), "interface method "+name+" cannot have type parameters (24.2.10)")
+				_ = p.parseTypeParams()
+			}
+			params := p.parseParamList()
+			results := p.parseResultList()
+			out = append(out, IfaceMethod{
+				Name:      name,
+				IsAsync:   isAsync,
+				IsMut:     isMut,
+				Params:    move params,
+				Results:   move results,
+				EmbedType: NoNode,
+				Span:      p.spanOf(startTok),
+			})
+		} else {
+			ty := p.parseConstraintType()
+			out = append(out, IfaceMethod{EmbedType: ty, Span: p.spanOf(startTok)})
+		}
+		p.eatSemi()
+	}
+	p.expect(TokRBrace, "'}'")
+	return out
+}
+
+// parseFromName reads one borrow source after `from`: a parameter name,
+// or `*p` for what the pointer parameter p carries (12 2.7).
+func (p *Parser) parseFromName() string {
+	if p.cur().Kind == TokStar {
+		p.advance()
+		return "*" + p.expect(TokIdent, "parameter name").Text
+	}
+	return p.expect(TokIdent, "parameter name").Text
+}
+
+func (p *Parser) parseFuncDecl(move attrs Vec[Attr], isUnsafe bool) int {
+	kw := p.expect(TokFunc, "'func'")
+	d := DeclNode{
+		Kind:     DcFunc,
+		Span:     p.spanOf(kw),
+		Attrs:    move attrs,
+		IsUnsafe: isUnsafe,
+		TypeID:   NoNode,
+		RecvType: NoNode,
+		Body:     NoNode,
+	}
+	if p.cur().Kind == TokLParen {
+		p.advance()
+		if p.cur().Kind == TokMove {
+			p.advance()
+			d.RecvMove = true
+		}
+		if p.cur().Kind == TokIdent && p.peek(1).Kind != TokRParen && p.peek(1).Kind != TokLBrack {
+			d.RecvName = p.advance().Text
+		}
+		d.RecvType = p.parseType()
+		p.expect(TokRParen, "')'")
+	}
+	nameTok := p.expect(TokIdent, "function name")
+	if d.RecvType == NoNode {
+		// A package-level function may be named Copy or Zero (io.Copy,
+		// maps.Copy): a function never stands where a type or constraint
+		// does, so the predeclared one stays reachable
+		// (IMPLEMENTATION.md D-predeclared).
+		switch nameTok.Text {
+		case "Copy", "Zero", "Owned", "Sendable", "Shareable":
+		default:
+			p.checkDeclName(nameTok)
+		}
+	}
+	d.Name = nameTok.Text
+	for p.cur().Kind == TokDot {
+		p.advance()
+		d.Name += "." + p.expect(TokIdent, "identifier").Text
+	}
+	if p.cur().Kind == TokLBrack {
+		d.TypeParams = p.parseTypeParams()
+	}
+	d.Params = p.parseParamList()
+	d.Results = p.parseResultList()
+	if p.cur().Kind == TokIdent && p.cur().Text == "from" {
+		p.advance()
+		d.FromParams = append(d.FromParams, p.parseFromName())
+		for p.cur().Kind == TokComma {
+			p.advance()
+			d.FromParams = append(d.FromParams, p.parseFromName())
+		}
+	}
+	if p.cur().Kind == TokLBrace {
+		d.Body = p.parseBlock()
+	}
+	return p.tree.AddDecl(d)
+}
+
+// parseDropDecl parses `drop (x *T) { … }` (22 AD4) as a method of T named
+// $drop: a name no program can write, so it is never called, never part of
+// an interface, and never promoted by name.
+func (p *Parser) parseDropDecl(move attrs Vec[Attr]) int {
+	kw := p.advance()
+	d := DeclNode{
+		Kind:     DcFunc,
+		Span:     p.spanOf(kw),
+		Attrs:    move attrs,
+		Name:     "$drop",
+		IsDrop:   true,
+		TypeID:   NoNode,
+		RecvType: NoNode,
+		Body:     NoNode,
+	}
+	p.expect(TokLParen, "'('")
+	if p.cur().Kind == TokIdent {
+		d.RecvName = p.advance().Text
+	} else {
+		p.errorf(p.cur(), "drop declares its receiver: drop (x *T) { … } (22 AD4)")
+	}
+	d.RecvType = p.parseType()
+	p.expect(TokRParen, "')'")
+	if p.cur().Kind != TokLBrace {
+		p.errorf(p.cur(), "drop (x *T) has no parameters or results, only a body (22 AD4)")
+		for p.cur().Kind != TokLBrace && p.cur().Kind != TokSemi && p.cur().Kind != TokEOF {
+			p.advance()
+		}
+	}
+	if p.cur().Kind == TokLBrace {
+		d.Body = p.parseBlock()
+	}
+	return p.tree.AddDecl(d)
+}
+
+func (p *Parser) parseParamList() Vec[Param] {
+	p.expect(TokLParen, "'('")
+	out := Vec[Param]{}
+	if p.cur().Kind == TokRParen {
+		p.advance()
+		return out
+	}
+	for p.cur().Kind != TokRParen && p.cur().Kind != TokEOF {
+		startTok := p.cur()
+		isVar := false
+		if p.cur().Kind == TokMove || p.cur().Kind == TokVar {
+			// `move x T` (18). `var x T` is the pre-25 spelling: an error.
+			if p.cur().Kind == TokVar {
+				p.errorf(p.cur(), "a parameter that takes its argument is written move x T, not var x T (18)")
+			}
+			isVar = true
+			p.advance()
+		}
+		if p.looksLikeNamedParam() || (isVar && p.prevKind() == TokVar) {
+			names := Vec[string]{}
+			pn := p.expect(TokIdent, "parameter name")
+			p.checkDeclName(pn)
+			names = append(names, pn.Text)
+			for p.cur().Kind == TokComma && p.peek(1).Kind == TokIdent && !p.isAfterParamType(2) {
+				if p.peek(2).Kind == TokComma || p.startsTypeAt(2) {
+					p.advance()
+					pn2 := p.expect(TokIdent, "parameter name")
+					p.checkDeclName(pn2)
+					names = append(names, pn2.Text)
+				} else {
+					break
+				}
+			}
+			ty := p.parseParamType()
+			if p.tree.Types[ty].Kind == TyEllipsis && len(names) > 1 {
+				p.errorAtTok(startTok, "a variadic parameter has only one name (01)")
+			}
+			out = append(out, Param{Names: move names, Type: ty, IsVar: isVar, Span: p.spanOf(startTok)})
+		} else {
+			ty := p.parseParamType()
+			out = append(out, Param{Type: ty, IsVar: isVar, Span: p.spanOf(startTok)})
+		}
+		if p.cur().Kind == TokComma {
+			p.advance()
+			if last := out[len(out)-1].Type; p.cur().Kind != TokRParen && p.tree.Types[last].Kind == TyEllipsis {
+				p.errorAtTok(startTok, "can only use ... with the final parameter (01)")
+			}
+		} else {
+			break
+		}
+	}
+	p.expect(TokRParen, "')'")
+	return out
+}
+
+// errorAtTok reports msg at token t, without quoting the token.
+func (p *Parser) errorAtTok(t Token, msg string) {
+	p.Errors = append(p.Errors, p.path+":"+strconv.Itoa(t.Line)+":"+strconv.Itoa(t.Col)+": "+msg)
+}
+
+func (p *const Parser) isAfterParamType(offset int) bool {
+	k := p.peek(offset).Kind
+	return k == TokRParen || k == TokEOF
+}
+
+func (p *const Parser) looksLikeNamedParam() bool {
+	if p.cur().Kind != TokIdent {
+		return false
+	}
+	k1 := p.peek(1).Kind
+	if k1 == TokRParen || k1 == TokDot || k1 == TokEOF {
+		return false
+	}
+	if k1 == TokLBrack {
+		// Distinguish generic unnamed type `Vec[T]` (followed by `,` or `)`)
+		// from named param `xs []T` / `xs []const T` / `a [4]int` (followed by element type).
+		depth := 0
+		i := 1
+		for {
+			tk := p.peek(i)
+			if tk.Kind == TokEOF {
+				return false
+			}
+			if tk.Kind == TokLBrack {
+				depth++
+			} else if tk.Kind == TokRBrack {
+				depth--
+				if depth == 0 {
+					after := p.peek(i + 1).Kind
+					return after != TokComma && after != TokRParen && after != TokEOF
+				}
+			}
+			i++
+		}
+	}
+	if k1 == TokComma {
+		// Distinguish `(a, b int)` from `(int, string)` or `(int, Vec[string])`.
+		i := 1
+		for p.peek(i).Kind == TokComma && p.peek(i+1).Kind == TokIdent {
+			i += 2
+		}
+		if p.peek(i).Kind == TokRParen || p.peek(i).Kind == TokEOF || p.peek(i).Kind == TokDot {
+			return false
+		}
+		if p.peek(i).Kind == TokLBrack {
+			// Scan past `[...]` to see if it's `(int, Vec[T])` vs `(a, b []T)`.
+			depth := 0
+			j := i
+			for {
+				tk := p.peek(j)
+				if tk.Kind == TokEOF {
+					return false
+				}
+				if tk.Kind == TokLBrack {
+					depth++
+				} else if tk.Kind == TokRBrack {
+					depth--
+					if depth == 0 {
+						after := p.peek(j + 1).Kind
+						return after != TokComma && after != TokRParen && after != TokEOF
+					}
+				}
+				j++
+			}
+		}
+		return p.startsTypeAt(i)
+	}
+	return p.startsTypeAt(1)
+}
+
+func (p *const Parser) startsTypeAt(offset int) bool {
+	k := p.peek(offset).Kind
+	switch k {
+	case TokIdent, TokStar, TokLBrack, TokMap, TokQuestion, TokNullCoal, TokFunc, TokStruct, TokInterface, TokEllipsis, TokTilde:
+		return true
+	case TokChan, TokArrow:
+		return true // parsed only to report 23 AN1
+	case TokUnsafe:
+		return p.peek(offset+1).Kind == TokDot // unsafe.Ptr[T]
+	case TokAsync:
+		return p.peek(offset+1).Kind == TokFunc // async func(A) R (34 AO4)
+	}
+	return false
+}
+
+func (p *Parser) parseParamType() int {
+	if p.cur().Kind == TokEllipsis {
+		t := p.advance()
+		elem := p.parseType()
+		return p.tree.AddType(TypeNode{
+			Kind: TyEllipsis, Span: p.spanOf(t), Elem: elem,
+			Key: NoNode, LenExpr: NoNode, Base: NoNode,
+		})
+	}
+	return p.parseType()
+}
+
+func (p *Parser) parseResultList() Vec[Param] {
+	out := Vec[Param]{}
+	if p.cur().Kind == TokLParen {
+		return p.parseParamList()
+	}
+	if p.cur().Kind == TokLBrace || p.cur().Kind == TokSemi || p.cur().Kind == TokEOF ||
+		p.cur().Kind == TokRParen || p.cur().Kind == TokComma || p.cur().Kind == TokRBrace {
+		return out
+	}
+	if p.cur().Kind == TokIdent && p.cur().Text == "from" {
+		return out
+	}
+	if p.startsTypeAt(0) {
+		t := p.cur()
+		ty := p.parseType()
+		out = append(out, Param{Type: ty, Span: p.spanOf(t)})
+	}
+	return out
+}
+
+func (p *Parser) parseVarOrConstDecls(kind int, move attrs Vec[Attr]) Vec[int] {
+	p.advance()
+	out := Vec[int]{}
+	if p.cur().Kind == TokLParen {
+		p.advance()
+		iotaIdx := 0
+		lastType := NoNode
+		lastVals := Vec[int]{}
+		for p.cur().Kind != TokRParen && p.cur().Kind != TokEOF {
+			if p.cur().Kind == TokSemi {
+				p.advance()
+				continue
+			}
+			d := p.parseValueSpec(kind, Vec[Attr]{}, iotaIdx, lastType, lastVals)
+			if kind == DcConst {
+				if len(p.tree.Decls[d].Values) > 0 {
+					lastType = p.tree.Decls[d].TypeID
+					lastVals = Vec[int]{}
+					for _, v := range p.tree.Decls[d].Values {
+						lastVals = append(lastVals, v)
+					}
+				}
+				iotaIdx++
+			}
+			out = append(out, d)
+			p.eatSemi()
+		}
+		p.expect(TokRParen, "')'")
+	} else {
+		out = append(out, p.parseValueSpec(kind, move attrs, 0, NoNode, Vec[int]{}))
+	}
+	return out
+}
+
+func (p *Parser) parseValueSpec(kind int, move attrs Vec[Attr], iotaIdx int, prevType int, prevVals Vec[int]) int {
+	startTok := p.cur()
+	names := Vec[string]{}
+	nt := p.expect(TokIdent, "identifier")
+	p.checkDeclName(nt)
+	names = append(names, nt.Text)
+	for p.cur().Kind == TokComma {
+		p.advance()
+		nt2 := p.expect(TokIdent, "identifier")
+		p.checkDeclName(nt2)
+		names = append(names, nt2.Text)
+	}
+	ty := NoNode
+	if p.cur().Kind != TokAssign && p.cur().Kind != TokSemi && p.cur().Kind != TokRParen && p.cur().Kind != TokEOF {
+		ty = p.parseType()
+	}
+	vals := Vec[int]{}
+	if p.cur().Kind == TokAssign {
+		p.advance()
+		vals = p.parseExprList()
+	} else if kind == DcConst && (ty != NoNode || len(prevVals) == 0) {
+		// `const ( A = 1; B string )`: a type with no value repeats
+		// nothing (Go: missing init expr).
+		p.errorf(startTok, "missing init expr for const declaration")
+	} else if kind == DcConst && len(prevVals) > 0 {
+		ty = prevType
+		for _, v := range prevVals {
+			vals = append(vals, v)
+		}
+	}
+	return p.tree.AddDecl(DeclNode{
+		Kind:     kind,
+		Span:     p.spanOf(startTok),
+		Attrs:    attrs,
+		Names:    names,
+		TypeID:   ty,
+		Values:   vals,
+		IotaVal:  iotaIdx,
+		RecvType: NoNode,
+		Body:     NoNode,
+	})
+}
+
+func (p *Parser) parseType() int {
+	if p.cur().Kind == TokUnsafe && p.peek(1).Kind == TokDot && p.pos < len(p.toks) {
+		// `unsafe.Ptr[T]`: the keyword names the builtin pseudo-package
+		// here (09 M5), so it reads as a qualified type name.
+		p.toks[p.pos].Kind = TokIdent
+	}
+	t := p.cur()
+	switch t.Kind {
+	case TokChan, TokArrow:
+		// `chan T`, `<-chan T`, `chan<- T`: no channel types (23 AN1).
+		p.noSyntaxErr(t, false)
+		p.advance()
+		if k := p.cur().Kind; k == TokChan || k == TokArrow {
+			p.advance()
+		}
+		return p.parseType()
+	case TokTilde:
+		p.advance()
+		inner := p.parseType()
+		p.tree.Types[inner].IsTilde = true
+		return inner
+	case TokStar:
+		p.advance()
+		kind := TyPtr
+		if p.cur().Kind == TokConst {
+			p.advance()
+			kind = TyConstPtr
+		}
+		elem := p.parseType()
+		return p.tree.AddType(TypeNode{
+			Kind: kind, Span: p.spanOf(t), Elem: elem,
+			Key: NoNode, LenExpr: NoNode, Base: NoNode,
+		})
+	case TokQuestion:
+		p.advance()
+		elem := p.parseType()
+		return p.tree.AddType(TypeNode{
+			Kind: TyOpt, Span: p.spanOf(t), Elem: elem,
+			Key: NoNode, LenExpr: NoNode, Base: NoNode,
+		})
+	case TokNullCoal:
+		// `??T` in a type is `?(?T)` (06 1): one `??` token, two `?`.
+		p.advance()
+		elem := p.parseType()
+		inner := p.tree.AddType(TypeNode{
+			Kind: TyOpt, Span: p.spanOf(t), Elem: elem,
+			Key: NoNode, LenExpr: NoNode, Base: NoNode,
+		})
+		return p.tree.AddType(TypeNode{
+			Kind: TyOpt, Span: p.spanOf(t), Elem: inner,
+			Key: NoNode, LenExpr: NoNode, Base: NoNode,
+		})
+	case TokLBrack:
+		p.advance()
+		if p.cur().Kind == TokRBrack {
+			p.advance()
+			kind := TySlice
+			if p.cur().Kind == TokConst {
+				p.advance()
+				kind = TyConstSlice
+			}
+			elem := p.parseType()
+			return p.tree.AddType(TypeNode{
+				Kind: kind, Span: p.spanOf(t), Elem: elem,
+				Key: NoNode, LenExpr: NoNode, Base: NoNode,
+			})
+		}
+		lenExpr := NoNode
+		if p.cur().Kind == TokEllipsis {
+			p.advance()
+		} else {
+			lenExpr = p.parseExpr()
+		}
+		p.expect(TokRBrack, "']'")
+		elem := p.parseType()
+		return p.tree.AddType(TypeNode{
+			Kind: TyArray, Span: p.spanOf(t), Elem: elem,
+			Key: NoNode, LenExpr: lenExpr, Base: NoNode,
+		})
+	case TokMap:
+		p.advance()
+		p.expect(TokLBrack, "'['")
+		k := p.parseType()
+		p.expect(TokRBrack, "']'")
+		v := p.parseType()
+		return p.tree.AddType(TypeNode{
+			Kind: TyMap, Span: p.spanOf(t), Elem: v,
+			Key: k, LenExpr: NoNode, Base: NoNode,
+		})
+	case TokAsync, TokFunc:
+		isAsync := false
+		if t.Kind == TokAsync {
+			if p.peek(1).Kind != TokFunc {
+				p.noSyntaxErr(t, false)
+				p.advance()
+				return p.parseType()
+			}
+			isAsync = true
+			p.advance()
+		}
+		p.advance()
+		params := p.parseParamList()
+		results := p.parseResultList()
+		// `func() & Sendable & Owned`: the constraints a function value
+		// of this type is known to meet.
+		bounds := Vec[string]{}
+		for p.cur().Kind == TokAmp && p.peek(1).Kind == TokIdent &&
+			(p.peek(1).Text == "Sendable" || p.peek(1).Text == "Owned" || p.peek(1).Text == "Shareable") {
+			p.advance()
+			bounds = append(bounds, p.cur().Text)
+			p.advance()
+		}
+		return p.tree.AddType(TypeNode{
+			Kind: TyFunc, Span: p.spanOf(t), Elem: NoNode,
+			Key: NoNode, LenExpr: NoNode, Base: NoNode,
+			Params: params, Results: results, Bounds: bounds, IsAsync: isAsync,
+		})
+	case TokStruct:
+		p.advance()
+		fields := p.parseStructFields()
+		return p.tree.AddType(TypeNode{
+			Kind: TyStruct, Span: p.spanOf(t), Elem: NoNode,
+			Key: NoNode, LenExpr: NoNode, Base: NoNode,
+			Fields: fields,
+		})
+	case TokInterface:
+		p.advance()
+		methods := p.parseInterfaceMethods()
+		return p.tree.AddType(TypeNode{
+			Kind: TyInterface, Span: p.spanOf(t), Elem: NoNode,
+			Key: NoNode, LenExpr: NoNode, Base: NoNode,
+			Methods: methods,
+		})
+	case TokIdent:
+		nameTok := p.advance()
+		base := NoNode
+		if p.cur().Kind == TokDot {
+			pkgName := nameTok.Text
+			selName := ""
+			for p.cur().Kind == TokDot {
+				p.advance()
+				if selName != "" {
+					pkgName += "." + selName
+				}
+				selName = p.expect(TokIdent, "type name").Text
+			}
+			base = p.tree.AddType(TypeNode{
+				Kind: TyQual, Span: p.spanOf(nameTok),
+				Pkg: pkgName, Name: selName,
+				Elem: NoNode, Key: NoNode, LenExpr: NoNode, Base: NoNode,
+			})
+		} else {
+			base = p.tree.AddType(TypeNode{
+				Kind: TyIdent, Span: p.spanOf(nameTok),
+				Name: nameTok.Text,
+				Elem: NoNode, Key: NoNode, LenExpr: NoNode, Base: NoNode,
+			})
+		}
+		if p.cur().Kind == TokLBrack {
+			p.advance()
+			args := Vec[int]{}
+			for p.cur().Kind != TokRBrack && p.cur().Kind != TokEOF {
+				args = append(args, p.parseType())
+				if p.cur().Kind == TokComma {
+					p.advance()
+				} else {
+					break
+				}
+			}
+			p.expect(TokRBrack, "']'")
+			// `future.Task[R] & Sendable` (27 3.8).
+			gb := Vec[string]{}
+			if p.cur().Kind == TokAmp && p.peek(1).Kind == TokIdent && p.peek(1).Text == "Sendable" {
+				p.advance()
+				gb.push(p.cur().Text)
+				p.advance()
+			}
+			return p.tree.AddType(TypeNode{
+				Kind: TyGeneric, Span: p.spanOf(nameTok),
+				Base: base, TypeArgs: args, Bounds: move gb,
+				Elem: NoNode, Key: NoNode, LenExpr: NoNode,
+			})
+		}
+		return base
+	default:
+		p.errorf(t, "expected type")
+		p.advance()
+		return p.tree.AddType(TypeNode{
+			Kind: TyIdent, Span: p.spanOf(t), Name: "<error>",
+			Elem: NoNode, Key: NoNode, LenExpr: NoNode, Base: NoNode,
+		})
+	}
+}
+
+func (p *Parser) parseBlock() int {
+	lb := p.expect(TokLBrace, "'{'")
+	stmts := Vec[int]{}
+	for p.cur().Kind != TokRBrace && p.cur().Kind != TokEOF {
+		if p.cur().Kind == TokSemi {
+			p.advance()
+			continue
+		}
+		startPos := p.pos
+		stmts = append(stmts, p.parseStmt())
+		if p.pos == startPos {
+			p.advance()
+		}
+		p.eatSemi()
+	}
+	p.expect(TokRBrace, "'}'")
+	return p.tree.AddStmt(StmtNode{
+		Kind: StBlock, Span: p.spanOf(lb), Stmts: stmts,
+		Init: NoNode, Cond: NoNode, Post: NoNode, Body: NoNode, Else: NoNode,
+		Key: NoNode, Val: NoNode, X: NoNode, DeclID: NoNode,
+	})
+}
+
+func (p *Parser) parseStmt() int {
+	t := p.cur()
+	switch t.Kind {
+	case TokLBrace:
+		return p.parseBlock()
+	case TokReturn:
+		p.advance()
+		exprs := Vec[int]{}
+		if p.cur().Kind != TokSemi && p.cur().Kind != TokRBrace && p.cur().Kind != TokEOF {
+			exprs = p.parseExprList()
+		}
+		return p.tree.AddStmt(StmtNode{
+			Kind: StReturn, Span: p.spanOf(t), Exprs: exprs,
+			Init: NoNode, Cond: NoNode, Post: NoNode, Body: NoNode, Else: NoNode,
+			Key: NoNode, Val: NoNode, X: NoNode, DeclID: NoNode,
+		})
+	case TokIf:
+		return p.parseIfStmt(false)
+	case TokFor:
+		return p.parseForStmt(false)
+	case TokSwitch:
+		return p.parseSwitchStmt(false)
+	case TokGo, TokSelect, TokChan:
+		// 23 AN1, 09 M1: report and skip the whole statement.
+		p.noSyntaxErr(t, false)
+		p.advance()
+		p.skipNoSyntaxStmt()
+		return p.tree.AddStmt(StmtNode{
+			Kind: StBlock, Span: p.spanOf(t), NoScope: true,
+			Init: NoNode, Cond: NoNode, Post: NoNode, Body: NoNode, Else: NoNode,
+			Key: NoNode, Val: NoNode, X: NoNode, DeclID: NoNode,
+		})
+	case TokDefer:
+		p.advance()
+		call := p.parseExpr()
+		return p.tree.AddStmt(StmtNode{
+			Kind: StDefer, Span: p.spanOf(t), X: call,
+			Init: NoNode, Cond: NoNode, Post: NoNode, Body: NoNode, Else: NoNode,
+			Key: NoNode, Val: NoNode, DeclID: NoNode,
+		})
+	case TokBreak, TokContinue, TokGoto, TokFallthrough:
+		p.advance()
+		label := ""
+		if t.Kind != TokFallthrough && p.cur().Kind == TokIdent {
+			label = p.advance().Text
+		}
+		return p.tree.AddStmt(StmtNode{
+			Kind: StBranch, Span: p.spanOf(t), Op: t.Kind, Label: label,
+			Init: NoNode, Cond: NoNode, Post: NoNode, Body: NoNode, Else: NoNode,
+			Key: NoNode, Val: NoNode, X: NoNode, DeclID: NoNode,
+		})
+	case TokVar:
+		ds := p.parseVarOrConstDecls(DcVar, Vec[Attr]{})
+		return p.wrapDecls(t, ds)
+	case TokConst:
+		if p.peek(1).Kind == TokIf {
+			p.advance()
+			return p.parseIfStmt(true)
+		}
+		if p.peek(1).Kind == TokFor {
+			p.advance()
+			return p.parseForStmt(true)
+		}
+		if p.peek(1).Kind == TokSwitch {
+			p.advance()
+			return p.parseSwitchStmt(true)
+		}
+		ds := p.parseVarOrConstDecls(DcConst, Vec[Attr]{})
+		return p.wrapDecls(t, ds)
+	case TokType:
+		ds := p.parseTypeDecls(Vec[Attr]{})
+		return p.wrapDecls(t, ds)
+	default:
+		if t.Kind == TokIdent && p.peek(1).Kind == TokColon {
+			label := p.advance().Text
+			p.advance()
+			inner := NoNode
+			// `L:` right before `}`, `case` or `default` labels an empty
+			// statement.
+			if k := p.cur().Kind; k != TokRBrace && k != TokSemi && k != TokEOF && k != TokCase && k != TokDefault {
+				inner = p.parseStmt()
+			}
+			return p.tree.AddStmt(StmtNode{
+				Kind: StLabeled, Span: p.spanOf(t), Label: label, Body: inner,
+				Init: NoNode, Cond: NoNode, Post: NoNode, Else: NoNode,
+				Key: NoNode, Val: NoNode, X: NoNode, DeclID: NoNode,
+			})
+		}
+		return p.parseSimpleStmt(true)
+	}
+}
+
+func (p *Parser) wrapDecls(t Token, ds Vec[int]) int {
+	if len(ds) == 1 {
+		d := ds[0]
+		if p.tree.Decls[d].Kind == DcVar && len(p.tree.Decls[d].Names) >= 2 && len(p.tree.Decls[d].Values) == 1 &&
+			p.tree.Decls[d].TypeID == NoNode {
+			// `var v, ok = m[k]` (17 Z8) and `var v, err = f()` (07 1.10)
+			// are `v, ok := m[k]` whose names are all new (FromVar).
+			lhs := Vec[int]{}
+			for ni := 0; ni < len(p.tree.Decls[d].Names); ni++ {
+				n := p.tree.Decls[d].Names[ni]
+				lhs = append(lhs, p.tree.AddExpr(ExprNode{
+					Kind: ExIdent, Span: p.tree.Decls[d].Span, Text: n,
+					X: NoNode, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode,
+				}))
+			}
+			rhs := Vec[int]{}
+			rhs = append(rhs, p.tree.Decls[d].Values[0])
+			return p.tree.AddStmt(StmtNode{
+				Kind: StAssign, Span: p.spanOf(t), Op: TokDefine, LHS: move lhs, RHS: move rhs,
+				Init: NoNode, Cond: NoNode, Post: NoNode, Body: NoNode, Else: NoNode,
+				Key: NoNode, Val: NoNode, X: NoNode, DeclID: NoNode, FromVar: true,
+			})
+		}
+		return p.tree.AddStmt(StmtNode{
+			Kind: StDecl, Span: p.spanOf(t), DeclID: ds[0],
+			Init: NoNode, Cond: NoNode, Post: NoNode, Body: NoNode, Else: NoNode,
+			Key: NoNode, Val: NoNode, X: NoNode,
+		})
+	}
+	stmts := Vec[int]{}
+	for _, d := range ds {
+		stmts = append(stmts, p.tree.AddStmt(StmtNode{
+			Kind: StDecl, Span: p.spanOf(t), DeclID: d,
+			Init: NoNode, Cond: NoNode, Post: NoNode, Body: NoNode, Else: NoNode,
+			Key: NoNode, Val: NoNode, X: NoNode,
+		}))
+	}
+	// `var ( ... )` in a block declares its names in that block.
+	return p.tree.AddStmt(StmtNode{
+		Kind: StBlock, Span: p.spanOf(t), Stmts: stmts, NoScope: true,
+		Init: NoNode, Cond: NoNode, Post: NoNode, Body: NoNode, Else: NoNode,
+		Key: NoNode, Val: NoNode, X: NoNode, DeclID: NoNode,
+	})
+}
+
+func isAssignOp(k int) bool {
+	switch k {
+	case TokAssign, TokDefine, TokPlusEq, TokMinusEq, TokStarEq, TokSlashEq,
+		TokPercentEq, TokAmpEq, TokPipeEq, TokCaretEq, TokShlEq, TokShrEq, TokAmpCaretEq:
+		return true
+	}
+	return false
+}
+
+func (p *Parser) parseSimpleStmt(allowRange bool) int {
+	startTok := p.cur()
+	lhs := p.parseExprList()
+	k := p.cur().Kind
+	// Extra left-hand expressions are errors, not dropped.
+	if len(lhs) > 1 {
+		switch {
+		case k == TokInc || k == TokDec:
+			p.errorf(p.cur(), "expected 1 expression")
+		case isAssignOp(k) && k != TokAssign && k != TokDefine:
+			p.errorf(p.cur(), "assignment operation "+p.cur().Text+" requires single-valued expressions")
+		case !isAssignOp(k):
+			p.errorf(startTok, "expected 1 expression")
+		}
+	}
+	if k == TokInc || k == TokDec {
+		p.advance()
+		return p.tree.AddStmt(StmtNode{
+			Kind: StIncDec, Span: p.spanOf(startTok), Op: k, X: lhs[0],
+			Init: NoNode, Cond: NoNode, Post: NoNode, Body: NoNode, Else: NoNode,
+			Key: NoNode, Val: NoNode, DeclID: NoNode,
+		})
+	}
+	if isAssignOp(k) {
+		if k == TokDefine {
+			for _, l := range lhs {
+				if p.tree.Exprs[l].Kind == ExIdent {
+					p.checkDeclNameAt(p.tree.Exprs[l].Text, p.tree.Exprs[l].Span)
+				}
+			}
+		}
+		p.advance()
+		if allowRange && p.cur().Kind == TokRange && (k == TokDefine || k == TokAssign) {
+			p.advance()
+			x := p.parseExpr()
+			key := lhs[0]
+			val := NoNode
+			if len(lhs) > 1 {
+				val = lhs[1]
+			}
+			if len(lhs) > 2 {
+				p.errorf(startTok, "range clause permits at most two iteration variables")
+			}
+			return p.tree.AddStmt(StmtNode{
+				Kind: StForRange, Span: p.spanOf(startTok),
+				Key: key, Val: val, X: x, IsDefine: k == TokDefine,
+				Init: NoNode, Cond: NoNode, Post: NoNode, Body: NoNode, Else: NoNode, DeclID: NoNode,
+			})
+		}
+		rhs := p.parseExprList()
+		return p.tree.AddStmt(StmtNode{
+			Kind: StAssign, Span: p.spanOf(startTok), Op: k, LHS: lhs, RHS: rhs,
+			Init: NoNode, Cond: NoNode, Post: NoNode, Body: NoNode, Else: NoNode,
+			Key: NoNode, Val: NoNode, X: NoNode, DeclID: NoNode,
+		})
+	}
+	return p.tree.AddStmt(StmtNode{
+		Kind: StExpr, Span: p.spanOf(startTok), X: lhs[0],
+		Init: NoNode, Cond: NoNode, Post: NoNode, Body: NoNode, Else: NoNode,
+		Key: NoNode, Val: NoNode, DeclID: NoNode,
+	})
+}
+
+func (p *Parser) parseIfStmt(isConst bool) int {
+	kw := p.expect(TokIf, "'if'")
+	prevAllow := p.allowCompLit
+	p.allowCompLit = false
+	init := NoNode
+	cond := NoNode
+	s1 := p.parseSimpleStmt(false)
+	if p.cur().Kind == TokSemi {
+		p.advance()
+		init = s1
+		cond = p.parseExpr()
+	} else if p.tree.Stmts[s1].Kind == StExpr {
+		cond = p.tree.Stmts[s1].X
+	} else {
+		p.errorf(p.cur(), "expected condition expression in if")
+	}
+	p.allowCompLit = prevAllow
+	body := p.parseBlock()
+	elseStmt := NoNode
+	if p.cur().Kind == TokElse {
+		p.advance()
+		if p.cur().Kind == TokIf {
+			elseStmt = p.parseIfStmt(isConst)
+		} else if p.cur().Kind == TokConst && p.peek(1).Kind == TokIf {
+			p.advance()
+			elseStmt = p.parseIfStmt(true)
+		} else {
+			elseStmt = p.parseBlock()
+		}
+	}
+	kind := StIf
+	if isConst {
+		kind = StConstIf
+	}
+	return p.tree.AddStmt(StmtNode{
+		Kind: kind, Span: p.spanOf(kw), Init: init, Cond: cond, Body: body, Else: elseStmt,
+		Post: NoNode, Key: NoNode, Val: NoNode, X: NoNode, DeclID: NoNode,
+	})
+}
+
+func (p *Parser) parseForStmt(isConst bool) int {
+	kw := p.expect(TokFor, "'for'")
+	prevAllow := p.allowCompLit
+	p.allowCompLit = false
+
+	if p.cur().Kind == TokLBrace {
+		p.allowCompLit = prevAllow
+		body := p.parseBlock()
+		return p.tree.AddStmt(StmtNode{
+			Kind: StFor, Span: p.spanOf(kw), Body: body,
+			Init: NoNode, Cond: NoNode, Post: NoNode, Else: NoNode,
+			Key: NoNode, Val: NoNode, X: NoNode, DeclID: NoNode,
+		})
+	}
+	if p.cur().Kind == TokRange {
+		p.advance()
+		x := p.parseExpr()
+		p.allowCompLit = prevAllow
+		body := p.parseBlock()
+		kind := StForRange
+		if isConst {
+			kind = StConstFor
+		}
+		return p.tree.AddStmt(StmtNode{
+			Kind: kind, Span: p.spanOf(kw), Key: NoNode, Val: NoNode, X: x, Body: body,
+			Init: NoNode, Cond: NoNode, Post: NoNode, Else: NoNode, DeclID: NoNode,
+		})
+	}
+
+	init := NoNode
+	cond := NoNode
+	post := NoNode
+	if p.cur().Kind != TokSemi {
+		s1 := p.parseSimpleStmt(true)
+		if p.tree.Stmts[s1].Kind == StForRange {
+			p.allowCompLit = prevAllow
+			body := p.parseBlock()
+			p.tree.Stmts[s1].Body = body
+			if isConst {
+				p.tree.Stmts[s1].Kind = StConstFor
+			}
+			return s1
+		}
+		if p.cur().Kind == TokLBrace {
+			p.allowCompLit = prevAllow
+			if p.tree.Stmts[s1].Kind == StExpr {
+				cond = p.tree.Stmts[s1].X
+			} else {
+				init = s1
+			}
+			body := p.parseBlock()
+			return p.tree.AddStmt(StmtNode{
+				Kind: StFor, Span: p.spanOf(kw), Init: init, Cond: cond, Post: NoNode, Body: body,
+				Else: NoNode, Key: NoNode, Val: NoNode, X: NoNode, DeclID: NoNode,
+			})
+		}
+		init = s1
+	}
+	p.expect(TokSemi, "';'")
+	if p.cur().Kind != TokSemi {
+		cond = p.parseExpr()
+	}
+	p.expect(TokSemi, "';'")
+	if p.cur().Kind != TokLBrace {
+		post = p.parseSimpleStmt(false)
+	}
+	p.allowCompLit = prevAllow
+	body := p.parseBlock()
+	return p.tree.AddStmt(StmtNode{
+		Kind: StFor, Span: p.spanOf(kw), Init: init, Cond: cond, Post: post, Body: body,
+		Else: NoNode, Key: NoNode, Val: NoNode, X: NoNode, DeclID: NoNode,
+	})
+}
+
+func (p *Parser) parseSwitchStmt(isConst bool) int {
+	kw := p.expect(TokSwitch, "'switch'")
+	prevAllow := p.allowCompLit
+	p.allowCompLit = false
+	init := NoNode
+	tag := NoNode
+	isTypeSw := false
+	bindName := ""
+
+	if p.cur().Kind != TokLBrace {
+		s1 := p.parseSimpleStmt(false)
+		if p.cur().Kind == TokSemi {
+			p.advance()
+			init = s1
+			if p.cur().Kind != TokLBrace {
+				s2 := p.parseSimpleStmt(false)
+				p.extractSwitchTag(s2, &tag, &isTypeSw, &bindName)
+			}
+		} else {
+			p.extractSwitchTag(s1, &tag, &isTypeSw, &bindName)
+		}
+	}
+	p.allowCompLit = prevAllow
+	p.expect(TokLBrace, "'{'")
+	cases := Vec[CaseClause]{}
+	for p.cur().Kind != TokRBrace && p.cur().Kind != TokEOF {
+		ct := p.cur()
+		cc := CaseClause{Span: p.spanOf(ct)}
+		if ct.Kind == TokCase {
+			p.advance()
+			if isTypeSw {
+				cc.Exprs = append(cc.Exprs, p.parseTypeSwitchCaseItem())
+				for p.cur().Kind == TokComma {
+					p.advance()
+					cc.Exprs = append(cc.Exprs, p.parseTypeSwitchCaseItem())
+				}
+			} else {
+				cc.Exprs = p.parseExprList()
+			}
+			p.expect(TokColon, "':'")
+		} else if ct.Kind == TokDefault {
+			p.advance()
+			cc.IsDefault = true
+			p.expect(TokColon, "':'")
+		} else {
+			p.errorf(ct, "expected 'case' or 'default'")
+			p.advance()
+			continue
+		}
+		for p.cur().Kind != TokCase && p.cur().Kind != TokDefault && p.cur().Kind != TokRBrace && p.cur().Kind != TokEOF {
+			if p.cur().Kind == TokSemi {
+				p.advance()
+				continue
+			}
+			sp := p.pos
+			cc.Body = append(cc.Body, p.parseStmt())
+			if p.pos == sp {
+				p.advance()
+			}
+			p.eatSemi()
+		}
+		cases = append(cases, move cc)
+	}
+	p.expect(TokRBrace, "'}'")
+	kind := StSwitch
+	if isConst {
+		kind = StConstSwitch
+	}
+	return p.tree.AddStmt(StmtNode{
+		Kind: kind, Span: p.spanOf(kw), Init: init, X: tag,
+		IsTypeSwitch: isTypeSw, BindName: bindName, Cases: cases,
+		Cond: NoNode, Post: NoNode, Body: NoNode, Else: NoNode,
+		Key: NoNode, Val: NoNode, DeclID: NoNode,
+	})
+}
+
+func (p *Parser) extractSwitchTag(s int, tag *int, isTypeSw *bool, bindName *string) {
+	if p.tree.Stmts[s].Kind == StExpr {
+		xid := p.tree.Stmts[s].X
+		if p.tree.Exprs[xid].Kind == ExTypeAssert && p.tree.Exprs[xid].TypeID == NoNode {
+			*isTypeSw = true
+			*tag = p.unparenMove(p.tree.Exprs[xid].X)
+		} else {
+			*tag = xid
+		}
+		return
+	}
+	if p.tree.Stmts[s].Kind == StAssign && p.tree.Stmts[s].Op == TokDefine && len(p.tree.Stmts[s].LHS) == 1 && len(p.tree.Stmts[s].RHS) == 1 {
+		rid := p.tree.Stmts[s].RHS[0]
+		if p.tree.Exprs[rid].Kind == ExTypeAssert && p.tree.Exprs[rid].TypeID == NoNode {
+			*isTypeSw = true
+			*tag = p.unparenMove(p.tree.Exprs[rid].X)
+			*bindName = p.tree.Exprs[p.tree.Stmts[s].LHS[0]].Text
+			return
+		}
+	}
+	p.errorf(p.cur(), "invalid switch tag")
+}
+
+// unparenMove: the switched operand `(move x)` of a type switch is x,
+// marked moved (02 C8, 06 J9).
+func (p *const Parser) unparenMove(x int) int {
+	if p.tree.Exprs[x].Kind == ExParen && p.tree.Exprs[p.tree.Exprs[x].X].MoveExpr {
+		return p.tree.Exprs[x].X
+	}
+	return x
+}
+
+func (p *Parser) parseTypeSwitchCaseItem() int {
+	t := p.cur()
+	ty := p.parseType()
+	return p.tree.AddExpr(ExprNode{
+		Kind: ExTypeExpr, Span: p.spanOf(t), TypeID: ty,
+		X: NoNode, Y: NoNode, Z: NoNode, Body: NoNode,
+	})
+}
+
+func binaryPrec(op int) int {
+	switch op {
+	case TokNullCoal:
+		return 1
+	case TokOrOr:
+		return 2
+	case TokAndAnd:
+		return 3
+	case TokEqEq, TokNotEq, TokLt, TokLtEq, TokGt, TokGtEq:
+		return 4
+	case TokPlus, TokMinus, TokPipe, TokCaret:
+		return 5
+	case TokStar, TokSlash, TokPercent, TokShl, TokShr, TokAmp, TokAmpCaret:
+		return 6
+	}
+	return 0
+}
+
+func (p *Parser) parseExprList() Vec[int] {
+	out := Vec[int]{}
+	out = append(out, p.parseExpr())
+	for p.cur().Kind == TokComma {
+		p.advance()
+		out = append(out, p.parseExpr())
+	}
+	return out
+}
+
+func (p *Parser) parseExpr() int {
+	return p.parseBinary(1)
+}
+
+func (p *Parser) parseBinary(minPrec int) int {
+	left := p.parseUnary()
+	for {
+		op := p.cur().Kind
+		if op == TokArrow {
+			// `c <- v`, `x<-1`: no channel sends (23 AN1).
+			tok := p.advance()
+			p.noSyntaxErr(tok, true)
+			p.parseUnary()
+			continue
+		}
+		prec := binaryPrec(op)
+		if prec < minPrec {
+			break
+		}
+		opTok := p.advance()
+		right := p.parseBinary(prec + 1)
+		if (p.tree.Exprs[left].MoveExpr || p.tree.Exprs[right].MoveExpr) && op != TokNullCoal {
+			// 12 T1a: a move expression is a whole value, not an operand;
+			// `move a ?? b` (08 L5) is the one binary form (either side,
+			// IMPLEMENTATION.md D-coalesce).
+			p.errorf(opTok, "a move expression cannot be an operand of "+opTok.Text+" (12 T1a)")
+		}
+		left = p.tree.AddExpr(ExprNode{
+			Kind: ExBinary, Span: p.spanOf(opTok), Op: op,
+			X: left, Y: right, Z: NoNode, TypeID: NoNode, Body: NoNode,
+		})
+	}
+	return left
+}
+
+func (p *Parser) parseUnary() int {
+	t := p.cur()
+	switch t.Kind {
+	case TokMove:
+		if p.peek(1).Kind == TokFunc || (p.peek(1).Kind == TokAsync && p.peek(2).Kind == TokFunc) {
+			// 12 T1a: `move func` is always a function literal.
+			prim2 := p.parsePrimary()
+			return p.parsePostfix(prim2)
+		}
+		p.advance()
+		x := p.parseUnary()
+		if p.tree.Exprs[x].MoveExpr {
+			p.errorf(t, "the operand of move must be a place: move move x")
+		}
+		p.tree.Exprs[x].MoveExpr = true
+		p.moveExprs = append(p.moveExprs, x)
+		return x
+	case TokArrow:
+		// `<-c`: no channel receives (23 AN1).
+		tok := p.advance()
+		p.noSyntaxErr(tok, false)
+		return p.parseUnary()
+	case TokAwait:
+		// `await X` (34 AO3): a prefix operator at the level of `!`.
+		p.advance()
+		x := p.parseUnary()
+		return p.tree.AddExpr(ExprNode{
+			Kind: ExAwait, Span: p.spanOf(t),
+			X: x, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode,
+		})
+	case TokPlus, TokMinus, TokBang, TokCaret, TokStar, TokAmp:
+		p.advance()
+		x := p.parseUnary()
+		if p.tree.Exprs[x].MoveExpr {
+			p.errorf(t, "a move expression cannot be the operand of "+t.Text+" (12 T1a); write move *b to take a Box's value")
+		}
+		return p.tree.AddExpr(ExprNode{
+			Kind: ExUnary, Span: p.spanOf(t), Op: t.Kind,
+			X: x, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode,
+		})
+	}
+	prim := p.parsePrimary()
+	return p.parsePostfix(prim)
+}
+
+func (p *Parser) parsePrimary() int {
+	t := p.cur()
+	switch t.Kind {
+	case TokInt:
+		p.advance()
+		return p.tree.AddExpr(ExprNode{
+			Kind: ExIntLit, Span: p.spanOf(t), Text: t.Text,
+			X: NoNode, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode,
+		})
+	case TokFloat:
+		p.advance()
+		return p.tree.AddExpr(ExprNode{
+			Kind: ExFloatLit, Span: p.spanOf(t), Text: t.Text,
+			X: NoNode, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode,
+		})
+	case TokRune:
+		p.advance()
+		return p.tree.AddExpr(ExprNode{
+			Kind: ExRuneLit, Span: p.spanOf(t), Text: t.Text,
+			X: NoNode, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode,
+		})
+	case TokString, TokRawString:
+		p.advance()
+		text := p.unquoteTok(t)
+		return p.tree.AddExpr(ExprNode{
+			Kind: ExStringLit, Span: p.spanOf(t), Op: t.Kind, Text: text,
+			X: NoNode, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode,
+		})
+	case TokUnsafe:
+		p.advance()
+		if p.cur().Kind == TokDot {
+			return p.tree.AddExpr(ExprNode{
+				Kind: ExIdent, Span: p.spanOf(t), Text: "unsafe",
+				X: NoNode, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode,
+			})
+		}
+		p.expect(TokLParen, "'('")
+		inner := p.parseExpr()
+		p.expect(TokRParen, "')'")
+		return p.tree.AddExpr(ExprNode{
+			Kind: ExUnsafe, Span: p.spanOf(t), X: inner,
+			Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode,
+		})
+	case TokLParen:
+		p.advance()
+		prevAllow := p.allowCompLit
+		p.allowCompLit = true
+		inner := p.parseExpr()
+		p.allowCompLit = prevAllow
+		p.expect(TokRParen, "')'")
+		return p.tree.AddExpr(ExprNode{
+			Kind: ExParen, Span: p.spanOf(t), X: inner,
+			Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode,
+		})
+	case TokFunc:
+		return p.parseFuncLit(false, false)
+	case TokAsync:
+		if p.peek(1).Kind != TokFunc {
+			tok2 := p.advance()
+			p.noSyntaxErr(tok2, false)
+			return p.parseUnary()
+		}
+		p.advance()
+		return p.parseFuncLit(false, true)
+	case TokMove:
+		p.advance()
+		if p.cur().Kind == TokAsync {
+			p.advance()
+			return p.parseFuncLit(true, true)
+		}
+		return p.parseFuncLit(true, false)
+	case TokIdent:
+		p.advance()
+		return p.tree.AddExpr(ExprNode{
+			Kind: ExIdent, Span: p.spanOf(t), Text: t.Text,
+			X: NoNode, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode,
+		})
+	case TokGo, TokSelect:
+		// 23 AN1, 09 M1: report, then read the operand so that the rest
+		// of the expression does not report again.
+		tok := p.advance()
+		p.noSyntaxErr(tok, false)
+		return p.parseUnary()
+	case TokLBrack, TokMap, TokStruct, TokChan:
+		ty := p.parseType()
+		if p.cur().Kind == TokLBrace {
+			return p.parseCompLit(ty, p.spanOf(t))
+		}
+		return p.tree.AddExpr(ExprNode{
+			Kind: ExTypeExpr, Span: p.spanOf(t), TypeID: ty,
+			X: NoNode, Y: NoNode, Z: NoNode, Body: NoNode,
+		})
+	default:
+		p.errorf(t, "expected expression")
+		p.advance()
+		return p.tree.AddExpr(ExprNode{
+			Kind: ExIdent, Span: p.spanOf(t), Text: "<error>",
+			X: NoNode, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode,
+		})
+	}
+}
+
+func (p *Parser) parseFuncLit(isMove bool, isAsync bool) int {
+	kw := p.expect(TokFunc, "'func'")
+	params := p.parseParamList()
+	results := p.parseResultList()
+	prevAllow := p.allowCompLit
+	p.allowCompLit = true
+	body := p.parseBlock()
+	p.allowCompLit = prevAllow
+	return p.tree.AddExpr(ExprNode{
+		Kind: ExFuncLit, Span: p.spanOf(kw),
+		Params: params, Results: results, Body: body, IsMove: isMove, IsAsync: isAsync,
+		X: NoNode, Y: NoNode, Z: NoNode, TypeID: NoNode,
+	})
+}
+
+func (p *Parser) parsePostfix(x int) int {
+	for {
+		t := p.cur()
+		switch t.Kind {
+		case TokDot:
+			p.advance()
+			if p.cur().Kind == TokLParen {
+				p.advance()
+				ty := NoNode
+				if p.cur().Kind == TokType {
+					p.advance()
+				} else {
+					ty = p.parseType()
+				}
+				p.expect(TokRParen, "')'")
+				x = p.tree.AddExpr(ExprNode{
+					Kind: ExTypeAssert, Span: p.spanOf(t), X: x, TypeID: ty,
+					Y: NoNode, Z: NoNode, Body: NoNode,
+				})
+			} else {
+				sel := p.expect(TokIdent, "selector name")
+				x = p.tree.AddExpr(ExprNode{
+					Kind: ExSelector, Span: p.spanOf(sel), X: x, Text: sel.Text,
+					Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode,
+				})
+			}
+		case TokOptChain:
+			p.advance()
+			sel := p.expect(TokIdent, "field name after '?.'")
+			x = p.tree.AddExpr(ExprNode{
+				Kind: ExOptChain, Span: p.spanOf(sel), X: x, Text: sel.Text,
+				Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode,
+			})
+		case TokLParen:
+			x = p.parseCallArgs(x, Vec[int]{})
+		case TokLBrack:
+			if p.looksLikeGenericInst(x) {
+				x = p.parseGenericInstExpr(x)
+			} else {
+				x = p.parseIndexOrSlice(x)
+			}
+		case TokLBrace:
+			if p.allowCompLit && p.canStartCompLit(x) {
+				ty := p.exprToType(x)
+				sp := p.tree.Exprs[x].Span
+				if ty == NoNode {
+					// `f().A{}`: a selector of a value is not a type.
+					p.errorf(p.cur(), "expression before '{' is not a type")
+				}
+				x = p.parseCompLit(ty, sp)
+			} else {
+				return x
+			}
+		default:
+			return x
+		}
+	}
+	return x
+}
+
+func (p *const Parser) canStartCompLit(x int) bool {
+	k := p.tree.Exprs[x].Kind
+	return k == ExIdent || k == ExSelector || k == ExTypeExpr
+}
+
+func (p *Parser) exprToType(x int) int {
+	k := p.tree.Exprs[x].Kind
+	sp := p.tree.Exprs[x].Span
+	if k == ExTypeExpr {
+		return p.tree.Exprs[x].TypeID
+	}
+	if k == ExIdent {
+		return p.tree.AddType(TypeNode{
+			Kind: TyIdent, Span: sp, Name: p.tree.Exprs[x].Text,
+			Elem: NoNode, Key: NoNode, LenExpr: NoNode, Base: NoNode,
+		})
+	}
+	if k == ExSelector {
+		parts := Vec[string]{p.tree.Exprs[x].Text}
+		cur := p.tree.Exprs[x].X
+		for cur != NoNode && p.tree.Exprs[cur].Kind == ExSelector {
+			parts = append(parts, p.tree.Exprs[cur].Text)
+			cur = p.tree.Exprs[cur].X
+		}
+		if cur != NoNode && p.tree.Exprs[cur].Kind == ExIdent {
+			pkg := p.tree.Exprs[cur].Text
+			name := ""
+			for i := len(parts) - 1; i >= 0; i-- {
+				if name != "" {
+					name += "."
+				}
+				name += parts[i]
+			}
+			return p.tree.AddType(TypeNode{
+				Kind: TyQual, Span: sp, Pkg: pkg, Name: name,
+				Elem: NoNode, Key: NoNode, LenExpr: NoNode, Base: NoNode,
+			})
+		}
+	}
+	return NoNode
+}
+
+// knownDirective: the //goc: directives of v0.1 (15 X5).
+func knownDirective(name string) bool {
+	switch name {
+	case "build", "cflags", "ldflags", "libpath", "pkg-config", "cxxstdlib", "target", "runner":
+		return true
+	}
+	return false
+}
+
+func (p *const Parser) looksLikeGenericInst(x int) bool {
+	xk := p.tree.Exprs[x].Kind
+	if xk != ExIdent && xk != ExSelector {
+		return false
+	}
+	// A selector on an arbitrary receiver (`getStack().Map[string](f)`) can
+	// only be a generic instantiation when followed by `(`; composite literals
+	// (`T[A]{...}`) require a name or qualified name.
+	rootIsIdent := true
+	root := x
+	for p.tree.Exprs[root].Kind == ExSelector {
+		root = p.tree.Exprs[root].X
+		if root == NoNode {
+			rootIsIdent = false
+			break
+		}
+	}
+	if rootIsIdent && p.tree.Exprs[root].Kind != ExIdent {
+		rootIsIdent = false
+	}
+	if xk == ExIdent {
+		n := p.tree.Exprs[x].Text
+		if n == "Vec" || n == "Box" {
+			return true
+		}
+	}
+	depth := 0
+	// Parentheses and braces inside the brackets: a comma or colon there
+	// belongs to a call or literal (`m[f(a, b)]`), not to the brackets.
+	nest := 0
+	hasTypeOnly := false
+	hasColon := false
+	hasComma := false
+	i := 0
+	for {
+		tk := p.peek(i)
+		if tk.Kind == TokEOF {
+			return false
+		}
+		if depth >= 1 && (tk.Kind == TokLParen || tk.Kind == TokLBrace) {
+			nest++
+		} else if depth >= 1 && (tk.Kind == TokRParen || tk.Kind == TokRBrace) {
+			nest--
+		} else if nest > 0 {
+			// inside a call or literal within the brackets
+		} else if tk.Kind == TokLBrack {
+			depth++
+			if depth == 2 && p.peek(i+1).Kind == TokRBrack {
+				hasTypeOnly = true
+			}
+		} else if tk.Kind == TokRBrack {
+			depth--
+			if depth == 0 {
+				after := p.peek(i + 1).Kind
+				if hasColon {
+					return false
+				}
+				if after == TokLBrace && p.allowCompLit && rootIsIdent {
+					return true
+				}
+				if (hasTypeOnly || hasComma) && (rootIsIdent || after == TokLParen) {
+					return true
+				}
+				if after == TokLParen {
+					inner := p.peek(1)
+					if inner.Kind == TokStar || inner.Kind == TokQuestion || inner.Kind == TokNullCoal || inner.Kind == TokMap ||
+						inner.Kind == TokFunc || inner.Kind == TokStruct || inner.Kind == TokInterface ||
+						inner.Kind == TokLBrack {
+						return true
+					}
+					if inner.Kind == TokIdent || inner.Kind == TokUnsafe && p.peek(2).Kind == TokDot {
+						// `f[int](x)`; a name that may be a value (`f[T](x)`,
+						// `handlers[KEY](x)`, `f[pkg.T](x)`) parses as an index,
+						// and the checker makes it a type argument when it names
+						// a type (typeArgFromIndex). A generic type argument
+						// (`f[pkg.T[int]](x)`) is a type either way.
+						if isBuiltinTypeName(inner.Text) && p.peek(2).Kind == TokRBrack {
+							return true
+						}
+						j := 2
+						for p.peek(j).Kind == TokDot && p.peek(j+1).Kind == TokIdent {
+							j += 2
+						}
+						if p.peek(j).Kind == TokLBrack {
+							return true
+						}
+					}
+				}
+				return false
+			}
+		} else if depth == 1 {
+			if tk.Kind == TokColon {
+				hasColon = true
+			} else if tk.Kind == TokComma {
+				hasComma = true
+			} else if tk.Kind == TokQuestion || tk.Kind == TokMap || tk.Kind == TokStruct || tk.Kind == TokInterface || tk.Kind == TokFunc {
+				hasTypeOnly = true
+			}
+		}
+		i++
+	}
+	return false
+}
+
+// looksLikeTypeParams tells `type T[P any] ...` and `type T[P, Q any]`
+// from the array types `type T [N]E`, `type T [N + 1]E`, `type T [pkg.N]E`
+// and `type T [len(x)]E`: in a parameter list a name is followed by a
+// constraint (a name, `*`, `[`, `interface`, `~`, ...) or by a comma.
+func (p *const Parser) looksLikeTypeParams() bool {
+	k := p.peek(2).Kind
+	switch k {
+	case TokIdent, TokComma, TokInterface, TokLBrack, TokMap, TokFunc, TokTilde, TokQuestion, TokNullCoal:
+		return true
+	case TokStar:
+		// `[P *C,]` (a pointer constraint) or `[N * M]` (an array length):
+		// as in Go, only a trailing comma makes it a constraint.
+		return p.peek(3).Kind == TokIdent && p.peek(4).Kind == TokComma
+	}
+	return false
+}
+
+func isUpperStart(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	return s[0] >= 'A' && s[0] <= 'Z'
+}
+
+func isBuiltinTypeName(s string) bool {
+	switch s {
+	case "int", "int8", "int16", "int32", "int64",
+		"uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+		"float32", "float64", "bool", "byte", "rune", "string", "error", "any":
+		return true
+	}
+	return false
+}
+
+func (p *Parser) parseGenericInstExpr(x int) int {
+	lb := p.expect(TokLBrack, "'['")
+	typeArgs := Vec[int]{}
+	for p.cur().Kind != TokRBrack && p.cur().Kind != TokEOF {
+		typeArgs = append(typeArgs, p.parseType())
+		if p.cur().Kind == TokComma {
+			p.advance()
+		} else {
+			break
+		}
+	}
+	p.expect(TokRBrack, "']'")
+	if p.cur().Kind == TokLParen {
+		return p.parseCallArgs(x, typeArgs)
+	}
+	baseTy := p.exprToType(x)
+	genTy := p.tree.AddType(TypeNode{
+		Kind: TyGeneric, Span: p.spanOf(lb), Base: baseTy, TypeArgs: move typeArgs,
+		Elem: NoNode, Key: NoNode, LenExpr: NoNode,
+	})
+	return p.tree.AddExpr(ExprNode{
+		Kind: ExTypeExpr, Span: p.spanOf(lb), TypeID: genTy,
+		X: NoNode, Y: NoNode, Z: NoNode, Body: NoNode,
+	})
+}
+
+func (p *Parser) parseIndexOrSlice(x int) int {
+	lb := p.expect(TokLBrack, "'['")
+	prevAllow := p.allowCompLit
+	p.allowCompLit = true
+	lo := NoNode
+	if p.cur().Kind != TokColon {
+		lo = p.parseExpr()
+	}
+	if p.cur().Kind == TokColon {
+		p.advance()
+		hi := NoNode
+		if p.cur().Kind != TokRBrack && p.cur().Kind != TokColon {
+			hi = p.parseExpr()
+		}
+		// `a[lo:hi:max]` (Go's full slice expression): Args holds max.
+		maxArgs := Vec[int]{}
+		if p.cur().Kind == TokColon {
+			// No `a[lo:hi:max]`: a view has no capacity (31 AK6).
+			p.errorf(p.cur(), "a view has no capacity, so there is no 3-index slice a[lo:hi:max] (31 AK6)")
+			p.advance()
+			if p.cur().Kind != TokRBrack {
+				maxArgs.push(p.parseExpr())
+			}
+		}
+		p.allowCompLit = prevAllow
+		p.expect(TokRBrack, "']'")
+		return p.tree.AddExpr(ExprNode{
+			Kind: ExSlice, Span: p.spanOf(lb), X: x, Y: lo, Z: hi,
+			TypeID: NoNode, Body: NoNode, Args: maxArgs,
+		})
+	}
+	p.allowCompLit = prevAllow
+	p.expect(TokRBrack, "']'")
+	return p.tree.AddExpr(ExprNode{
+		Kind: ExIndex, Span: p.spanOf(lb), X: x, Y: lo, Z: NoNode,
+		TypeID: NoNode, Body: NoNode,
+	})
+}
+
+func (p *Parser) parseCallArgs(fun int, move typeArgs Vec[int]) int {
+	lp := p.expect(TokLParen, "'('")
+	prevAllow := p.allowCompLit
+	p.allowCompLit = true
+	args := Vec[int]{}
+	isEllipsis := false
+	for p.cur().Kind != TokRParen && p.cur().Kind != TokEOF {
+		args = append(args, p.parseExpr())
+		if p.cur().Kind == TokEllipsis {
+			isEllipsis = true
+			p.advance()
+		}
+		if p.cur().Kind == TokComma {
+			p.advance()
+			if isEllipsis && p.cur().Kind != TokRParen {
+				// `f(xs..., y)`.
+				p.errorf(p.cur(), "can only use ... with final argument in list")
+			}
+		} else {
+			break
+		}
+	}
+	p.allowCompLit = prevAllow
+	p.expect(TokRParen, "')'")
+	return p.tree.AddExpr(ExprNode{
+		Kind: ExCall, Span: p.spanOf(lp), X: fun,
+		Args: args, TypeArgs: typeArgs, IsEllipsis: isEllipsis,
+		Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode,
+	})
+}
+
+func (p *Parser) parseCompLit(ty int, span Span) int {
+	p.expect(TokLBrace, "'{'")
+	prevAllow := p.allowCompLit
+	p.allowCompLit = true
+	elts := Vec[int]{}
+	for p.cur().Kind != TokRBrace && p.cur().Kind != TokEOF {
+		if p.cur().Kind == TokSemi {
+			p.advance()
+			continue
+		}
+		elt := p.parseCompLitElem()
+		elts = append(elts, elt)
+		if p.cur().Kind == TokComma {
+			p.advance()
+		} else {
+			break
+		}
+	}
+	p.allowCompLit = prevAllow
+	p.expect(TokRBrace, "'}'")
+	return p.tree.AddExpr(ExprNode{
+		Kind: ExCompLit, Span: span, TypeID: ty, Args: elts,
+		X: NoNode, Y: NoNode, Z: NoNode, Body: NoNode,
+	})
+}
+
+func (p *Parser) parseCompLitElem() int {
+	if p.cur().Kind == TokLBrace {
+		return p.parseCompLit(NoNode, p.spanOf(p.cur()))
+	}
+	e := p.parseExpr()
+	if p.cur().Kind == TokColon {
+		col := p.advance()
+		var val int
+		if p.cur().Kind == TokLBrace {
+			val = p.parseCompLit(NoNode, p.spanOf(p.cur()))
+		} else {
+			val = p.parseExpr()
+		}
+		return p.tree.AddExpr(ExprNode{
+			Kind: ExKeyValue, Span: p.spanOf(col), X: e, Y: val,
+			Z: NoNode, TypeID: NoNode, Body: NoNode,
+		})
+	}
+	return e
+}
+
+// unquoteTok is the value of a string literal token; an escape Go rejects
+// (`"\q"`, `"\xZZ"`, `"\400"`) is an error, not kept as written.
+func (p *Parser) unquoteTok(t Token) string {
+	s := t.Text
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		if _, err := strconv.Unquote(s); err != nil {
+			p.errorf(t, "invalid escape in string literal "+s)
+		}
+	}
+	return unquoteSimple(s)
+}
+
+func unquoteSimple(s string) string {
+	if len(s) < 2 {
+		return s
+	}
+	if s[0] == '`' && s[len(s)-1] == '`' {
+		return s[1 : len(s)-1]
+	}
+	if s[0] != '"' || s[len(s)-1] != '"' {
+		return s
+	}
+	u, err := strconv.Unquote(s)
+	if err != nil {
+		return s[1 : len(s)-1]
+	}
+	return u
+}
+
+// checkMovePositions reports `move` expressions written where no value is
+// taken (12 T1a): a MoveExpr appears whole in a value position only —
+// an initializer, the right of `=`/`:=`, a call argument, a composite
+// literal's element or key, a send's value, a `return` operand, a range
+// operand (13 V6) — or parenthesized as a method call's receiver
+// `(move f).Close()` (18 AA6) or a type assertion's operand
+// `(move e).(type)` (06 J9, 02 C8). `move a ?? b` (08 L5) is the left of ??.
+func (p *Parser) checkMovePositions(firstExpr int, firstStmt int, firstDecl int) {
+	if len(p.moveExprs) == 0 {
+		return
+	}
+	ok := map[int]bool{}
+	parenOK := map[int]bool{} // an ExParen whose content may be a MoveExpr
+	for i := firstExpr; i < len(p.tree.Exprs); i++ {
+		var e *const ExprNode = &p.tree.Exprs[i]
+		switch e.Kind {
+		case ExCall:
+			for _, a := range e.Args {
+				ok[a] = true
+			}
+			if e.X != NoNode && p.tree.Exprs[e.X].Kind == ExSelector {
+				parenOK[p.tree.Exprs[e.X].X] = true
+			}
+		case ExCompLit:
+			for _, a := range e.Args {
+				ok[a] = true
+			}
+		case ExKeyValue:
+			ok[e.X] = true
+			ok[e.Y] = true
+		case ExTypeAssert:
+			parenOK[e.X] = true
+		case ExBinary:
+			if e.Op == TokNullCoal {
+				ok[e.X] = true
+				ok[e.Y] = true
+			}
+		}
+	}
+	for i := firstStmt; i < len(p.tree.Stmts); i++ {
+		var st *const StmtNode = &p.tree.Stmts[i]
+		switch st.Kind {
+		case StAssign:
+			if st.Op == TokAssign || st.Op == TokDefine {
+				for _, r := range st.RHS {
+					ok[r] = true
+				}
+			}
+		case StReturn:
+			for _, r := range st.Exprs {
+				ok[r] = true
+			}
+		case StForRange:
+			if st.X != NoNode {
+				ok[st.X] = true
+			}
+		}
+	}
+	for i := firstDecl; i < len(p.tree.Decls); i++ {
+		for _, v := range p.tree.Decls[i].Values {
+			ok[v] = true
+		}
+	}
+	// A parenthesized move in a value position is that value.
+	for i := firstExpr; i < len(p.tree.Exprs); i++ {
+		if p.tree.Exprs[i].Kind == ExParen && (ok[i] || parenOK[i]) {
+			ok[p.tree.Exprs[i].X] = true
+		}
+	}
+	for _, x := range p.moveExprs {
+		if ok[x] {
+			continue
+		}
+		sp := p.tree.Exprs[x].Span
+		p.Errors = append(p.Errors, p.path+":"+strconv.Itoa(sp.Line)+":"+strconv.Itoa(sp.Col)+": a move expression is a whole value: it goes in an initializer, an assignment's right side, an argument, a literal's element, a send, a return, or parenthesized as a receiver (move x).M() or (move e).(type) (12 T1a)")
+	}
+}

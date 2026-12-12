@@ -1,0 +1,356 @@
+// goc-only tests of the async pool: the pool is not borrowed across
+// driver operations that suspend, so branches of one task (future.Join)
+// interleave on one DB; at SetMaxOpenConns's limit a branch waits for a
+// connection; an operation cancelled half way closes its connection; Close
+// during Connect leaks nothing; a Stmt forgets the statements of closed
+// connections.
+package sql_test
+
+import (
+	"database/sql"
+	"database/sql/driver"
+	"fmt"
+	"future"
+	"io"
+	"sync"
+)
+
+// These run as examples (each prints "ok" or what went wrong).
+
+// rec collects failures.
+type rec struct {
+	msgs Vec[string]
+}
+
+func (r *rec) Errorf(format string, args ...any) {
+	r.msgs.push(fmt.Sprintf(format, args...))
+}
+
+func (r *rec) report() {
+	if len(r.msgs) == 0 {
+		fmt.Println("ok")
+		return
+	}
+	for _, m := range r.msgs {
+		fmt.Println(m)
+	}
+}
+
+type counts struct {
+	opens, closes   int
+	stmts, maxStmts int
+	busy, maxBusy   int // connections in a driver operation
+}
+
+var cdb = sync.NewMutex[counts](counts{})
+
+func resetCounts() {
+	cdb.With(func(c *counts) { *c = counts{} })
+}
+
+// yieldOnce suspends once, waking its task at once: where a real driver
+// waits for the server.
+type yieldOnce struct{ done bool }
+
+func (y *yieldOnce) Poll(cx *future.Context) future.Poll[int] {
+	if y.done {
+		return future.Ready[int](1)
+	}
+	y.done = true
+	w := cx.Waker()
+	w.Wake()
+	return future.Pending[int]()
+}
+
+func yield() yieldOnce { return yieldOnce{} }
+
+// countConn is a driver connection that counts what is open and suspends
+// in every operation.
+type countConn struct {
+	rows  int
+	stmts int // its open statements, closed with it
+}
+
+async func openCountConn() (countConn, error) {
+	_ = await yield()
+	cdb.With(func(c *counts) { c.opens++ })
+	return countConn{}, nil
+}
+
+func (c *countConn) Close() error {
+	n := c.stmts
+	cdb.With(func(c *counts) {
+		c.closes++
+		c.stmts -= n
+	})
+	return nil
+}
+
+async func (c *countConn) op() {
+	cdb.With(func(c *counts) {
+		c.busy++
+		if c.busy > c.maxBusy {
+			c.maxBusy = c.busy
+		}
+	})
+	defer func() { cdb.With(func(c *counts) { c.busy-- }) }()
+	_ = await yield()
+	_ = await yield()
+}
+
+async func (c *countConn) Prepare(query string) (driver.Stmt, error) {
+	await c.op()
+	c.stmts++
+	cdb.With(func(c *counts) {
+		c.stmts++
+		if c.stmts > c.maxStmts {
+			c.maxStmts = c.stmts
+		}
+	})
+	return driver.Stmt{ID: 1, NumInput: -1}, nil
+}
+
+func (c *countConn) CloseStmt(st driver.Stmt) error {
+	c.stmts--
+	cdb.With(func(c *counts) { c.stmts-- })
+	return nil
+}
+
+async func (c *countConn) Exec(st driver.Stmt, args []const driver.Value) (driver.Result, error) {
+	await c.op()
+	return driver.RowsAffected(1), nil
+}
+
+async func (c *countConn) Query(st driver.Stmt, args []const driver.Value) (Vec[string], error) {
+	await c.op()
+	c.rows = 2
+	return Vec[string]{"a"}, nil
+}
+
+async func (c *countConn) Next(dest []driver.Value) error {
+	await c.op()
+	if c.rows == 0 {
+		return io.EOF
+	}
+	c.rows--
+	dest[0] = driver.Value.Int64V(int64(c.rows))
+	return nil
+}
+
+func (c *countConn) CloseRows() error {
+	c.rows = 0
+	return nil
+}
+
+async func (c *countConn) Begin(opts driver.TxOptions) error {
+	await c.op()
+	return nil
+}
+
+async func (c *countConn) Commit() error {
+	await c.op()
+	return nil
+}
+
+async func (c *countConn) Rollback() error {
+	await c.op()
+	return nil
+}
+
+func (c *countConn) AbortTx() error { return nil }
+
+func openCount() sql.DB[countConn] {
+	return sql.OpenDB[countConn](new(openCountConn))
+}
+
+func checkClosed(t *rec) {
+	c := cdb.Get()
+	if c.opens != c.closes || c.stmts != 0 || c.busy != 0 {
+		t.Errorf("opens %d closes %d, statements still open %d, busy %d", c.opens, c.closes, c.stmts, c.busy)
+	}
+}
+
+// Example_stmtForgetsClosedConns runs a Stmt on many connections in turn (no
+// idle connections are kept); it used to keep a driver statement for each.
+func Example_stmtForgetsClosedConns() {
+	var r rec
+	run(async func() { await stmtForgetsClosedConns(&r) })
+	r.report()
+	// Output: ok
+}
+
+async func stmtForgetsClosedConns(t *rec) {
+	resetCounts()
+	db := openCount()
+	db.SetMaxIdleConns(0)
+	st, err := await db.Prepare("q")
+	if err != nil {
+		t.Errorf("%v", err)
+		return
+	}
+	for i := 0; i < 50; i++ {
+		if _, err := await st.Exec(); err != nil {
+			t.Errorf("%v", err)
+			return
+		}
+	}
+	st.Close()
+	db.Close()
+	c := cdb.Get()
+	if c.maxStmts > 3 {
+		t.Errorf("driver statements: max open %d", c.maxStmts)
+	}
+	checkClosed(t)
+}
+
+// work runs a round of statements on db and st, counting failures.
+async func work(db *const sql.DB[countConn], st *const sql.Stmt[countConn], rounds int) int {
+	fails := 0
+	for i := 0; i < rounds; i++ {
+		if _, err := await db.Exec("e"); err != nil {
+			fails++
+		}
+		if _, err := await st.Exec(); err != nil {
+			fails++
+		}
+		rows, err := await st.Query()
+		if err != nil {
+			fails++
+			continue
+		}
+		n := 0
+		for await rows.Next() {
+			n++
+		}
+		if n != 2 || rows.Err() != nil {
+			fails++
+		}
+		rows.Close()
+		row := await db.QueryRow("r")
+		var v int64
+		if err := row.Scan(&v); err != nil || v != 1 {
+			fails++
+		}
+		tx, err := await db.Begin()
+		if err != nil {
+			fails++
+			continue
+		}
+		if _, err := await tx.Exec("t"); err != nil {
+			fails++
+		}
+		if err := await tx.Commit(); err != nil {
+			fails++
+		}
+	}
+	return fails
+}
+
+// Example_interleavedTasks runs four branches on one DB and one Stmt at
+// the same time (future.Join), with at most two connections: the driver
+// suspends in every operation, so the branches interleave, and two of them
+// wait for a connection at a time. Every connection and statement opened
+// is closed again.
+func Example_interleavedTasks() {
+	var r rec
+	run(async func() { await interleavedTasks(&r) })
+	r.report()
+	// Output: ok
+}
+
+async func interleavedTasks(t *rec) {
+	resetCounts()
+	db := openCount()
+	db.SetMaxOpenConns(2)
+	st, err := await db.Prepare("q")
+	if err != nil {
+		t.Errorf("%v", err)
+		return
+	}
+	a, b := await future.Join(async func() int {
+		x, y := await future.Join(async func() int { return await work(&db, &st, 10) },
+			async func() int { return await work(&db, &st, 10) })
+		return x + y
+	}, async func() int {
+		x, y := await future.Join(async func() int { return await work(&db, &st, 10) },
+			async func() int { return await work(&db, &st, 10) })
+		return x + y
+	})
+	if a+b != 0 {
+		t.Errorf("%d failures", a+b)
+	}
+	s := db.Stats()
+	if s.WaitCount == 0 || s.OpenConnections > 2 {
+		t.Errorf("wait count %d, open %d", s.WaitCount, s.OpenConnections)
+	}
+	if c := cdb.Get(); c.maxBusy != 2 {
+		t.Errorf("connections busy at once: %d, want 2", c.maxBusy)
+	}
+	st.Close()
+	db.Close()
+	checkClosed(t)
+}
+
+// Example_cancelClosesConn cancels a task in the middle of a driver
+// operation (future.Race against a branch that finishes first): the
+// connection is closed, not put back, and the pool forgets it.
+func Example_cancelClosesConn() {
+	var r rec
+	run(async func() { await cancelClosesConn(&r) })
+	r.report()
+	// Output: ok
+}
+
+async func cancelClosesConn(t *rec) {
+	resetCounts()
+	db := openCount()
+	_ = await db.Ping() // one idle connection
+	w := await future.Race(async func() int {
+		_, _ = await db.Exec("slow")
+		return 1
+	}, async func() int {
+		return 2
+	})
+	if w != 2 {
+		t.Errorf("race won by %d", w)
+	}
+	// The Exec started (it checked the connection out) and was cancelled
+	// in the driver: the connection is closed and the pool knows.
+	s := db.Stats()
+	c := cdb.Get()
+	if s.OpenConnections != 0 || s.InUse != 0 || c.closes != 1 {
+		t.Errorf("after cancel: open %d in use %d closes %d", s.OpenConnections, s.InUse, c.closes)
+	}
+	if _, err := await db.Exec("again"); err != nil {
+		t.Errorf("%v", err)
+	}
+	db.Close()
+	checkClosed(t)
+}
+
+// Example_closeDuringConnect closes the DB while a connection is being
+// opened: the new connection is closed, not handed out or leaked.
+func Example_closeDuringConnect() {
+	var r rec
+	run(async func() { await closeDuringConnect(&r) })
+	r.report()
+	// Output: ok
+}
+
+async func closeDuringConnect(t *rec) {
+	resetCounts()
+	db := openCount()
+	e1, e2 := await future.Join(async func() error {
+		return await db.Ping()
+	}, async func() error {
+		db.Close()
+		return nil
+	})
+	if e1 == nil || e1.Error() != "sql: database is closed" || e2 != nil {
+		t.Errorf("ping %v, close %v", e1, e2)
+	}
+	if s := db.Stats(); s.OpenConnections != 0 {
+		t.Errorf("open %d", s.OpenConnections)
+	}
+	checkClosed(t)
+}

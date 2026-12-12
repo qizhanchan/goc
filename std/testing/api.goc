@@ -1,0 +1,845 @@
+package testing
+
+// More of Go's testing API, ported from Go's testing (BSD license).
+//
+// Differences from Go: there is no stack unwinding (no recover or
+// runtime.Goexit), so each test and subtest function runs on a thread of
+// its own; FailNow, Fatal, SkipNow and Skip stop it by handing control back
+// to the runner and parking that thread for good. Its Cleanup functions,
+// TempDir removal and Setenv restores then run, and the remaining tests go
+// on, as in Go. FailNow and SkipNow must be called from the thread running
+// the test function. Subtests and sub-benchmarks run sequentially
+// (Parallel is a no-op; RunParallel runs the body once, on the calling
+// thread, for b.N iterations); B.Fatalf still ends the process.
+// Cleanup functions must not borrow the test's locals (`move func`).
+// Fuzzing (F.Fuzz) runs the seed corpus only.
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"os"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+var shortFlag atomic.Int64
+var verboseFlag atomic.Int64
+var testingFlag atomic.Int64
+
+// Short reports whether the -test.short flag is set.
+func Short() bool { return shortFlag.Load() != 0 }
+
+// Verbose reports whether the -test.v flag is set.
+func Verbose() bool { return verboseFlag.Load() != 0 }
+
+// Testing reports whether the current code is being run in a test.
+// This will report true in programs created by "go test" ("goc test"),
+// false in programs created by "go build".
+func Testing() bool { return testingFlag.Load() != 0 }
+
+// CoverMode reports what the test coverage mode is set to. The
+// values are "set", "count", or "atomic". The return value will be
+// empty if test coverage is not enabled (always, in goc).
+func CoverMode() string { return "" }
+
+// Coverage reports the current code coverage as a fraction in the range [0, 1].
+// If coverage is not enabled, Coverage returns 0.
+func Coverage() float64 { return 0 }
+
+// Init registers testing flags. These flags are automatically registered by
+// the "go test" command before running test functions, so Init is only needed
+// when calling functions such as Benchmark without using "go test".
+// (goc: NewM parses the flags; Init only marks the program as a test.)
+func Init() {}
+
+// TB is the interface common to [T], [B], and [F]. (goc: Skip and Skipf
+// take one argument and are generic, so they are not in the interface;
+// Error, Errorf, Fatal, Fatalf, Log and Logf take a type pack, and a method
+// with one does not satisfy an interface method, 01 B8.)
+type TB interface {
+	*Cleanup(move f func()) // T keeps f until the test ends
+	*Fail()
+	*FailNow()
+	Failed() bool
+	*Helper()
+	Name() string
+	*Setenv(key, value string)
+	*SkipNow()
+	Skipped() bool
+	*TempDir() string
+	*Context() context.Context
+}
+
+// InternalTest is an internal type but exported because it is cross-package;
+// it is part of the implementation of the "go test" command.
+type InternalTest struct {
+	Name string
+	F    Box[func(*T)]
+}
+
+// InternalBenchmark is an internal type but exported because it is cross-package;
+// it is part of the implementation of the "go test" command.
+type InternalBenchmark struct {
+	Name string
+	F    Box[func(b *B)]
+}
+
+// InternalExample is an internal type but exported because it is cross-package;
+// it is part of the implementation of the "go test" command.
+type InternalExample struct {
+	Name      string
+	F         Box[func()]
+	Output    string
+	Unordered bool
+}
+
+// InternalFuzzTarget is an internal type but exported because it is
+// cross-package; it is part of the implementation of the "go test" command.
+type InternalFuzzTarget struct {
+	Name string
+	Fn   Box[func(f *F)]
+}
+
+// CoverBlock records the coverage data for a single basic block.
+type CoverBlock struct {
+	Line0 uint32 // Line number for block start.
+	Col0  uint16 // Column number for block start.
+	Line1 uint32 // Line number for block end.
+	Col1  uint16 // Column number for block end.
+	Stmts uint16 // Number of statements included in this block.
+}
+
+// Cover records information about test coverage checking.
+type Cover struct {
+	Mode            string
+	Counters        map[string]Vec[uint32]
+	Blocks          map[string]Vec[CoverBlock]
+	CoveredPackages string
+}
+
+// RegisterCover records the coverage data accumulators for the tests
+// (goc has no coverage instrumentation: it does nothing).
+func RegisterCover(c Cover) {}
+
+//////////////// T
+
+// Helper marks the calling function as a test helper function (no-op:
+// goc reports no file:line in logs).
+func (t *T) Helper() {}
+
+// Parallel signals that this test is to be run in parallel with (and only
+// with) other parallel tests (goc: tests run sequentially).
+func (t *T) Parallel() {}
+
+// Skipped reports whether the test was skipped.
+func (t *const T) Skipped() bool { return t.skipped }
+
+// SkipNow marks the test as having been skipped and stops its execution
+// (see FailNow).
+func (t *T) SkipNow() {
+	t.skipped = true
+	t.stopRunning()
+}
+
+// Skip is equivalent to Log followed by SkipNow.
+func (t *T) Skip[A any](move a A) {
+	t.addLog(string(fmt.Append(Vec[byte]{}, a)))
+	t.SkipNow()
+}
+
+// Skipf is equivalent to Logf followed by SkipNow.
+func (t *T) Skipf[A any](format string, move a A) {
+	t.addLog(string(fmt.Appendf(Vec[byte]{}, format, a)))
+	t.SkipNow()
+}
+
+// Cleanup registers a function to be called when the test (or subtest) and
+// all its subtests complete. Cleanup functions will be called in last
+// added, first called order.
+func (t *T) Cleanup(move f func()) {
+	t.cleanups.push(new(move f)) // T keeps f (20 AB2's move callback)
+}
+
+func (t *T) finishCleanup() {
+	if t.cancel != nil {
+		t.cancel()
+	}
+	for i := len(t.cleanups) - 1; i >= 0; i-- {
+		t.cleanups[i]()
+	}
+	t.cleanups = Vec[Box[func()]]{}
+	restoreEnvs(&t.envs)
+	for _, d := range t.tmpDirs {
+		os.RemoveAll(d)
+	}
+	t.tmpDirs = Vec[string]{}
+}
+
+// unsetMark records, in place of an old value, that the variable was unset.
+const unsetMark = "\x00unset"
+
+// saveEnv records key's current value (or that it is unset) in envs.
+func saveEnv(envs *Vec[string], key string) {
+	envs.push(key)
+	envs.push(os.LookupEnv(key) ?? unsetMark)
+}
+
+// restoreEnvs undoes Setenv calls, last first.
+func restoreEnvs(envs *Vec[string]) {
+	for i := len(*envs) - 2; i >= 0; i -= 2 {
+		if (*envs)[i+1] == unsetMark {
+			os.Unsetenv((*envs)[i])
+		} else {
+			os.Setenv((*envs)[i], (*envs)[i+1])
+		}
+	}
+	*envs = Vec[string]{}
+}
+
+// Setenv calls os.Setenv(key, value) and uses Cleanup to
+// restore the environment variable to its original value
+// (or unset it again) after the test.
+func (t *T) Setenv(key, value string) {
+	saveEnv(&t.envs, key)
+	os.Setenv(key, value)
+}
+
+// TempDir returns a temporary directory for the test to use.
+// The directory is automatically removed when the test and
+// all its subtests complete.
+// Each subsequent call to TempDir returns a unique directory;
+// if the directory creation fails, TempDir terminates the test by calling Fatal.
+func (t *T) TempDir() string {
+	pattern := strings.ReplaceAll(strings.ReplaceAll(t.name, "/", "_"), " ", "_")
+	dir, err := os.MkdirTemp("", pattern)
+	if err != nil {
+		t.Fatalf("TempDir: %v", err)
+	}
+	t.tmpDirs.push(dir)
+	t.tmpSeq++
+	return dir
+}
+
+// Context returns a context that is canceled just before
+// Cleanup-registered functions are called.
+func (t *T) Context() context.Context {
+	if c := t.ctx; c != nil {
+		return c
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.ctx = ctx
+	t.cancel = move cancel
+	return ctx
+}
+
+// Deadline reports the time at which the test binary will have
+// exceeded the timeout specified by the -timeout flag (Go: (deadline, ok));
+// goc has no timeout: nil.
+func (t *T) Deadline() ?time.Time { return nil }
+
+// Attr emits a test attribute associated with this test.
+func (t *T) Attr(key, value string) {
+	if t.verbose {
+		fmt.Println("=== ATTR  " + t.name + " " + key + " " + value)
+	}
+}
+
+// Output returns the text the test has logged so far (Go returns an
+// io.Writer that logs to it).
+func (t *T) Output() string { return t.logs }
+
+// ArtifactDir returns a directory in which the test should store output
+// files (goc: a temporary directory, like TempDir).
+func (t *T) ArtifactDir() string { return t.TempDir() }
+
+func rewriteName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r == ' ' {
+			b.WriteByte('_')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// Run runs f as a subtest of t called name. It reports whether f succeeded.
+// The subtest runs before Run returns.
+func (t *T) Run(name string, f func(t *T)) bool {
+	full := t.name + "/" + rewriteName(name)
+	verbose := t.verbose
+	if verbose {
+		fmt.Printf("=== RUN   %s\n", full)
+	}
+	c := T{name: full, verbose: verbose}
+	start := time.NowUnixNano()
+	runIsolated(&c, f)
+	c.finishCleanup()
+	secs := float64(time.NowUnixNano()-start) / 1e9
+	status := ""
+	if c.failed {
+		t.failed = true
+		status = "FAIL"
+	} else if c.skipped && verbose {
+		status = "SKIP"
+	} else if verbose {
+		status = "PASS"
+	}
+	if status != "" {
+		t.logs += "    --- " + status + ": " + full + " (" + string(fmt.Appendf(Vec[byte]{}, "%.2f", secs)) + "s)\n"
+		for _, line := range strings.Split(strings.TrimSuffix(c.logs, "\n"), "\n") {
+			if line != "" {
+				t.logs += "    " + line + "\n"
+			}
+		}
+	}
+	return !c.failed
+}
+
+//////////////// B
+
+// Name returns the name of the running benchmark.
+func (b *B) Name() string { return b.name }
+
+// Elapsed returns the measured elapsed time of the benchmark.
+// The duration reported by Elapsed matches the one measured by
+// StartTimer, StopTimer, and ResetTimer.
+func (b *B) Elapsed() time.Duration {
+	d := b.elapsed
+	if b.running {
+		d += time.NowUnixNano() - b.start
+	}
+	return time.Duration(d)
+}
+
+// ReportMetric adds "n unit" to the reported benchmark results.
+// If the metric is per-iteration, the caller should divide by b.N,
+// and by convention units should end in "/op".
+// ReportMetric overrides any previously reported value for the same unit.
+// ReportMetric panics if unit is the empty string or if unit contains
+// any whitespace.
+func (b *B) ReportMetric(n float64, unit string) {
+	if unit == "" {
+		panic("metric unit must not be empty")
+	}
+	if strings.IndexFunc(unit, func(r rune) bool { return r == ' ' || r == '\t' || r == '\n' }) >= 0 {
+		panic("metric unit must not contain whitespace")
+	}
+	b.extra[unit] = n
+}
+
+// Fail marks the benchmark as having failed but continues execution.
+func (b *B) Fail() { b.failed = true }
+
+// Failed reports whether the benchmark has failed.
+func (b *B) Failed() bool { return b.failed }
+
+// FailNow marks the benchmark as having failed and stops the program.
+func (b *B) FailNow() {
+	b.failed = true
+	fmt.Println("--- FAIL: " + b.name)
+	os.Exit(1)
+}
+
+// Log formats its arguments using default formatting, analogous to Println,
+// and records the text in the error log.
+func (b *B) Log[A any](move a A) {
+	fmt.Fprintln(&os.Stderr(), "    "+string(fmt.Append(Vec[byte]{}, a)))
+}
+
+// Error is equivalent to Log followed by Fail.
+func (b *B) Error[A any](move a A) {
+	b.Log(move a)
+	b.failed = true
+}
+
+// Errorf is equivalent to Logf followed by Fail.
+func (b *B) Errorf[A any](format string, move a A) {
+	fmt.Fprintln(&os.Stderr(), "    "+string(fmt.Appendf(Vec[byte]{}, format, a)))
+	b.failed = true
+}
+
+// Fatal is equivalent to Log followed by FailNow.
+func (b *B) Fatal[A any](move a A) {
+	b.Log(move a)
+	b.FailNow()
+}
+
+// Helper marks the calling function as a test helper function (no-op).
+func (b *B) Helper() {}
+
+// Skipped reports whether the benchmark was skipped.
+func (b *B) Skipped() bool { return b.skipped }
+
+// SkipNow marks the benchmark as skipped (goc: and returns).
+func (b *B) SkipNow() { b.skipped = true }
+
+// Skip is equivalent to Log followed by SkipNow.
+func (b *B) Skip[A any](move a A) {
+	b.Log(move a)
+	b.skipped = true
+}
+
+// Skipf is equivalent to Logf followed by SkipNow.
+func (b *B) Skipf[A any](format string, move a A) {
+	fmt.Fprintln(&os.Stderr(), "    "+string(fmt.Appendf(Vec[byte]{}, format, a)))
+	b.skipped = true
+}
+
+// Cleanup registers a function to be called when the benchmark completes
+// (goc: right away at the end of the current run).
+func (b *B) Cleanup(move f func()) {
+	b.cleanups.push(new(move f))
+}
+
+// Setenv calls os.Setenv(key, value) (restored at Cleanup time in Go;
+// goc restores it when the benchmark function returns).
+func (b *B) Setenv(key, value string) {
+	saveEnv(&b.envs, key)
+	os.Setenv(key, value)
+}
+
+func (b *B) finishCleanup() {
+	for i := len(b.cleanups) - 1; i >= 0; i-- {
+		b.cleanups[i]()
+	}
+	b.cleanups = Vec[Box[func()]]{}
+	restoreEnvs(&b.envs)
+	for _, d := range b.tmpDirs {
+		os.RemoveAll(d)
+	}
+	b.tmpDirs = Vec[string]{}
+}
+
+// TempDir returns a temporary directory for the benchmark to use. It is
+// removed when the benchmark function returns.
+func (b *B) TempDir() string {
+	dir, err := os.MkdirTemp("", strings.ReplaceAll(b.name, "/", "_"))
+	if err != nil {
+		b.Fatalf("TempDir: %v", err)
+	}
+	b.tmpDirs.push(dir)
+	return dir
+}
+
+// Context returns a context for the benchmark (context.Background()).
+func (b *B) Context() context.Context { return context.Background() }
+
+// Attr emits a benchmark attribute (ignored in goc).
+func (b *B) Attr(key, value string) {}
+
+// Output returns "" (Go returns an io.Writer logging to the benchmark).
+func (b *B) Output() string { return "" }
+
+// ArtifactDir returns a directory for output files (a temporary directory).
+func (b *B) ArtifactDir() string { return b.TempDir() }
+
+// SetParallelism sets the number of goroutines used by RunParallel to
+// p*GOMAXPROCS (goc runs the body on the calling thread).
+func (b *B) SetParallelism(p int) {}
+
+// A PB is used by RunParallel for running parallel benchmarks.
+type PB struct {
+	left int
+}
+
+// Next reports whether there are more iterations to execute.
+func (pb *PB) Next() bool {
+	if pb.left > 0 {
+		pb.left--
+		return true
+	}
+	return false
+}
+
+// RunParallel runs a benchmark in parallel (goc: on the calling thread,
+// b.N iterations in total).
+func (b *B) RunParallel(body func(*PB)) {
+	pb := PB{left: b.N}
+	body(&pb)
+}
+
+// Run benchmarks f as a subbenchmark with the given name. It reports
+// whether there were any failures.
+//
+// A subbenchmark is like any other benchmark. A benchmark that calls Run at
+// least once will not be measured itself and will be called once with N=1.
+func (b *B) Run(name string, f func(b *B)) bool {
+	b.hasSub = true
+	full := b.name + "/" + rewriteName(name)
+	if b.benchtime == 0 && b.fixedN == 0 {
+		// Not under the benchmark runner (testing.Benchmark): run once.
+		sub := B{name: full}
+		sub.runN(1, f)
+		return !sub.failed
+	}
+	r := benchLoop(full, f, b.benchtime, b.fixedN, b.reportAllocs)
+	if r.ran {
+		printBench(full, r.res, b.reportAllocs)
+	}
+	return !r.failed
+}
+
+//////////////// BenchmarkResult
+
+// BenchmarkResult contains the results of a benchmark run.
+type BenchmarkResult struct {
+	N         int           // The number of iterations.
+	T         time.Duration // The total time taken.
+	Bytes     int64         // Bytes processed in one iteration.
+	MemAllocs uint64        // The total number of memory allocations.
+	MemBytes  uint64        // The total number of bytes allocated.
+
+	// Extra records additional metrics reported by ReportMetric.
+	Extra map[string]float64
+}
+
+// NsPerOp returns the "ns/op" metric.
+func (r BenchmarkResult) NsPerOp() int64 {
+	if v, ok := r.Extra["ns/op"]; ok {
+		return int64(v)
+	}
+	if r.N <= 0 {
+		return 0
+	}
+	return r.T.Nanoseconds() / int64(r.N)
+}
+
+// mbPerSec returns the "MB/s" metric.
+func (r BenchmarkResult) mbPerSec() float64 {
+	if v, ok := r.Extra["MB/s"]; ok {
+		return v
+	}
+	if r.Bytes <= 0 || r.T <= 0 || r.N <= 0 {
+		return 0
+	}
+	return (float64(r.Bytes) * float64(r.N) / 1e6) / r.T.Seconds()
+}
+
+// AllocsPerOp returns the "allocs/op" metric,
+// which is calculated as r.MemAllocs / r.N.
+func (r BenchmarkResult) AllocsPerOp() int64 {
+	if v, ok := r.Extra["allocs/op"]; ok {
+		return int64(v)
+	}
+	if r.N <= 0 {
+		return 0
+	}
+	return int64(r.MemAllocs) / int64(r.N)
+}
+
+// AllocedBytesPerOp returns the "B/op" metric,
+// which is calculated as r.MemBytes / r.N.
+func (r BenchmarkResult) AllocedBytesPerOp() int64 {
+	if v, ok := r.Extra["B/op"]; ok {
+		return int64(v)
+	}
+	if r.N <= 0 {
+		return 0
+	}
+	return int64(r.MemBytes) / int64(r.N)
+}
+
+// String returns a summary of the benchmark results.
+// It follows the benchmark result line format from
+// https://golang.org/design/14313-benchmark-format, not including the
+// benchmark name.
+// Extra metrics override built-in metrics of the same name.
+// String does not include allocs/op or B/op, since those are reported
+// by [BenchmarkResult.MemString].
+func (r BenchmarkResult) String() string {
+	var buf Vec[byte]
+	buf = fmt.Appendf(buf, "%8d", r.N)
+
+	// Get ns/op as a float.
+	ns, ok := r.Extra["ns/op"]
+	if !ok {
+		ns = float64(r.T.Nanoseconds()) / float64(r.N)
+	}
+	if ns != 0 {
+		buf = append(buf, '\t')
+		buf = prettyPrint(buf, ns, "ns/op")
+	}
+
+	if mbs := r.mbPerSec(); mbs != 0 {
+		buf = append(buf, '\t')
+		buf = fmt.Appendf(buf, "%7.2f", mbs)
+		buf = append(buf, " MB/s"...)
+	}
+
+	// Print extra metrics that aren't represented in the standard
+	// metrics.
+	var extraKeys Vec[string]
+	for k, _ := range r.Extra {
+		if k == "ns/op" || k == "MB/s" || k == "B/op" || k == "allocs/op" {
+			// Built-in metrics reported elsewhere.
+			continue
+		}
+		extraKeys = append(extraKeys, k)
+	}
+	slices.Sort(extraKeys[:])
+	for _, k := range extraKeys {
+		buf = append(buf, '\t')
+		buf = prettyPrint(buf, r.Extra[k], k)
+	}
+	return string(buf)
+}
+
+func prettyPrint(move buf Vec[byte], x float64, unit string) Vec[byte] {
+	// Print all numbers with 10 places before the decimal point
+	// and small numbers with four sig figs. Field widths are
+	// chosen to fit the whole part in 10 places while aligning
+	// the decimal point of all fractional formats.
+	y := math.Abs(x)
+	if y == 0 || y >= 999.95 {
+		buf = fmt.Appendf(buf, "%10.0f", x)
+	} else if y >= 99.995 {
+		buf = fmt.Appendf(buf, "%12.1f", x)
+	} else if y >= 9.9995 {
+		buf = fmt.Appendf(buf, "%13.2f", x)
+	} else if y >= 0.99995 {
+		buf = fmt.Appendf(buf, "%14.3f", x)
+	} else if y >= 0.099995 {
+		buf = fmt.Appendf(buf, "%15.4f", x)
+	} else if y >= 0.0099995 {
+		buf = fmt.Appendf(buf, "%16.5f", x)
+	} else if y >= 0.00099995 {
+		buf = fmt.Appendf(buf, "%17.6f", x)
+	} else {
+		buf = fmt.Appendf(buf, "%18.7f", x)
+	}
+	buf = append(buf, ' ')
+	buf = append(buf, unit...)
+	return buf
+}
+
+// MemString returns r.AllocedBytesPerOp and r.AllocsPerOp in the same format as 'go test'.
+func (r BenchmarkResult) MemString() string {
+	var buf Vec[byte]
+	buf = fmt.Appendf(buf, "%8d", r.AllocedBytesPerOp())
+	buf = append(buf, " B/op\t"...)
+	buf = fmt.Appendf(buf, "%8d", r.AllocsPerOp())
+	buf = append(buf, " allocs/op"...)
+	return string(buf)
+}
+
+// benchRun is the outcome of benchLoop.
+type benchRun struct {
+	res    BenchmarkResult
+	ran    bool // measured (false when f has subbenchmarks)
+	failed bool
+}
+
+// predictN returns the next b.N after n iterations took elapsed ns: enough
+// for benchtime (+20%), at most 100x more, at least n+1, at most 1e9. The
+// prediction is clamped while still a float: converting an out-of-range
+// float to int is undefined (a fast benchmark with a long -benchtime).
+func predictN(benchtime int64, n int, elapsed int64) int {
+	prev := elapsed
+	if prev < 1 {
+		prev = 1
+	}
+	pf := float64(benchtime) * 1.2 * float64(n) / float64(prev)
+	limit := float64(n) * 100
+	if limit > 1e9 {
+		limit = 1e9
+	}
+	if !(pf <= limit) { // also NaN
+		pf = limit
+	}
+	pred := int(pf)
+	if pred < n+1 {
+		pred = n + 1
+	}
+	if pred > 1000000000 {
+		pred = 1000000000
+	}
+	return pred
+}
+
+// benchLoop runs f with increasing b.N until it takes benchtime (or N is
+// fixedN), as the benchmark runner does.
+func benchLoop(name string, f func(*B), benchtime int64, fixedN int64, reportAllocs bool) benchRun {
+	b := B{name: name, benchtime: benchtime, fixedN: fixedN}
+	if reportAllocs {
+		b.reportAllocs = true
+	}
+	b.runN(1, f)
+	if b.hasSub {
+		return benchRun{failed: b.failed}
+	}
+	if fixedN > 0 {
+		b.runN(int(fixedN), f)
+	} else {
+		n := 1
+		for b.elapsed < benchtime && n < 1000000000 {
+			n = predictN(benchtime, n, b.elapsed)
+			b.runN(n, f)
+		}
+	}
+	var extra map[string]float64
+	for k, v := range b.extra {
+		extra[k] = v
+	}
+	return benchRun{
+		res: BenchmarkResult{N: b.N, T: time.Duration(b.elapsed), Bytes: int64(b.bytesPerOp),
+			MemAllocs: uint64(b.allocs), MemBytes: uint64(b.bytes), Extra: extra},
+		ran:    true,
+		failed: b.failed,
+	}
+}
+
+func printBench(name string, r BenchmarkResult, reportAllocs bool) {
+	line := r.String()
+	if !strings.Contains(line, "ns/op") {
+		// Go never measures 0 ns; keep the ns/op column for parsers.
+		line += "\t" + string(prettyPrint(Vec[byte]{}, 0, "ns/op"))
+	}
+	fmt.Printf("%-24s\t%s", name, line)
+	if reportAllocs {
+		fmt.Printf("\t%s", r.MemString())
+	}
+	fmt.Println()
+}
+
+// Benchmark benchmarks a single function. It is useful for creating
+// custom benchmarks that do not use the "go test" command.
+//
+// If f depends on testing flags, then [Init] must be used to register
+// those flags before calling Benchmark and before calling [flag.Parse].
+//
+// If f calls Run, the result will be an estimate of running all its
+// subbenchmarks that don't call Run in sequence in a single benchmark.
+func Benchmark(f func(b *B)) BenchmarkResult {
+	r := benchLoop("", f, 1000000000, 0, false)
+	return r.res
+}
+
+// AllocsPerRun returns the average number of allocations during calls to f.
+// Although the return value has type float64, it will always be an integral value.
+//
+// To compute the number of allocations, the function will first be run once as
+// a warm-up. The average number of allocations over the specified number of
+// runs will then be measured and returned.
+func AllocsPerRun(runs int, f func()) float64 {
+	// Warm up the function
+	f()
+	resetAllocStats()
+	start := allocCount()
+	// Run the function the specified number of times
+	for i := 0; i < runs; i++ {
+		f()
+	}
+	mallocs := allocCount() - start
+	// Average the mallocs over the runs (not counting the warm-up).
+	// We are forced to return a float64 because the API is silly, but do
+	// the division as integers so we can ask if AllocsPerRun()==1
+	// instead of AllocsPerRun()<2.
+	return float64(mallocs / int64(runs))
+}
+
+//////////////// F (fuzzing: seed corpus only)
+
+// F is a type passed to fuzz tests.
+type F struct {
+	t     T
+	seeds Vec[Vec[byte]]
+}
+
+// Add will add the arguments to the seed corpus for the fuzz test
+// (goc: one []byte argument per call).
+func (f *F) Add(data []const byte) {
+	var v Vec[byte]
+	v = append(v, data...)
+	f.seeds.push(move v)
+}
+
+// Fuzz runs the fuzz function, ff, for fuzz testing (goc: on each seed
+// corpus entry, as `go test` without -fuzz does).
+func (f *F) Fuzz(ff func(t *T, data []const byte)) {
+	for i := 0; i < len(f.seeds); i++ {
+		t := T{name: f.t.name + "/seed#" + string(fmt.Appendf(Vec[byte]{}, "%d", i))}
+		ff(&t, f.seeds[i][:])
+		t.finishCleanup()
+		if t.failed {
+			f.t.failed = true
+			f.t.logs += t.logs
+		}
+	}
+}
+
+// Name, Fail, Failed, Log... of F are those of its T.
+func (f *F) Name() string {
+	return f.t.Name()
+}
+func (f *F) Fail() {
+	f.t.Fail()
+}
+func (f *F) Failed() bool {
+	return f.t.Failed()
+}
+func (f *F) FailNow() {
+	f.t.FailNow()
+}
+func (f *F) Helper()                             {}
+func (f *F) Log[A any](move a A) {
+	f.t.addLog(string(fmt.Append(Vec[byte]{}, a)))
+}
+func (f *F) Logf[A any](format string, move a A) {
+	f.t.addLog(string(fmt.Appendf(Vec[byte]{}, format, a)))
+}
+func (f *F) Error[A any](move a A) {
+	f.t.addLog(string(fmt.Append(Vec[byte]{}, a)))
+	f.t.failed = true
+}
+func (f *F) Errorf[A any](format string, move a A) {
+	f.t.addLog(string(fmt.Appendf(Vec[byte]{}, format, a)))
+	f.t.failed = true
+}
+func (f *F) Fatal[A any](move a A) {
+	f.t.addLog(string(fmt.Append(Vec[byte]{}, a)))
+	f.t.FailNow()
+}
+func (f *F) Fatalf[A any](format string, move a A) {
+	f.t.addLog(string(fmt.Appendf(Vec[byte]{}, format, a)))
+	f.t.FailNow()
+}
+func (f *F) Skip[A any](move a A) {
+	f.t.addLog(string(fmt.Append(Vec[byte]{}, a)))
+	f.t.skipped = true
+}
+func (f *F) Skipf[A any](format string, move a A) {
+	f.t.addLog(string(fmt.Appendf(Vec[byte]{}, format, a)))
+	f.t.skipped = true
+}
+func (f *F) SkipNow() {
+	f.t.skipped = true
+}
+func (f *F) Skipped() bool {
+	return f.t.skipped
+}
+func (f *F) Cleanup(move fn func()) {
+	f.t.Cleanup(move fn)
+}
+func (f *F) Setenv(key, value string) {
+	f.t.Setenv(key, value)
+}
+func (f *F) TempDir() string {
+	return f.t.TempDir()
+}
+func (f *F) Context() context.Context {
+	return context.Background()
+}
+func (f *F) Attr(key, value string) {
+	f.t.Attr(key, value)
+}
+func (f *F) Output() string {
+	return f.t.logs
+}
+func (f *F) ArtifactDir() string {
+	return f.t.TempDir()
+}

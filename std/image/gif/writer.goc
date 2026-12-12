@@ -1,0 +1,489 @@
+package gif
+
+// Ported from Go's image/gif/writer.go (BSD license).
+
+import (
+	"bufio"
+	"bytes"
+	"compress/lzw"
+	"errors"
+	"image"
+	"image/color"
+	"image/color/palette"
+	"image/draw"
+	"io"
+	"math/bits"
+)
+
+// Graphic control extension fields.
+const (
+	gcLabel     = 0xF9
+	gcBlockSize = 0x04
+)
+
+func log2(x int) int {
+	if x < 2 {
+		return 0
+	}
+	return bits.Len(uint(x-1)) - 1
+}
+
+func lePutUint16(b []byte, v uint16) {
+	b[0] = byte(v)
+	b[1] = byte(v >> 8)
+}
+
+// encoder encodes an image to the GIF format.
+type encoder struct {
+	// w is the writer to write to. err is the first error encountered during
+	// writing. All attempted writes after the first error become no-ops.
+	w   bufio.Writer
+	err error
+	// globalCT is the size in bytes of the global color table.
+	globalCT int
+	// buf is a scratch buffer. It must be at least 256 for the blockWriter.
+	buf              [256]byte
+	globalColorTable [3 * 256]byte
+	localColorTable  [3 * 256]byte
+}
+
+// blockWriter writes the block structure of GIF image data, which
+// comprises (n, (n bytes)) blocks, with 1 <= n <= 255. It is the
+// writer given to the LZW encoder, which is thus immune to the
+// blocking.
+type blockWriter struct {
+	e *encoder
+}
+
+func (b *blockWriter) setup() {
+	b.e.buf[0] = 0
+}
+
+func (b *blockWriter) Flush() error {
+	return b.e.err
+}
+
+func (b *blockWriter) WriteByte(c byte) error {
+	if b.e.err != nil {
+		return b.e.err
+	}
+
+	// Append c to buffered sub-block.
+	b.e.buf[0]++
+	b.e.buf[b.e.buf[0]] = c
+	if b.e.buf[0] < 255 {
+		return nil
+	}
+
+	// Flush block
+	buf := b.e.buf
+	b.e.write(buf[:256])
+	b.e.buf[0] = 0
+	return b.e.err
+}
+
+// blockWriter must be an io.Writer for lzw.NewWriter, but this is never
+// actually called.
+func (b *blockWriter) Write(data []const byte) (int, error) {
+	for i, c := range data {
+		if err := b.WriteByte(c); err != nil {
+			return i, err
+		}
+	}
+	return len(data), nil
+}
+
+func (b *blockWriter) close() {
+	// Write the block terminator (0x00), either by itself, or along with a
+	// pending sub-block.
+	if b.e.buf[0] == 0 {
+		b.e.writeByte(0)
+	} else {
+		n := uint(b.e.buf[0])
+		b.e.buf[n+1] = 0
+		buf := b.e.buf
+		b.e.write(buf[:n+2])
+	}
+	b.e.flush()
+}
+
+func (e *encoder) flush() {
+	if e.err != nil {
+		return
+	}
+	e.err = e.w.Flush()
+}
+
+func (e *encoder) write(p []const byte) {
+	if e.err != nil {
+		return
+	}
+	_, e.err = e.w.Write(p)
+}
+
+func (e *encoder) writeByte(b byte) {
+	if e.err != nil {
+		return
+	}
+	e.err = e.w.WriteByte(b)
+}
+
+func (e *encoder) writeHeader(g *const GIF, width, height int, move gp0 ?Vec[Box[color.Color]]) {
+	gp := move gp0 ?? Vec[Box[color.Color]]{}
+	if e.err != nil {
+		return
+	}
+	_, e.err = e.w.WriteString("GIF89a")
+	if e.err != nil {
+		return
+	}
+
+	// Logical screen width and height.
+	lePutUint16(e.buf[0:2], uint16(width))
+	lePutUint16(e.buf[2:4], uint16(height))
+	buf := e.buf
+	e.write(buf[:4])
+
+	if len(gp) > 0 {
+		paddedSize := log2(len(gp)) // Size of Global Color Table: 2^(1+n).
+		e.buf[0] = fColorTable | uint8(paddedSize)
+		e.buf[1] = g.BackgroundIndex
+		e.buf[2] = 0x00 // Pixel Aspect Ratio.
+		buf = e.buf
+		e.write(buf[:3])
+		var err error
+		e.globalCT, err = encodeColorTable(e.globalColorTable[:], color.Palette(gp[:]), paddedSize)
+		if err != nil && e.err == nil {
+			e.err = err
+			return
+		}
+		gct := e.globalColorTable
+		e.write(gct[:e.globalCT])
+	} else {
+		// All frames have a local color table, so a global color table
+		// is not needed.
+		e.buf[0] = 0x00
+		e.buf[1] = 0x00 // Background Color Index.
+		e.buf[2] = 0x00 // Pixel Aspect Ratio.
+		buf = e.buf
+		e.write(buf[:3])
+	}
+
+	// Add animation info if necessary.
+	if len(g.Image) > 1 && g.LoopCount >= 0 {
+		e.buf[0] = 0x21 // Extension Introducer.
+		e.buf[1] = 0xff // Application Label.
+		e.buf[2] = 0x0b // Block Size.
+		buf = e.buf
+		e.write(buf[:3])
+		_, err := e.w.WriteString("NETSCAPE2.0") // Application Identifier.
+		if err != nil && e.err == nil {
+			e.err = err
+			return
+		}
+		e.buf[0] = 0x03 // Block Size.
+		e.buf[1] = 0x01 // Sub-block Index.
+		lePutUint16(e.buf[2:4], uint16(g.LoopCount))
+		e.buf[4] = 0x00 // Block Terminator.
+		buf = e.buf
+		e.write(buf[:5])
+	}
+}
+
+func encodeColorTable(dst []byte, p color.Palette, size int) (int, error) {
+	if uint(size) >= 8 {
+		return 0, errors.New("gif: cannot encode color table with more than 256 entries")
+	}
+	for i, c := range p {
+		var r, g, b uint8
+		// It is most likely that the palette is full of color.RGBAs, so they
+		// get a fast path.
+		switch rgba := c.(type) {
+		case *const color.RGBA:
+			r, g, b = rgba.R, rgba.G, rgba.B
+		default:
+			rr, gg, bb, _ := c.RGBA()
+			r, g, b = uint8(rr>>8), uint8(gg>>8), uint8(bb>>8)
+		}
+		dst[3*i+0] = r
+		dst[3*i+1] = g
+		dst[3*i+2] = b
+	}
+	n := 1 << (size + 1)
+	if n > len(p) {
+		// Pad with black.
+		for i := 3 * len(p); i < 3*n; i++ {
+			dst[i] = 0
+		}
+	}
+	return 3 * n, nil
+}
+
+func (e *encoder) colorTablesMatch(localLen, transparentIndex int) bool {
+	localSize := 3 * localLen
+	if transparentIndex >= 0 {
+		trOff := 3 * transparentIndex
+		return bytes.Equal(e.globalColorTable[:trOff], e.localColorTable[:trOff]) &&
+			bytes.Equal(e.globalColorTable[trOff+3:localSize], e.localColorTable[trOff+3:localSize])
+	}
+	return bytes.Equal(e.globalColorTable[:localSize], e.localColorTable[:localSize])
+}
+
+func (e *encoder) writeImageBlock(pm image.Paletted, delay int, disposal byte, width, height int) {
+	if e.err != nil {
+		return
+	}
+
+	if len(pm.Palette) == 0 {
+		e.err = errors.New("gif: cannot encode image block with empty palette")
+		return
+	}
+
+	b := pm.Bounds()
+	if b.Min.X < 0 || b.Max.X >= 1<<16 || b.Min.Y < 0 || b.Max.Y >= 1<<16 {
+		e.err = errors.New("gif: image block is too large to encode")
+		return
+	}
+	if !b.In(image.Rectangle{Max: image.Point{width, height}}) {
+		e.err = errors.New("gif: image block is out of bounds")
+		return
+	}
+
+	transparentIndex := -1
+	for i, c := range pm.Palette {
+		if _, _, _, a := c.RGBA(); a == 0 {
+			transparentIndex = i
+			break
+		}
+	}
+
+	if delay > 0 || disposal != 0 || transparentIndex != -1 {
+		e.buf[0] = sExtension  // Extension Introducer.
+		e.buf[1] = gcLabel     // Graphic Control Label.
+		e.buf[2] = gcBlockSize // Block Size.
+		if transparentIndex != -1 {
+			e.buf[3] = 0x01 | disposal<<2
+		} else {
+			e.buf[3] = 0x00 | disposal<<2
+		}
+		lePutUint16(e.buf[4:6], uint16(delay)) // Delay Time (1/100ths of a second)
+
+		// Transparent color index.
+		if transparentIndex != -1 {
+			e.buf[6] = uint8(transparentIndex)
+		} else {
+			e.buf[6] = 0x00
+		}
+		e.buf[7] = 0x00 // Block Terminator.
+		buf := e.buf
+		e.write(buf[:8])
+	}
+	e.buf[0] = sImageDescriptor
+	lePutUint16(e.buf[1:3], uint16(b.Min.X))
+	lePutUint16(e.buf[3:5], uint16(b.Min.Y))
+	lePutUint16(e.buf[5:7], uint16(b.Dx()))
+	lePutUint16(e.buf[7:9], uint16(b.Dy()))
+	buf := e.buf
+	e.write(buf[:9])
+
+	// To determine whether or not this frame's palette is the same as the
+	// global palette, we can check a couple things. First, do they actually
+	// point to the same []color.Color? If so, they are equal so long as the
+	// frame's palette is not longer than the global palette...
+	paddedSize := log2(len(pm.Palette)) // Size of Local Color Table: 2^(1+n).
+	ct, err := encodeColorTable(e.localColorTable[:], color.Palette(pm.Palette[:]), paddedSize)
+	if err != nil {
+		if e.err == nil {
+			e.err = err
+		}
+		return
+	}
+	// ...otherwise, check to see if the encoded tables are the same.
+	if ct <= e.globalCT && e.colorTablesMatch(len(pm.Palette), transparentIndex) {
+		e.writeByte(0) // Use the global color table.
+	} else {
+		e.writeByte(fColorTable | uint8(paddedSize))
+		lct := e.localColorTable
+		e.write(lct[:ct])
+	}
+
+	litWidth := paddedSize + 1
+	if litWidth < 2 {
+		litWidth = 2
+	}
+	e.writeByte(uint8(litWidth)) // LZW Minimum Code Size.
+
+	bw := blockWriter{e: e}
+	bw.setup()
+	writeLZW(&bw, litWidth, pm, b)
+	bw.close() // flush to e.w
+}
+
+// writeLZW compresses the frame's pixels into bw.
+func writeLZW(bw *blockWriter, litWidth int, pm image.Paletted, b image.Rectangle) {
+	lzww := lzw.NewWriter(bw, lzw.LSB, litWidth)
+	var err error
+	if dx := b.Dx(); dx == pm.Stride {
+		_, err = lzww.Write(pm.Pix[:dx*b.Dy()])
+	} else {
+		for i, y := 0, b.Min.Y; y < b.Max.Y; i, y = i+pm.Stride, y+1 {
+			_, err = lzww.Write(pm.Pix[i : i+dx])
+			if err != nil {
+				break
+			}
+		}
+	}
+	lzww.Close() // flush to bw
+	if err != nil {
+		bw.e.err = err
+	}
+}
+
+// Options are the encoding parameters.
+type Options struct {
+	// NumColors is the maximum number of colors used in the image.
+	// It ranges from 1 to 256.
+	NumColors int
+
+	// Quantizer is used to produce a palette with size NumColors.
+	// palette.Plan9 is used in place of a nil Quantizer.
+	Quantizer ?Box[draw.Quantizer]
+
+	// Drawer is used to convert the source image to the desired palette.
+	// draw.FloydSteinberg is used in place of a nil Drawer.
+	Drawer ?Box[draw.Drawer]
+}
+
+// EncodeAll writes the images in g to w in GIF format with the
+// given loop count and delay between frames.
+func EncodeAll(w *io.Writer, g *const GIF) error {
+	if len(g.Image) == 0 {
+		return errors.New("gif: must provide at least one image")
+	}
+
+	if len(g.Image) != len(g.Delay) {
+		return errors.New("gif: mismatched image and delay lengths")
+	}
+
+	if len(g.Disposal) != 0 && len(g.Image) != len(g.Disposal) {
+		return errors.New("gif: mismatched image and disposal lengths")
+	}
+	width, height := g.Config.Width, g.Config.Height
+	var gp ?Vec[Box[color.Color]] = nil
+	if g.Config.ColorModel == nil && width == 0 && height == 0 {
+		p := g.Image[0].Bounds().Max
+		width = p.X
+		height = p.Y
+	} else if g.Config.ColorModel != nil {
+		gp = image.PaletteOf(g.Config.ColorModel)
+		if gp == nil {
+			return errors.New("gif: GIF color model must be a color.Palette")
+		}
+	}
+
+	e := encoder{w: bufio.NewWriter(w)}
+	e.writeHeader(g, width, height, move gp)
+	for i, pm := range g.Image {
+		disposal := uint8(0)
+		if len(g.Disposal) != 0 {
+			disposal = g.Disposal[i]
+		}
+		e.writeImageBlock(pm, g.Delay[i], disposal, width, height)
+	}
+	e.writeByte(sTrailer)
+	e.flush()
+	return e.err
+}
+
+// plan9 returns the first n colors of palette.Plan9.
+func plan9(n int) Vec[Box[color.Color]] {
+	v := Vec[Box[color.Color]]{}
+	for i := 0; i < n; i++ {
+		v.push(new(palette.Plan9.At(i)))
+	}
+	return v
+}
+
+// Encode writes the Image m to w in GIF format.
+func Encode(w *io.Writer, m image.Image, o ?*const Options) error {
+	// Check for bounds and size restrictions.
+	b := m.Bounds()
+	if b.Dx() >= 1<<16 || b.Dy() >= 1<<16 {
+		return errors.New("gif: image is too large to encode")
+	}
+
+	numColors := 256
+	if o != nil {
+		numColors = o.NumColors
+	}
+	if numColors < 1 || 256 < numColors {
+		numColors = 256
+	}
+
+	var pm ?image.Paletted = nil
+	switch p := m.(type) {
+	case *const image.Paletted:
+		pm = p.SubImage(p.Rect)
+	}
+	if pm == nil {
+		if cp := image.PaletteOf(m.ColorModel()); cp != nil {
+			q := image.NewPaletted(b, move cp)
+			model := image.PaletteModel(color.Palette(q.Palette[:]))
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				for x := b.Min.X; x < b.Max.X; x++ {
+					c := model.Convert(m.At(x, y))
+					q.Set(x, y, c)
+				}
+			}
+			pm = move q
+		}
+	}
+	tooMany := true
+	if pm != nil {
+		tooMany = len(pm.Palette) > numColors
+	}
+	if tooMany {
+		q := image.NewPaletted(b, plan9(numColors))
+		drawn := false
+		if o != nil {
+			if o.Quantizer != nil {
+				p := Vec[Box[color.Color]]{}
+				quantize(&*o.Quantizer, &p, m)
+				q.Palette = move p
+			}
+			if o.Drawer != nil {
+				drawWith(&*o.Drawer, &q, b, m, b.Min)
+				drawn = true
+			}
+		}
+		if !drawn {
+			draw.FloydSteinberg.Draw(&q, b, m, b.Min)
+		}
+		pm = move q
+	}
+	if pm == nil {
+		return errors.New("gif: no image")
+	}
+
+	if pm.Rect.Min.X != 0 || pm.Rect.Min.Y != 0 {
+		pm.Rect = pm.Rect.Sub(pm.Rect.Min)
+	}
+
+	cm := image.PaletteModel(color.Palette(pm.Palette[:]))
+	g := GIF{
+		Delay: Vec[int]{0},
+		Config: image.Config{
+			ColorModel: move cm,
+			Width:      b.Dx(),
+			Height:     b.Dy(),
+		},
+	}
+	g.Image.push(move pm)
+	return EncodeAll(w, &g)
+}
+
+func quantize(q *const draw.Quantizer, p *Vec[Box[color.Color]], m image.Image) { q.Quantize(p, m) }
+
+func drawWith(d *const draw.Drawer, dst *draw.Image, r image.Rectangle, src image.Image, sp image.Point) {
+	d.Draw(dst, r, src, sp)
+}

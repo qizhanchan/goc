@@ -1,0 +1,271 @@
+// Package queue provides a bounded blocking queue for passing values
+// between threads.
+//
+// The language has no channels (docs/spec 23). A Queue[T] is what the
+// standard library offers in their place, as an ordinary library type:
+// many threads may send and many may receive, a full queue makes senders
+// wait (so a slow consumer slows its producers down instead of letting
+// memory grow), and a time limit is an argument of the blocking call
+// (RecvTimeout), not another queue to wait on. There is no counterpart of
+// Go's select: to wait for several sources, send them all to one queue and
+// tell them apart by an enum.
+//
+// A Queue is a handle: copying it gives another reference to the same queue
+// (as with sync.Mutex[T]), and the queue is freed with its last handle,
+// together with any values still in it. The element type must be Owned (a
+// shared handle cannot hold borrows, 24 AE5) and Sendable.
+//
+//	jobs := queue.New[Job](100)
+//	thread.Spawn(new(move func() {
+//		for j := range jobs.Iter() { handle(j) }
+//	}))
+//	jobs.Send(move j)
+//	jobs.Close()
+package queue
+
+import (
+	"mem"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+@runtime("goc_futex_wait")
+unsafe func futexWait(addr unsafe.Ptr[atomic.Int32], expected int32, timeoutNs int64) bool
+
+@runtime("goc_futex_wake")
+unsafe func futexWake(addr unsafe.Ptr[atomic.Int32])
+
+// state is what a queue's handles share, inside their Mutex.
+type state[T Sendable & Owned] struct {
+	buf    Vec[?T] // a ring of cap slots; nil where empty
+	head   int     // index of the oldest item
+	n      int     // number of items
+	closed bool
+
+	// Threads that must wait do so on these words, outside the lock.
+	// recvSeq changes whenever an item arrives or the queue closes, sendSeq
+	// whenever a slot frees up or the queue closes. A waiter reads the word,
+	// looks at the queue under the lock, and sleeps only while the word
+	// still has the value it read: a change in between cannot be missed.
+	recvSeq     atomic.Int32
+	sendSeq     atomic.Int32
+	recvWaiters int // receivers that may be asleep
+	sendWaiters int // senders that may be asleep
+}
+
+// A Queue is a bounded first-in-first-out queue shared between threads.
+//
+// unsafe @assume: besides the Mutex, a Queue holds raw pointers to the two
+// wait words inside the Mutex's value. That value does not move and lives as
+// long as any handle, and the words are atomic, so reading and waiting on
+// them from any thread without the lock is sound.
+unsafe @assume(Sendable, Shareable)
+type Queue[T Sendable & Owned] struct {
+	m       sync.Mutex[state[T]]
+	recvSeq unsafe.Ptr[atomic.Int32]
+	sendSeq unsafe.Ptr[atomic.Int32]
+}
+
+// New returns a queue that holds up to capacity items. It panics if
+// capacity is less than 1.
+func New[T Sendable & Owned](capacity int) Queue[T] {
+	if capacity < 1 {
+		panic("queue: capacity must be at least 1")
+	}
+	var s state[T]
+	for i := 0; i < capacity; i++ {
+		s.buf = append(s.buf, nil)
+	}
+	m := sync.NewMutex[state[T]](move s)
+	var rp unsafe.Ptr[atomic.Int32]
+	var sp unsafe.Ptr[atomic.Int32]
+	m.With(func(st *state[T]) {
+		rp = unsafe.Of(&st.recvSeq)
+		sp = unsafe.Of(&st.sendSeq)
+	})
+	return Queue[T]{m: m, recvSeq: rp, sendSeq: sp}
+}
+
+// Cap returns the queue's capacity.
+func (q *const Queue[T]) Cap() int {
+	n := 0
+	q.m.With(func(s *state[T]) { n = len(s.buf) })
+	return n
+}
+
+// Len returns the number of items in the queue now.
+func (q *const Queue[T]) Len() int {
+	n := 0
+	q.m.With(func(s *state[T]) { n = s.n })
+	return n
+}
+
+// Send puts v at the back of the queue, waiting while the queue is full.
+// A send happens before the receive that takes its value returns (29
+// AI11). Send panics if the queue is closed, also when it closes while
+// Send waits.
+@blocking
+func (q *const Queue[T]) Send(move v T) {
+	var slot ?T = move v
+	for {
+		seq := unsafe(q.sendSeq.Raw()).Load()
+		sent := false
+		closed := false
+		wake := false
+		q.m.With(func(s *state[T]) {
+			if s.closed {
+				closed = true
+				return
+			}
+			if s.n == len(s.buf) {
+				s.sendWaiters++
+				return
+			}
+			tail := (s.head + s.n) % len(s.buf)
+			mem.Swap(&s.buf[tail], &slot)
+			s.n++
+			s.recvSeq.Add(1)
+			wake = s.recvWaiters > 0
+			s.recvWaiters = 0
+			sent = true
+		})
+		if closed {
+			panic("queue: send on a closed queue")
+		}
+		if sent {
+			if wake {
+				unsafe(futexWake(q.recvSeq))
+			}
+			return
+		}
+		unsafe(futexWait(q.sendSeq, seq, -1))
+	}
+}
+
+// TrySend puts v at the back of the queue if there is room and returns
+// nil; when the queue is full or closed it does not wait and gives v back.
+func (q *const Queue[T]) TrySend(move v T) ?T {
+	var slot ?T = move v
+	wake := false
+	q.m.With(func(s *state[T]) {
+		if s.closed || s.n == len(s.buf) {
+			return
+		}
+		tail := (s.head + s.n) % len(s.buf)
+		mem.Swap(&s.buf[tail], &slot)
+		s.n++
+		s.recvSeq.Add(1)
+		wake = s.recvWaiters > 0
+		s.recvWaiters = 0
+	})
+	if wake {
+		unsafe(futexWake(q.recvSeq))
+	}
+	return slot
+}
+
+// take removes the front item under the lock. got says whether there was
+// one; when there was none, done says the queue is closed and empty, and
+// otherwise the caller is counted as a waiting receiver.
+func (q *const Queue[T]) take(wait bool) (item ?T, got bool, done bool) {
+	var out ?T
+	wake := false
+	q.m.With(func(s *state[T]) {
+		if s.n == 0 {
+			if s.closed {
+				done = true
+			} else if wait {
+				s.recvWaiters++
+			}
+			return
+		}
+		mem.Swap(&out, &s.buf[s.head])
+		s.head = (s.head + 1) % len(s.buf)
+		s.n--
+		s.sendSeq.Add(1)
+		wake = s.sendWaiters > 0
+		s.sendWaiters = 0
+		got = true
+	})
+	if wake {
+		unsafe(futexWake(q.sendSeq))
+	}
+	return out, got, done
+}
+
+// Recv takes the item at the front of the queue, waiting while the queue is
+// empty. It returns nil once the queue is closed and every item sent before
+// that has been received.
+@blocking
+func (q *const Queue[T]) Recv() ?T {
+	for {
+		seq := unsafe(q.recvSeq.Raw()).Load()
+		item, got, done := q.take(true)
+		if got || done {
+			return item
+		}
+		unsafe(futexWait(q.recvSeq, seq, -1))
+	}
+}
+
+// TryRecv takes the item at the front of the queue without waiting. It
+// returns nil when the queue is empty, closed or not.
+func (q *const Queue[T]) TryRecv() ?T {
+	item, _, _ := q.take(false)
+	return item
+}
+
+// RecvTimeout is Recv with a time limit. ok is false when d passed with
+// the queue still empty and open; otherwise ok is true and item is as for
+// Recv (nil: closed and drained). A d of zero or less does not wait.
+func (q *const Queue[T]) RecvTimeout(d time.Duration) (item ?T, ok bool) {
+	deadline := time.NowUnixNano() + int64(d)
+	for {
+		seq := unsafe(q.recvSeq.Raw()).Load()
+		it, got, done := q.take(true)
+		if got || done {
+			return it, true
+		}
+		left := deadline - time.NowUnixNano()
+		if left <= 0 {
+			return nil, false
+		}
+		unsafe(futexWait(q.recvSeq, seq, left))
+	}
+}
+
+// Close marks the queue closed: later Sends panic, and receivers get the
+// items already in the queue and then nil. Closing happens before a Recv
+// that returns nil because of it. Closing a closed queue does nothing.
+func (q *const Queue[T]) Close() {
+	q.m.With(func(s *state[T]) {
+		if s.closed {
+			return
+		}
+		s.closed = true
+		s.recvSeq.Add(1)
+		s.sendSeq.Add(1)
+		s.recvWaiters = 0
+		s.sendWaiters = 0
+	})
+	unsafe(futexWake(q.recvSeq))
+	unsafe(futexWake(q.sendSeq))
+}
+
+// An Iter receives from a queue until it is closed and drained.
+type Iter[T Sendable & Owned] struct {
+	q Queue[T]
+}
+
+// Iter returns an iterator over the items received from q, for
+// `for v := range q.Iter()`. The loop ends when the queue is closed and
+// empty; each round waits like Recv.
+func (q *const Queue[T]) Iter() Iter[T] {
+	return Iter[T]{q: *q}
+}
+
+// Next returns the next item received, or nil at the end.
+func (it *Iter[T]) Next() ?T {
+	return it.q.Recv()
+}

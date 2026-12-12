@@ -1,0 +1,734 @@
+// Compile targets (docs/spec 33): the host, bare metal and WebAssembly.
+//
+// A build has one target: the triple of the main package's `//goc:target`
+// line or of `-target`, else the host. The target decides the build tags,
+// the pointer width (and with it int's, 04 1.1), the runtime layers that are
+// linked and the linker:
+//
+//	host                      the build machine; the system linker
+//	bare  (OS none)           core layer only; ld.lld and a linker script
+//	wasm32-unknown-unknown    core layer only; wasm-ld, a library module
+//	wasm32-unknown-wasip1     all layers over wasi-libc; a command module
+//	wasm32-unknown-wasip2     all layers over wasi-libc; a component
+package main
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+const (
+	tkHost     = 0
+	tkBare     = 1
+	tkWasmBare = 2
+	tkWasip1   = 3
+	tkWasip2   = 4
+)
+
+// targetFlag: the -target flag, recorded before a program is loaded.
+var targetFlag string
+
+// SetTarget records the -target flag (33 1.2).
+func SetTarget(t string) {
+	unsafe(targetFlag) = strings.TrimSpace(t) // set once by main, before loading starts
+}
+
+// canonicalTarget spells a WebAssembly triple one way (33 1.1):
+// wasm32-wasip1, wasm32-wasi and wasm32-unknown-wasip1 are one target.
+// Other triples are kept as written.
+func canonicalTarget(t string) string {
+	switch t {
+	case "wasm32", "wasm32-unknown-unknown", "wasm32-none", "wasm32-unknown-none":
+		return "wasm32-unknown-unknown"
+	case "wasm32-wasi", "wasm32-wasip1", "wasm32-unknown-wasi", "wasm32-unknown-wasip1":
+		return "wasm32-unknown-wasip1"
+	case "wasm32-wasip2", "wasm32-unknown-wasip2":
+		return "wasm32-unknown-wasip2"
+	}
+	return t
+}
+
+// targetKind classifies a canonical triple ("" is the host). The message
+// says why a triple is not a target goc builds for, or is "".
+func targetKind(t string) (int, string) {
+	if t == "" {
+		return tkHost, ""
+	}
+	parts := strings.Split(t, "-")
+	arch := parts[0]
+	if strings.HasPrefix(arch, "wasm") {
+		if arch != "wasm32" {
+			return tkHost, "target " + t + ": only wasm32 is supported; wasm64 (memory64) is not yet (33 1.1)"
+		}
+		switch t {
+		case "wasm32-unknown-unknown":
+			return tkWasmBare, ""
+		case "wasm32-unknown-wasip1":
+			return tkWasip1, ""
+		case "wasm32-unknown-wasip2":
+			return tkWasip2, ""
+		}
+		if strings.Contains(t, "wasip3") {
+			return tkHost, "target " + t + ": WASI 0.3 is not supported yet (33 6)"
+		}
+		return tkHost, "target " + t + ": unknown WebAssembly target; use wasm32-unknown-unknown, wasm32-wasip1 or wasm32-wasip2 (33 1.1)"
+	}
+	for i := 1; i < len(parts); i++ {
+		switch {
+		case parts[i] == "linux" || parts[i] == "darwin" || parts[i] == "windows" ||
+			parts[i] == "apple" || strings.HasPrefix(parts[i], "macos"):
+			return tkHost, "target " + t + ": cross-compiling to a hosted system other than WASI is not supported; leave out the target to build for the host (33 1.1)"
+		}
+	}
+	return tkBare, ""
+}
+
+// isWasmKind: the target is WebAssembly.
+func isWasmKind(k int) bool {
+	return k == tkWasmBare || k == tkWasip1 || k == tkWasip2
+}
+
+// isCoreOnlyKind: only the runtime's core layer is linked (no heap, no
+// threads, no system calls: 0.5.5, 33 2.1).
+func isCoreOnlyKind(k int) bool {
+	return k == tkBare || k == tkWasmBare
+}
+
+// targetIntSize is the size of int and uint in bytes (04 1.1, 33 1.1): 8
+// on the host and on wasm32 (as in Go's wasm port: lengths, sizes and
+// counts do not change with the target), the pointer's on the 32-bit
+// bare-metal targets.
+func targetIntSize(t string) int {
+	if k, _ := targetKind(t); isWasmKind(k) {
+		return 8
+	}
+	return targetPtrSize(t)
+}
+
+// targetPtrSize is the pointer width in bytes of a canonical triple: 4 on
+// wasm32 and the 32-bit Arm, RISC-V and x86 targets, else 8.
+func targetPtrSize(t string) int {
+	if t == "" {
+		return 8
+	}
+	arch := strings.Split(t, "-")[0]
+	switch {
+	case arch == "wasm32" || arch == "riscv32" || arch == "i386" || arch == "i686" || arch == "x86":
+		return 4
+	case strings.HasPrefix(arch, "thumb") || (strings.HasPrefix(arch, "arm") && !strings.HasPrefix(arch, "arm64")):
+		return 4
+	}
+	return 8
+}
+
+// resolveTarget is the program's target: `-target` or the main package's
+// `//goc:target`, canonical; both given, they must agree (33 1.2).
+func resolveTarget(header string) (string, string) {
+	t := canonicalTarget(header)
+	if targetFlag != "" {
+		ft := canonicalTarget(targetFlag)
+		if t != "" && t != ft {
+			return "", "-target " + targetFlag + " differs from the package's //goc:target " + header + " (33 1.2)"
+		}
+		t = ft
+	}
+	if _, msg := targetKind(t); msg != "" {
+		return "", msg
+	}
+	return t, ""
+}
+
+// wasiSysroot finds the WASI sysroot (wasi-libc and libc++): $WASI_SYSROOT,
+// then Homebrew's and wasi-sdk's usual places; "" when there is none.
+func wasiSysroot() string {
+	cands := Vec[string]{}
+	if d := os.Getenv("WASI_SYSROOT"); d != "" {
+		cands = append(cands, d)
+	}
+	cands = append(cands, "/opt/homebrew/share/wasi-sysroot")
+	cands = append(cands, "/usr/local/share/wasi-sysroot")
+	cands = append(cands, "/opt/wasi-sdk/share/wasi-sysroot")
+	for _, d := range cands {
+		if _, err := os.Stat(filepath.Join(d, "lib")); err == nil {
+			return d
+		}
+	}
+	return ""
+}
+
+// wasiName is the sysroot's directory name of a WASI kind.
+func wasiName(k int) string {
+	if k == tkWasip2 {
+		return "wasip2"
+	}
+	return "wasip1"
+}
+
+// targetRuntimeLib is the runtime archive of a target kind (33 2.1).
+func targetRuntimeLib(k int, hostLib string) string {
+	switch k {
+	case tkBare:
+		return findRepoAsset("runtime/bare/libgoc_bare.a")
+	case tkWasmBare:
+		return findRepoAsset("runtime/bare/libgoc_bare_wasm32.a")
+	case tkWasip1:
+		return findRepoAsset("runtime/cabi/libgoc_rt_wasip1.a")
+	case tkWasip2:
+		return findRepoAsset("runtime/cabi/libgoc_rt_wasip2.a")
+	}
+	return hostLib
+}
+
+// wasmStackSize: the linear-memory stack of a module, in bytes (33 2.4). The
+// host's main thread has 8 MiB; a module gets the same unless the package
+// says otherwise with //goc:ldflags -z stack-size=N.
+const wasmStackSize = 8 << 20
+
+// BuildOptions: how CompileAndLink builds (shared by build, run and test).
+type BuildOptions struct {
+	optLevel int
+	debug    bool
+	pcln     bool // the IR has line tables: build goc.pcln (Spec34.2)
+	sanitize string
+	rtLib    string // the host runtime archive
+}
+
+// CompileAndLink compiles ir to an object for prog's target, assembles the
+// packages' assembly files (33 3.2) and links the result to binPath.
+// Temporary files go in tmpDir; a failing IR is saved there.
+func CompileAndLink(ir string, prog *Program, opts *const BuildOptions, tmpDir string, binPath string) error {
+	kind, msg := targetKind(prog.Target)
+	if msg != "" {
+		return errors.New(msg)
+	}
+	if opts.sanitize != "" && kind != tkHost {
+		return errors.New("-sanitize is only for host builds (33 2.6)")
+	}
+	objPath := filepath.Join(tmpDir, "out.o")
+	ir = withStackScale(ir, opts.optLevel, prog.Target)
+	var cerr error
+	pclnPath := ""
+	if opts.sanitize != "" {
+		cerr = CompileIRWithClang(ir, opts.optLevel, opts.sanitize, objPath)
+	} else if opts.pcln && kind == tkHost {
+		// The location table goes in an object of its own, linked with the
+		// program's (Spec34.2).
+		pclnPath = filepath.Join(tmpDir, "pcln.o")
+		cerr = CompileIRToObjectPcln(ir, opts.optLevel, prog.Target, objPath, pclnPath)
+	} else {
+		cerr = CompileIRToObject(ir, opts.optLevel, prog.Target, objPath)
+	}
+	if cerr != nil {
+		failed := filepath.Join(tmpDir, "failed.ll")
+		os.WriteFile(failed, ir, 0644)
+		return errors.New("llvm compile failed (IR saved to " + failed + "):\n" + cerr.Error())
+	}
+	asmObjs, aerr := assemblePackages(prog, tmpDir)
+	if aerr != nil {
+		return aerr
+	}
+	if pclnPath != "" {
+		asmObjs = append(asmObjs, pclnPath)
+	}
+	switch kind {
+	case tkBare:
+		return LinkBare(objPath, &asmObjs, binPath, prog)
+	case tkWasmBare:
+		return LinkWasmBare(objPath, &asmObjs, binPath, opts.debug, prog)
+	case tkWasip1, tkWasip2:
+		return LinkWasi(objPath, &asmObjs, kind, binPath, opts.debug, prog)
+	}
+	return LinkExecutable(objPath, &asmObjs, opts.rtLib, binPath, opts.debug, opts.sanitize, prog)
+}
+
+// assemblePackages assembles every package's .s and .S files (33 3.2) with
+// clang's integrated assembler (LLVM MC) for the target, into tmpDir, and
+// checks each package's objects against its @asm functions (33 3.3.3).
+func assemblePackages(prog *Program, tmpDir string) (Vec[string], error) {
+	objs := Vec[string]{}
+	n := 0
+	incDir := ""
+	if h, herr := filepath.Abs(findRepoAsset("runtime/asm/goc_asm.h")); herr == nil {
+		incDir = filepath.Dir(h)
+	}
+	for pi := 0; pi < len(prog.Packages); pi++ {
+		pkgObjs := Vec[string]{}
+		for _, src := range prog.Packages[pi].AsmFiles {
+			clang := toolPath(llvmTool("clang"))
+			if clang == "" {
+				return objs, errors.New("assembling " + src + ": clang not found ($GOC_LLVM_DIR, Homebrew llvm@22 or $PATH)")
+			}
+			n++
+			obj := filepath.Join(tmpDir, "asm"+strconv.Itoa(n)+".o")
+			cmd := exec.Command(clang)
+			triple := prog.Target
+			if triple == "" {
+				triple = HostTriple()
+			}
+			cmd.Arg("--target=" + triple)
+			if triple == "" || !strings.HasPrefix(triple, "wasm") {
+				// No system headers for a preprocessed .S on bare metal.
+				if prog.Target != "" {
+					cmd.Arg("-ffreestanding")
+				}
+			}
+			cmd.Arg("-I" + filepath.Dir(src))
+			if strings.HasSuffix(src, ".S") {
+				// goc_asm.h and the package's encoded path (33 3.3.4).
+				if incDir != "" {
+					cmd.Arg("-I" + incDir)
+				}
+				cmd.Arg("-DGOC_PKG=" + AsmPkgCode(prog.AsmPkgPath(pi)))
+			}
+			cmd.Arg("-c")
+			cmd.Arg(src)
+			cmd.Arg("-o")
+			cmd.Arg(obj)
+			out, err := cmd.OutputString()
+			if err != nil {
+				return objs, errors.New("assembling " + src + " failed: " + err.Error() + "\n" + out)
+			}
+			pkgObjs = append(pkgObjs, obj)
+		}
+		if cerr := checkAsmFuncs(prog, pi, &pkgObjs); cerr != nil {
+			return objs, cerr
+		}
+		for _, o := range pkgObjs {
+			objs = append(objs, o)
+		}
+	}
+	return objs, nil
+}
+
+// asmArch: the target's architecture tag (arm64, amd64, wasm, …), for
+// diagnostics.
+func asmArch(prog *const Program) string {
+	for _, a := range []string{"arm64", "amd64", "arm", "riscv64", "386", "wasm"} {
+		if prog.BuildTags[a] {
+			return a
+		}
+	}
+	if prog.Target != "" {
+		return prog.Target
+	}
+	return "the host"
+}
+
+// asmDefinedSymbols: the global symbols object obj defines, as llvm-nm
+// lists them, without Mach-O's leading underscore.
+func asmDefinedSymbols(obj string, machO bool) (Vec[string], error) {
+	syms := Vec[string]{}
+	nm := toolPath(llvmTool("llvm-nm"))
+	if nm == "" {
+		return syms, errors.New("checking @asm functions: llvm-nm not found ($GOC_LLVM_DIR, Homebrew llvm@22 or $PATH)")
+	}
+	cmd := exec.Command(nm)
+	cmd.Arg("--defined-only")
+	cmd.Arg("--extern-only")
+	cmd.Arg("--just-symbol-name")
+	cmd.Arg(obj)
+	out, err := cmd.OutputString()
+	if err != nil {
+		return syms, errors.New("checking @asm functions: llvm-nm " + obj + " failed: " + err.Error() + "\n" + out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		if machO {
+			if !strings.HasPrefix(t, "_") {
+				continue // not a C-level name
+			}
+			t = t[1:]
+		}
+		syms = append(syms, t)
+	}
+	return syms, nil
+}
+
+// checkAsmFuncs applies 33 3.3.3 to package pi, whose assembly files were
+// assembled to objs (in the order of its AsmFiles): every @asm function of
+// the package is defined by one of them, and every goc_asm_ symbol they
+// define is one of its @asm functions.
+func checkAsmFuncs(prog *const Program, pi int, objs *const Vec[string]) error {
+	want := map[string]bool{}
+	nWant := 0
+	for _, af := range prog.AsmFuncs {
+		if af.Pkg == pi {
+			want[af.Sym] = true
+			nWant++
+		}
+	}
+	if nWant == 0 && len(*objs) == 0 {
+		return nil
+	}
+	machO := prog.Target == "" && hostIsDarwin()
+	defined := map[string]bool{}
+	msgs := Vec[string]{}
+	for oi := 0; oi < len(*objs); oi++ {
+		syms, err := asmDefinedSymbols((*objs)[oi], machO)
+		if err != nil {
+			return err
+		}
+		for _, sym := range syms {
+			defined[sym] = true
+			if strings.HasPrefix(sym, asmSymPrefix) && !want[sym] {
+				msgs = append(msgs, prog.Packages[pi].AsmFiles[oi]+": defines "+sym+", which is not the symbol of an unsafe @asm function of this package ("+AsmSymbol(prog.AsmPkgPath(pi), "name")+") (33 3.3.3)")
+			}
+		}
+	}
+	files := ""
+	for _, f := range prog.Packages[pi].AsmFiles {
+		if files != "" {
+			files += ", "
+		}
+		files += filepath.Base(f)
+	}
+	for _, af := range prog.AsmFuncs {
+		if af.Pkg != pi || defined[af.Sym] {
+			continue
+		}
+		where := "no assembly file of the package is selected for " + asmArch(prog)
+		if files != "" {
+			where = "the package's assembly files for " + asmArch(prog) + " (" + files + ") do not define " + af.Sym
+		}
+		msgs = append(msgs, af.Pos+": @asm func "+af.Name+" has no definition: "+where+" (33 3.3.3)")
+	}
+	if len(msgs) == 0 {
+		return nil
+	}
+	return errors.New(strings.Join(msgs, "\n"))
+}
+
+// LinkWasmBare links a wasm32-unknown-unknown module: the program's object,
+// the core runtime and the assembly objects, no libc (33 2.2). The module
+// has no start function: the host calls the exported `_start` (package
+// initialization and main) once, before any other export.
+func LinkWasmBare(objPath string, asmObjs *const Vec[string], outBin string, debug bool, prog *Program) error {
+	lib := targetRuntimeLib(tkWasmBare, "")
+	if ab, aerr := filepath.Abs(lib); aerr == nil {
+		lib = ab
+	}
+	if _, err := os.Stat(lib); err != nil {
+		return errors.New("runtime library " + lib + ": " + err.Error() + " (run scripts/build_cabi.sh)")
+	}
+	absOut, aerr := filepath.Abs(outBin)
+	if aerr != nil {
+		return aerr
+	}
+	dirArgs, derr := linkArgsFromDirectives(prog)
+	if derr != nil {
+		return derr
+	}
+	ld := toolPath(llvmTool("wasm-ld"))
+	if ld == "" {
+		return errors.New("wasm link failed: wasm-ld not found (install lld)")
+	}
+	cmd := exec.Command(ld)
+	// _start is the runtime's goc_wasm_start (exported by that name, as are
+	// the panic message functions beside it): -u pulls it from the archive.
+	cmd.Arg("-u")
+	cmd.Arg("goc_wasm_start")
+	cmd.Arg(objPath)
+	cmd.AddArgs(*asmObjs)
+	cmd.Arg(lib)
+	cmd.AddArgs(wasmCommonLinkArgs(debug))
+	cmd.Arg("--no-entry")
+	cmd.AddArgs(unpackWl(&dirArgs))
+	cmd.Arg("-o")
+	cmd.Arg(absOut)
+	if len(prog.Tree.Files) > 0 {
+		cmd.SetDir(filepath.Dir(prog.Tree.Files[0].Path))
+	}
+	out, err := cmd.OutputString()
+	if err != nil {
+		return errors.New("wasm link failed: " + err.Error() + "\n" + out)
+	}
+	return nil
+}
+
+// wasmCommonLinkArgs: what every module is linked with (33 2.4). The stack
+// comes first in linear memory, so overflowing it goes below address 0 and
+// traps instead of overwriting the data after it.
+func wasmCommonLinkArgs(debug bool) Vec[string] {
+	// --fatal-warnings: a call whose signature differs from the definition's
+	// (a binding that disagrees with the runtime) fails the link instead of
+	// becoming a trap.
+	args := Vec[string]{"--gc-sections", "--stack-first", "-z", "stack-size=" + strconv.Itoa(wasmStackSize), "--fatal-warnings"}
+	if !debug {
+		args = append(args, "--strip-debug")
+	}
+	return args
+}
+
+// unpackWl turns the driver's `-Wl,a,b` into the linker's own a b.
+func unpackWl(args *const Vec[string]) Vec[string] {
+	out := Vec[string]{}
+	for _, a := range *args {
+		if strings.HasPrefix(a, "-Wl,") {
+			for _, part := range strings.Split(a[4:], ",") {
+				out = append(out, part)
+			}
+		} else {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// LinkWasi links a WASI command through the clang driver, which knows the
+// sysroot's start files, wasi-libc and, for wasip2, runs wasm-component-ld
+// to make a component (33 2.3).
+func LinkWasi(objPath string, asmObjs *const Vec[string], kind int, outBin string, debug bool, prog *Program) error {
+	lib := targetRuntimeLib(kind, "")
+	if ab, aerr := filepath.Abs(lib); aerr == nil {
+		lib = ab
+	}
+	if _, err := os.Stat(lib); err != nil {
+		return errors.New("runtime library " + lib + ": " + err.Error() + " (run scripts/build_cabi.sh)")
+	}
+	sysroot := wasiSysroot()
+	if sysroot == "" {
+		return errors.New("wasm link failed: no WASI sysroot (install wasi-libc and wasi-runtimes, or set $WASI_SYSROOT)")
+	}
+	clang := toolPath(llvmTool("clang"))
+	if clang == "" {
+		return errors.New("wasm link failed: clang not found ($GOC_LLVM_DIR, Homebrew llvm@22 or $PATH)")
+	}
+	absOut, aerr := filepath.Abs(outBin)
+	if aerr != nil {
+		return aerr
+	}
+	dirArgs, derr := linkArgsFromDirectives(prog)
+	if derr != nil {
+		return derr
+	}
+	cmd := exec.Command(clang)
+	cmd.Arg("--target=wasm32-" + wasiName(kind))
+	cmd.Arg("--sysroot=" + sysroot)
+	if rd := wasiResourceDir(); rd != "" {
+		cmd.Arg("-resource-dir=" + rd)
+	}
+	cmd.Arg(objPath)
+	cmd.AddArgs(*asmObjs)
+	cmd.Arg(lib)
+	cmd.AddArgs(dirArgs)
+	for _, a := range wasmCommonLinkArgs(debug) {
+		cmd.Arg("-Wl," + a)
+	}
+	// The runtime is C++ (no exceptions): libc++ and its ABI library.
+	cmd.Arg("-lc++")
+	cmd.Arg("-lc++abi")
+	// wasi-libc's emulations the runtime uses: getpid, signal (to name
+	// the default actions), mmap and the process clocks.
+	cmd.Arg("-lwasi-emulated-getpid")
+	cmd.Arg("-lwasi-emulated-signal")
+	cmd.Arg("-lwasi-emulated-mman")
+	cmd.Arg("-lwasi-emulated-process-clocks")
+	// setjmp/longjmp, for a test's FailNow (rt_wasi_sjlj.cpp); linked
+	// only when a test binary uses it.
+	cmd.Arg("-lsetjmp")
+	cmd.Arg("-o")
+	cmd.Arg(absOut)
+	if len(prog.Tree.Files) > 0 {
+		cmd.SetDir(filepath.Dir(prog.Tree.Files[0].Path))
+	}
+	out, err := cmd.OutputString()
+	if err != nil {
+		return errors.New("wasm link failed: " + err.Error() + "\n" + out)
+	}
+	return nil
+}
+
+// wasiResourceDir is the clang resource directory with compiler-rt's
+// builtins for WASI (Homebrew's wasi-runtimes), or "" to use clang's own.
+func wasiResourceDir() string {
+	cands := Vec[string]{}
+	if d := os.Getenv("WASI_RESOURCE_DIR"); d != "" {
+		cands = append(cands, d)
+	}
+	cands = append(cands, "/opt/homebrew/share/wasi-runtimes")
+	cands = append(cands, "/usr/local/share/wasi-runtimes")
+	for _, d := range cands {
+		if _, err := os.Stat(filepath.Join(d, "lib", "wasm32-unknown-wasip1", "libclang_rt.builtins.a")); err == nil {
+			return d
+		}
+	}
+	return ""
+}
+
+// RunnerCommand is the command that runs a built program (33 4): the main
+// package's //goc:runner followed by the program, or for WASI wasmtime with
+// the working directory and a temporary directory preopened; else the
+// program itself.
+func RunnerCommand(prog *const Program, binPath string, workDir string) (exec.Cmd, error) {
+	argv, err := RunnerArgv(prog, binPath, workDir)
+	cmd := exec.Command(argv[0])
+	for i := 1; i < len(argv); i++ {
+		cmd.Arg(argv[i])
+	}
+	return cmd, err
+}
+
+// RunnerArgv is RunnerCommand's argument vector, the program's path last.
+func RunnerArgv(prog *const Program, binPath string, workDir string) (Vec[string], error) {
+	argv := Vec[string]{}
+	if runner := directiveValue(prog, "runner"); runner != "" {
+		for _, f := range strings.Fields(runner) {
+			// `./run.mjs`: relative to the main package's directory, so
+			// the line works from any working directory (33 4).
+			if (strings.HasPrefix(f, "./") || strings.HasPrefix(f, "../")) && len(prog.Tree.Files) > 0 {
+				f = filepath.Join(filepath.Dir(prog.Tree.Files[0].Path), f)
+			}
+			argv = append(argv, f)
+		}
+		if len(argv) > 0 {
+			argv = append(argv, binPath)
+			return argv, nil
+		}
+	}
+	kind, _ := targetKind(prog.Target)
+	switch kind {
+	case tkWasip1, tkWasip2:
+		wt := toolPath("wasmtime")
+		if wt == "" {
+			for _, c := range []string{"/opt/homebrew/bin/wasmtime", "/usr/local/bin/wasmtime"} {
+				if _, err := os.Stat(c); err == nil {
+					wt = c
+				}
+			}
+		}
+		if wt == "" {
+			argv = append(argv, binPath)
+			return argv, errors.New("running a WASI program needs wasmtime on $PATH, or a //goc:runner line (33 4)")
+		}
+		argv = append(argv, wt)
+		argv = append(argv, "run")
+		// The environment, by name (`--env NAME` takes the host's value),
+		// except TMPDIR, a host path the guest cannot open: it is /tmp.
+		// (-S inherit-env=y would override the --env TMPDIR below.)
+		for _, kv := range os.Environ() {
+			if i := strings.IndexByte(kv, '='); i > 0 && kv[:i] != "TMPDIR" {
+				argv = append(argv, "--env")
+				argv = append(argv, kv[:i])
+			}
+		}
+		// The guest's working directory is the host's; its temporary
+		// directory is /tmp, the host's.
+		if workDir == "" {
+			workDir = "."
+		}
+		if ad, err := filepath.Abs(workDir); err == nil {
+			workDir = ad
+		}
+		argv = append(argv, "--dir="+workDir+"::.")
+		tmp := os.TempDir()
+		if rt, err := filepath.EvalSymlinks(tmp); err == nil {
+			tmp = rt
+		}
+		argv = append(argv, "--dir="+tmp+"::/tmp")
+		// The host's time zone database, where time.LoadLocation looks
+		// (it is the host's files: writable only as they are there).
+		if zi, err := filepath.EvalSymlinks("/usr/share/zoneinfo"); err == nil {
+			argv = append(argv, "--dir="+zi+"::/usr/share/zoneinfo")
+		}
+		argv = append(argv, "--env")
+		argv = append(argv, "TMPDIR=/tmp")
+		if kind == tkWasip2 {
+			argv = append(argv, "-S")
+			argv = append(argv, "inherit-network=y")
+			argv = append(argv, "-S")
+			argv = append(argv, "allow-ip-name-lookup=y")
+		}
+		// A deep recursion gets the host's main-thread stack (8 MiB), not
+		// wasmtime's default of 512 KiB.
+		argv = append(argv, "-W")
+		argv = append(argv, "max-wasm-stack="+strconv.Itoa(wasmStackSize))
+		argv = append(argv, binPath)
+		return argv, nil
+	case tkWasmBare:
+		argv = append(argv, binPath)
+		return argv, errors.New("a wasm32-unknown-unknown module runs in its host: give the command that loads it with //goc:runner (33 4)")
+	case tkBare:
+		argv = append(argv, binPath)
+		return argv, errors.New("a bare-metal image runs on its board or an emulator: give the command with //goc:runner (0.5.5)")
+	}
+	argv = append(argv, binPath)
+	return argv, nil
+}
+
+// addWasmAttrs gives the module's exports and imports their WebAssembly
+// names (33 3.4): every `unsafe @export("sym")` definition is exported as
+// sym, and every `unsafe @extern(module, name)` declaration is imported as
+// module.name.
+func addWasmAttrs(ir string, chk *const Checker) string {
+	exports := map[string]bool{}
+	imports := map[string]string{}
+	for fid := 0; fid < len(chk.Funcs); fid++ {
+		var fn *const FuncInfo = &chk.Funcs[fid]
+		if fn.ExportSym != "" && fn.Body != NoNode {
+			exports[fn.ExportSym] = true
+		}
+		if strings.HasPrefix(fn.ExternSym, "wasmimport.") {
+			rest := fn.ExternSym[len("wasmimport."):]
+			// module.name: the module is up to the first dot.
+			if dot := strings.Index(rest, "."); dot > 0 {
+				imports[fn.ExternSym] = "\"wasm-import-module\"=\"" + rest[:dot] + "\" \"wasm-import-name\"=\"" + rest[dot+1:] + "\""
+			}
+		}
+	}
+	if len(exports) == 0 && len(imports) == 0 {
+		return ir
+	}
+	lines := strings.Split(ir, "\n")
+	var out strings.Builder
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		isDef := strings.HasPrefix(line, "define ")
+		isDecl := strings.HasPrefix(line, "declare ")
+		if isDef || isDecl {
+			at := strings.Index(line, "@")
+			open := strings.Index(line, "(")
+			if at >= 0 && open > at {
+				sym := line[at+1 : open]
+				attr := ""
+				if isDef && exports[sym] {
+					attr = "\"wasm-export-name\"=\"" + sym + "\""
+				} else if a, ok := imports[sym]; ok && isDecl {
+					attr = a
+				}
+				if attr != "" {
+					if closeIdx := matchingParen(line, open); closeIdx >= 0 {
+						line = line[:closeIdx+1] + " " + attr + line[closeIdx+1:]
+					}
+				}
+			}
+		}
+		out.WriteString(line)
+		if i+1 < len(lines) {
+			out.WriteString("\n")
+		}
+	}
+	return out.String()
+}
+
+// matchingParen is the index of the parenthesis that closes the one at open.
+func matchingParen(line string, open int) int {
+	depth := 0
+	for j := open; j < len(line); j++ {
+		if line[j] == '(' {
+			depth++
+		} else if line[j] == ')' {
+			depth--
+			if depth == 0 {
+				return j
+			}
+		}
+	}
+	return -1
+}

@@ -1,0 +1,355 @@
+// Package template implements data-driven templates for generating textual
+// output. Ported from Go's text/template (BSD license); see Go's package
+// documentation for the template language, which is implemented in full.
+//
+// Differences from Go, forced by goc's rules:
+//
+//   - No runtime reflection: templates execute on a Value (value.goc), a
+//     dynamic datum built with Int, String, List, Map, Struct, FuncOf, ...
+//     Struct values carry a type name, ordered fields and methods (Field
+//     with Method set). Maps have string keys and act like
+//     map[string]any (a missing key is nil, printed "<no value>").
+//   - FuncMap maps names to Func, func(args []const Value) (Value, error).
+//     Functions get the evaluated arguments; the number and types of the
+//     arguments are not checked for them (builtins check as Go does).
+//   - Template is a small copyable handle (name, delimiters and the id of
+//     its set of associated templates), so methods take and return
+//     Template values: Parse, Funcs, Delims, Option, New return the
+//     (updated) handle — Delims and Option change only the handle they
+//     return, so use the result (template.New("x").Delims("[[", "]]")).
+//     Copies of a handle share the set, which is freed with the last one.
+//     As in Go, the templates of a set may be executed in parallel; Parse
+//     and the other modifying methods may run concurrently with them (they
+//     wait for running executions to finish).
+//   - Lookup returns ?Template; Templates and DefinedTemplates list the
+//     templates sorted by name (Go: map order).
+//   - Execute takes an *io.Writer and a Value. Errors are returned, not
+//     panicked through recover; partial output may have been written.
+//   - The embedded *parse.Tree of Go's Template is reached through
+//     Copy (a copy of the tree) and ErrorContext.
+//   - Complex constants, channels and iterator functions are not
+//     supported values.
+package template
+
+import (
+	"sync"
+	"text/template/parse"
+	"unicode"
+)
+
+// common holds the information shared by related templates.
+type common struct {
+	tmpl   map[string]parse.Tree // Map from name to defined templates.
+	option option
+	funcs  map[string]sync.Mutex[funcBox]
+}
+
+// tset is a template set: the templates associated with each other (Go
+// shares a *common between them). A Template handle shares ownership of
+// its set (sync.Mutex[tset] is reference counted, like an Arc), so the set
+// is freed with its last handle. The Mutex itself is only the owner: rw
+// guards c — Execute and the lookups hold it for reading, so executions
+// run in parallel; Parse, AddParseTree, Funcs, Option and Clone (into the
+// new set) hold it for writing. Code reaches c through the raw pointer
+// of setOf, valid while the handle it came from lives.
+//
+// The FuncMap functions are shared by the threads executing the set, as
+// in Go (they must be safe for concurrent use).
+unsafe @assume(Sendable)
+type tset struct {
+	rw sync.RWMutex
+	c  common
+}
+
+func newSet() ?sync.Mutex[tset] {
+	return sync.NewMutex[tset](tset{})
+}
+
+// setOf returns the set of t, nil for a zero Template. The pointer is valid
+// while t (or another handle of the set) lives.
+func setOf(t *const Template) ?*tset {
+	if t.set == nil {
+		return nil
+	}
+	m := t.set
+	var p ?*tset
+	m.With(func(v *tset) { p = unsafe(unsafe.Of(v).Raw()) })
+	return p
+}
+
+// Template is the representation of a parsed template.
+type Template struct {
+	name       string
+	set        ?sync.Mutex[tset] // the shared set; nil in the zero Template
+	leftDelim  string
+	rightDelim string
+}
+
+// New allocates a new, undefined template with the given name.
+func New(name string) Template {
+	return Template{name: name, set: newSet()}
+}
+
+// Name returns the name of the template.
+func (t Template) Name() string {
+	return t.name
+}
+
+func (t Template) ensure() Template {
+	if t.set != nil {
+		return t
+	}
+	return Template{name: t.name, set: newSet(), leftDelim: t.leftDelim, rightDelim: t.rightDelim}
+}
+
+// New allocates a new, undefined template associated with the given one and with the same
+// delimiters. The association, which is transitive, allows one template to
+// invoke another with a {{template}} action.
+//
+// Because associated templates share underlying data, template construction
+// cannot be done safely in parallel. Once the templates are constructed, they
+// can be executed in parallel.
+func (t Template) New(name string) Template {
+	u := t.ensure()
+	return Template{name: name, set: u.set, leftDelim: u.leftDelim, rightDelim: u.rightDelim}
+}
+
+// Clone returns a duplicate of the template, including all associated
+// templates. The actual representation is not copied, but the name space of
+// associated templates is, so further calls to [Template.Parse] in the copy will add
+// templates to the copy but not to the original. Clone can be used to prepare
+// common templates and use them with variant definitions for other templates
+// by adding the variants after the clone is made.
+func (t Template) Clone() (Template, error) {
+	nt := Template{name: t.name, set: newSet(), leftDelim: t.leftDelim, rightDelim: t.rightDelim}
+	if t.set == nil {
+		return nt, nil
+	}
+	s := setOf(&t) ?? panic("template: internal error")
+	ns := setOf(&nt) ?? panic("template: internal error")
+	// Lock order: the new set is not reachable by anyone else yet.
+	s.rw.RLock()
+	ns.rw.Lock()
+	ns.c.option = s.c.option
+	for k, tr := range s.c.tmpl {
+		ns.c.tmpl[k] = tr.Copy()
+	}
+	for k, f := range s.c.funcs {
+		ns.c.funcs[k] = f
+	}
+	ns.rw.Unlock()
+	s.rw.RUnlock()
+	return nt, nil
+}
+
+// AddParseTree associates the argument parse tree with the template t, giving
+// it the specified name. If the template has not been defined, this tree becomes
+// its definition. If it has been defined and already has that name, the existing
+// definition is replaced; otherwise a new template is created, defined, and returned.
+func (t Template) AddParseTree(name string, move tree parse.Tree) (Template, error) {
+	u := t.ensure()
+	nt := u
+	if name != u.name {
+		nt = u.New(name)
+	}
+	s := setOf(&u) ?? panic("template: internal error")
+	s.rw.Lock()
+	if _, ok := s.c.tmpl[name]; ok {
+		if isEmptyList(tree.Root) {
+			s.rw.Unlock()
+			return nt, nil
+		}
+	}
+	s.c.tmpl[name] = move tree
+	s.rw.Unlock()
+	return nt, nil
+}
+
+// Templates returns a slice of defined templates associated with t, sorted
+// by name.
+func (t Template) Templates() Vec[Template] {
+	out := Vec[Template]{}
+	if t.set == nil {
+		return out
+	}
+	s := setOf(&t) ?? panic("template: internal error")
+	names := Vec[string]{}
+	s.rw.RLock()
+	for k, _ := range s.c.tmpl {
+		names.push(k)
+	}
+	s.rw.RUnlock()
+	sortStrings(names[:])
+	for _, n := range names {
+		out.push(Template{name: n, set: t.set, leftDelim: t.leftDelim, rightDelim: t.rightDelim})
+	}
+	return out
+}
+
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+// Delims sets the action delimiters to the specified strings, to be used in
+// subsequent calls to [Template.Parse], [Template.ParseFiles], or [Template.ParseGlob]. Nested template
+// definitions will inherit the settings. An empty delimiter stands for the
+// corresponding default: {{ or }}.
+// The return value is the template (handle) with the delimiters set.
+func (t Template) Delims(left string, right string) Template {
+	u := t.ensure()
+	u.leftDelim = left
+	u.rightDelim = right
+	return u
+}
+
+// Funcs adds the elements of the argument map to the template's function map.
+// It must be called before the template is parsed.
+// It panics if a value in the map is not a function with appropriate return
+// type or if the name cannot be used syntactically as a function in a template.
+// It is legal to overwrite elements of the map. The return value is the template,
+// so calls can be chained.
+func (t Template) Funcs(move funcMap FuncMap) Template {
+	u := t.ensure()
+	for name, _ := range funcMap {
+		if !goodName(name) {
+			panic("function name " + quote(name) + " is not a valid identifier")
+		}
+	}
+	s := setOf(&u) ?? panic("template: internal error")
+	s.rw.Lock()
+	names := Vec[string]{}
+	for name, _ := range funcMap {
+		names.push(name)
+	}
+	for _, name := range names {
+		if fn := funcMap.Take(name); fn != nil {
+			s.c.funcs[name] = sync.NewMutex[funcBox](funcBox{f: move fn})
+		}
+	}
+	s.rw.Unlock()
+	return u
+}
+
+// goodName reports whether the function name is a valid identifier.
+func goodName(name string) bool {
+	if name == "" {
+		return false
+	}
+	i := 0
+	for _, r := range name {
+		if r == '_' {
+		} else if i == 0 && !unicode.IsLetter(r) {
+			return false
+		} else if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			return false
+		}
+		i++
+	}
+	return true
+}
+
+// Lookup returns the template with the given name that is associated with t.
+// It returns nil if there is no such template or the template has no definition.
+func (t Template) Lookup(name string) ?Template {
+	if t.set == nil {
+		return nil
+	}
+	s := setOf(&t) ?? panic("template: internal error")
+	s.rw.RLock()
+	_, ok := s.c.tmpl[name]
+	s.rw.RUnlock()
+	if ok {
+		return Template{name: name, set: t.set, leftDelim: t.leftDelim, rightDelim: t.rightDelim}
+	}
+	return nil
+}
+
+// Parse parses text as a template body for t.
+// Named template definitions ({{define ...}} or {{block ...}} statements) in text
+// define additional templates associated with t and are removed from the
+// definition of t itself.
+//
+// Templates can be redefined in successive calls to Parse.
+// A template definition with a body containing only white space and comments
+// is considered empty and will not replace an existing template's body.
+func (t Template) Parse(text string) (Template, error) {
+	u := t.ensure()
+	s := setOf(&u) ?? panic("template: internal error")
+	names := map[string]bool{}
+	s.rw.RLock()
+	for k, _ := range s.c.funcs {
+		names[k] = true
+	}
+	s.rw.RUnlock()
+	trees, err := parse.Parse(u.name, text, u.leftDelim, u.rightDelim, names, builtinNames())
+	if err != nil {
+		return u, err
+	}
+	keys := Vec[string]{}
+	for k, _ := range trees {
+		keys.push(k)
+	}
+	for _, k := range keys {
+		tr := &trees[k] ?? panic("template: internal error")
+		if _, err2 := u.AddParseTree(k, tr.Copy()); err2 != nil {
+			return u, err2
+		}
+	}
+	return u, nil
+}
+
+// Copy returns a copy of the template's parse tree (Go: the method of the
+// embedded *parse.Tree); an empty tree if the template is not defined.
+func (t Template) Copy() parse.Tree {
+	if s := setOf(&t); s != nil {
+		s.rw.RLock()
+		if tr := &s.c.tmpl[t.name]; tr != nil {
+			cp := tr.Copy()
+			s.rw.RUnlock()
+			return cp
+		}
+		s.rw.RUnlock()
+	}
+	return parse.New(t.name)
+}
+
+// ErrorContext returns a textual representation of the location of the node
+// in the template's input text (Go: the method of the embedded *parse.Tree).
+func (t Template) ErrorContext(n parse.Node) (string, string) {
+	if s := setOf(&t); s != nil {
+		s.rw.RLock()
+		if tr := &s.c.tmpl[t.name]; tr != nil {
+			loc, ctx := tr.ErrorContext(n)
+			s.rw.RUnlock()
+			return loc, ctx
+		}
+		s.rw.RUnlock()
+	}
+	tr := parse.New(t.name)
+	return tr.ErrorContext(n)
+}
+
+// Must is a helper that wraps a call to a function returning (Template, error)
+// and panics if the error is non-nil. It is intended for use in variable
+// initializations such as
+//
+//	var t = template.Must(template.New("name").Parse("text"))
+func Must(t Template, err error) Template {
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
+
+func isEmptyList(l parse.ListNode) bool {
+	for _, n := range l.Nodes {
+		if !parse.IsEmptyTree(n) {
+			return false
+		}
+	}
+	return true
+}

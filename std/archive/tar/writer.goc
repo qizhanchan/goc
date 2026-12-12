@@ -1,0 +1,388 @@
+// Ported from Go's archive/tar (BSD license).
+
+package tar
+
+import (
+	"errors"
+	"io"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Writer provides sequential writing of a tar archive.
+// [Writer.WriteHeader] begins a new file with the provided [Header],
+// and then Writer can be treated as an io.Writer to supply that file's data.
+type Writer struct {
+	w   *io.Writer
+	pad int64  // Amount of padding to write after current file entry
+	nb  int64  // remaining bytes of the current file (Go: regFileWriter)
+	hdr Header // Shallow copy of Header that is safe for mutations
+	blk block  // Buffer to use as temporary local storage
+
+	// err is a persistent error.
+	// It is only the responsibility of every exported method of Writer to
+	// ensure that this error is sticky.
+	err error
+}
+
+// NewWriter creates a new Writer writing to w.
+func NewWriter(w *io.Writer) Writer {
+	return Writer{w: w}
+}
+
+var zeroBlock block
+
+// Flush finishes writing the current file's block padding.
+// The current file must be fully written before Flush can be called.
+//
+// This is unnecessary as the next call to [Writer.WriteHeader] or [Writer.Close]
+// will implicitly flush out the file's padding.
+func (tw *Writer) Flush() error {
+	if tw.err != nil {
+		return tw.err
+	}
+	nb := tw.nb
+	if nb > 0 {
+		return errors.New("archive/tar: missed writing " + strconv.FormatInt(nb, 10) + " bytes")
+	}
+	_, tw.err = tw.w.Write(zeroBlock[:int(tw.pad)])
+	if tw.err != nil {
+		return tw.err
+	}
+	tw.pad = 0
+	return nil
+}
+
+// WriteHeader writes hdr and prepares to accept the file's contents.
+// The Header.Size determines how many bytes can be written for the next file.
+// If the current file is not fully written, then this returns an error.
+// This implicitly flushes any padding necessary before writing the header.
+func (tw *Writer) WriteHeader(hdr Header) error {
+	err := tw.Flush()
+	if err != nil {
+		return err
+	}
+	tw.hdr = hdr.clone() // Shallow copy of Header
+
+	// Avoid usage of the legacy TypeRegA flag, and automatically promote
+	// it to use TypeReg or TypeDir.
+	if tw.hdr.Typeflag == TypeRegA {
+		if strings.HasSuffix(tw.hdr.Name, "/") {
+			tw.hdr.Typeflag = TypeDir
+		} else {
+			tw.hdr.Typeflag = TypeReg
+		}
+	}
+
+	// Round ModTime and ignore AccessTime and ChangeTime unless
+	// the format is explicitly chosen.
+	// This ensures nominal usage of WriteHeader (without specifying the format)
+	// does not always result in the PAX format being chosen, which
+	// causes a 1KiB hit to every header.
+	if tw.hdr.Format == FormatUnknown {
+		tw.hdr.ModTime = tw.hdr.ModTime.Round(time.Second)
+		tw.hdr.AccessTime = time.Time{}
+		tw.hdr.ChangeTime = time.Time{}
+	}
+
+	allowedFormats, paxHdrs, err2 := tw.hdr.allowedFormats()
+	switch {
+	case allowedFormats.has(FormatUSTAR):
+		tw.err = tw.writeUSTARHeader()
+		return tw.err
+	case allowedFormats.has(FormatPAX):
+		tw.err = tw.writePAXHeader(paxHdrs)
+		return tw.err
+	case allowedFormats.has(FormatGNU):
+		tw.err = tw.writeGNUHeader()
+		return tw.err
+	default:
+		return err2 // Non-fatal error
+	}
+}
+
+func (tw *Writer) writeUSTARHeader() error {
+	// Check if we can use USTAR prefix/suffix splitting.
+	namePrefix := ""
+	prefix, suffix, ok := splitUSTARPath(tw.hdr.Name)
+	if ok {
+		namePrefix = prefix
+		tw.hdr.Name = suffix
+	}
+
+	// Pack the main header.
+	var f formatter
+	tw.templateV7Plus(&f, false, false)
+	f.formatString(tw.blk.fld(offPrefix, lenPrefix), namePrefix)
+	tw.blk.setFormat(FormatUSTAR)
+	if f.err != nil {
+		return f.err // Should never happen since header is validated
+	}
+	return tw.writeRawHeader(tw.hdr.Size, tw.hdr.Typeflag)
+}
+
+func (tw *Writer) writePAXHeader(paxHdrs map[string]string) error {
+	realName := tw.hdr.Name
+
+	// Write PAX records to the output.
+	isGlobal := tw.hdr.Typeflag == TypeXGlobalHeader
+	if len(paxHdrs) > 0 || isGlobal {
+		// Write each record to a buffer.
+		var buf strings.Builder
+		keys := sortedKeys(paxHdrs)
+		for _, k := range keys {
+			rec, err := formatPAXRecord(k, paxHdrs[k])
+			if err != nil {
+				return err
+			}
+			buf.WriteString(rec)
+		}
+
+		// Write the extended header file.
+		name := ""
+		var flag byte
+		if isGlobal {
+			name = realName
+			if name == "" {
+				name = "GlobalHead.0.0"
+			}
+			flag = TypeXGlobalHeader
+		} else {
+			dir, file := path.Split(realName)
+			name = path.Join(dir, "PaxHeaders.0", file)
+			flag = TypeXHeader
+		}
+		data := buf.String()
+		if len(data) > maxSpecialFileSize {
+			return ErrFieldTooLong
+		}
+		err := tw.writeRawFile(name, data, flag, FormatPAX)
+		if err != nil || isGlobal {
+			return err // Global headers return here
+		}
+	}
+
+	// Pack the main header.
+	var f formatter // Ignore errors since they are expected
+	tw.templateV7Plus(&f, true, false)
+	tw.blk.setFormat(FormatPAX)
+	return tw.writeRawHeader(tw.hdr.Size, tw.hdr.Typeflag)
+}
+
+func (tw *Writer) writeGNUHeader() error {
+	// Use long-link files if Name or Linkname exceeds the field size.
+	const longName = "././@LongLink"
+	if len(tw.hdr.Name) > nameSize {
+		data := tw.hdr.Name + "\x00"
+		err := tw.writeRawFile(longName, data, TypeGNULongName, FormatGNU)
+		if err != nil {
+			return err
+		}
+	}
+	if len(tw.hdr.Linkname) > nameSize {
+		data := tw.hdr.Linkname + "\x00"
+		err := tw.writeRawFile(longName, data, TypeGNULongLink, FormatGNU)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Pack the main header.
+	var f formatter // Ignore errors since they are expected
+	tw.templateV7Plus(&f, false, true)
+	if !tw.hdr.AccessTime.IsZero() {
+		f.formatNumeric(tw.blk.fld(offAccessTime, lenAccessTime), tw.hdr.AccessTime.Unix())
+	}
+	if !tw.hdr.ChangeTime.IsZero() {
+		f.formatNumeric(tw.blk.fld(offChangeTime, lenChangeTime), tw.hdr.ChangeTime.Unix())
+	}
+	tw.blk.setFormat(FormatGNU)
+	return tw.writeRawHeader(tw.hdr.Size, tw.hdr.Typeflag)
+}
+
+func (f *formatter) fmtStr(b []byte, s string, ascii bool) {
+	if ascii {
+		f.formatString(b, toASCII(s))
+	} else {
+		f.formatString(b, s)
+	}
+}
+
+func (f *formatter) fmtNum(b []byte, x int64, numeric bool) {
+	if numeric {
+		f.formatNumeric(b, x)
+	} else {
+		f.formatOctal(b, x)
+	}
+}
+
+// templateV7Plus fills out the V7 fields of a block using values from
+// tw.hdr. It also fills out fields (uname, gname, devmajor, devminor) that
+// are shared in the USTAR, PAX, and GNU formats using the given formatters
+// (ascii: toASCII strings; numeric: base-256 numbers allowed).
+//
+// The block returned is only valid until the next call to
+// templateV7Plus or writeRawFile.
+func (tw *Writer) templateV7Plus(f *formatter, ascii bool, numeric bool) {
+	tw.blk.reset()
+
+	modTime := tw.hdr.ModTime
+	if modTime.IsZero() {
+		modTime = time.Unix(0, 0)
+	}
+
+	tw.blk[offTypeFlag] = tw.hdr.Typeflag
+	f.fmtStr(tw.blk.fld(offName, lenName), tw.hdr.Name, ascii)
+	f.fmtStr(tw.blk.fld(offLinkName, lenLinkName), tw.hdr.Linkname, ascii)
+	f.fmtNum(tw.blk.fld(offMode, lenMode), tw.hdr.Mode, numeric)
+	f.fmtNum(tw.blk.fld(offUid, lenUid), int64(tw.hdr.Uid), numeric)
+	f.fmtNum(tw.blk.fld(offGid, lenGid), int64(tw.hdr.Gid), numeric)
+	f.fmtNum(tw.blk.fld(offSize, lenSize), tw.hdr.Size, numeric)
+	f.fmtNum(tw.blk.fld(offModTime, lenModTime), modTime.Unix(), numeric)
+
+	f.fmtStr(tw.blk.fld(offUserName, lenUserName), tw.hdr.Uname, ascii)
+	f.fmtStr(tw.blk.fld(offGroupName, lenGroupName), tw.hdr.Gname, ascii)
+	f.fmtNum(tw.blk.fld(offDevMajor, lenDevMajor), tw.hdr.Devmajor, numeric)
+	f.fmtNum(tw.blk.fld(offDevMinor, lenDevMinor), tw.hdr.Devminor, numeric)
+}
+
+// writeRawFile writes a minimal file with the given name and flag type.
+// It uses format to encode the header format and will write data as the body.
+// It uses default values for all of the other fields (as BSD and GNU tar does).
+func (tw *Writer) writeRawFile(move name string, data string, flag byte, format Format) error {
+	tw.blk.reset()
+
+	// Best effort for the filename.
+	name = toASCII(name)
+	if len(name) > nameSize {
+		name = name[:nameSize]
+	}
+	name = strings.TrimRight(name, "/")
+
+	var f formatter
+	tw.blk[offTypeFlag] = flag
+	f.formatString(tw.blk.fld(offName, lenName), name)
+	f.formatOctal(tw.blk.fld(offMode, lenMode), 0)
+	f.formatOctal(tw.blk.fld(offUid, lenUid), 0)
+	f.formatOctal(tw.blk.fld(offGid, lenGid), 0)
+	f.formatOctal(tw.blk.fld(offSize, lenSize), int64(len(data))) // Must be < 8GiB
+	f.formatOctal(tw.blk.fld(offModTime, lenModTime), 0)
+	tw.blk.setFormat(format)
+	if f.err != nil {
+		return f.err // Only occurs if size condition is violated
+	}
+
+	// Write the header and data.
+	err := tw.writeRawHeader(int64(len(data)), flag)
+	if err != nil {
+		return err
+	}
+	_, err = tw.Write([]const byte(data))
+	return err
+}
+
+// writeRawHeader writes the value of tw.blk, regardless of its value.
+// It sets up the Writer such that it can accept a file of the given size.
+// If the flag is a special header-only flag, then the size is treated as zero.
+func (tw *Writer) writeRawHeader(move size int64, flag byte) error {
+	err := tw.Flush()
+	if err != nil {
+		return err
+	}
+	_, err = tw.w.Write(tw.blk[:])
+	if err != nil {
+		return err
+	}
+	if isHeaderOnlyType(flag) {
+		size = 0
+	}
+	tw.nb = size
+	tw.pad = blockPadding(size)
+	return nil
+}
+
+// splitUSTARPath splits a path according to USTAR prefix and suffix rules.
+// If the path is not splittable, then it will return ("", "", false).
+func splitUSTARPath(name string) (string, string, bool) {
+	length := len(name)
+	if length <= nameSize || !isASCII(name) {
+		return "", "", false
+	} else if length > prefixSize+1 {
+		length = prefixSize + 1
+	} else if name[length-1] == '/' {
+		length--
+	}
+
+	i := strings.LastIndex(name[:length], "/")
+	nlen := len(name) - i - 1 // nlen is length of suffix
+	plen := i                 // plen is length of prefix
+	if i <= 0 || nlen > nameSize || nlen == 0 || plen > prefixSize {
+		return "", "", false
+	}
+	return name[:i], name[i+1:], true
+}
+
+// Write writes to the current file in the tar archive.
+// Write returns the error [ErrWriteTooLong] if more than
+// Header.Size bytes are written after [Writer.WriteHeader].
+//
+// Calling Write on special types like [TypeLink], [TypeSymlink], [TypeChar],
+// [TypeBlock], [TypeDir], and [TypeFifo] returns (0, [ErrWriteTooLong]) regardless
+// of what the [Header.Size] claims.
+func (tw *Writer) Write(b []const byte) (int, error) {
+	if tw.err != nil {
+		return 0, tw.err
+	}
+	n, err := tw.writeReg(b)
+	if err != nil && err != ErrWriteTooLong {
+		tw.err = err
+	}
+	return n, err
+}
+
+// writeReg is Go's regFileWriter.Write.
+func (tw *Writer) writeReg(b0 []const byte) (int, error) {
+	b := b0 // rebound below; not kept (15 2.2)
+	overwrite := int64(len(b)) > tw.nb
+	if overwrite {
+		b = b[:int(tw.nb)]
+	}
+	n := 0
+	var err error
+	if len(b) > 0 {
+		n, err = tw.w.Write(b)
+		tw.nb -= int64(n)
+	}
+	switch {
+	case err != nil:
+		return n, err
+	case overwrite:
+		return n, ErrWriteTooLong
+	default:
+		return n, nil
+	}
+}
+
+// Close closes the tar archive by flushing the padding, and writing the footer.
+// If the current file (from a prior call to [Writer.WriteHeader]) is not fully written,
+// then this returns an error.
+func (tw *Writer) Close() error {
+	if tw.err == ErrWriteAfterClose {
+		return nil
+	}
+	if tw.err != nil {
+		return tw.err
+	}
+
+	// Trailer: two zero blocks.
+	err := tw.Flush()
+	for i := 0; i < 2 && err == nil; i++ {
+		_, err = tw.w.Write(zeroBlock[:])
+	}
+
+	// Ensure all future actions are invalid.
+	tw.err = ErrWriteAfterClose
+	return err // Report IO errors
+}

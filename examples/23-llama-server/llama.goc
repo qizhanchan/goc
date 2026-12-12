@@ -1,0 +1,276 @@
+// The llama.cpp binding: a Model owns the weights, one context and, while
+// it generates, a sampler. Generation is a loop the caller drives (Begin,
+// then Next until it returns nil, then End), so an async handler can send
+// each piece of text before it asks for the next one.
+//
+// The contracts below give llama.cpp's raw pointers their goc types: an
+// opaque handle is a single object (`*Cpp.llama_model`), a pointer followed
+// by a length is a slice (`[]int32`, `[]byte`). With them no call into
+// llama.cpp needs `unsafe`. llama_shim.h keeps what goc does not call
+// directly: structs passed by value and the array of C strings a chat
+// template takes.
+//
+// Model owns its handles, so it keeps them as raw pointers (unsafe.Ptr: a
+// borrow could not outlive the function that made it) and frees them in its
+// drop. The only `unsafe` here, p.Raw(), turns them back into borrows for
+// the length of a method: sound, because only the drop frees them.
+//
+//goc:pkg-config llama
+package main
+
+import "strings"
+
+unsafe @trust
+import Cpp library "llama_shim.h"
+
+unsafe @contract
+func Cpp.goc_llama_init(verbose bool)
+
+unsafe @contract
+func Cpp.goc_llama_load(path string, nGPULayers int32) ?*Cpp.llama_model
+
+unsafe @contract
+func Cpp.goc_llama_context(m *Cpp.llama_model, nCtx uint32) ?*Cpp.llama_context
+
+unsafe @contract
+func Cpp.goc_llama_reset(ctx *Cpp.llama_context)
+
+unsafe @contract
+func Cpp.goc_llama_decode(ctx *Cpp.llama_context, tokens []int32) int32
+
+unsafe @contract
+func Cpp.goc_llama_sampler(temp float32, topP float32, seed uint32) *Cpp.llama_sampler
+
+unsafe @contract
+func Cpp.goc_chat_new() *Cpp.goc_chat
+
+unsafe @contract
+func Cpp.goc_chat_add(c *Cpp.goc_chat, role string, content string) int32
+
+unsafe @contract
+func Cpp.goc_chat_apply(c *const Cpp.goc_chat, m *const Cpp.llama_model, buf []byte) int32
+
+unsafe @contract
+func Cpp.goc_chat_free(c *Cpp.goc_chat)
+
+unsafe @contract
+func Cpp.llama_model_get_vocab(m *const Cpp.llama_model) *const Cpp.llama_vocab from m
+
+unsafe @contract
+func Cpp.llama_tokenize(vocab *const Cpp.llama_vocab, text []const byte, tokens []int32, addSpecial bool, parseSpecial bool) int32
+
+unsafe @contract
+func Cpp.llama_token_to_piece(vocab *const Cpp.llama_vocab, token int32, buf []byte, lstrip int32, special bool) int32
+
+unsafe @contract
+func Cpp.llama_vocab_is_eog(vocab *const Cpp.llama_vocab, token int32) bool
+
+unsafe @contract
+func Cpp.llama_sampler_sample(s *Cpp.llama_sampler, ctx *Cpp.llama_context, idx int32) int32
+
+unsafe @contract
+func Cpp.llama_sampler_free(s *Cpp.llama_sampler)
+
+unsafe @contract
+func Cpp.llama_n_ctx(ctx *const Cpp.llama_context) uint32
+
+unsafe @contract
+func Cpp.llama_model_desc(m *const Cpp.llama_model, buf []byte) int32
+
+unsafe @contract
+func Cpp.llama_free(ctx *Cpp.llama_context)
+
+unsafe @contract
+func Cpp.llama_model_free(m *Cpp.llama_model)
+
+// Message is one turn of a conversation.
+type Message struct {
+	Role    string // "system", "user" or "assistant"
+	Content string
+}
+
+// Options control one generation.
+type Options struct {
+	MaxTokens   int
+	Temperature float32 // 0: always the most likely token
+	TopP        float32
+	Seed        uint32
+}
+
+// Model is a loaded model with one context: it generates for one request
+// at a time (Busy).
+type Model struct {
+	model unsafe.Ptr[Cpp.llama_model]
+	ctx   unsafe.Ptr[Cpp.llama_context]
+
+	// The generation in progress (nil when there is none).
+	smpl    unsafe.Ptr[Cpp.llama_sampler]
+	max     int
+	Input   int  // tokens in the prompt
+	Output  int  // tokens generated so far
+	Stopped bool // the model ended its turn (not the token limit)
+	piece   Vec[byte]
+	pending strings.Builder
+	one     Vec[int32]
+}
+
+drop (m *Model) {
+	m.End()
+	Cpp.llama_free(unsafe(m.ctx.Raw()))
+	Cpp.llama_model_free(unsafe(m.model.Raw()))
+}
+
+// Load reads a GGUF file and makes a context of nCtx tokens. nGPULayers < 0
+// offloads every layer to the GPU.
+func Load(path string, nCtx int, nGPULayers int, verbose bool) (?Model, error) {
+	Cpp.goc_llama_init(verbose)
+	model := Cpp.goc_llama_load(path, int32(nGPULayers))
+	if model == nil {
+		return nil, errors("cannot load model " + path)
+	}
+	ctx := Cpp.goc_llama_context(model, uint32(nCtx))
+	if ctx == nil {
+		Cpp.llama_model_free(model)
+		return nil, errors("cannot create a context of " + itoa(nCtx) + " tokens")
+	}
+	return Model{model: unsafe.Of(model), ctx: unsafe.Of(ctx), piece: make(Vec[byte], 256), one: Vec[int32]{0}}, nil
+}
+
+// Desc describes the model ("qwen3 0.6B Q4_K - Medium").
+func (m *Model) Desc() string {
+	model := unsafe(m.model.Raw())
+	buf := make(Vec[byte], 256)
+	n := int(Cpp.llama_model_desc(model, buf[:]))
+	if n < 0 {
+		return ""
+	}
+	return string(buf[:min(n, len(buf))])
+}
+
+// Prompt renders a conversation in the model's chat template, ending with
+// the assistant's turn.
+func (m *Model) Prompt(msgs []const Message) (string, error) {
+	model := unsafe(m.model.Raw())
+	chat := Cpp.goc_chat_new()
+	defer Cpp.goc_chat_free(chat)
+	for _, msg := range msgs {
+		if Cpp.goc_chat_add(chat, msg.Role, msg.Content) != 0 {
+			return "", errors("out of memory")
+		}
+	}
+	buf := make(Vec[byte], 4096)
+	n := int(Cpp.goc_chat_apply(chat, model, buf[:]))
+	if n > len(buf) {
+		buf = make(Vec[byte], n)
+		n = int(Cpp.goc_chat_apply(chat, model, buf[:]))
+	}
+	if n < 0 {
+		return "", errors("the model has no chat template llama.cpp knows")
+	}
+	return string(buf[:n]), nil
+}
+
+// tokenize turns text into tokens; the template's special tokens
+// (<|im_start|>...) are parsed as such.
+func (m *Model) tokenize(text string) Vec[int32] {
+	vocab := Cpp.llama_model_get_vocab(unsafe(m.model.Raw()))
+	toks := make(Vec[int32], len(text)+8)
+	n := int(Cpp.llama_tokenize(vocab, []const byte(text), toks[:], true, true))
+	if n < 0 {
+		toks = make(Vec[int32], -n)
+		n = int(Cpp.llama_tokenize(vocab, []const byte(text), toks[:], true, true))
+	}
+	toks.Truncate(n)
+	return toks
+}
+
+// Busy reports whether a generation is in progress.
+func (m *const Model) Busy() bool { return !m.smpl.IsNil() }
+
+// Begin starts a generation: it forgets the previous one and reads the
+// prompt.
+func (m *Model) Begin(prompt string, opt Options) error {
+	if m.Busy() {
+		return errors("busy")
+	}
+	ctx := unsafe(m.ctx.Raw())
+	Cpp.goc_llama_reset(ctx)
+	toks := m.tokenize(prompt)
+	m.Input, m.Output, m.Stopped, m.max = len(toks), 0, false, opt.MaxTokens
+	m.pending.Reset()
+	if n := int(Cpp.llama_n_ctx(ctx)); m.Input+m.max > n {
+		return errors("the input (" + itoa(m.Input) + " tokens) and max_output_tokens (" + itoa(m.max) + ") do not fit the context (" + itoa(n) + ")")
+	}
+	if Cpp.goc_llama_decode(ctx, toks[:]) != 0 {
+		return errors("decoding the prompt failed")
+	}
+	m.smpl = unsafe.Of(Cpp.goc_llama_sampler(opt.Temperature, opt.TopP, opt.Seed))
+	return nil
+}
+
+// Next generates until it has a piece of text to hand out, and returns it;
+// nil when the generation is over (Stopped tells why). A character made of
+// several tokens comes out whole.
+func (m *Model) Next() ?string {
+	if m.smpl.IsNil() {
+		return nil
+	}
+	smpl, ctx := unsafe(m.smpl.Raw()), unsafe(m.ctx.Raw())
+	vocab := Cpp.llama_model_get_vocab(unsafe(m.model.Raw()))
+	for m.Output < m.max {
+		tok := Cpp.llama_sampler_sample(smpl, ctx, -1)
+		if Cpp.llama_vocab_is_eog(vocab, tok) {
+			m.Stopped = true
+			break
+		}
+		m.Output++
+		n := int(Cpp.llama_token_to_piece(vocab, tok, m.piece[:], 0, false))
+		if n > 0 {
+			m.pending.Write(m.piece[:min(n, len(m.piece))])
+		}
+		m.one[0] = tok
+		if Cpp.goc_llama_decode(ctx, m.one[:]) != 0 {
+			break
+		}
+		if t := m.pending.String(); len(t) > 0 && completeUTF8(t) {
+			m.pending.Reset()
+			return t
+		}
+	}
+	if m.pending.Len() > 0 {
+		t := m.pending.String()
+		m.pending.Reset()
+		return t
+	}
+	return nil
+}
+
+// End finishes the generation (also one stopped early) and frees its
+// sampler.
+func (m *Model) End() {
+	if !m.smpl.IsNil() {
+		Cpp.llama_sampler_free(unsafe(m.smpl.Raw()))
+		m.smpl = unsafe.FromAddr[Cpp.llama_sampler](0)
+	}
+}
+
+// completeUTF8 reports whether s does not end inside a UTF-8 sequence.
+func completeUTF8(s string) bool {
+	n := len(s)
+	for i := n - 1; i >= 0 && i >= n-4; i-- {
+		c := s[i]
+		if c < 0x80 {
+			return true
+		}
+		if c >= 0xC0 { // the first byte of a sequence: is it all there?
+			need := 2
+			if c >= 0xF0 {
+				need = 4
+			} else if c >= 0xE0 {
+				need = 3
+			}
+			return n-i >= need
+		}
+	}
+	return true
+}

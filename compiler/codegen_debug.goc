@@ -1,0 +1,735 @@
+// DWARF debug metadata emitter for `goc -debug`.
+// Emits LLVM 22 DI metadata compatible with `runtime/goc_lldb.py`.
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+type DebugInfo struct {
+	enabled    bool
+	// linesOnly: line tables and inlining only (DWARF emission kind
+	// LineTablesOnly), no types or variables: what every host build carries
+	// for the location table goc.pcln (Spec34.2). -debug sets it false.
+	linesOnly  bool
+	names      map[int]string // FuncID -> display name (Spec34.3.1)
+	nextID     int
+	buf        strings.Builder
+	cuID       int
+	fileIDs    map[int]int    // AST FileID -> DIFile MD id
+	typeIDs    map[int]int    // TypePool TID -> DIType MD id
+	funcSPs    map[int]int    // FuncID -> DISubprogram MD id
+	emptyExpr  int
+	unitTypeID int
+	curSP      int
+	curLoc     int
+	lastLine   int
+	pclnFiles  string // the !goc.pcln.files operands
+}
+
+func newDebugInfo(enabled bool, linesOnly bool) DebugInfo {
+	return DebugInfo{
+		enabled:    enabled || linesOnly,
+		linesOnly:  linesOnly && !enabled,
+		names:      map[int]string{},
+		nextID:     1,
+		fileIDs:    map[int]int{},
+		typeIDs:    map[int]int{},
+		funcSPs:    map[int]int{},
+		cuID:       -1,
+		emptyExpr:  -1,
+		unitTypeID: -1,
+		curSP:      -1,
+		curLoc:     -1,
+	}
+}
+
+func (d *DebugInfo) allocID() int {
+	id := d.nextID
+	d.nextID++
+	return id
+}
+
+func escapeDIString(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' {
+			b.WriteString("\\\\")
+		} else if c == '"' {
+			b.WriteString("\\\"")
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func (g *Codegen) initDebugCU() {
+	if !g.dbg.enabled {
+		return
+	}
+	// Create DIFile for every loaded source file
+	mainDIFile := -1
+	// goc.pcln names a file by its display path (Spec34.3.2): the
+	// bridge maps each DIFile's directory/filename to it through this list.
+	pclnFiles := ""
+	for fid := 0; fid < len(g.chk.Prog.Tree.Files); fid++ {
+		fpath := g.chk.Prog.Tree.Files[fid].Path
+		dir := filepath.Dir(fpath)
+		base := filepath.Base(fpath)
+		id := g.dbg.allocID()
+		g.dbg.fileIDs[fid] = id
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = !DIFile(filename: \"" + escapeDIString(base) + "\", directory: \"" + escapeDIString(dir) + "\")\n")
+		pair := g.dbg.allocID()
+		g.dbg.buf.WriteString("!" + strconv.Itoa(pair) + " = !{!\"" + escapeDIString(filepath.Join(dir, base)) + "\", !\"" + escapeDIString(g.displayPath(fid)) + "\"}\n")
+		if pclnFiles != "" {
+			pclnFiles += ", "
+		}
+		pclnFiles += "!" + strconv.Itoa(pair)
+		if mainDIFile < 0 {
+			mainDIFile = id
+		}
+	}
+	g.dbg.pclnFiles = pclnFiles
+	if mainDIFile < 0 {
+		mainDIFile = g.dbg.allocID()
+		g.dbg.buf.WriteString("!" + strconv.Itoa(mainDIFile) + " = !DIFile(filename: \"main.goc\", directory: \".\")\n")
+	}
+	g.dbg.cuID = g.dbg.allocID()
+	g.dbg.buf.WriteString("!" + strconv.Itoa(g.dbg.cuID) + " = distinct !DICompileUnit(language: DW_LANG_C_plus_plus_14, file: !" + strconv.Itoa(mainDIFile) + ", producer: \"goc 0.5\", isOptimized: false, runtimeVersion: 0, emissionKind: " + g.dbg.emissionKind() + ")\n")
+	g.dbg.emptyExpr = g.dbg.allocID()
+	g.dbg.buf.WriteString("!" + strconv.Itoa(g.dbg.emptyExpr) + " = !DIExpression()\n")
+	g.dbg.unitTypeID = g.dbg.allocID()
+	g.dbg.buf.WriteString("!" + strconv.Itoa(g.dbg.unitTypeID) + " = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"goc::enum_unit\", file: !" + strconv.Itoa(mainDIFile) + ", size: 8, align: 8, elements: !{})\n")
+}
+
+func (g *const Codegen) diFileFor(fileID int) int {
+	if id, ok := g.dbg.fileIDs[fileID]; ok {
+		return id
+	}
+	return 1
+}
+
+func (g *const Codegen) diTypeName(tid int) string {
+	u := g.chk.TP.Underlying(tid)
+	var ti *const TypeInfo = &g.chk.TP.Types[u]
+	switch u {
+	case TBool:
+		return "bool"
+	case TInt, TInt64:
+		return "long long"
+	case TInt8:
+		return "signed char"
+	case TInt16:
+		return "short"
+	case TInt32:
+		return "int"
+	case TUint, TUint64, TUintptr:
+		return "unsigned long long"
+	case TUint8:
+		return "unsigned char"
+	case TUint16:
+		return "unsigned short"
+	case TUint32:
+		return "unsigned int"
+	case TFloat32:
+		return "float"
+	case TFloat64:
+		return "double"
+	case TString:
+		return "goc::string"
+	}
+	switch ti.Kind {
+	case TKVec:
+		return "goc::Vec<" + g.diTypeName(ti.Elem) + ">"
+	case TKSlice:
+		if ti.IsConst {
+			return "goc::View<" + g.diTypeName(ti.Elem) + ">"
+		}
+		return "goc::Slice<" + g.diTypeName(ti.Elem) + ">"
+	case TKArray:
+		return "goc::FixedArray<" + g.diTypeName(ti.Elem) + ", " + strconv.Itoa(ti.ArrayLen) + ">"
+	case TKOpt:
+		return "goc::Optional<" + g.diTypeName(ti.Elem) + ">"
+	case TKMap:
+		return "goc::Map<" + g.diTypeName(ti.Key) + ", " + g.diTypeName(ti.Elem) + ">"
+	case TKPtr:
+		return g.diTypeName(ti.Elem) + "*"
+	case TKStruct, TKEnum:
+		pkgNS := "main"
+		if ti.PkgID >= 0 && ti.PkgID != g.chk.Prog.MainPkg {
+			pkgNS = g.debugPkgName(ti.PkgID)
+		}
+		return pkgNS + "::" + ti.Name
+	}
+	return "long long"
+}
+
+func (g *Codegen) diType(tid int) int {
+	if id, ok := g.dbg.typeIDs[tid]; ok {
+		return id
+	}
+	g.chk.TP.ComputeLayout(tid)
+	u := g.chk.TP.Underlying(tid)
+	fileMD := 1
+	if g.chk.TP.Types[u].DeclID >= 0 && g.chk.TP.Types[u].DeclID < len(g.chk.Prog.Tree.Decls) {
+		fileMD = g.diFileFor(g.chk.Prog.Tree.Decls[g.chk.TP.Types[u].DeclID].Span.File)
+	}
+	// Pointer-sized members follow the target (4 bytes on 32-bit ARM).
+	pb := g.chk.TP.PtrSize * 8
+
+	// Pre-register placeholder ID to break cycles
+	id := g.dbg.allocID()
+	g.dbg.typeIDs[tid] = id
+
+	switch u {
+	case TBool:
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = !DIBasicType(name: \"bool\", size: 8, encoding: DW_ATE_boolean)\n")
+		return id
+	case TInt, TInt64:
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = !DIBasicType(name: \"long long\", size: 64, encoding: DW_ATE_signed)\n")
+		return id
+	case TInt8:
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = !DIBasicType(name: \"signed char\", size: 8, encoding: DW_ATE_signed_char)\n")
+		return id
+	case TInt16:
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = !DIBasicType(name: \"short\", size: 16, encoding: DW_ATE_signed)\n")
+		return id
+	case TInt32:
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = !DIBasicType(name: \"int\", size: 32, encoding: DW_ATE_signed)\n")
+		return id
+	case TUintptr:
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = !DIBasicType(name: \"uintptr\", size: " + strconv.Itoa(g.chk.TP.UintptrSize*8) + ", encoding: DW_ATE_unsigned)\n")
+		return id
+	case TUint, TUint64:
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = !DIBasicType(name: \"unsigned long long\", size: 64, encoding: DW_ATE_unsigned)\n")
+		return id
+	case TUint8:
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = !DIBasicType(name: \"unsigned char\", size: 8, encoding: DW_ATE_unsigned_char)\n")
+		return id
+	case TUint16:
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = !DIBasicType(name: \"unsigned short\", size: 16, encoding: DW_ATE_unsigned)\n")
+		return id
+	case TUint32:
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = !DIBasicType(name: \"unsigned int\", size: 32, encoding: DW_ATE_unsigned)\n")
+		return id
+	case TFloat32:
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = !DIBasicType(name: \"float\", size: 32, encoding: DW_ATE_float)\n")
+		return id
+	case TFloat64:
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = !DIBasicType(name: \"double\", size: 64, encoding: DW_ATE_float)\n")
+		return id
+	case TString:
+		// Matches runtime/goc_lldb.py `string_summary`: fields `buf_`, `data_`, `len_`
+		u64T := g.diType(TUint64)
+		i64T := g.diType(TInt64)
+		m0 := g.dbg.allocID()
+		m1 := g.dbg.allocID()
+		m2 := g.dbg.allocID()
+		el := g.dbg.allocID()
+		g.dbg.buf.WriteString("!" + strconv.Itoa(m0) + " = !DIDerivedType(tag: DW_TAG_member, name: \"buf_\", scope: !" + strconv.Itoa(id) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(u64T) + ", size: " + strconv.Itoa(pb) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(m1) + " = !DIDerivedType(tag: DW_TAG_member, name: \"data_\", scope: !" + strconv.Itoa(id) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(u64T) + ", size: " + strconv.Itoa(pb) + ", offset: " + strconv.Itoa(pb) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(m2) + " = !DIDerivedType(tag: DW_TAG_member, name: \"len_\", scope: !" + strconv.Itoa(id) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(i64T) + ", size: 64, offset: " + strconv.Itoa(alignTo(2*pb, 64)) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(el) + " = !{!" + strconv.Itoa(m0) + ", !" + strconv.Itoa(m1) + ", !" + strconv.Itoa(m2) + "}\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"goc::string\", file: !" + strconv.Itoa(fileMD) + ", size: " + strconv.Itoa(g.chk.TP.Types[u].Size*8) + ", align: 64, elements: !" + strconv.Itoa(el) + ")\n")
+		return id
+	}
+
+	switch g.chk.TP.Types[u].Kind {
+	case TKPtr, TKUnsafePtr:
+		eMD := g.diType(g.chk.TP.Types[u].Elem)
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !" + strconv.Itoa(eMD) + ", size: " + strconv.Itoa(pb) + ")\n")
+		return id
+	case TKVec:
+		// Matches runtime/goc_lldb.py `VecProvider`: template arg T + `__begin_`, `__size_`, `__cap_`
+		eMD := g.diType(g.chk.TP.Types[u].Elem)
+		u64T := g.diType(TUint64)
+		i64T := g.diType(TInt64)
+		m0 := g.dbg.allocID()
+		m1 := g.dbg.allocID()
+		m2 := g.dbg.allocID()
+		el := g.dbg.allocID()
+		tp0 := g.dbg.allocID()
+		tpl := g.dbg.allocID()
+		g.dbg.buf.WriteString("!" + strconv.Itoa(m0) + " = !DIDerivedType(tag: DW_TAG_member, name: \"__begin_\", scope: !" + strconv.Itoa(id) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(u64T) + ", size: " + strconv.Itoa(pb) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(m1) + " = !DIDerivedType(tag: DW_TAG_member, name: \"__size_\", scope: !" + strconv.Itoa(id) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(i64T) + ", size: 64, offset: " + strconv.Itoa(alignTo(pb, 64)) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(m2) + " = !DIDerivedType(tag: DW_TAG_member, name: \"__cap_\", scope: !" + strconv.Itoa(id) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(i64T) + ", size: 64, offset: " + strconv.Itoa(alignTo(pb, 64)+64) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(el) + " = !{!" + strconv.Itoa(m0) + ", !" + strconv.Itoa(m1) + ", !" + strconv.Itoa(m2) + "}\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(tp0) + " = !DITemplateTypeParameter(name: \"T\", type: !" + strconv.Itoa(eMD) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(tpl) + " = !{!" + strconv.Itoa(tp0) + "}\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"" + escapeDIString(g.diTypeName(u)) + "\", file: !" + strconv.Itoa(fileMD) + ", size: " + strconv.Itoa(g.chk.TP.Types[u].Size*8) + ", align: 64, elements: !" + strconv.Itoa(el) + ", templateParams: !" + strconv.Itoa(tpl) + ")\n")
+		return id
+	case TKSlice:
+		// Matches `SliceProvider`: template arg T + `p_`, `n_`
+		eMD := g.diType(g.chk.TP.Types[u].Elem)
+		u64T := g.diType(TUint64)
+		i64T := g.diType(TInt64)
+		m0 := g.dbg.allocID()
+		m1 := g.dbg.allocID()
+		el := g.dbg.allocID()
+		tp0 := g.dbg.allocID()
+		tpl := g.dbg.allocID()
+		g.dbg.buf.WriteString("!" + strconv.Itoa(m0) + " = !DIDerivedType(tag: DW_TAG_member, name: \"p_\", scope: !" + strconv.Itoa(id) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(u64T) + ", size: " + strconv.Itoa(pb) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(m1) + " = !DIDerivedType(tag: DW_TAG_member, name: \"n_\", scope: !" + strconv.Itoa(id) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(i64T) + ", size: 64, offset: " + strconv.Itoa(alignTo(pb, 64)) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(el) + " = !{!" + strconv.Itoa(m0) + ", !" + strconv.Itoa(m1) + "}\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(tp0) + " = !DITemplateTypeParameter(name: \"T\", type: !" + strconv.Itoa(eMD) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(tpl) + " = !{!" + strconv.Itoa(tp0) + "}\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"" + escapeDIString(g.diTypeName(u)) + "\", file: !" + strconv.Itoa(fileMD) + ", size: " + strconv.Itoa(g.chk.TP.Types[u].Size*8) + ", align: 64, elements: !" + strconv.Itoa(el) + ", templateParams: !" + strconv.Itoa(tpl) + ")\n")
+		return id
+	case TKArray:
+		// Matches `ArrayProvider`: member `v_` of C array `T[N]`
+		eMD := g.diType(g.chk.TP.Types[u].Elem)
+		sr := g.dbg.allocID()
+		arrEl := g.dbg.allocID()
+		arrT := g.dbg.allocID()
+		m0 := g.dbg.allocID()
+		el := g.dbg.allocID()
+		szBits := g.chk.TP.Types[u].Size * 8
+		alBits := g.chk.TP.Types[u].Align * 8
+		g.dbg.buf.WriteString("!" + strconv.Itoa(sr) + " = !DISubrange(count: " + strconv.Itoa(g.chk.TP.Types[u].ArrayLen) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(arrEl) + " = !{!" + strconv.Itoa(sr) + "}\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(arrT) + " = !DICompositeType(tag: DW_TAG_array_type, baseType: !" + strconv.Itoa(eMD) + ", size: " + strconv.Itoa(szBits) + ", elements: !" + strconv.Itoa(arrEl) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(m0) + " = !DIDerivedType(tag: DW_TAG_member, name: \"v_\", scope: !" + strconv.Itoa(id) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(arrT) + ", size: " + strconv.Itoa(szBits) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(el) + " = !{!" + strconv.Itoa(m0) + "}\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"" + escapeDIString(g.diTypeName(u)) + "\", file: !" + strconv.Itoa(fileMD) + ", size: " + strconv.Itoa(szBits) + ", align: " + strconv.Itoa(alBits) + ", elements: !" + strconv.Itoa(el) + ")\n")
+		return id
+	case TKOpt:
+		// Matches `optional_summary`: `__engaged_` (bool, offset 0), `__val_` (T, offset align(T))
+		eMD := g.diType(g.chk.TP.Types[u].Elem)
+		bMD := g.diType(TBool)
+		g.chk.TP.ComputeLayout(g.chk.TP.Types[u].Elem)
+		eSzBits := g.chk.TP.Types[g.chk.TP.Types[u].Elem].Size * 8
+		valOffBits := alignTo(1, g.chk.TP.Types[g.chk.TP.Types[u].Elem].Align) * 8
+		if g.chk.TP.Types[u].IsNicheOpt {
+			valOffBits = 0
+		}
+		engSz := 8
+		if g.chk.TP.Types[u].IsNicheOpt {
+			// The pointer itself says whether there is a value: the whole
+			// of it, not its low byte (0 for a 256-aligned pointer).
+			bMD = g.diType(TUintptr)
+			engSz = g.chk.TP.UintptrSize * 8
+		}
+		m0 := g.dbg.allocID()
+		m1 := g.dbg.allocID()
+		el := g.dbg.allocID()
+		g.dbg.buf.WriteString("!" + strconv.Itoa(m0) + " = !DIDerivedType(tag: DW_TAG_member, name: \"__engaged_\", scope: !" + strconv.Itoa(id) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(bMD) + ", size: " + strconv.Itoa(engSz) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(m1) + " = !DIDerivedType(tag: DW_TAG_member, name: \"__val_\", scope: !" + strconv.Itoa(id) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(eMD) + ", size: " + strconv.Itoa(eSzBits) + ", offset: " + strconv.Itoa(valOffBits) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(el) + " = !{!" + strconv.Itoa(m0) + ", !" + strconv.Itoa(m1) + "}\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"" + escapeDIString(g.diTypeName(u)) + "\", file: !" + strconv.Itoa(fileMD) + ", size: " + strconv.Itoa(g.chk.TP.Types[u].Size*8) + ", align: " + strconv.Itoa(g.chk.TP.Types[u].Align*8) + ", elements: !" + strconv.Itoa(el) + ")\n")
+		return id
+	case TKMap:
+		// Matches updated `MapProvider`: template args <K, V> + member `goc_map_` (uint64_t ptr)
+		kMD := g.diType(g.chk.TP.Types[u].Key)
+		vMD := g.diType(g.chk.TP.Types[u].Elem)
+		u64T := g.diType(TUint64)
+		m0 := g.dbg.allocID()
+		el := g.dbg.allocID()
+		tp0 := g.dbg.allocID()
+		tp1 := g.dbg.allocID()
+		tpl := g.dbg.allocID()
+		g.dbg.buf.WriteString("!" + strconv.Itoa(m0) + " = !DIDerivedType(tag: DW_TAG_member, name: \"goc_map_\", scope: !" + strconv.Itoa(id) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(u64T) + ", size: " + strconv.Itoa(pb) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(el) + " = !{!" + strconv.Itoa(m0) + "}\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(tp0) + " = !DITemplateTypeParameter(name: \"K\", type: !" + strconv.Itoa(kMD) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(tp1) + " = !DITemplateTypeParameter(name: \"V\", type: !" + strconv.Itoa(vMD) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(tpl) + " = !{!" + strconv.Itoa(tp0) + ", !" + strconv.Itoa(tp1) + "}\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"" + escapeDIString(g.diTypeName(u)) + "\", file: !" + strconv.Itoa(fileMD) + ", size: " + strconv.Itoa(pb) + ", align: " + strconv.Itoa(pb) + ", elements: !" + strconv.Itoa(el) + ", templateParams: !" + strconv.Itoa(tpl) + ")\n")
+		return id
+	case TKStruct:
+		mIDs := Vec[string]{}
+		for i := 0; i < len(g.chk.TP.Types[u].Fields); i++ {
+			f := g.chk.TP.Types[u].Fields[i]
+			g.chk.TP.ComputeLayout(f.Type)
+			fMD := g.diType(f.Type)
+			mid := g.dbg.allocID()
+			g.dbg.buf.WriteString("!" + strconv.Itoa(mid) + " = !DIDerivedType(tag: DW_TAG_member, name: \"" + escapeDIString(f.Name) + "\", scope: !" + strconv.Itoa(id) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(fMD) + ", size: " + strconv.Itoa(g.chk.TP.Types[f.Type].Size*8) + ", offset: " + strconv.Itoa(f.Offset*8) + ")\n")
+			mIDs = append(mIDs, "!"+strconv.Itoa(mid))
+		}
+		el := g.dbg.allocID()
+		g.dbg.buf.WriteString("!" + strconv.Itoa(el) + " = !{" + strings.Join(mIDs, ", ") + "}\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"" + escapeDIString(g.diTypeName(u)) + "\", file: !" + strconv.Itoa(fileMD) + ", size: " + strconv.Itoa(g.chk.TP.Types[u].Size*8) + ", align: " + strconv.Itoa(g.chk.TP.Types[u].Align*8) + ", elements: !" + strconv.Itoa(el) + ")\n")
+		return id
+	case TKEnum:
+		// Matches `is_enum` + `enum_summary` in runtime/goc_lldb.py!
+		// Outer struct has member `goc_e` of template struct `goc::Enum<P0, P1, ...>`
+		// containing `tag_` (offset 0) and `buf_` (offset PayloadOff).
+		u8T := g.diType(TUint8)
+		storID := g.dbg.allocID()
+		tpIDs := Vec[string]{}
+		for i := 0; i < len(g.chk.TP.Types[u].Variants); i++ {
+			pt := g.chk.TP.Types[u].Variants[i].Payload
+			pMD := g.dbg.unitTypeID
+			if pt != TInvalid && pt != TVoid {
+				pMD = g.diType(pt)
+			}
+			tp := g.dbg.allocID()
+			g.dbg.buf.WriteString("!" + strconv.Itoa(tp) + " = !DITemplateTypeParameter(name: \"V" + strconv.Itoa(i) + "\", type: !" + strconv.Itoa(pMD) + ")\n")
+			tpIDs = append(tpIDs, "!"+strconv.Itoa(tp))
+		}
+		tpl := g.dbg.allocID()
+		g.dbg.buf.WriteString("!" + strconv.Itoa(tpl) + " = !{" + strings.Join(tpIDs, ", ") + "}\n")
+		mTag := g.dbg.allocID()
+		bufBytes := g.chk.TP.Types[u].PayloadSize
+		if bufBytes < 1 {
+			bufBytes = 1
+		}
+		sr := g.dbg.allocID()
+		arrEl := g.dbg.allocID()
+		bufArr := g.dbg.allocID()
+		mBuf := g.dbg.allocID()
+		storEl := g.dbg.allocID()
+		g.dbg.buf.WriteString("!" + strconv.Itoa(mTag) + " = !DIDerivedType(tag: DW_TAG_member, name: \"tag_\", scope: !" + strconv.Itoa(storID) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(u8T) + ", size: 8)\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(sr) + " = !DISubrange(count: " + strconv.Itoa(bufBytes) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(arrEl) + " = !{!" + strconv.Itoa(sr) + "}\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(bufArr) + " = !DICompositeType(tag: DW_TAG_array_type, baseType: !" + strconv.Itoa(u8T) + ", size: " + strconv.Itoa(bufBytes*8) + ", elements: !" + strconv.Itoa(arrEl) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(mBuf) + " = !DIDerivedType(tag: DW_TAG_member, name: \"buf_\", scope: !" + strconv.Itoa(storID) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(bufArr) + ", size: " + strconv.Itoa(bufBytes*8) + ", offset: " + strconv.Itoa(g.chk.TP.Types[u].PayloadOff*8) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(storEl) + " = !{!" + strconv.Itoa(mTag) + ", !" + strconv.Itoa(mBuf) + "}\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(storID) + " = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"goc::EnumStorage\", file: !" + strconv.Itoa(fileMD) + ", size: " + strconv.Itoa(g.chk.TP.Types[u].Size*8) + ", align: " + strconv.Itoa(g.chk.TP.Types[u].Align*8) + ", elements: !" + strconv.Itoa(storEl) + ", templateParams: !" + strconv.Itoa(tpl) + ")\n")
+
+		mGe := g.dbg.allocID()
+		el := g.dbg.allocID()
+		g.dbg.buf.WriteString("!" + strconv.Itoa(mGe) + " = !DIDerivedType(tag: DW_TAG_member, name: \"goc_e\", scope: !" + strconv.Itoa(id) + ", file: !" + strconv.Itoa(fileMD) + ", baseType: !" + strconv.Itoa(storID) + ", size: " + strconv.Itoa(g.chk.TP.Types[u].Size*8) + ")\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(el) + " = !{!" + strconv.Itoa(mGe) + "}\n")
+		g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"" + escapeDIString(g.diTypeName(u)) + "\", file: !" + strconv.Itoa(fileMD) + ", size: " + strconv.Itoa(g.chk.TP.Types[u].Size*8) + ", align: " + strconv.Itoa(g.chk.TP.Types[u].Align*8) + ", elements: !" + strconv.Itoa(el) + ")\n")
+
+		// Emit exported enum variant names table `goc_enum_names_<pkg>_<Name>`
+		pkgTag := "main"
+		if g.chk.TP.Types[u].PkgID >= 0 && g.chk.TP.Types[u].PkgID != g.chk.Prog.MainPkg {
+			pkgTag = g.debugPkgName(g.chk.TP.Types[u].PkgID)
+		}
+		var namesBuf strings.Builder
+		totalBytes := 0
+		for i := 0; i < len(g.chk.TP.Types[u].Variants); i++ {
+			vn := g.chk.TP.Types[u].Variants[i].Name
+			namesBuf.WriteString(vn)
+			namesBuf.WriteString("\\00")
+			totalBytes += len(vn) + 1
+		}
+		// An empty name ends the table, so readers stop at a double NUL.
+		namesBuf.WriteString("\\00")
+		totalBytes++
+		// Once per enum: a named type of it (`type F Shape`) and each
+		// instance of a generic enum share the table.
+		namesSym := "goc_enum_names_" + pkgTag + "_" + g.chk.TP.Types[u].Name
+		if !g.emittedExterns[namesSym] {
+			g.emittedExterns[namesSym] = true
+			g.constBuf.WriteString("@" + namesSym + " = constant [" + strconv.Itoa(totalBytes) + " x i8] c\"" + namesBuf.String() + "\", align 1\n")
+		}
+		return id
+	}
+
+	g.dbg.buf.WriteString("!" + strconv.Itoa(id) + " = !DIBasicType(name: \"long long\", size: 64, encoding: DW_ATE_signed)\n")
+	return id
+}
+
+func (g *Codegen) beginDebugFunc(fid int) int {
+	if !g.dbg.enabled {
+		return -1
+	}
+	fileMD := g.diFileFor(g.chk.Funcs[fid].FileID)
+	line := 1
+	if g.chk.Funcs[fid].DeclID != NoNode {
+		line = g.chk.Prog.Tree.Decls[g.chk.Funcs[fid].DeclID].Span.Line
+		if line < 1 {
+			line = 1
+		}
+	}
+	subTyEl := g.dbg.allocID()
+	subTy := g.dbg.allocID()
+	spID := g.dbg.allocID()
+	// The result's type (null for none or several), then the receiver's
+	// and the parameters'. Line tables need none of them.
+	sig := "null"
+	if g.dbg.linesOnly {
+		// nothing: !{null}
+	} else if len(g.chk.Funcs[fid].ResultTypes) == 1 {
+		sig = "!" + strconv.Itoa(g.diType(g.chk.Funcs[fid].ResultTypes[0]))
+	}
+	if g.chk.Funcs[fid].RecvType != TInvalid && !g.dbg.linesOnly {
+		rt := g.chk.Funcs[fid].RecvType
+		if g.chk.Funcs[fid].RecvIsPtr {
+			rt = g.chk.TP.Ptr(g.chk.Funcs[fid].RecvType, false)
+		}
+		sig += ", !" + strconv.Itoa(g.diType(rt))
+	}
+	for ptI, ptN := 0, len(g.chk.Funcs[fid].ParamTypes); ptI < ptN && !g.dbg.linesOnly; ptI++ {
+		pt := g.chk.Funcs[fid].ParamTypes[ptI]
+		sig += ", !" + strconv.Itoa(g.diType(pt))
+	}
+	g.dbg.buf.WriteString("!" + strconv.Itoa(subTyEl) + " = !{" + sig + "}\n")
+	g.dbg.buf.WriteString("!" + strconv.Itoa(subTy) + " = !DISubroutineType(types: !" + strconv.Itoa(subTyEl) + ")\n")
+	dname := g.funcDisplayName(fid)
+	g.dbg.buf.WriteString("!" + strconv.Itoa(spID) + " = distinct !DISubprogram(name: \"" + escapeDIString(dname) + "\", linkageName: \"" + escapeDIString(g.chk.Funcs[fid].LinkName) + "\", scope: !" + strconv.Itoa(fileMD) + ", file: !" + strconv.Itoa(fileMD) + ", line: " + strconv.Itoa(line) + ", type: !" + strconv.Itoa(subTy) + ", scopeLine: " + strconv.Itoa(line) + ", spFlags: DISPFlagDefinition, unit: !" + strconv.Itoa(g.dbg.cuID) + ")\n")
+	g.dbg.funcSPs[fid] = spID
+	g.dbg.curSP = spID
+	g.dbg.lastLine = line
+	g.dbg.curLoc = g.makeDebugLoc(line, 1)
+	return spID
+}
+
+func (g *Codegen) makeDebugLoc(line int, col int) int {
+	if !g.dbg.enabled || g.dbg.curSP < 0 {
+		return -1
+	}
+	if line < 1 {
+		line = 1
+	}
+	if col < 1 {
+		col = 1
+	}
+	locID := g.dbg.allocID()
+	g.dbg.buf.WriteString("!" + strconv.Itoa(locID) + " = !DILocation(line: " + strconv.Itoa(line) + ", column: " + strconv.Itoa(col) + ", scope: !" + strconv.Itoa(g.dbg.curSP) + ")\n")
+	return locID
+}
+
+func (g *Codegen) emitDebugLocalVar(lid int, slot string, ml MirLocal, fileID int) {
+	if !g.dbg.enabled || g.dbg.linesOnly || g.dbg.curSP < 0 || ml.Name == "" || ml.Name == "_" {
+		return
+	}
+	fileMD := g.diFileFor(fileID)
+	line := ml.Span.Line
+	if line < 1 {
+		line = g.dbg.lastLine
+	}
+	tyMD := g.diType(ml.Type)
+	lvID := g.dbg.allocID()
+	argAttr := ""
+	if ml.IsParam {
+		// Parameters are numbered from 1 in declaration order.
+		n := 0
+		var locals *const Vec[MirLocal] = &g.mir.Funcs[g.curFunc].Locals
+		for i := 0; i <= lid && i < len(locals); i++ {
+			if locals[i].IsParam {
+				n++
+			}
+		}
+		argAttr = ", arg: " + strconv.Itoa(n)
+	}
+	g.dbg.buf.WriteString("!" + strconv.Itoa(lvID) + " = !DILocalVariable(name: \"" + escapeDIString(ml.Name) + "\"" + argAttr + ", scope: !" + strconv.Itoa(g.dbg.curSP) + ", file: !" + strconv.Itoa(fileMD) + ", line: " + strconv.Itoa(line) + ", type: !" + strconv.Itoa(tyMD) + ")\n")
+	locID := g.makeDebugLoc(line, 1)
+	g.entryBuf.WriteString("    #dbg_declare(ptr " + slot + ", !" + strconv.Itoa(lvID) + ", !" + strconv.Itoa(g.dbg.emptyExpr) + ", !" + strconv.Itoa(locID) + ")\n")
+}
+
+// finishDebugModule appends the module's debug metadata to g.buf.
+func (g *Codegen) finishDebugModule() {
+	if !g.dbg.enabled {
+		return
+	}
+	f1 := g.dbg.allocID()
+	f2 := g.dbg.allocID()
+	g.buf.WriteString("!llvm.dbg.cu = !{!" + strconv.Itoa(g.dbg.cuID) + "}\n")
+	g.buf.WriteString("!goc.pcln.files = !{" + g.dbg.pclnFiles + "}\n")
+	g.buf.WriteString("!llvm.module.flags = !{!" + strconv.Itoa(f1) + ", !" + strconv.Itoa(f2) + "}\n")
+	g.buf.WriteString("!" + strconv.Itoa(f1) + " = !{i32 7, !\"Dwarf Version\", i32 4}\n")
+	g.buf.WriteString("!" + strconv.Itoa(f2) + " = !{i32 2, !\"Debug Info Version\", i32 3}\n")
+	g.buf.WriteString(g.dbg.buf.String())
+}
+
+// debugPkgName names a package in debug info: its last path element, then
+// an FNV-1a hash of its import path, which goc_lldb.py also uses to find the
+// package's enum name tables.
+func (g *const Codegen) debugPkgName(pid int) string {
+	path := g.chk.Prog.Packages[pid].ImportPath
+	h := 2166136261
+	for i := 0; i < len(path); i++ {
+		h = ((h ^ int(path[i])) * 16777619) % 4294967296
+	}
+	base := path
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i] == '/' {
+			base = path[i+1:]
+			break
+		}
+	}
+	var b strings.Builder
+	for i := 0; i < len(base); i++ {
+		ch := base[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
+			b.WriteByte(ch)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	b.WriteString("_")
+	hex := "0123456789abcdef"
+	v := h % 16777216
+	for shift := 20; shift >= 0; shift -= 4 {
+		b.WriteByte(hex[(v>>shift)&15])
+	}
+	return b.String()
+}
+
+func (d *const DebugInfo) emissionKind() string {
+	if d.linesOnly {
+		return "LineTablesOnly"
+	}
+	return "FullDebug"
+}
+
+// displayPath is how tracebacks and profiles name a source file (Spec34.3.2): the standard library's as std/<import path>/<file>, a module
+// package's as <import path>/<file>, the main package's relative to the
+// current directory when it lies below it, else by its base name. Never
+// the build machine's absolute path.
+func (g *const Codegen) displayPath(fileID int) string {
+	fpath := g.chk.Prog.Tree.Files[fileID].Path
+	if testStageDir != "" && strings.HasPrefix(fpath, testStageDir) || testStageDir != "" && !filepath.IsAbs(fpath) && strings.Contains(fpath, filepath.Base(testStageDir)) {
+		// goc test's copy of a package file: the file it was copied from
+		// (zz_test_x.goc is x_test.goc, testmode.goc copyTestPackage).
+		b := filepath.Base(fpath)
+		if strings.HasPrefix(b, "zz_test_") {
+			b = strings.TrimSuffix(b[len("zz_test_"):], ".goc") + "_test.goc"
+		}
+		fpath = filepath.Join(testSourceDir, b)
+	}
+	base := filepath.Base(fpath)
+	for pi := 0; pi < len(g.chk.Prog.Packages); pi++ {
+		var pkg *const LoadedPkg = &g.chk.Prog.Packages[pi]
+		for _, f := range pkg.FileIDs {
+			if f != fileID {
+				continue
+			}
+			if pkg.IsStd {
+				return "std/" + pkg.ImportPath + "/" + base
+			}
+			if pkg.ImportPath != "" && pkg.ImportPath != "main" {
+				return pkg.ImportPath + "/" + base
+			}
+		}
+	}
+	if abs, err := filepath.Abs(fpath); err == nil {
+		if wd, werr := os.Getwd(); werr == nil {
+			if rel, rerr := filepath.Rel(wd, abs); rerr == nil && !strings.HasPrefix(rel, "..") {
+				return rel
+			}
+		}
+	}
+	return base
+}
+
+// funcDisplayName is a function's goc spelling (Spec34.3.1):
+// pkg.Func, pkg.Type.Method, pkg.(*Type).Method, pkg.Func[int, string]
+// for an instance, the enclosing function's name and .funcN for a closure.
+func (g *Codegen) funcDisplayName(fid int) string {
+	if n, ok := g.dbg.names[fid]; ok {
+		return n
+	}
+	var f *const FuncInfo = &g.chk.Funcs[fid]
+	name := ""
+	if strings.HasPrefix(f.Name, "$closure") || strings.HasPrefix(f.Name, "$defclosure") {
+		name = g.closureDisplayName(fid)
+	} else {
+		pkg := "main"
+		if f.PkgID >= 0 && f.PkgID < len(g.chk.Prog.Packages) {
+			pkg = g.chk.Prog.Packages[f.PkgID].ImportPath
+		}
+		if pkg == "" {
+			pkg = "main"
+		}
+		if pkg == "main" && testPkgName != "" && f.DeclID >= 0 && f.DeclID < len(g.chk.Prog.Tree.Decls) {
+			// A test binary is package main; the package under test keeps
+			// its own name (the generated test main does not).
+			if sf := g.chk.Prog.Tree.Decls[f.DeclID].Span.File; sf >= 0 && sf < len(g.chk.Prog.Tree.Files) && filepath.Base(g.chk.Prog.Tree.Files[sf].Path) != "zz_testmain.goc" {
+				pkg = testPkgName
+			}
+		}
+		name = pkg + "."
+		if f.RecvBaseType != TInvalid && f.RecvBaseType >= 0 {
+			recv := g.chk.TP.Types[f.RecvBaseType].Name
+			if i := strings.LastIndex(recv, "."); i >= 0 && !strings.Contains(recv, "[") {
+				recv = recv[i+1:]
+			}
+			if len(f.RecvTypeArgs) > 0 {
+				// An instance's internal name (Frame_168): the declared one.
+				if did := g.chk.TP.Types[f.RecvBaseType].DeclID; did >= 0 && did < len(g.chk.Prog.Tree.Decls) && g.chk.Prog.Tree.Decls[did].Name != "" {
+					recv = g.chk.Prog.Tree.Decls[did].Name
+				}
+				recv += "[" + g.typeArgList(&f.RecvTypeArgs) + "]"
+			}
+			if f.RecvIsPtr && g.recvIsConstPtr(f.DeclID) {
+				name += "(*const " + recv + ")."
+			} else if f.RecvIsPtr {
+				name += "(*" + recv + ")."
+			} else {
+				name += recv + "."
+			}
+		}
+		name += f.Name
+		if len(f.TypeArgs) > 0 {
+			name += "[" + g.typeArgList(&f.TypeArgs) + "]"
+		}
+	}
+	g.dbg.names[fid] = name
+	return name
+}
+
+// recvIsConstPtr: the method declared by decl did has a *const receiver
+// (generic instances keep their template's declaration).
+func (g *const Codegen) recvIsConstPtr(did int) bool {
+	if did < 0 || did >= len(g.chk.Prog.Tree.Decls) {
+		return false
+	}
+	rt := g.chk.Prog.Tree.Decls[did].RecvType
+	return rt != NoNode && g.chk.Prog.Tree.Types[rt].Kind == TyConstPtr
+}
+
+func (g *const Codegen) typeArgList(args *const Vec[int]) string {
+	out := ""
+	for i := 0; i < len(args); i++ {
+		if i > 0 {
+			out += ", "
+		}
+		out += g.displayTypeName(args[i])
+	}
+	return out
+}
+
+// displayTypeName: a type as a report spells it; an anonymous struct is
+// struct{} or struct{...} rather than its internal name.
+func (g *const Codegen) displayTypeName(t int) string {
+	if t >= 0 && t < len(g.chk.TP.Types) && strings.HasPrefix(g.chk.TP.Types[t].Name, "$anon_struct") {
+		if len(g.chk.TP.Types[t].Fields) == 0 {
+			return "struct{}"
+		}
+		return "struct{...}"
+	}
+	return g.chk.TP.TypeName(t)
+}
+
+// closureDisplayName: the enclosing function's name, then .func<n> for the
+// n-th function literal in it (as Go names them).
+func (g *Codegen) closureDisplayName(fid int) string {
+	for ci := 0; ci < len(g.chk.Closures); ci++ {
+		if g.chk.Closures[ci].FuncID != fid {
+			continue
+		}
+		encl := g.chk.Closures[ci].EnclFunc
+		n := 0
+		for cj := 0; cj <= ci; cj++ {
+			if g.chk.Closures[cj].EnclFunc == encl {
+				n++
+			}
+		}
+		if encl >= 0 && encl < len(g.chk.Funcs) {
+			return g.funcDisplayName(encl) + ".func" + strconv.Itoa(n)
+		}
+		return "func" + strconv.Itoa(n)
+	}
+	return g.chk.Funcs[fid].Name
+}
+
+// goc test builds a package from copies in a staging directory, renamed
+// package main (testmode.goc). Reports name the originals (Spec34.3).
+var testStageDir string
+var testSourceDir string
+var testPkgName string
+
+// SetTestDisplay is set once by goc test, before the package is compiled.
+func SetTestDisplay(stage string, source string, pkg string) {
+	unsafe(testStageDir) = stage
+	unsafe(testSourceDir) = source
+	unsafe(testPkgName) = pkg
+}

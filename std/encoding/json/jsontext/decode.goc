@@ -1,0 +1,842 @@
+package jsontext
+
+import (
+	"io"
+)
+
+// Decoder is a streaming decoder for raw JSON tokens and values. It is used
+// to read a stream of top-level JSON values, each separated by optional
+// whitespace characters.
+//
+// In goc NewDecoder returns the Decoder by value; it borrows the
+// io.Reader it reads from.
+type Decoder struct {
+	st         state
+	opts       Options
+	rd         ?*io.Reader
+	buf        Vec[byte]
+	chunk      Vec[byte]
+	baseOffset int64
+	prevStart  int
+	prevEnd    int
+	peekPos    int   // non-zero if valid offset into buf for start of next token
+	peekErr    error // implies peekPos is -1
+}
+
+// NewDecoder constructs a new streaming decoder reading from r.
+func NewDecoder(r *io.Reader, opts ...Options) Decoder from r {
+	var d Decoder
+	d.st.reset()
+	d.opts.join(opts)
+	d.rd = r
+	return d
+}
+
+// newBufferedDecoder returns a Decoder reading the complete input b.
+func newBufferedDecoder(b []const byte, opts []const Options) Decoder from b {
+	var d Decoder
+	d.st.reset()
+	d.opts.join(opts)
+	d.buf = append(d.buf, b...)
+	return d
+}
+
+// NewBufferedDecoder returns a Decoder over the complete input b
+// (for encoding/json and encoding/json/v2).
+func (exporter) NewBufferedDecoder(b []const byte, opts ...Options) Decoder from b {
+	return newBufferedDecoder(b, opts)
+}
+
+// Reset resets a decoder such that it is reading afresh from r and
+// configured with the provided options.
+func (d *Decoder) Reset(move r *io.Reader, opts ...Options) {
+	d.st.reset()
+	d.opts = Options{}
+	d.opts.join(opts)
+	d.rd = r
+	d.buf = Vec[byte]{}
+	d.baseOffset = 0
+	d.prevStart = 0
+	d.prevEnd = 0
+	d.peekPos = 0
+	d.peekErr = nil
+}
+
+// Options returns the options used to construct the decoder.
+func (d *const Decoder) Options() Options {
+	return d.opts
+}
+
+// SetFlag sets a flag bit in the decoder's options (for encoding/json).
+func (d *Decoder) SetFlag(f uint64, v bool) {
+	d.opts.flags.Set(f, v)
+}
+
+// Flag reports a flag bit of the decoder's options (for encoding/json).
+func (d *const Decoder) Flag(f uint64) bool {
+	return d.opts.flags.Get(f)
+}
+
+// fetch reads at least 1 byte from the underlying io.Reader. It returns
+// io.ErrUnexpectedEOF if zero bytes were read and io.EOF was seen.
+func (d *Decoder) fetch() error {
+	if d.rd == nil {
+		return io.ErrUnexpectedEOF
+	}
+	d.st.Names.materialize(d.buf[:], d.baseOffset)
+	// Discard the bytes before the previous token.
+	if d.prevStart > 0 {
+		n := copy(d.buf[:], d.buf[d.prevStart:])
+		d.buf = truncBytes(d.buf, n)
+		d.baseOffset += int64(d.prevStart)
+		d.prevEnd -= d.prevStart
+		if d.peekPos > 0 {
+			d.peekPos -= d.prevStart
+		}
+		d.prevStart = 0
+	}
+	size := 4096
+	if len(d.buf) > size {
+		size = len(d.buf)
+	}
+	if len(d.chunk) < size {
+		d.chunk = make(Vec[byte], size)
+	}
+	r := d.rd
+	for {
+		n, err := r.Read(d.chunk[:size])
+		if n > 0 {
+			d.buf = append(d.buf, d.chunk[:n]...)
+			return nil
+		}
+		if err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return new(ioError{action: "read", err: err})
+		}
+	}
+}
+
+func (d *const Decoder) needMore(pos int) bool { return pos == len(d.buf) }
+
+func (d *const Decoder) previousOffsetEnd() int64 { return d.baseOffset + int64(d.prevEnd) }
+
+func (d *const Decoder) unreadBuffer() []const byte { return d.buf[d.prevEnd:] }
+
+// appendStackPointer appends the JSON pointer of the current position.
+func (d *Decoder) appendStackPointer(move b Vec[byte], where int) Vec[byte] {
+	d.st.Names.materialize(d.buf[:], d.baseOffset)
+	return d.st.appendStackPointer(b, where)
+}
+
+// wrapErr wraps err in a SyntacticError at buffer position pos.
+func (d *Decoder) wrapErr(move err error, pos int, where int) error {
+	if err == io.EOF || isIOError(err) {
+		return err
+	}
+	offset := d.baseOffset + int64(pos)
+	ptr := d.appendStackPointer(Vec[byte]{}, where)
+	if ps := errors_asSuffix(err); ps.rev != "" || ps.err != nil {
+		ptr = appendReversed(ptr, ps.rev)
+		err = ps.err
+	}
+	if err == errMismatchDelim {
+		w := "at start of value"
+		if d.st.Tokens.depth > 0 && d.st.Tokens.Last.Length() > 0 {
+			if d.st.Tokens.Last.isArray() {
+				w = "after array element (expecting ',' or ']')"
+				p := Pointer(string(ptr)).Parent()
+				ptr = Vec[byte]{}
+				ptr = append(ptr, string(p)...)
+			} else {
+				w = "after object value (expecting ',' or '}')"
+				p := Pointer(string(ptr)).Parent()
+				ptr = Vec[byte]{}
+				ptr = append(ptr, string(p)...)
+			}
+		}
+		err = newInvalidCharacterError(d.buf[pos:], w)
+	}
+	return finishSyntacticError(err, offset, ptr[:], d.opts.flags.Get(fReportErrorsWithLegacySemantics))
+}
+
+// PeekKind retrieves the next token kind, but does not advance the read
+// offset. It returns 0 if an error occurs. Any such error is cached until
+// the next read call and it is the caller's responsibility to eventually
+// follow up a PeekKind call with a read call.
+func (d *Decoder) PeekKind() Kind {
+	if d.peekPos > 0 {
+		return Kind(d.buf[d.peekPos]).normalize()
+	}
+	var err error
+	pos := d.prevEnd
+	pos += consumeWhitespace(d.buf[pos:])
+	if d.needMore(pos) {
+		pos, err = d.consumeWS(pos)
+		if err != nil {
+			if err == io.ErrUnexpectedEOF && d.st.Tokens.Depth() == 1 {
+				err = io.EOF
+			}
+			d.peekPos = -1
+			d.peekErr = d.wrapErr(err, pos, 0)
+			return KindInvalid
+		}
+	}
+	var delim byte
+	c := d.buf[pos]
+	if c == ':' || c == ',' {
+		delim = c
+		pos += 1
+		pos += consumeWhitespace(d.buf[pos:])
+		if d.needMore(pos) {
+			pos, err = d.consumeWS(pos)
+			if err != nil {
+				err = d.wrapErr(err, pos, 0)
+				d.peekPos = -1
+				d.peekErr = d.checkDelimBeforeIOError(delim, err)
+				return KindInvalid
+			}
+		}
+	}
+	next := Kind(d.buf[pos]).normalize()
+	if d.st.Tokens.needDelim(next) != delim {
+		d.peekPos = -1
+		d.peekErr = d.checkDelim(delim, next)
+		return KindInvalid
+	}
+	d.peekPos = pos
+	d.peekErr = nil
+	return next
+}
+
+func (d *Decoder) checkDelimBeforeIOError(delim byte, err error) error {
+	next := Kind('"')
+	if d.st.Tokens.needDelim(next) != delim {
+		return d.checkDelim(delim, next)
+	}
+	return err
+}
+
+func (d *Decoder) checkDelim(delim byte, next Kind) error {
+	where := "at start of value"
+	nd := d.st.Tokens.needDelim(next)
+	if nd == delim {
+		return nil
+	}
+	if nd == ':' {
+		where = "after object name (expecting ':')"
+	} else if nd == ',' {
+		if d.st.Tokens.Last.isObject() {
+			where = "after object value (expecting ',' or '}')"
+		} else {
+			where = "after array element (expecting ',' or ']')"
+		}
+	}
+	pos := d.prevEnd
+	pos += consumeWhitespace(d.buf[pos:])
+	err := newInvalidCharacterError(d.buf[pos:], where)
+	return d.wrapErr(err, pos, 0)
+}
+
+// SkipValue is semantically equivalent to calling ReadValue and discarding
+// the result except that memory is not wasted trying to hold the entire
+// result.
+func (d *Decoder) SkipValue() error {
+	k := d.PeekKind()
+	if k == '{' || k == '[' {
+		depth := d.st.Tokens.Depth()
+		for {
+			_, err := d.ReadToken()
+			if err != nil {
+				return err
+			}
+			if depth >= d.st.Tokens.Depth() {
+				return nil
+			}
+		}
+	}
+	_, _, err := d.ReadRawValue()
+	return err
+}
+
+// beginRead positions at the start of the next token, checking delimiters.
+func (d *Decoder) beginRead() (int, Kind, error) {
+	var err error
+	pos := d.peekPos
+	if pos != 0 {
+		if d.peekErr != nil {
+			e := d.peekErr
+			d.peekPos = 0
+			d.peekErr = nil
+			return 0, KindInvalid, e
+		}
+		d.peekPos = 0
+		return pos, Kind(d.buf[pos]).normalize(), nil
+	}
+	pos = d.prevEnd
+	pos += consumeWhitespace(d.buf[pos:])
+	if d.needMore(pos) {
+		pos, err = d.consumeWS(pos)
+		if err != nil {
+			if err == io.ErrUnexpectedEOF && d.st.Tokens.Depth() == 1 {
+				err = io.EOF
+			}
+			return 0, KindInvalid, d.wrapErr(err, pos, 0)
+		}
+	}
+	var delim byte
+	c := d.buf[pos]
+	if c == ':' || c == ',' {
+		delim = c
+		pos += 1
+		pos += consumeWhitespace(d.buf[pos:])
+		if d.needMore(pos) {
+			pos, err = d.consumeWS(pos)
+			if err != nil {
+				err = d.wrapErr(err, pos, 0)
+				return 0, KindInvalid, d.checkDelimBeforeIOError(delim, err)
+			}
+		}
+	}
+	next := Kind(d.buf[pos]).normalize()
+	if d.st.Tokens.needDelim(next) != delim {
+		return 0, KindInvalid, d.checkDelim(delim, next)
+	}
+	return pos, next, nil
+}
+
+// noteName records a just-read object name at buf[start:pos] and checks
+// for duplicates.
+func (d *Decoder) noteName(start int, pos int, verbatim bool) error {
+	if d.st.Tokens.Last.NeedObjectName() {
+		if !d.opts.flags.Get(fAllowDuplicateNames) {
+			if !d.st.Tokens.Last.isValidNamespace() {
+				return errInvalidNamespace
+			}
+			if d.st.Tokens.Last.isActiveNamespace() {
+				name := d.buf[start:pos]
+				var s string
+				if verbatim {
+					s = string(name[1 : len(name)-1])
+				} else {
+					s = unquoteString(name, false)
+				}
+				if !d.st.lastNamespace().insert(s) {
+					return wrapWithObjectName(ErrDuplicateName, name)
+				}
+			}
+		}
+		d.st.Names.replaceLastQuoted(d.baseOffset+int64(start), pos-start)
+	}
+	return nil
+}
+
+// ReadToken reads the next Token, advancing the read offset. The returned
+// token is only valid until the next Peek, Read, or Skip call (in goc it
+// owns its text and stays valid). It returns io.EOF if there are no more
+// tokens.
+func (d *Decoder) ReadToken() (Token, error) {
+	pos, next, err := d.beginRead()
+	if err != nil {
+		return Token{}, err
+	}
+	switch next {
+	case 'n', 'f', 't':
+		lit := "null"
+		if next == 'f' {
+			lit = "false"
+		} else if next == 't' {
+			lit = "true"
+		}
+		if hasLiteral(d.buf[pos:], lit) {
+			pos += len(lit)
+		} else {
+			pos, err = d.consumeLit(pos, lit)
+			if err != nil {
+				return Token{}, d.wrapErr(err, pos, 1)
+			}
+		}
+		if err = d.st.Tokens.appendLiteral(); err != nil {
+			return Token{}, d.wrapErr(err, pos-len(lit), 1)
+		}
+		d.prevStart = pos
+		d.prevEnd = pos
+		if next == 'n' {
+			return Null, nil
+		} else if next == 'f' {
+			return False, nil
+		}
+		return True, nil
+	case '"':
+		var flags valueFlags
+		n := consumeSimpleString(d.buf[pos:])
+		if n == 0 {
+			old := d.baseOffset + int64(pos)
+			pos, err = d.consumeStr(&flags, pos)
+			n = int(d.baseOffset + int64(pos) - old)
+			if err != nil {
+				return Token{}, d.wrapErr(err, pos, 1)
+			}
+		} else {
+			pos += n
+		}
+		if err = d.noteName(pos-n, pos, flags.isVerbatim()); err != nil {
+			return Token{}, d.wrapErr(err, pos-n, 1)
+		}
+		if err = d.st.Tokens.appendString(); err != nil {
+			return Token{}, d.wrapErr(err, pos-n, 1)
+		}
+		d.prevStart = pos - n
+		d.prevEnd = pos
+		return Token{raw: string(d.buf[pos-n : pos])}, nil
+	case '0':
+		n := consumeSimpleNumber(d.buf[pos:])
+		if n == 0 || d.needMore(pos+n) {
+			old := d.baseOffset + int64(pos)
+			pos, err = d.consumeNum(pos)
+			n = int(d.baseOffset + int64(pos) - old)
+			if err != nil {
+				return Token{}, d.wrapErr(err, pos, 1)
+			}
+		} else {
+			pos += n
+		}
+		if err = d.st.Tokens.appendNumber(); err != nil {
+			return Token{}, d.wrapErr(err, pos-n, 1)
+		}
+		d.prevStart = pos - n
+		d.prevEnd = pos
+		return Token{raw: string(d.buf[pos-n : pos])}, nil
+	case '{':
+		if err = d.st.Tokens.pushObject(); err != nil {
+			return Token{}, d.wrapErr(err, pos, 1)
+		}
+		d.st.Names.push()
+		if !d.opts.flags.Get(fAllowDuplicateNames) {
+			d.st.pushNamespace()
+		}
+		d.opts.flags.Clear(fTagFlags)
+		pos += 1
+		d.prevStart = pos
+		d.prevEnd = pos
+		return BeginObject, nil
+	case '}':
+		if err = d.st.Tokens.popObject(); err != nil {
+			return Token{}, d.wrapErr(err, pos, 1)
+		}
+		d.st.Names.pop()
+		if !d.opts.flags.Get(fAllowDuplicateNames) {
+			d.st.popNamespace()
+		}
+		pos += 1
+		d.prevStart = pos
+		d.prevEnd = pos
+		return EndObject, nil
+	case '[':
+		if err = d.st.Tokens.pushArray(); err != nil {
+			return Token{}, d.wrapErr(err, pos, 1)
+		}
+		d.opts.flags.Clear(fTagFlags)
+		pos += 1
+		d.prevStart = pos
+		d.prevEnd = pos
+		return BeginArray, nil
+	case ']':
+		if err = d.st.Tokens.popArray(); err != nil {
+			return Token{}, d.wrapErr(err, pos, 1)
+		}
+		pos += 1
+		d.prevStart = pos
+		d.prevEnd = pos
+		return EndArray, nil
+	}
+	err = newInvalidCharacterError(d.buf[pos:], "at start of value")
+	return Token{}, d.wrapErr(err, pos, 1)
+}
+
+// ReadValue returns the next raw JSON value, advancing the read offset.
+// The value is stripped of any leading or trailing whitespace. It returns
+// io.EOF if there are no more values. In goc the returned Value is a
+// copy that the caller owns.
+func (d *Decoder) ReadValue() (Value, error) {
+	b, _, err := d.ReadRawValue()
+	if err != nil {
+		return Value{}, err
+	}
+	var v Value
+	v = append(v, b...)
+	return v, nil
+}
+
+// ReadRawValue is ReadValue returning a view into the decoder's buffer
+// (valid until the next call) and whether a string value is verbatim
+// (contains no escapes). For encoding/json and encoding/json/v2.
+func (d *Decoder) ReadRawValue() ([]const byte, bool, error) {
+	pos, next, err := d.beginRead()
+	if err != nil {
+		return d.buf[:0], false, err
+	}
+	var flags valueFlags
+	old := d.baseOffset + int64(pos)
+	pos, err = d.consumeValue(&flags, pos, d.st.Tokens.Depth())
+	n := int(d.baseOffset + int64(pos) - old)
+	if err != nil {
+		return d.buf[:0], false, d.wrapErr(err, pos, 1)
+	}
+	switch next {
+	case 'n', 't', 'f':
+		err = d.st.Tokens.appendLiteral()
+	case '"':
+		err = d.noteName(pos-n, pos, flags.isVerbatim())
+		if err == nil {
+			err = d.st.Tokens.appendString()
+		}
+	case '0':
+		err = d.st.Tokens.appendNumber()
+	case '{':
+		err = d.st.Tokens.pushObject()
+		if err == nil {
+			d.st.Tokens.popObject()
+		}
+	case '[':
+		err = d.st.Tokens.pushArray()
+		if err == nil {
+			d.st.Tokens.popArray()
+		}
+	}
+	if err != nil {
+		return d.buf[:0], false, d.wrapErr(err, pos-n, 1)
+	}
+	d.prevEnd = pos
+	d.prevStart = pos - n
+	return d.buf[pos-n : pos], flags.isVerbatim(), nil
+}
+
+// CheckEOF verifies that the input has no more top-level values.
+// For encoding/json.
+func (d *Decoder) CheckEOF() error {
+	pos, err := d.consumeWS(d.prevEnd)
+	if err == nil {
+		e := newInvalidCharacterError(d.buf[pos:], "after top-level value")
+		return d.wrapErr(e, pos, 0)
+	}
+	if err == io.ErrUnexpectedEOF {
+		return nil
+	}
+	return err
+}
+
+// AtEOF reports whether only whitespace remains (for encoding/json).
+func (d *Decoder) AtEOF() bool {
+	_, err := d.consumeWS(d.prevEnd)
+	return err == io.ErrUnexpectedEOF
+}
+
+// consumeWS consumes whitespace, fetching more input as needed. It
+// returns io.ErrUnexpectedEOF at the end of the input.
+func (d *Decoder) consumeWS(p int) (int, error) {
+	pos := p
+	for {
+		pos += consumeWhitespace(d.buf[pos:])
+		if d.needMore(pos) {
+			abs := d.baseOffset + int64(pos)
+			err := d.fetch()
+			pos = int(abs - d.baseOffset)
+			if err != nil {
+				return pos, err
+			}
+			continue
+		}
+		return pos, nil
+	}
+}
+
+func (d *Decoder) consumeLit(p int, lit string) (int, error) {
+	pos := p
+	for {
+		n, err := consumeLiteral(d.buf[pos:], lit)
+		if err == io.ErrUnexpectedEOF {
+			abs := d.baseOffset + int64(pos)
+			err = d.fetch()
+			pos = int(abs - d.baseOffset)
+			if err != nil {
+				return pos + n, err
+			}
+			continue
+		}
+		return pos + n, err
+	}
+}
+
+func (d *Decoder) consumeStr(flags *valueFlags, p int) (int, error) {
+	pos := p
+	validate := !d.opts.flags.Get(fAllowInvalidUTF8)
+	for {
+		*flags = 0
+		n, err := consumeString(flags, d.buf[pos:], validate)
+		if err == io.ErrUnexpectedEOF {
+			abs := d.baseOffset + int64(pos)
+			err = d.fetch()
+			pos = int(abs - d.baseOffset)
+			if err != nil {
+				return pos + n, err
+			}
+			continue
+		}
+		return pos + n, err
+	}
+}
+
+func (d *Decoder) consumeNum(p int) (int, error) {
+	pos := p
+	for {
+		n, err := consumeNumber(d.buf[pos:])
+		if err == io.ErrUnexpectedEOF || (err == nil && d.needMore(pos+n)) {
+			mayTerminate := err == nil
+			abs := d.baseOffset + int64(pos)
+			err = d.fetch()
+			pos = int(abs - d.baseOffset)
+			if err != nil {
+				if mayTerminate && err == io.ErrUnexpectedEOF {
+					return pos + n, nil
+				}
+				return pos + n, err
+			}
+			continue
+		}
+		return pos + n, err
+	}
+}
+
+// consumeValue consumes a single JSON value starting at buf[p:].
+func (d *Decoder) consumeValue(flags *valueFlags, p int, depth int) (int, error) {
+	pos := p
+	next := Kind(d.buf[pos]).normalize()
+	switch next {
+	case 'n':
+		if hasLiteral(d.buf[pos:], "null") {
+			return pos + 4, nil
+		}
+		return d.consumeLit(pos, "null")
+	case 'f':
+		if hasLiteral(d.buf[pos:], "false") {
+			return pos + 5, nil
+		}
+		return d.consumeLit(pos, "false")
+	case 't':
+		if hasLiteral(d.buf[pos:], "true") {
+			return pos + 4, nil
+		}
+		return d.consumeLit(pos, "true")
+	case '"':
+		n := consumeSimpleString(d.buf[pos:])
+		if n == 0 {
+			return d.consumeStr(flags, pos)
+		}
+		return pos + n, nil
+	case '0':
+		n := consumeSimpleNumber(d.buf[pos:])
+		if n == 0 || d.needMore(pos+n) {
+			return d.consumeNum(pos)
+		}
+		return pos + n, nil
+	case '{':
+		return d.consumeObject(flags, pos, depth)
+	case '[':
+		return d.consumeArray(flags, pos, depth)
+	}
+	if (d.st.Tokens.Last.isObject() && next == ']') || (d.st.Tokens.Last.isArray() && next == '}') {
+		return pos, errMismatchDelim
+	}
+	return pos, newInvalidCharacterError(d.buf[pos:], "at start of value")
+}
+
+func (d *Decoder) consumeObject(flags *valueFlags, p int, depth0 int) (int, error) {
+	var err error
+	pos := p
+	depth := depth0
+	checkDup := !d.opts.flags.Get(fAllowDuplicateNames)
+	var names objectNamespace
+	if depth == maxNestingDepth+1 {
+		return pos, errMaxDepth
+	}
+	pos++
+	pos += consumeWhitespace(d.buf[pos:])
+	if d.needMore(pos) {
+		if pos, err = d.consumeWS(pos); err != nil {
+			return pos, err
+		}
+	}
+	if d.buf[pos] == '}' {
+		pos++
+		return pos, nil
+	}
+	depth++
+	for {
+		pos += consumeWhitespace(d.buf[pos:])
+		if d.needMore(pos) {
+			if pos, err = d.consumeWS(pos); err != nil {
+				return pos, err
+			}
+		}
+		var flags2 valueFlags
+		n := consumeSimpleString(d.buf[pos:])
+		if n == 0 {
+			old := d.baseOffset + int64(pos)
+			pos, err = d.consumeStr(&flags2, pos)
+			n = int(d.baseOffset + int64(pos) - old)
+			*flags |= flags2
+			if err != nil {
+				return pos, err
+			}
+		} else {
+			pos += n
+		}
+		qn := string(d.buf[pos-n : pos])
+		if checkDup && !names.insertQuoted([]const byte(qn), flags2.isVerbatim()) {
+			return pos - n, wrapWithObjectName(ErrDuplicateName, []const byte(qn))
+		}
+		pos += consumeWhitespace(d.buf[pos:])
+		if d.needMore(pos) {
+			if pos, err = d.consumeWS(pos); err != nil {
+				return pos, wrapWithObjectName(err, []const byte(qn))
+			}
+		}
+		if d.buf[pos] != ':' {
+			e := newInvalidCharacterError(d.buf[pos:], "after object name (expecting ':')")
+			return pos, wrapWithObjectName(e, []const byte(qn))
+		}
+		pos++
+		pos += consumeWhitespace(d.buf[pos:])
+		if d.needMore(pos) {
+			if pos, err = d.consumeWS(pos); err != nil {
+				return pos, wrapWithObjectName(err, []const byte(qn))
+			}
+		}
+		pos, err = d.consumeValue(flags, pos, depth)
+		if err != nil {
+			return pos, wrapWithObjectName(err, []const byte(qn))
+		}
+		pos += consumeWhitespace(d.buf[pos:])
+		if d.needMore(pos) {
+			if pos, err = d.consumeWS(pos); err != nil {
+				return pos, err
+			}
+		}
+		c := d.buf[pos]
+		if c == ',' {
+			pos++
+			continue
+		}
+		if c == '}' {
+			pos++
+			return pos, nil
+		}
+		return pos, newInvalidCharacterError(d.buf[pos:], "after object value (expecting ',' or '}')")
+	}
+}
+
+func (d *Decoder) consumeArray(flags *valueFlags, p int, depth0 int) (int, error) {
+	var err error
+	pos := p
+	depth := depth0
+	if depth == maxNestingDepth+1 {
+		return pos, errMaxDepth
+	}
+	pos++
+	pos += consumeWhitespace(d.buf[pos:])
+	if d.needMore(pos) {
+		if pos, err = d.consumeWS(pos); err != nil {
+			return pos, err
+		}
+	}
+	if d.buf[pos] == ']' {
+		pos++
+		return pos, nil
+	}
+	idx := int64(0)
+	depth++
+	for {
+		pos += consumeWhitespace(d.buf[pos:])
+		if d.needMore(pos) {
+			if pos, err = d.consumeWS(pos); err != nil {
+				return pos, err
+			}
+		}
+		pos, err = d.consumeValue(flags, pos, depth)
+		if err != nil {
+			return pos, wrapWithArrayIndex(err, idx)
+		}
+		pos += consumeWhitespace(d.buf[pos:])
+		if d.needMore(pos) {
+			if pos, err = d.consumeWS(pos); err != nil {
+				return pos, err
+			}
+		}
+		c := d.buf[pos]
+		if c == ',' {
+			pos++
+			idx++
+			continue
+		}
+		if c == ']' {
+			pos++
+			return pos, nil
+		}
+		return pos, newInvalidCharacterError(d.buf[pos:], "after array element (expecting ',' or ']')")
+	}
+}
+
+// InputOffset returns the current input byte offset. It gives the location
+// of the next byte immediately after the most recently returned token or
+// value.
+func (d *const Decoder) InputOffset() int64 {
+	return d.previousOffsetEnd()
+}
+
+// UnreadBuffer returns the data remaining in the unread buffer, which may
+// contain zero or more bytes. The returned view is valid until the next
+// Peek, Read, or Skip call.
+func (d *const Decoder) UnreadBuffer() []const byte {
+	return d.unreadBuffer()
+}
+
+// StackDepth returns the depth of the state machine for read JSON data.
+// Each level on the stack represents a nested JSON object or array.
+func (d *const Decoder) StackDepth() int {
+	return d.st.Tokens.Depth() - 1
+}
+
+// StackIndex returns information about the specified stack level. It must
+// be a number between 0 and StackDepth, inclusive. For each level, it
+// reports the kind and the length (the number of names and values read).
+func (d *const Decoder) StackIndex(i int) (Kind, int64) {
+	s := d.st.Tokens.index(i)
+	if i > 0 && s.isObject() {
+		return '{', s.Length()
+	}
+	if i > 0 && s.isArray() {
+		return '[', s.Length()
+	}
+	return 0, s.Length()
+}
+
+// StackPointer returns a JSON Pointer (RFC 6901) to the most recently read
+// value.
+func (d *Decoder) StackPointer() Pointer {
+	return Pointer(string(d.appendStackPointer(Vec[byte]{}, -1)))
+}
+
+// AppendStackPointer appends the pointer for where (for encoding/json).
+func (d *Decoder) AppendStackPointer(move b Vec[byte], where int) Vec[byte] {
+	return d.appendStackPointer(b, where)
+}
+
+// errors_asSuffix splits a pointerSuffixError.
+func errors_asSuffix(err error) pointerSuffixError {
+	if ps := errorsAs_ps(err); ps != nil {
+		return *ps
+	}
+	return pointerSuffixError{}
+}

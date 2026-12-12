@@ -1,0 +1,273 @@
+// Workload B, P3: serve.async lowered by hand the way a compiler would
+// lower async/await, run by a small executor on the event loop of
+// p2/loop.goc. Only the executor and the I/O wrappers are library code;
+// the frames and the resume functions are what the compiler would emit
+// from serve.async — the user would write that file, not this one.
+//
+// The lowering:
+//   - each async function is a frame (a struct: its state and the locals
+//     that live across an await) and a resume function: a switch on the
+//     state, returning pending, ready or failed;
+//   - an awaited async call is a child frame inside the caller's frame
+//     (sizes are known at compile time), resumed from the caller's state;
+//   - a task's frame lives in a Box in the loop's slab and never moves, so
+//     a local borrowing another local of the same frame (id into buf)
+//     stays valid across awaits;
+//   - await on I/O: try the call; if it would block, return pending. The
+//     executor registered the task's descriptors edge-triggered and
+//     resumes the task when one becomes ready.
+//
+//   PORT (default 8093), KVPORT (default 6401)
+package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+)
+
+const (
+	pending = 0
+	ready   = 1
+	failed  = -1
+)
+
+// kvState is serve's local `kv` (the KVConn).
+type kvState struct {
+	fd   int32
+	buf  Vec[byte]
+	n    int
+	req  Vec[byte]
+	sent int
+}
+
+// getFrame is KVConn.Get's frame. Its parameters (prefix, id, val) are
+// the caller's locals, still in the caller's frame: resume gets them
+// again from there.
+type getFrame struct {
+	state int
+}
+
+func pollGet(g *getFrame, k *kvState, prefix string, id []const byte, val *Vec[byte]) int {
+	if g.state == 0 {
+		k.req.Clear()
+		appendGet(&k.req, prefix, id)
+		k.sent = 0
+		g.state = 1
+	}
+	if g.state == 1 { // await k.c.WriteAll(k.req[:])
+		for k.sent < len(k.req) {
+			w := Write(k.fd, k.req[k.sent:])
+			if w == -1 {
+				return pending
+			}
+			if w < 0 {
+				return failed
+			}
+			k.sent += w
+		}
+		g.state = 2
+	}
+	for { // the read loop; `await k.c.Read` is its suspension point
+		m, lo, hi := parseBulk(k.buf[:k.n])
+		if m < 0 {
+			return failed
+		}
+		if m > 0 {
+			val.Clear()
+			*val = append(*val, k.buf[lo:hi]...)
+			copy(k.buf[:], k.buf[m:k.n])
+			k.n -= m
+			g.state = 0
+			return ready
+		}
+		if k.n == len(k.buf) {
+			return failed
+		}
+		r := Read(k.fd, k.buf[k.n:])
+		if r == -1 {
+			return pending
+		}
+		if r <= 0 {
+			return failed
+		}
+		k.n += r
+	}
+}
+
+const (
+	sRead  = 0 // await conn.Read
+	sUser  = 1 // await kv.Get("user:", …)
+	sStats = 2 // await kv.Get("stats:", …)
+	sWrite = 3 // await conn.WriteAll
+)
+
+// serveFrame is serve's frame.
+type serveFrame struct {
+	state int
+	fd    int32
+	kv    kvState
+	buf   Vec[byte]
+	n     int
+	out   Vec[byte]
+	sent  int
+	user  Vec[byte]
+	stats Vec[byte]
+	used  int
+	lo    int // id is buf[lo:hi]
+	hi    int
+	get   getFrame
+}
+
+func resume(f *serveFrame) int {
+	for {
+		switch f.state {
+		case sRead:
+			used, lo, hi := parseRequest(f.buf[:f.n])
+			if used < 0 {
+				return failed
+			}
+			if used == 0 {
+				r := Read(f.fd, f.buf[f.n:])
+				if r == -1 {
+					return pending
+				}
+				if r <= 0 {
+					return failed
+				}
+				f.n += r
+				continue
+			}
+			f.used, f.lo, f.hi = used, lo, hi
+			f.state = sUser
+		case sUser:
+			st := pollGet(&f.get, &f.kv, "user:", f.buf[f.lo:f.hi], &f.user)
+			if st != ready {
+				return st
+			}
+			f.state = sStats
+		case sStats:
+			st := pollGet(&f.get, &f.kv, "stats:", f.buf[f.lo:f.hi], &f.stats)
+			if st != ready {
+				return st
+			}
+			appendResponse(&f.out, f.user[:], f.stats[:])
+			f.sent = 0
+			f.state = sWrite
+		case sWrite:
+			for f.sent < len(f.out) {
+				w := Write(f.fd, f.out[f.sent:])
+				if w == -1 {
+					return pending
+				}
+				if w < 0 {
+					return failed
+				}
+				f.sent += w
+			}
+			f.out.Clear()
+			copy(f.buf[:], f.buf[f.used:f.n])
+			f.n -= f.used
+			f.state = sRead
+		}
+	}
+}
+
+// executor: the loop, the task slab and which task each descriptor wakes.
+type executor struct {
+	loop  Loop
+	lfd   int32
+	kvp   int
+	tasks Vec[Box[serveFrame]] // a frame's Box never moves
+	live  Vec[bool]
+	free  Vec[int]
+	byFd  Vec[int] // descriptor -> task + 1 (0: none)
+}
+
+func (ex *executor) spawn(fd int32, kv int32) {
+	idx := -1
+	if len(ex.free) > 0 {
+		idx = ex.free[len(ex.free)-1]
+		ex.free.Truncate(len(ex.free) - 1)
+	} else {
+		var f Box[serveFrame] = new(serveFrame{
+			buf:    make(Vec[byte], 8192),
+			kv:     kvState{buf: make(Vec[byte], 4096)},
+		})
+		ex.tasks = append(ex.tasks, move f)
+		ex.live = append(ex.live, false)
+		idx = len(ex.tasks) - 1
+	}
+	f := &*ex.tasks[idx]
+	f.state, f.fd, f.n, f.sent = sRead, fd, 0, 0
+	f.kv.fd, f.kv.n, f.kv.sent = kv, 0, 0
+	f.get.state = 0
+	f.out.Clear()
+	ex.live[idx] = true
+	for len(ex.byFd) <= int(fd) || len(ex.byFd) <= int(kv) {
+		ex.byFd = append(ex.byFd, 0)
+	}
+	ex.byFd[fd] = idx + 1
+	ex.byFd[kv] = idx + 1
+	ex.loop.WatchEdge(fd)
+	ex.loop.WatchEdge(kv)
+	ex.run(idx)
+}
+
+// run resumes task idx; a task that ends or fails releases its slot.
+func (ex *executor) run(idx int) {
+	if resume(&*ex.tasks[idx]) != failed {
+		return
+	}
+	f := &*ex.tasks[idx]
+	fd, kv := f.fd, f.kv.fd
+	ex.byFd[fd] = 0
+	ex.byFd[kv] = 0
+	Close(fd)
+	Close(kv)
+	ex.live[idx] = false
+	ex.free = append(ex.free, idx)
+}
+
+func main() {
+	port := 8093
+	if p, err := strconv.Atoi(os.Getenv("PORT")); err == nil {
+		port = p
+	}
+	kvp := 6401
+	if p, err := strconv.Atoi(os.Getenv("KVPORT")); err == nil {
+		kvp = p
+	}
+	lfd := ListenTCP4(port)
+	if lfd < 0 {
+		fmt.Println("listen failed")
+		return
+	}
+	fmt.Println("p3web listening on port", port)
+	ex := executor{loop: newLoop(), lfd: lfd, kvp: kvp}
+	ex.loop.WatchRead(lfd)
+	for {
+		n := ex.loop.Wait()
+		for i := 0; i < n; i++ {
+			fd, _, _ := ex.loop.Event(i)
+			if fd == lfd {
+				for {
+					c := Accept(lfd)
+					if c < 0 {
+						break
+					}
+					kv := DialTCP4(kvp)
+					if kv < 0 {
+						Close(c)
+						continue
+					}
+					ex.spawn(c, kv)
+				}
+				continue
+			}
+			if int(fd) < len(ex.byFd) && ex.byFd[fd] != 0 {
+				ex.run(ex.byFd[fd] - 1)
+			}
+		}
+	}
+}

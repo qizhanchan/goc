@@ -1,0 +1,204 @@
+// One listening port served by several loops.
+package eventloop
+
+import (
+	"mem"
+	"net/netip"
+	"queue"
+	"sync"
+)
+
+// inbox is how loop 0 hands accepted connections to another loop where the
+// kernel does not spread them (macOS): a queue of descriptors and the
+// waker that tells the loop to look.
+type inbox struct {
+	q     queue.Queue[int64]
+	waker sync.Mutex[?Waker]
+}
+
+// A Group is a listening port shared by n loops, one per thread (normally
+// one per core), each of which accepts its own share of the connections.
+//
+// Where SO_REUSEPORT spreads connections (Linux), every loop has a socket
+// of its own on the port. Elsewhere one socket accepts, on loop 0, and
+// hands the connections round-robin to the loops. Either way each loop
+// sees only its Listener, registers it and calls Accept on its reports.
+// (A single socket that every loop waits on does not spread them: the
+// loop that wakes first takes them, and in bench/kvproto 200 connections
+// went to 2 of 4 loops.)
+//
+//	g, _ := eventloop.NewGroup(addr, thread.NumCPU())
+//	thread.Parallel(g.Len(), func(i int) {
+//		ln := g.Listener(i)
+//		l, _ := eventloop.New()
+//		ln.Register(&l, acceptToken)
+//		…
+//	})
+type Group struct {
+	addr    netip.AddrPort // as bound (the port is known even if 0 was asked for)
+	n       int
+	reuse   bool  // every loop has its own socket
+	lfd     int64 // the first socket
+	inboxes Vec[inbox]
+}
+
+// NewGroup listens on addr for n loops (n < 1 counts as 1).
+func NewGroup(addr netip.AddrPort, n int) (Group, error) {
+	if n < 1 {
+		n = 1
+	}
+	reuse := n > 1 && reuseportBalances() != 0
+	ln, err := ListenTCP(addr, reuse)
+	if err != nil {
+		return Group{lfd: -1}, err
+	}
+	g := Group{addr: ln.Addr(), n: n, reuse: reuse, lfd: ln.h - 1}
+	mem.Forget(move ln) // the Group owns the descriptor now
+	if !reuse {
+		for i := 0; i < n; i++ {
+			g.inboxes = append(g.inboxes, inbox{q: queue.New[int64](4096), waker: sync.NewMutex[?Waker](nil)})
+		}
+	}
+	return g, nil
+}
+
+// Len returns the number of loops.
+func (g *const Group) Len() int { return g.n }
+
+// Addr returns the address the port is bound to.
+func (g *const Group) Addr() netip.AddrPort { return g.addr }
+
+// Listener returns loop i's share of the port. Call it on loop i's thread,
+// once.
+func (g *const Group) Listener(i int) (Listener, error) {
+	if i < 0 || i >= g.n {
+		panic("eventloop: Group.Listener index out of range")
+	}
+	ln := Listener{index: i, n: g.n, fd: -1}
+	if g.reuse {
+		if i == 0 {
+			ln.fd = g.lfd
+		} else {
+			own, err := ListenTCP(g.addr, true)
+			if err != nil {
+				return ln, err
+			}
+			ln.fd = own.h - 1
+			ln.owns = true
+			mem.Forget(move own) // the Listener owns the descriptor now
+		}
+		return ln, nil
+	}
+	if i == 0 {
+		ln.fd = g.lfd
+	}
+	for j := 0; j < len(g.inboxes); j++ {
+		ln.inboxes = append(ln.inboxes, g.inboxes[j])
+	}
+	return ln, nil
+}
+
+// Close closes the port. Connections handed to a loop that it has not yet
+// accepted are closed. Close the Listeners first.
+func (g *Group) Close() {
+	evCloseFd(g.lfd)
+	g.lfd = -1
+	for i := 0; i < len(g.inboxes); i++ {
+		g.inboxes[i].q.Close()
+		for {
+			fd := g.inboxes[i].q.TryRecv()
+			if fd == nil {
+				break
+			}
+			evCloseFd(fd)
+		}
+	}
+}
+
+// A Listener is one loop's share of a Group's port.
+type Listener struct {
+	index   int
+	n       int
+	fd      int64 // a socket this loop accepts on, or -1
+	owns    bool  // fd is the Listener's to close
+	inboxes Vec[inbox]
+	rr      int // loop 0 without SO_REUSEPORT: where the next connection goes
+}
+
+// Register asks loop l to report, with token, when Accept has something.
+func (ln *Listener) Register(l *Loop, token uint64) error {
+	if ln.fd >= 0 {
+		if err := l.Register(int(ln.fd), token, Readable); err != nil {
+			return err
+		}
+	}
+	if len(ln.inboxes) > 0 && ln.index > 0 {
+		w, err := l.NewWaker(token)
+		if err != nil {
+			return err
+		}
+		ln.inboxes[ln.index].waker.With(func(slot *?Waker) { *slot = w })
+		w.Wake() // connections that arrived before the loop was ready
+	}
+	return nil
+}
+
+// Accept returns the next connection for this loop, or ErrWouldBlock when
+// there is none: wait for the next report. Call it until ErrWouldBlock
+// after each report.
+func (ln *Listener) Accept() (TCPConn, error) {
+	if len(ln.inboxes) == 0 {
+		return acceptOn(ln.fd)
+	}
+	if ln.index > 0 {
+		fd := ln.inboxes[ln.index].q.TryRecv()
+		if fd == nil {
+			return _, ErrWouldBlock
+		}
+		return TCPConn{h: fd + 1}, nil
+	}
+	for {
+		c, err := acceptOn(ln.fd)
+		if err != nil {
+			return _, err
+		}
+		to := ln.rr
+		ln.rr = (ln.rr + 1) % ln.n
+		if to == 0 {
+			return move c, nil
+		}
+		if back := ln.inboxes[to].q.TrySend(c.h - 1); back != nil {
+			return move c, nil // that loop is behind: keep it
+		}
+		mem.Forget(move c) // the descriptor is that loop's now
+		w := ln.inboxes[to].waker.Get()
+		if w != nil {
+			w.Wake()
+		}
+	}
+}
+
+// Single returns ln as the Listener of a group of one, which owns (and
+// Close closes) the socket.
+func Single(move ln TCPListener) Listener {
+	out := Listener{index: 0, n: 1, fd: ln.h - 1, owns: true}
+	mem.Forget(move ln) // the Listener owns the descriptor now
+	return out
+}
+
+// Addr returns the address the Listener's socket is bound to (the zero
+// AddrPort for a loop that gets its connections from loop 0).
+func (ln *const Listener) Addr() netip.AddrPort {
+	if ln.fd < 0 {
+		return netip.AddrPort{}
+	}
+	return sockAddr(ln.fd, 0)
+}
+
+// Close closes the Listener's own socket, if it has one.
+func (ln *Listener) Close() {
+	if ln.owns {
+		evCloseFd(ln.fd)
+	}
+	ln.fd = -1
+}

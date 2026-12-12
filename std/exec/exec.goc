@@ -1,0 +1,967 @@
+// Package exec runs async functions (Spec27) on std/eventloop: one
+// executor per thread, each with its own event loop, sharing nothing with
+// the others. It is a library: the language only fixes the
+// protocol (package future); this package is one executor built on it.
+//
+//	rt, err := exec.New()
+//	rt.Spawn(future.New(serve(rt, move conn)))
+//	err = rt.Run()                // until every task has finished
+//
+// Code that is not async runs an async function to its end with Block:
+//
+//	err = rt.Block(async func() { rows, err = await db.Query(q) })
+//
+// Run polls the tasks that are ready, then waits on the loop; the leaves
+// here (a socket readable or writable, a timer) register the task's waker
+// for a descriptor or a token and return Pending. Descriptors are
+// registered edge-triggered the first time a task waits on them, Writable
+// only after a write would block.
+//
+// A server runs one executor per core: PerCore starts them,
+// one thread each, with eventloop.Group spreading a port over them:
+//
+//	g, err := eventloop.NewGroup(addr, n)
+//	err = exec.PerCore(n, func(rt exec.Rt, i int) {
+//		ln, _ := rt.Listen(&g, i)
+//		rt.Spawn(future.New(serve(rt, move ln)))
+//	})
+//
+// A leaf whose task is cancelled takes back its registration (its drop,
+// 22); a task still running when Run returns cannot exist (Run returns only
+// when none is).
+package exec
+
+import (
+	"cell"
+	"errors"
+	"eventloop"
+	"future"
+	"mem"
+	"net/netip"
+	"rc"
+	"sync"
+	"sync/atomic"
+	"thread"
+	"time"
+)
+
+// Tokens below tokenBase are descriptors; others are timers and listeners.
+// offTok is the waker of Offload's threads.
+const tokenBase = uint64(1) << 40
+const offTok = tokenBase
+
+type ioWait struct {
+	r        ?future.Waker
+	w        ?future.Waker
+	interest int // registered with the loop (eventloop.Interest), 0 if not
+}
+
+type state struct {
+	loop    eventloop.Loop
+	fds     Vec[ioWait]
+	tokWait map[uint64]future.Waker // timers and listeners
+	fired   map[uint64]bool         // timers that have fired
+	nextTok uint64
+	ready   Vec[int]
+	head    int
+	queued  Vec[bool]
+	spawned Vec[future.Task[struct{}]]
+	running bool
+	off     ?offHandle // made by the first Offload
+	num     int        // this executor's number, for reports (Spec34.8.1)
+}
+
+// loops numbers the executors (Spec34.8.1).
+var loops atomic.Int64
+
+// offHandle is what Offload's threads report through: the tokens of the
+// calls that have finished, and the waker that makes the loop look.
+type offHandle struct {
+	w    eventloop.Waker
+	done sync.Mutex[Vec[uint64]]
+}
+
+// An Rt is a handle to an executor; copies refer to the same one. It
+// belongs to the thread that made it.
+type Rt struct {
+	s rc.Rc[cell.RefCell[state]]
+}
+
+// New returns an executor with a new event loop.
+func New() (Rt, error) {
+	l, err := eventloop.New()
+	c := cell.NewRefCell[state](state{loop: move l, tokWait: map[uint64]future.Waker{}, fired: map[uint64]bool{}, nextTok: tokenBase + 1, num: int(loops.Add(1))})
+	return Rt{s: rc.New[cell.RefCell[state]](move c)}, err
+}
+
+// Close releases the event loop and what the executor holds (wakers
+// refer back to it). Call it after Run.
+func (rt *const Rt) Close() {
+	rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) {
+			s.loop.Close()
+			s.fds.Clear()
+			s.tokWait.Clear()
+			s.spawned.Clear()
+			s.off = nil
+		})
+	})
+}
+
+// Spawn adds a task; Run starts it. Spawn can be called from tasks.
+func (rt *const Rt) Spawn(move t future.Task[struct{}]) {
+	// A closure cannot move out of what it captures by reference: t goes
+	// through an optional it takes from.
+	var slot ?future.Task[struct{}] = move t
+	rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) {
+			if x := mem.Take(&slot); x != nil {
+				s.spawned = append(s.spawned, move x)
+			}
+		})
+	})
+}
+
+// ---- Spawn with a result -----------------------------------------------------
+
+// A JoinHandle is a task started by Spawn: Join waits for its result.
+// Dropping the handle cancels the task if it has not finished (22 AD4,
+// 34 AO7), unless Detach let it go.
+type JoinHandle[R Owned] struct {
+	j rc.Rc[cell.RefCell[joinState[R]]]
+}
+
+type joinState[R Owned] struct {
+	result   ?R
+	done     bool
+	cancel   bool         // the handle was dropped
+	detached bool         // the task runs on without a handle
+	self     ?future.Waker // the spawned task's
+	joiner   ?future.Waker // Join's
+}
+
+drop (h *JoinHandle[R]) {
+	var w ?future.Waker
+	(*h.j).With(func(s *joinState[R]) {
+		if !s.done && !s.detached {
+			s.cancel = true
+			w = mem.Take(&s.self)
+		}
+	})
+	if x := w; x != nil {
+		x.Wake() // the task cancels itself when polled
+	}
+}
+
+// Spawn starts t on rt and returns its handle (rt.Spawn starts a task
+// without one). It runs when rt runs (Run, Block).
+func Spawn[R Owned](rt *const Rt, move t future.Task[R]) JoinHandle[R] {
+	j := rc.New[cell.RefCell[joinState[R]]](cell.NewRefCell[joinState[R]](joinState[R]{}))
+	rt.Spawn(future.New(runJoined[R](move t, j)))
+	return JoinHandle[R]{j: j}
+}
+
+// Join waits for the task's result: nil if it was taken already.
+async func (h *const JoinHandle[R]) Join() ?R {
+	return await joinWait[R](h.j)
+}
+
+// Done reports whether the task has finished.
+func (h *const JoinHandle[R]) Done() bool {
+	done := false
+	(*h.j).With(func(s *joinState[R]) { done = s.done })
+	return done
+}
+
+// Detach lets the task run on when the handle is dropped.
+func (h *const JoinHandle[R]) Detach() {
+	(*h.j).With(func(s *joinState[R]) { s.detached = true })
+}
+
+async func runJoined[R Owned](move t future.Task[R], j rc.Rc[cell.RefCell[joinState[R]]]) {
+	fr := (move t).Start()
+	_ = await innerOf[R](&fr, j)
+}
+
+// innerLeaf runs the spawned task's frame inside the wrapper task: each
+// poll polls it, unless the handle was dropped (then it cancels it).
+type innerLeaf[R Owned] struct {
+	fr *future.Frame[R]
+	j  rc.Rc[cell.RefCell[joinState[R]]]
+}
+
+func innerOf[R Owned](fr *future.Frame[R], j rc.Rc[cell.RefCell[joinState[R]]]) innerLeaf[R] {
+	return innerLeaf[R]{fr: fr, j: j}
+}
+
+func (l *innerLeaf[R]) Poll(cx *future.Context) future.Poll[bool] {
+	cancelled := false
+	(*l.j).With(func(s *joinState[R]) {
+		cancelled = s.cancel
+		s.self = cx.Waker()
+	})
+	if cancelled {
+		l.fr.Cancel()
+		return future.Ready[bool](false)
+	}
+	switch v := l.fr.Poll(cx).(type) {
+	case Ready:
+		var slot ?R = move v
+		var w ?future.Waker
+		(*l.j).With(func(s *joinState[R]) {
+			s.result = mem.Take(&slot)
+			s.done = true
+			s.self = nil
+			w = mem.Take(&s.joiner)
+		})
+		if x := w; x != nil {
+			x.Wake()
+		}
+		return future.Ready[bool](true)
+	case Pending:
+	}
+	return future.Pending[bool]()
+}
+
+// joinLeaf is what Join awaits.
+type joinLeaf[R Owned] struct {
+	j rc.Rc[cell.RefCell[joinState[R]]]
+}
+
+func joinWait[R Owned](j rc.Rc[cell.RefCell[joinState[R]]]) joinLeaf[R] {
+	return joinLeaf[R]{j: j}
+}
+
+func (l *joinLeaf[R]) Poll(cx *future.Context) future.Poll[?R] {
+	var out ?R
+	done := false
+	(*l.j).With(func(s *joinState[R]) {
+		if s.done {
+			done = true
+			out = mem.Take(&s.result)
+		} else {
+			s.joiner = cx.Waker()
+		}
+	})
+	if done {
+		return future.Ready[?R](move out)
+	}
+	return future.Pending[?R]()
+}
+
+func (rt *const Rt) enqueue(id int) {
+	rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) {
+			if id < len(s.queued) && !s.queued[id] {
+				s.queued[id] = true
+				s.ready = append(s.ready, id)
+			}
+		})
+	})
+}
+
+// next returns the next ready task, or -1.
+func (rt *const Rt) next() int {
+	id := -1
+	rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) {
+			if s.head < len(s.ready) {
+				id = s.ready[s.head]
+				s.head++
+				s.queued[id] = false
+				if s.head == len(s.ready) {
+					s.ready.Clear()
+					s.head = 0
+				}
+			}
+		})
+	})
+	return id
+}
+
+func (rt *const Rt) takeSpawned() Vec[future.Task[struct{}]] {
+	out := Vec[future.Task[struct{}]]{}
+	rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) {
+			for len(s.spawned) > 0 {
+				if t := s.spawned.Pop(); t != nil {
+					out = append(out, move t)
+				}
+			}
+		})
+	})
+	return out
+}
+
+func (rt *const Rt) wakerFor(id int) future.Waker {
+	h := *rt
+	return future.NewWaker(new(move func() {
+		h.enqueue(id)
+	}))
+}
+
+// Block runs f on rt's thread until it finishes, with the tasks Spawn
+// added (they run until they finish too): the way code that is not async
+// calls async functions, such as package database/sql's, on this
+// executor. It blocks the thread, so it cannot be called from an async
+// function (34 AO11) or while Run is running on this executor (it panics).
+// The connections and timers f leaves behind stay registered with rt, so
+// a pooled connection can be used by a later Block.
+@blocking
+func (rt *const Rt) Block(f async func()) error {
+	// The task borrows f's captures: Run returns only when it has
+	// finished, so it does not outlive them (34 AO13).
+	rt.Spawn(unsafe(future.New(f())))
+	return rt.Run()
+}
+
+// Run runs the tasks until none is left. It returns the loop's error, if
+// polling it fails. It panics if it is already running on this executor.
+func (rt *const Rt) Run() error {
+	busy := false
+	rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) {
+			busy = s.running
+			s.running = true
+		})
+	})
+	if busy {
+		panic("exec: Run or Block while the executor is running")
+	}
+	err := rt.run()
+	rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) { s.running = false })
+	})
+	return err
+}
+
+func (rt *const Rt) run() error {
+	num := 0
+	rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) { num = s.num })
+	})
+	// The tasks' contexts point at here (Current): it outlives their polls.
+	me := *rt
+	self := unsafe(unsafe.Cast[byte](unsafe.Of(&me)))
+	frames := Vec[future.Frame[struct{}]]{}
+	cxs := Vec[future.Context]{}
+	free := Vec[int]{}
+	live := 0
+	evs := Vec[eventloop.Event]{}
+	wake := Vec[future.Waker]{}
+	for {
+		news := rt.takeSpawned()
+		for len(news) > 0 {
+			t := news.Pop()
+			if t == nil {
+				break
+			}
+			id := len(frames)
+			if len(free) > 0 {
+				id = free[len(free)-1]
+				free.Truncate(len(free) - 1)
+				frames[id] = (move t).Start()
+				cxs[id] = future.NewContextOn(rt.wakerFor(id), self)
+			} else {
+				frames = append(frames, (move t).Start())
+				cxs = append(cxs, future.NewContextOn(rt.wakerFor(id), self))
+				rt.s.With(func(c *const cell.RefCell[state]) {
+					c.With(func(s *state) { s.queued = append(s.queued, false) })
+				})
+			}
+			live++
+			rt.enqueue(id)
+		}
+		for {
+			id := rt.next()
+			if id < 0 {
+				break
+			}
+			if frames[id].Done() {
+				continue // a wake for a task that has finished
+			}
+			frames[id].Enter(id+1, num)
+			p := frames[id].Poll(&cxs[id])
+			frames[id].Leave()
+			switch p {
+			case Ready:
+				live--
+				free = append(free, id)
+			case Pending:
+			}
+		}
+		more := false
+		rt.s.With(func(c *const cell.RefCell[state]) {
+			c.With(func(s *state) { more = len(s.spawned) > 0 || len(s.ready) > 0 })
+		})
+		if more {
+			continue
+		}
+		if live == 0 {
+			return nil
+		}
+		var perr error
+		rt.s.With(func(c *const cell.RefCell[state]) {
+			c.With(func(s *state) {
+				perr = s.loop.Poll(&evs, -1)
+				for _, ev := range evs {
+					if ev.Token < tokenBase {
+						fd := int(ev.Token)
+						if fd >= len(s.fds) {
+							continue
+						}
+						if ev.Readable || ev.Hangup {
+							if w := mem.Take(&s.fds[fd].r); w != nil {
+								wake = append(wake, w)
+							}
+						}
+						if ev.Writable || ev.Hangup {
+							if w := mem.Take(&s.fds[fd].w); w != nil {
+								wake = append(wake, w)
+							} else if ev.Writable && s.fds[fd].interest&int(eventloop.Writable) != 0 {
+								// Nobody is writing: stop the reports.
+								s.fds[fd].interest = int(eventloop.Readable)
+								_ = s.loop.Reregister(fd, uint64(fd), eventloop.Readable)
+							}
+						}
+						continue
+					}
+					if ev.Token == offTok {
+						var toks Vec[uint64]
+						if h := s.off; h != nil {
+							h.done.With(func(v *Vec[uint64]) {
+								for _, t := range *v {
+									toks = append(toks, t)
+								}
+								v.Clear()
+							})
+						}
+						for _, t := range toks {
+							s.fired[t] = true
+							if w := s.tokWait.Take(t); w != nil {
+								wake = append(wake, w)
+							}
+						}
+						continue
+					}
+					if ev.Timer {
+						s.fired[ev.Token] = true
+					}
+					if w := s.tokWait.Take(ev.Token); w != nil {
+						wake = append(wake, w)
+					}
+				}
+			})
+		})
+		if perr != nil {
+			return perr
+		}
+		for i := 0; i < len(wake); i++ {
+			wake[i].Wake()
+		}
+		wake.Clear()
+	}
+}
+
+// waitFd registers cx's waker for fd becoming readable (or writable).
+func (rt *const Rt) waitFd(fd int, write bool, cx *future.Context) error {
+	var err error
+	rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) {
+			for len(s.fds) <= fd {
+				s.fds = append(s.fds, ioWait{})
+			}
+			want := int(eventloop.Readable)
+			if write || s.fds[fd].interest&int(eventloop.Writable) != 0 {
+				want |= int(eventloop.Writable)
+			}
+			if s.fds[fd].interest == 0 {
+				err = s.loop.Register(fd, uint64(fd), eventloop.Interest(want))
+			} else if s.fds[fd].interest != want {
+				err = s.loop.Reregister(fd, uint64(fd), eventloop.Interest(want))
+			}
+			s.fds[fd].interest = want
+			if write {
+				s.fds[fd].w = cx.Waker()
+			} else {
+				s.fds[fd].r = cx.Waker()
+			}
+		})
+	})
+	return err
+}
+
+// stillWaiting reports whether a wait registered for fd has not been
+// reported yet; if so, cx's waker replaces the one in the slot.
+func (rt *const Rt) stillWaiting(fd int, write bool, cx *future.Context) bool {
+	waiting := false
+	rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) {
+			if fd < 0 || fd >= len(s.fds) {
+				return
+			}
+			if write {
+				if s.fds[fd].w != nil {
+					waiting = true
+					s.fds[fd].w = cx.Waker()
+				}
+			} else if s.fds[fd].r != nil {
+				waiting = true
+				s.fds[fd].r = cx.Waker()
+			}
+		})
+	})
+	return waiting
+}
+
+// unwaitFd removes the waker a cancelled wait registered for fd.
+func (rt *const Rt) unwaitFd(fd int, write bool) {
+	rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) {
+			if fd < 0 || fd >= len(s.fds) {
+				return
+			}
+			if write {
+				s.fds[fd].w = nil
+			} else {
+				s.fds[fd].r = nil
+			}
+		})
+	})
+}
+
+// forget drops what the executor knows about fd (it is being closed).
+func (rt *const Rt) forget(fd int) {
+	rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) {
+			if fd >= 0 && fd < len(s.fds) {
+				s.fds[fd] = ioWait{}
+			}
+		})
+	})
+}
+
+// A Conn is a TCP connection on an executor. Dropping it closes it, as
+// Close does (22 AD4).
+type Conn struct {
+	c  eventloop.TCPConn
+	rt Rt
+}
+
+drop (c *Conn) {
+	if fd := c.c.Fd(); fd >= 0 {
+		c.rt.forget(fd)
+	}
+	// c.c is dropped next: that closes the socket.
+}
+
+// Wrap makes c a Conn of rt.
+func (rt *const Rt) Wrap(move c eventloop.TCPConn) Conn {
+	return Conn{c: move c, rt: *rt}
+}
+
+// Dial connects to addr.
+async func (rt *const Rt) Dial(addr netip.AddrPort) (Conn, error) {
+	c, err := eventloop.DialTCP(addr)
+	if err != nil {
+		return _, err
+	}
+	conn := Conn{c: move c, rt: *rt}
+	if err := await conn.wait(true); err != nil {
+		return _, err // conn is dropped: closed
+	}
+	if err := conn.c.Connected(); err != nil {
+		return _, err
+	}
+	return move conn, nil
+}
+
+// An ioLeaf waits once for its descriptor: the first poll registers the
+// task's waker, and a later poll is Ready once the loop has reported the
+// descriptor (the report takes the waker out of its slot). A task can be
+// polled without a report for it (future.Join and Race poll every branch
+// when any of them is woken): then the leaf is still Pending and leaves
+// the new waker in the slot. Dropped while it waits (its task was
+// cancelled, 34 AO7), it takes the waker back.
+type ioLeaf struct {
+	rt      Rt
+	fd      int
+	write   bool
+	waited  bool
+	pending bool
+}
+
+drop (l *ioLeaf) {
+	if l.pending {
+		l.rt.unwaitFd(l.fd, l.write)
+	}
+}
+
+func (l *ioLeaf) Poll(cx *future.Context) future.Poll[?error] {
+	if l.waited {
+		if l.rt.stillWaiting(l.fd, l.write, cx) {
+			return future.Pending[?error]()
+		}
+		l.pending = false
+		return future.Ready[?error](nil)
+	}
+	l.waited = true
+	if err := l.rt.waitFd(l.fd, l.write, cx); err != nil {
+		return future.Ready[?error](err)
+	}
+	l.pending = true
+	return future.Pending[?error]()
+}
+
+func (c *const Conn) wait(write bool) ioLeaf {
+	return ioLeaf{rt: c.rt, fd: c.c.Fd(), write: write}
+}
+
+// Read reads into b: the count, 0 at the end of the stream.
+async func (c *const Conn) Read(b []byte) (int, error) {
+	for {
+		n, err := c.c.Read(b)
+		if err != eventloop.ErrWouldBlock {
+			return n, err
+		}
+		if werr := await c.wait(false); werr != nil {
+			return 0, werr
+		}
+	}
+}
+
+// Write writes all of b.
+async func (c *const Conn) WriteAll(b []const byte) error {
+	sent := 0
+	for sent < len(b) {
+		n, err := c.c.Write(b[sent:])
+		if err == eventloop.ErrWouldBlock {
+			if werr := await c.wait(true); werr != nil {
+				return werr
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		sent += n
+	}
+	return nil
+}
+
+// TryWrite writes what fits in the socket's buffer now, without waiting:
+// the count, 0 when the buffer is full. For a drop, which cannot wait.
+func (c *const Conn) TryWrite(b []const byte) (int, error) {
+	n, err := c.c.Write(b)
+	if err == eventloop.ErrWouldBlock {
+		return 0, nil
+	}
+	return n, err
+}
+
+// LocalAddr and RemoteAddr return the two ends' addresses.
+func (c *const Conn) LocalAddr() netip.AddrPort  { return c.c.LocalAddr() }
+func (c *const Conn) RemoteAddr() netip.AddrPort { return c.c.RemoteAddr() }
+
+// Fd returns the connection's descriptor (-1 when it is closed), for
+// eventloop.ShutdownFd.
+func (c *const Conn) Fd() int { return c.c.Fd() }
+
+// Close closes the connection.
+func (c *Conn) Close() {
+	c.rt.forget(c.c.Fd())
+	c.c.Close()
+}
+
+// A Listener accepts connections on an executor.
+type Listener struct {
+	ln    eventloop.Listener
+	rt    Rt
+	token uint64
+}
+
+// Listen returns rt's listener for loop i of g (i = 0 for a Group of one).
+func (rt *const Rt) Listen(g *const eventloop.Group, i int) (Listener, error) {
+	ln, err := g.Listener(i)
+	if err != nil {
+		return Listener{ln: move ln, rt: *rt}, err
+	}
+	return rt.Adopt(move ln)
+}
+
+// ListenTCP listens on addr with a socket of rt's alone (for one loop;
+// a port served by several loops is a Group, see Listen).
+func (rt *const Rt) ListenTCP(addr netip.AddrPort) (Listener, error) {
+	tl, err := eventloop.ListenTCP(addr, false)
+	if err != nil {
+		return _, err
+	}
+	return rt.Adopt(eventloop.Single(move tl))
+}
+
+// Adopt makes ln a Listener of rt.
+func (rt *const Rt) Adopt(move ln eventloop.Listener) (Listener, error) {
+	tok := uint64(0)
+	var err error
+	rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) {
+			tok = s.nextTok
+			s.nextTok++
+			err = ln.Register(&s.loop, tok)
+		})
+	})
+	return Listener{ln: move ln, rt: *rt, token: tok}, err
+}
+
+// Addr returns the address the listener is bound to.
+func (ln *const Listener) Addr() netip.AddrPort { return ln.ln.Addr() }
+
+// Close closes the listener's socket (if it owns one); dropping a
+// Listener closes it too (22 AD4). Its descriptor stays registered until
+// it is closed: the loop drops it then.
+func (ln *Listener) Close() {
+	ln.ln.Close()
+}
+
+drop (ln *Listener) {
+	ln.ln.Close()
+}
+
+type tokLeaf struct {
+	rt      Rt
+	token   uint64
+	waited  bool
+	pending bool
+}
+
+drop (l *tokLeaf) {
+	if l.pending {
+		tok := l.token
+		l.rt.s.With(func(c *const cell.RefCell[state]) {
+			c.With(func(s *state) { delete(s.tokWait, tok) })
+		})
+	}
+}
+
+func (l *tokLeaf) Poll(cx *future.Context) future.Poll[bool] {
+	if l.waited {
+		l.pending = false
+		return future.Ready[bool](true)
+	}
+	l.waited = true
+	l.pending = true
+	tok := l.token
+	l.rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) { s.tokWait[tok] = cx.Waker() })
+	})
+	return future.Pending[bool]()
+}
+
+// Accept returns the next connection.
+async func (ln *Listener) Accept() (Conn, error) {
+	for {
+		c, err := ln.ln.Accept()
+		if err == nil {
+			return Conn{c: move c, rt: ln.rt}, nil
+		}
+		if err != eventloop.ErrWouldBlock {
+			return _, err
+		}
+		_ = await ln.rt.onToken(ln.token)
+	}
+}
+
+// onToken waits once for the loop to report token.
+func (rt *const Rt) onToken(token uint64) tokLeaf {
+	return tokLeaf{rt: *rt, token: token}
+}
+
+// Sleep waits for d.
+async func (rt *const Rt) Sleep(d time.Duration) {
+	tok := uint64(0)
+	rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) {
+			tok = s.nextTok
+			s.nextTok++
+			s.loop.After(d, tok)
+		})
+	})
+	for {
+		fired := false
+		rt.s.With(func(c *const cell.RefCell[state]) {
+			c.With(func(s *state) {
+				fired = s.fired[tok]
+				if fired {
+					delete(s.fired, tok)
+				}
+			})
+		})
+		if fired {
+			return
+		}
+		_ = await rt.onToken(tok)
+	}
+}
+
+type curLeaf struct{}
+
+func (l *curLeaf) Poll(cx *future.Context) future.Poll[?Rt] {
+	h, ok := cx.Handle()
+	if !ok {
+		return future.Ready[?Rt](nil)
+	}
+	// h is run's copy of the Rt, alive while run polls this task.
+	rt := *unsafe(unsafe.Cast[Rt](h).Raw())
+	return future.Ready[?Rt](rt)
+}
+
+// Current, awaited, returns the executor running the calling task: tasks
+// an Rt runs, and the tasks they run in turn, see it. It is nil when the
+// task is polled by something that is not an Rt.
+//
+//	rt := await exec.Current()
+func Current() curLeaf { return curLeaf{} }
+
+// A Signal lets any thread wake a task of an executor: after Fire, from
+// any thread, the executor's Wait on it returns. Fires before the Wait
+// are remembered, and several count as one. Copies fire the same signal;
+// firing after the executor is closed does nothing.
+type Signal struct {
+	h   offHandle
+	tok uint64
+}
+
+// NewSignal returns a Signal whose Wait runs on rt. The first one makes
+// the waker all of rt's signals share (a descriptor of the loop).
+func (rt *const Rt) NewSignal() (Signal, error) {
+	tok := uint64(0)
+	var h ?offHandle
+	var err error
+	rt.s.With(func(c *const cell.RefCell[state]) {
+		c.With(func(s *state) {
+			if s.off == nil {
+				w, werr := s.loop.NewWaker(offTok)
+				if werr != nil {
+					err = werr
+					return
+				}
+				s.off = offHandle{w: w, done: sync.NewMutex[Vec[uint64]](Vec[uint64]{})}
+			}
+			h = s.off
+			tok = s.nextTok
+			s.nextTok++
+		})
+	})
+	if x := h; x != nil {
+		return Signal{h: x, tok: tok}, nil
+	}
+	return _, err
+}
+
+// Fire makes the signal's Wait return.
+func (sg *const Signal) Fire() {
+	tok := sg.tok
+	sg.h.done.With(func(v *Vec[uint64]) { v.push(tok) })
+	sg.h.w.Wake()
+}
+
+// Wait returns once the signal has been fired since the last Wait
+// returned. rt must be the executor NewSignal was called on.
+async func (sg *const Signal) Wait(rt Rt) {
+	tok := sg.tok
+	for {
+		fired := false
+		rt.s.With(func(c *const cell.RefCell[state]) {
+			c.With(func(s *state) {
+				fired = s.fired[tok]
+				if fired {
+					delete(s.fired, tok)
+				}
+			})
+		})
+		if fired {
+			return
+		}
+		_ = await rt.onToken(tok)
+	}
+}
+
+// Offload runs f on a thread of its own and waits for its result without
+// blocking the executor: the way an async function makes a call that
+// blocks, such as a name lookup with the C library. The executor's other
+// tasks run meanwhile. If the waiting task is dropped, the thread still
+// runs f to the end and its result is dropped. It panics if the system
+// cannot start a thread or the loop cannot make a waker.
+async func Offload[R Sendable & Owned](rt *const Rt, move f Box[func() R & Owned & Sendable]) R {
+	sg, err := rt.NewSignal()
+	if err != nil {
+		panic("exec: Offload: " + err.Error())
+	}
+	res := sync.NewMutex[?R](nil)
+	out := res
+	done := sg
+	th := thread.Spawn(new(move func() {
+		res.With(func(p *?R) { *p = f() })
+		done.Fire()
+	}))
+	th.Detach()
+	await sg.Wait(*rt)
+	var r ?R
+	out.With(func(p *?R) { r = mem.Take(p) })
+	if x := move r; x != nil {
+		return move x
+	}
+	panic("exec: Offload: no result")
+}
+
+// PerCore runs n executors, each on a thread of its own (the calling
+// thread runs number 0), and returns when all of them have: each makes its
+// Rt, calls start(rt, i) to spawn its tasks, runs the Rt until they are
+// done, and closes it (34 AO10: tasks stay on their core, so they need not
+// be Sendable). It returns the error executor 0 reports, as it is, or else
+// the first error another executor reports. (goc: an error from another
+// thread keeps only its message, so errors.Is and errors.As do not see
+// through it, until errors can cross threads: 24 AE5.)
+@blocking
+func PerCore(n int, start func(rt Rt, i int) & Shareable) error {
+	if n < 1 {
+		return nil
+	}
+	first := sync.NewMutex[string]("")
+	var own ?error // executor 0's: it never leaves this thread
+	thread.Both(func() {
+		thread.Parallel(n-1, func(i int) {
+			if err := runCore(start, i+1); err != nil {
+				msg := err.Error()
+				first.With(func(m *string) {
+					if *m == "" {
+						*m = msg
+					}
+				})
+			}
+		})
+	}, func() {
+		own = runCore(start, 0)
+	})
+	if own != nil {
+		return own
+	}
+	out := ""
+	first.With(func(m *string) { out = *m })
+	if out != "" {
+		return errors.New(out)
+	}
+	return nil
+}
+
+// runCore is executor i of PerCore.
+func runCore(start func(rt Rt, i int) & Shareable, i int) ?error {
+	rt, err := New()
+	if err != nil {
+		return err
+	}
+	start(rt, i)
+	err2 := rt.Run()
+	rt.Close()
+	return err2
+}

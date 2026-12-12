@@ -1,0 +1,451 @@
+// Package http provides HTTP client and server implementations.
+//
+// [Get], [Head], [Post], and [PostForm] make HTTP (or HTTPS) requests;
+// [ListenAndServe] starts an HTTP server with a given address and handler.
+//
+// Ported from Go's net/http (BSD license). HTTP/1.1 only: there is no
+// HTTP/2 and no TLS (https URLs, ListenAndServeTLS and ServeTLS return an
+// error). Differences from Go, forced by ownership and borrowing:
+//
+//   - Request and Response are values (Go: pointers). Request.URL is a
+//     url.URL value, Request.MultipartForm a ?multipart.Form,
+//     Request.Response and Response.Request are ?Box values. Body is
+//     ?Box[io.ReadCloser] (nil where Go's is nil).
+//   - The server and the client are async (Spec27) and run on
+//     std/exec, one executor per thread, normally one per core.
+//     Handler.ServeHTTP is an async method, so Handler is a
+//     constraint (an interface with an async method is not a dynamic type,
+//     34 AO1): the handler a Server, ServeMux or middleware holds is a
+//     Box[HandlerFunc], a boxed async function; HandlerOf boxes any
+//     Handler, and Go's HandlerFunc(f) is new(f). Likewise RoundTripper is a
+//     constraint and Client.Transport a Box[RoundTripFunc]
+//     (RoundTripperOf). Client.Do, Get, Post, PostForm and Head are async
+//     (a Client belongs to the executor given to NewClient);
+//     ResponseController.Flush and Server.Shutdown are async.
+//   - A Server belongs to the executor it serves on (Server.ServeOn), and
+//     its handler runs on that executor's thread: it may hold that
+//     thread's resources (a sql.DB, a Client) and need not be Sendable or
+//     Shareable. ServePerCore serves one port with a Server per core.
+//     Serve and ListenAndServe are blocking: they run one executor on the
+//     calling thread. The package-level Get, Head, Post and PostForm are
+//     blocking too: each runs a Client on an executor of its own.
+//   - Bodies are read whole: the server reads a request body (Content-
+//     Length or chunked) before the handler runs, up to
+//     Server.MaxBodyBytes, and answers a larger one with 413; the
+//     Transport reads a response body before RoundTrip returns, up to
+//     Transport.MaxResponseBodyBytes, and the connection goes back to the
+//     pool at once. Body replays the bytes (a gzip response the Transport
+//     asked for is decompressed as it is read). ReadRequest and
+//     ReadResponse read the whole body too. A read error in the body is
+//     returned by Body.Read after the data, as in Go. NewRequest reads the
+//     body it is given, so ContentLength is always known (Go knows it only
+//     for *bytes.Buffer, *bytes.Reader and *strings.Reader).
+//   - The ResponseWriter's writes are not async: the response is
+//     buffered, what the socket takes is sent without waiting, and the
+//     connection's task writes the rest when the handler returns (or when
+//     it awaits ResponseController.Flush).
+//   - Handler, ResponseWriter, RoundTripper, FileSystem, File and CookieJar
+//     are interfaces whose mutating methods are marked `*`; handlers get the
+//     ResponseWriter borrowed (`w *ResponseWriter`).
+//   - Optional interfaces (Flusher, Hijacker, Pusher, CloseNotifier) cannot
+//     be discovered with a type assertion; use NewResponseController, whose
+//     Flush works on the server's writer and on httptest.ResponseRecorder.
+//     Hijack is not supported. Handler panics end the process (goc has
+//     no recover).
+//   - There is no DefaultServeMux, and no package-level Handle and
+//     HandleFunc: register on a ServeMux of your own and pass it to Serve,
+//     ListenAndServe or Server.Handler (a nil handler is refused).
+//   - Request.Form/PostForm being "not yet parsed" is tracked internally
+//     (Go: a nil map).
+package http
+
+import (
+	"errors"
+	"io"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Protocols is a set of HTTP protocols.
+// The zero value is an empty set of protocols.
+//
+// The supported protocols are:
+//
+//   - HTTP1 is the HTTP/1.0 and HTTP/1.1 protocols.
+//     HTTP1 is supported on both unsecured TCP and secured TLS connections.
+//
+//   - HTTP2 is the HTTP/2 protcol over a TLS connection.
+//
+//   - UnencryptedHTTP2 is the HTTP/2 protocol over an unsecured TCP connection.
+//
+// (goc: only HTTP1 is implemented.)
+type Protocols struct {
+	bits uint8
+}
+
+const (
+	protoHTTP1 = 1 << iota
+	protoHTTP2
+	protoUnencryptedHTTP2
+	protoHTTP3
+)
+
+// HTTP1 reports whether p includes HTTP/1.
+func (p Protocols) HTTP1() bool { return p.bits&protoHTTP1 != 0 }
+
+// SetHTTP1 adds or removes HTTP/1 from p.
+func (p *Protocols) SetHTTP1(ok bool) { p.setBit(protoHTTP1, ok) }
+
+// HTTP2 reports whether p includes HTTP/2.
+func (p Protocols) HTTP2() bool { return p.bits&protoHTTP2 != 0 }
+
+// SetHTTP2 adds or removes HTTP/2 from p.
+func (p *Protocols) SetHTTP2(ok bool) { p.setBit(protoHTTP2, ok) }
+
+// UnencryptedHTTP2 reports whether p includes unencrypted HTTP/2.
+func (p Protocols) UnencryptedHTTP2() bool { return p.bits&protoUnencryptedHTTP2 != 0 }
+
+// SetUnencryptedHTTP2 adds or removes unencrypted HTTP/2 from p.
+func (p *Protocols) SetUnencryptedHTTP2(ok bool) { p.setBit(protoUnencryptedHTTP2, ok) }
+
+func (p Protocols) http3() bool { return p.bits&protoHTTP3 != 0 }
+
+func (p *Protocols) setBit(bit uint8, ok bool) {
+	if ok {
+		p.bits |= bit
+	} else {
+		p.bits &^= bit
+	}
+}
+
+func (p Protocols) empty() bool {
+	return p.bits == 0
+}
+
+// String returns a string representation of the protocol set.
+func (p Protocols) String() string {
+	var s Vec[string]
+	if p.HTTP1() {
+		s.push("HTTP1")
+	}
+	if p.HTTP2() {
+		s.push("HTTP2")
+	}
+	if p.UnencryptedHTTP2() {
+		s.push("UnencryptedHTTP2")
+	}
+	if p.http3() {
+		s.push("HTTP3")
+	}
+	return "{" + strings.Join(s[:], ",") + "}"
+}
+
+const maxInt64 = int64(1<<63 - 1)
+
+// contextKey is a value for use with context.WithValue. It's used as
+// a pointer so it fits in an interface{} without allocation.
+type contextKey struct {
+	name string
+}
+
+func (k contextKey) String() string { return "net/http context value " + k.name }
+
+var (
+	// ServerContextKey is a context key. It can be used in HTTP
+	// handlers with Context.Value to access the server that
+	// started the handler. (goc: the value is the server's Addr.)
+	ServerContextKey = contextKey{"http-server"}
+
+	// LocalAddrContextKey is a context key. It can be used in
+	// HTTP handlers with Context.Value to access the local
+	// address the connection arrived on. (goc: the value is the
+	// address string.)
+	LocalAddrContextKey = contextKey{"local-addr"}
+)
+
+// Given a string of the form "host", "host:port", or "[ipv6::address]:port",
+// return true if the string includes a port.
+func hasPort(s string) bool { return strings.LastIndex(s, ":") > strings.LastIndex(s, "]") }
+
+// removePort strips the port while correctly handling IPv6.
+func removePort(host string) string {
+	for i := len(host) - 1; i >= 0; i-- {
+		switch host[i] {
+		case ':':
+			return host[:i]
+		case ']':
+			return host
+		}
+	}
+	return host
+}
+
+// stringContainsCTLByte reports whether s contains any ASCII control character.
+func stringContainsCTLByte(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < ' ' || b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// hexEscapeNonASCII converts non-ASCII bytes of s to %xx.
+func hexEscapeNonASCII(s string) string {
+	newLen := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			newLen += 3
+		} else {
+			newLen++
+		}
+	}
+	if newLen == len(s) {
+		return s
+	}
+	var b Vec[byte]
+	pos := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			if pos < i {
+				b = append(b, s[pos:i]...)
+			}
+			b.push('%')
+			b = append(b, strconv.FormatInt(int64(s[i]), 16)...)
+			pos = i + 1
+		}
+	}
+	if pos < len(s) {
+		b = append(b, s[pos:]...)
+	}
+	return string(b)
+}
+
+// NoBody is an [io.ReadCloser] with no bytes. Read always returns EOF
+// and Close always returns nil. It can be used in an outgoing client
+// request to explicitly signal that a request has zero bytes.
+// (goc: assign new(http.NoBody) to a Body.)
+var NoBody = noBody{}
+
+type noBody struct{}
+
+func (noBody) Read(p []byte) (int, error)              { return 0, io.EOF }
+func (noBody) Close() error                            { return nil }
+func (noBody) WriteTo(w *io.Writer) (int64, error)     { return 0, nil }
+
+// PushOptions describes options for [Pusher.Push].
+type PushOptions struct {
+	// Method specifies the HTTP method for the promised request.
+	// If set, it must be "GET" or "HEAD". Empty means "GET".
+	Method string
+
+	// Header specifies additional promised request headers. This cannot
+	// include HTTP/2 pseudo header fields like ":path" and ":scheme",
+	// which will be added automatically.
+	Header Header
+}
+
+// Pusher is the interface implemented by ResponseWriters that support
+// HTTP/2 server push. (goc: no writer implements it.)
+type Pusher interface {
+	*Push(target string, opts ?*const PushOptions) error
+}
+
+// HTTP2Config defines HTTP/2 configuration parameters common to
+// both [Transport] and [Server]. (goc: HTTP/2 is not implemented;
+// the fields are kept for API compatibility.)
+type HTTP2Config struct {
+	MaxConcurrentStreams          int
+	StrictMaxConcurrentRequests   bool
+	MaxDecoderHeaderTableSize     int
+	MaxEncoderHeaderTableSize     int
+	MaxReadFrameSize              int
+	MaxReceiveBufferPerConnection int
+	MaxReceiveBufferPerStream     int
+	SendPingTimeout               time.Duration
+	PingTimeout                   time.Duration
+	WriteByteTimeout              time.Duration
+	PermitProhibitedCipherSuites  bool
+	CountError                    ?Box[func(errType string) & Owned & Sendable & Shareable]
+}
+
+// Common HTTP methods.
+//
+// Unless otherwise noted, these are defined in RFC 7231 section 4.3.
+const (
+	MethodGet     = "GET"
+	MethodHead    = "HEAD"
+	MethodPost    = "POST"
+	MethodPut     = "PUT"
+	MethodPatch   = "PATCH" // RFC 5789
+	MethodDelete  = "DELETE"
+	MethodConnect = "CONNECT"
+	MethodOptions = "OPTIONS"
+	MethodTrace   = "TRACE"
+)
+
+// A CookieJar manages storage and use of cookies in HTTP requests.
+//
+// Implementations of CookieJar must be safe for concurrent use by multiple
+// goroutines.
+type CookieJar interface {
+	// SetCookies handles the receipt of the cookies in a reply for the
+	// given URL.  It may or may not choose to save the cookies, depending
+	// on the jar's policy and implementation.
+	*SetCookies(u *const url.URL, cookies []const Cookie)
+
+	// Cookies returns the cookies to send in a request for the given URL.
+	// It is up to the implementation to honor the standard cookie use
+	// restrictions such as in RFC 6265.
+	Cookies(u *const url.URL) Vec[Cookie]
+}
+
+// ProtocolError represents an HTTP protocol error.
+//
+// Deprecated: Not all errors in the http package related to protocol errors
+// are of type ProtocolError.
+type ProtocolError struct {
+	ErrorString string
+}
+
+func (pe ProtocolError) Error() string { return pe.ErrorString }
+
+// Is lets http.ErrNotSupported match errors.ErrUnsupported.
+func (pe ProtocolError) Is(err error) bool {
+	return pe.ErrorString == "feature not supported" && err == errors.ErrUnsupported
+}
+
+var (
+	// ErrNotSupported indicates that a feature is not supported.
+	//
+	// It is returned by ResponseController methods to indicate that
+	// the handler does not support the method, and by the Push method
+	// of Pusher implementations to indicate that HTTP/2 Push support
+	// is not available.
+	ErrNotSupported error = new(ProtocolError{"feature not supported"})
+
+	// Deprecated: ErrUnexpectedTrailer is no longer returned by
+	// anything in the net/http package. Callers should not
+	// compare errors against this variable.
+	ErrUnexpectedTrailer error = new(ProtocolError{"trailer header without chunked transfer encoding"})
+
+	// ErrMissingBoundary is returned by Request.MultipartReader when the
+	// request's Content-Type does not include a "boundary" parameter.
+	ErrMissingBoundary error = new(ProtocolError{"no multipart boundary param in Content-Type"})
+
+	// ErrNotMultipart is returned by Request.MultipartReader when the
+	// request's Content-Type is not multipart/form-data.
+	ErrNotMultipart error = new(ProtocolError{"request Content-Type isn't multipart/form-data"})
+
+	// Deprecated: ErrHeaderTooLong is no longer returned by
+	// anything in the net/http package. Callers should not
+	// compare errors against this variable.
+	ErrHeaderTooLong error = new(ProtocolError{"header too long"})
+
+	// Deprecated: ErrShortBody is no longer returned by
+	// anything in the net/http package. Callers should not
+	// compare errors against this variable.
+	ErrShortBody error = new(ProtocolError{"entity body too short"})
+
+	// Deprecated: ErrMissingContentLength is no longer returned by
+	// anything in the net/http package. Callers should not
+	// compare errors against this variable.
+	ErrMissingContentLength error = new(ProtocolError{"missing ContentLength in HEAD response"})
+)
+
+var (
+	// ErrMissingFile is returned by FormFile when the provided file field name
+	// is either not present in the request or not a file field.
+	ErrMissingFile = errors.New("http: no such file")
+
+	// ErrNoCookie is returned by Request's Cookie method when a cookie is not found.
+	ErrNoCookie = errors.New("http: named cookie not present")
+
+	// ErrNoLocation is returned by the Response.Location method
+	// when no Location header is present.
+	ErrNoLocation = errors.New("http: no Location header in response")
+
+	// ErrSchemeMismatch is returned when a server returns an HTTP response to an HTTPS client.
+	ErrSchemeMismatch = errors.New("http: server gave HTTP response to HTTPS client")
+
+	// ErrUseLastResponse can be returned by Client.CheckRedirect hooks to
+	// control how redirects are processed. If returned, the next request
+	// is not sent and the most recent response is returned with its body
+	// unclosed.
+	ErrUseLastResponse = errors.New("net/http: use last response")
+
+	// ErrBodyNotAllowed is returned by ResponseWriter.Write calls
+	// when the HTTP method or response code does not permit a
+	// body.
+	ErrBodyNotAllowed = errors.New("http: request method or response status code does not allow body")
+
+	// ErrHijacked is returned by ResponseWriter.Write calls when
+	// the underlying connection has been hijacked using the
+	// Hijacker interface. A zero-byte write on a hijacked
+	// connection will return ErrHijacked without any other side
+	// effects.
+	ErrHijacked = errors.New("http: connection has been hijacked")
+
+	// ErrContentLength is returned by ResponseWriter.Write calls
+	// when a Handler set a Content-Length response header with a
+	// declared size and then attempted to write more bytes than
+	// declared.
+	ErrContentLength = errors.New("http: wrote more than the declared Content-Length")
+
+	// Deprecated: ErrWriteAfterFlush is no longer returned by
+	// anything in the net/http package. Callers should not
+	// compare errors against this variable.
+	ErrWriteAfterFlush = errors.New("unused")
+
+	// ErrAbortHandler is a sentinel panic value to abort a handler.
+	// (goc: there is no recover; panicking with it ends the process.)
+	ErrAbortHandler = errors.New("net/http: abort Handler")
+
+	// ErrServerClosed is returned by the Server's Serve, ServeTLS, ListenAndServe,
+	// and ListenAndServeTLS methods after a call to Shutdown or Close.
+	ErrServerClosed = errors.New("http: Server closed")
+
+	// ErrHandlerTimeout is returned on ResponseWriter Write calls
+	// in handlers which have timed out.
+	ErrHandlerTimeout = errors.New("http: Handler timeout")
+
+	// ErrLineTooLong is returned when reading request or response bodies
+	// with malformed chunked encoding.
+	ErrLineTooLong = errors.New("header line too long")
+
+	// ErrBodyReadAfterClose is returned when reading a Request or Response
+	// Body after the body has been closed. This typically happens when the body is
+	// read after an HTTP Handler calls WriteHeader or Write on its
+	// ResponseWriter.
+	ErrBodyReadAfterClose = errors.New("http: invalid Read on closed Body")
+
+	// ErrSkipAltProtocol is a sentinel error value defined by Transport.RegisterProtocol.
+	ErrSkipAltProtocol = errors.New("net/http: skip alternate protocol")
+)
+
+func badStringError(what, val string) error {
+	return errors.New(what + " " + strconv.Quote(val))
+}
+
+// DefaultMaxHeaderBytes is the maximum permitted size of the headers
+// in an HTTP request.
+// This can be overridden by setting [Server.MaxHeaderBytes].
+const DefaultMaxHeaderBytes = 1 << 20 // 1 MB
+
+// DefaultMaxHeaderValueCount is the maximum permitted number of
+// header values in an HTTP request.
+const DefaultMaxHeaderValueCount = 500
+
+// DefaultMaxIdleConnsPerHost is the default value of [Transport]'s
+// MaxIdleConnsPerHost.
+const DefaultMaxIdleConnsPerHost = 2
+
+// TrailerPrefix is a magic prefix for [ResponseWriter.Header] map keys
+// that, if present, signals that the map entry is actually for
+// the response trailers, and not the response headers. The prefix
+// is stripped after the ServeHTTP call finishes and the values are
+// sent in the trailers.
+const TrailerPrefix = "Trailer:"

@@ -1,0 +1,310 @@
+// Pipe adapter to connect code expecting an io.Reader
+// with code expecting an io.Writer.
+//
+// Ported from Go's io/pipe.go (BSD license). The two ends are handles to one
+// shared state (a sync.Mutex) and may be used from different threads, as in
+// Go: typically one thread writes while another reads. Each Write copies its
+// data once into the shared state (a borrowed slice cannot be handed to
+// another thread) and waits until readers have taken all of it; writes are
+// serialized as in Go.
+package io
+
+import (
+	"errors"
+	"sync"
+	"sync/atomic"
+)
+
+@runtime("goc_futex_wait")
+unsafe func pipeWait(addr unsafe.Ptr[atomic.Int32], expected int32, timeoutNs int64) bool
+
+@runtime("goc_futex_wake")
+unsafe func pipeWake(addr unsafe.Ptr[atomic.Int32])
+
+// ErrClosedPipe is the error used for read or write operations on a closed pipe.
+var ErrClosedPipe = errors.New("io: read/write on closed pipe")
+
+// pipeState is what the two ends share, inside their Mutex.
+type pipeState struct {
+	data    Vec[byte] // the data of the Write in progress
+	off     int       // how much of data has been read
+	pending bool      // the Write in progress still waits for a Read (also when data is empty)
+	writing bool      // a Write is in progress; other Writes wait their turn
+	rerr    error     // the errors the two ends closed with (the first one wins)
+	werr    error
+	closed  bool
+
+	// Threads that must wait do so on seq, outside the lock. It changes
+	// whenever a waiter may have something to do. A waiter reads the word,
+	// looks at the state under the lock, and sleeps only while the word
+	// still has the value it read: a change in between cannot be missed.
+	seq     atomic.Int32
+	waiters int // threads that may be asleep
+}
+
+// changed records a change other threads may be waiting for. It reports
+// whether any may be asleep; the caller then wakes them outside the lock.
+func (s *pipeState) changed() bool {
+	s.seq.Add(1)
+	wake := s.waiters > 0
+	s.waiters = 0
+	return wake
+}
+
+// readCloseError is considered internal to the pipe type.
+func (s *const pipeState) readCloseError() error {
+	if s.rerr == nil && s.werr != nil {
+		return s.werr
+	}
+	return ErrClosedPipe
+}
+
+// writeCloseError is considered internal to the pipe type.
+func (s *const pipeState) writeCloseError() error {
+	if s.werr == nil && s.rerr != nil {
+		return s.rerr
+	}
+	return ErrClosedPipe
+}
+
+// A pipe is the shared pipe structure underlying PipeReader and PipeWriter.
+//
+// unsafe @assume: besides the Mutex, a pipe holds a raw pointer to the wait
+// word inside the Mutex's value. That value does not move and lives as long
+// as any handle, and the word is atomic, so reading and waiting on it from
+// any thread without the lock is sound.
+unsafe @assume(Sendable, Shareable)
+type pipe struct {
+	m   sync.Mutex[pipeState]
+	seq unsafe.Ptr[atomic.Int32]
+}
+
+func (p *const pipe) wake() {
+	unsafe(pipeWake(p.seq))
+}
+
+func (p *const pipe) read(b []byte) (int, error) {
+	for {
+		seq := unsafe(p.seq.Raw()).Load()
+		n := 0
+		var err error
+		done := false
+		wake := false
+		p.m.With(func(s *pipeState) {
+			if s.closed {
+				err = s.readCloseError()
+				done = true
+				return
+			}
+			if !s.pending {
+				s.waiters++
+				return
+			}
+			n = copy(b, s.data[s.off:])
+			s.off += n
+			if s.off >= len(s.data) {
+				// The writer is waiting for this.
+				s.pending = false
+				wake = s.changed()
+			}
+			done = true
+		})
+		if wake {
+			p.wake()
+		}
+		if done {
+			return n, err
+		}
+		unsafe(pipeWait(p.seq, seq, -1))
+	}
+}
+
+func (p *const pipe) closeRead(err error) error {
+	if err == nil {
+		err = ErrClosedPipe
+	}
+	wake := false
+	p.m.With(func(s *pipeState) {
+		if s.rerr == nil {
+			s.rerr = err
+		}
+		if !s.closed {
+			s.closed = true
+			wake = s.changed()
+		}
+	})
+	if wake {
+		p.wake()
+	}
+	return nil
+}
+
+func (p *const pipe) write(b []const byte) (int, error) {
+	// Serialize writers (Go's wrMu), then hand the data to the readers.
+	for {
+		seq := unsafe(p.seq.Raw()).Load()
+		var err error
+		mine := false
+		wake := false
+		p.m.With(func(s *pipeState) {
+			if s.closed {
+				err = s.writeCloseError()
+				return
+			}
+			if s.writing {
+				s.waiters++
+				return
+			}
+			s.writing = true
+			s.data = append(Vec[byte]{}, b...)
+			s.off = 0
+			s.pending = true
+			wake = s.changed()
+			mine = true
+		})
+		if err != nil {
+			return 0, err
+		}
+		if wake {
+			p.wake()
+		}
+		if mine {
+			break
+		}
+		unsafe(pipeWait(p.seq, seq, -1))
+	}
+	// Wait until readers have taken it all, or the pipe closes.
+	for {
+		seq := unsafe(p.seq.Raw()).Load()
+		n := 0
+		var err error
+		done := false
+		wake := false
+		p.m.With(func(s *pipeState) {
+			if s.pending && !s.closed {
+				s.waiters++
+				return
+			}
+			n = s.off
+			if s.pending {
+				// Closed first: drop what no reader took.
+				err = s.writeCloseError()
+			}
+			s.pending = false
+			s.writing = false
+			s.data = Vec[byte]{}
+			s.off = 0
+			wake = s.changed()
+			done = true
+		})
+		if wake {
+			p.wake()
+		}
+		if done {
+			return n, err
+		}
+		unsafe(pipeWait(p.seq, seq, -1))
+	}
+}
+
+func (p *const pipe) closeWrite(err error) error {
+	if err == nil {
+		err = EOF
+	}
+	wake := false
+	p.m.With(func(s *pipeState) {
+		if s.werr == nil {
+			s.werr = err
+		}
+		if !s.closed {
+			s.closed = true
+			wake = s.changed()
+		}
+	})
+	if wake {
+		p.wake()
+	}
+	return nil
+}
+
+// A PipeReader is the read half of a pipe.
+type PipeReader struct {
+	pipe pipe
+}
+
+// Read implements the standard Read interface:
+// it reads data from the pipe, blocking until a writer
+// arrives or the write end is closed.
+// If the write end is closed with an error, that error is
+// returned as err; otherwise err is EOF.
+func (r *PipeReader) Read(data []byte) (int, error) {
+	return r.pipe.read(data)
+}
+
+// Close closes the reader; subsequent writes to the
+// write half of the pipe will return the error ErrClosedPipe.
+func (r *PipeReader) Close() error {
+	return r.CloseWithError(nil)
+}
+
+// CloseWithError closes the reader; subsequent writes
+// to the write half of the pipe will return the error err.
+//
+// CloseWithError never overwrites the previous error if it exists
+// and always returns nil.
+func (r *PipeReader) CloseWithError(err error) error {
+	return r.pipe.closeRead(err)
+}
+
+// A PipeWriter is the write half of a pipe.
+type PipeWriter struct {
+	pipe pipe
+}
+
+// Write implements the standard Write interface:
+// it writes data to the pipe, blocking until one or more readers
+// have consumed all the data or the read end is closed.
+// If the read end is closed with an error, that err is
+// returned as err; otherwise err is ErrClosedPipe.
+func (w *PipeWriter) Write(data []const byte) (int, error) {
+	return w.pipe.write(data)
+}
+
+// Close closes the writer; subsequent reads from the
+// read half of the pipe will return no bytes and EOF.
+func (w *PipeWriter) Close() error {
+	return w.CloseWithError(nil)
+}
+
+// CloseWithError closes the writer; subsequent reads from the
+// read half of the pipe will return no bytes and the error err,
+// or EOF if err is nil.
+//
+// CloseWithError never overwrites the previous error if it exists
+// and always returns nil.
+func (w *PipeWriter) CloseWithError(err error) error {
+	return w.pipe.closeWrite(err)
+}
+
+// Pipe creates a synchronous in-memory pipe.
+// It can be used to connect code expecting an io.Reader
+// with code expecting an io.Writer.
+//
+// Reads and Writes on the pipe are matched one to one
+// except when multiple Reads are needed to consume a single Write.
+// That is, each Write to the PipeWriter blocks until it has satisfied
+// one or more Reads from the PipeReader that fully consume
+// the written data.
+// There is no internal buffering beyond the one Write in progress.
+//
+// The two ends share the pipe (reference counted) and are Sendable: give
+// one to another thread, or let a thread.Both callback borrow it. A copy of
+// an end is another handle to the same end.
+func Pipe() (PipeReader, PipeWriter) {
+	var s pipeState
+	m := sync.NewMutex[pipeState](move s)
+	var sp unsafe.Ptr[atomic.Int32]
+	m.With(func(st *pipeState) { sp = unsafe.Of(&st.seq) })
+	p := pipe{m: m, seq: sp}
+	return PipeReader{pipe: p}, PipeWriter{pipe: p}
+}

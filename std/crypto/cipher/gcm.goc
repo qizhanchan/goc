@@ -1,0 +1,458 @@
+// Ported from Go's crypto/cipher/gcm.go and crypto/internal/fips140/aes/gcm
+// (gcm.go, gcm_generic.go, ghash.go) (BSD license).
+
+package cipher
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"errors"
+)
+
+const (
+	gcmBlockSize         = 16
+	gcmStandardNonceSize = 12
+	gcmTagSize           = 16
+	gcmMinimumTagSize    = 12 // NIST SP 800-38D recommends tags with 12 or more bytes.
+)
+
+var errOpen = errors.New("cipher: message authentication failed")
+
+// gcm is the AEAD returned by NewGCM and friends: GCM over any 128-bit
+// block cipher. Go keeps the hash key in the AES-specific implementation;
+// here it is computed once by the constructor.
+type gcm struct {
+	b         *const Block
+	nonceSize int
+	tagSize   int
+	h         [16]byte // the hash key, E(K, 0^128)
+	hw        [4]uint32
+	// H, H^2, ..., H^8 (four words each, as hw) when GHASH runs on the
+	// processor's polynomial multiply (ghash_arm64.goc).
+	hpow  [32]uint32
+	pmull bool
+}
+
+// NewGCM returns the given 128-bit, block cipher wrapped in Galois Counter Mode
+// with the standard nonce length.
+//
+// In general, the GHASH operation performed by this implementation of GCM is not constant-time.
+// An exception is when the underlying [Block] was created by aes.NewCipher
+// on systems with hardware support for AES. See the [crypto/aes] package documentation for details.
+func NewGCM(cipher *const Block) (gcm, error) {
+	return newGCM(cipher, gcmStandardNonceSize, gcmTagSize)
+}
+
+// NewGCMWithNonceSize returns the given 128-bit, block cipher wrapped in Galois
+// Counter Mode, which accepts nonces of the given length. The length must not
+// be zero.
+//
+// Only use this function if you require compatibility with an existing
+// cryptosystem that uses non-standard nonce lengths. All other users should use
+// [NewGCM], which is faster and more resistant to misuse.
+func NewGCMWithNonceSize(cipher *const Block, size int) (gcm, error) {
+	return newGCM(cipher, size, gcmTagSize)
+}
+
+// NewGCMWithTagSize returns the given 128-bit, block cipher wrapped in Galois
+// Counter Mode, which generates tags with the given length.
+//
+// Tag sizes between 12 and 16 bytes are allowed.
+//
+// Only use this function if you require compatibility with an existing
+// cryptosystem that uses non-standard tag lengths. All other users should use
+// [NewGCM], which is more resistant to misuse.
+func NewGCMWithTagSize(cipher *const Block, tagSize int) (gcm, error) {
+	return newGCM(cipher, gcmStandardNonceSize, tagSize)
+}
+
+// newGCM always returns a gcm borrowing cipher (Go returns a nil AEAD with
+// the error); on error it must not be used.
+func newGCM(cipher *const Block, nonceSize int, tagSize int) (gcm, error) {
+	g := gcm{b: cipher, nonceSize: nonceSize, tagSize: tagSize}
+	if tagSize < gcmMinimumTagSize || tagSize > gcmBlockSize {
+		return g, errors.New("cipher: incorrect tag size given to GCM")
+	}
+	if nonceSize <= 0 {
+		return g, errors.New("cipher: the nonce can't have zero length")
+	}
+	if cipher.BlockSize() != gcmBlockSize {
+		return g, errors.New("cipher: NewGCM requires 128-bit block cipher")
+	}
+	var zero [16]byte
+	cipher.Encrypt(g.h[:], zero[:])
+	for i := 0; i < 4; i++ {
+		g.hw[3-i] = beUint32(g.h[i*4 : i*4+4])
+	}
+	initGHASH(&g)
+	return g, nil
+}
+
+func (g gcm) NonceSize() int {
+	return g.nonceSize
+}
+
+func (g gcm) Overhead() int {
+	return g.tagSize
+}
+
+func (g gcm) Seal(move dst Vec[byte], nonce []const byte, plaintext []const byte, additionalData []const byte) Vec[byte] {
+	if len(nonce) != g.nonceSize {
+		panic("crypto/cipher: incorrect nonce length given to GCM")
+	}
+	if g.nonceSize == 0 {
+		panic("crypto/cipher: incorrect GCM nonce size")
+	}
+	if uint64(len(plaintext)) > uint64((1<<32)-2)*gcmBlockSize {
+		panic("crypto/cipher: message too large for GCM")
+	}
+	start := len(dst)
+	dst = grow(dst, len(plaintext)+g.tagSize)
+	g.seal(dst[start:], nonce, plaintext, additionalData)
+	return dst
+}
+
+func (g gcm) seal(out []byte, nonce []const byte, plaintext []const byte, additionalData []const byte) {
+	var counter, tagMask [gcmBlockSize]byte
+	g.deriveCounter(&counter, nonce)
+	var zero [gcmBlockSize]byte
+	gcmCounterCrypt(g.b, tagMask[:], zero[:], &counter)
+
+	var y [4]uint32
+	ghash(&g, &y, additionalData)
+	g.cryptAndHash(out, plaintext, &counter, &y, true)
+
+	var tag [gcmTagSize]byte
+	g.finishTag(tag[:], &tagMask, y, len(additionalData), len(plaintext))
+	copy(out[len(plaintext):], tag[:g.tagSize])
+}
+
+func (g gcm) Open(move dst Vec[byte], nonce []const byte, ciphertext []const byte, additionalData []const byte) (Vec[byte], error) {
+	if len(nonce) != g.nonceSize {
+		panic("crypto/cipher: incorrect nonce length given to GCM")
+	}
+	if g.tagSize < gcmMinimumTagSize {
+		panic("crypto/cipher: incorrect GCM tag size")
+	}
+	if len(ciphertext) < g.tagSize {
+		return Vec[byte]{}, errOpen
+	}
+	if uint64(len(ciphertext)) > uint64((1<<32)-2)*gcmBlockSize+uint64(g.tagSize) {
+		return Vec[byte]{}, errOpen
+	}
+
+	var counter, tagMask [gcmBlockSize]byte
+	g.deriveCounter(&counter, nonce)
+	var zero [gcmBlockSize]byte
+	gcmCounterCrypt(g.b, tagMask[:], zero[:], &counter)
+
+	tag := ciphertext[len(ciphertext)-g.tagSize:]
+	ciphertext = ciphertext[:len(ciphertext)-g.tagSize]
+
+	// Decrypt and hash in one pass; on a wrong tag the plaintext is
+	// cleared before the error is returned, never handed out.
+	start := len(dst)
+	dst = grow(dst, len(ciphertext))
+	var y [4]uint32
+	ghash(&g, &y, additionalData)
+	g.cryptAndHash(dst[start:], ciphertext, &counter, &y, false)
+
+	var expectedTag [gcmTagSize]byte
+	g.finishTag(expectedTag[:], &tagMask, y, len(additionalData), len(ciphertext))
+	if subtle.ConstantTimeCompare(expectedTag[:g.tagSize], tag) != 1 {
+		for i := start; i < len(dst); i++ {
+			dst[i] = 0
+		}
+		return Vec[byte]{}, errOpen
+	}
+	return dst, nil
+}
+
+// deriveCounter computes the initial GCM counter state from the given nonce.
+// See NIST SP 800-38D, section 7.1. This assumes that counter is filled with
+// zeros on entry.
+func (g gcm) deriveCounter(counter *[gcmBlockSize]byte, nonce []const byte) {
+	// GCM has two modes of operation with respect to the initial counter
+	// state: a "fast path" for 96-bit (12-byte) nonces, and a "slow path"
+	// for nonces of other lengths. For a 96-bit nonce, the nonce, along
+	// with a four-byte big-endian counter starting at one, is used
+	// directly as the starting counter. For other nonce sizes, the counter
+	// is computed by passing it through the GHASH function.
+	if len(nonce) == gcmStandardNonceSize {
+		copy(counter[:], nonce)
+		counter[gcmBlockSize-1] = 1
+	} else {
+		var lenBlock [16]byte
+		bePutUint64(lenBlock[8:], uint64(len(nonce))*8)
+		var y [4]uint32
+		ghash(&g, &y, nonce)
+		ghash(&g, &y, lenBlock[:])
+		ghashFinish(counter, y)
+	}
+}
+
+// gcmCounterCrypt encrypts src using AES in counter mode with 32-bit
+// wrapping (which is different from AES-CTR) and places the result into out.
+// counter is the initial value and will be updated with the next value.
+func gcmCounterCrypt(b *const Block, out []byte, src []const byte, counter *[gcmBlockSize]byte) {
+	var mask [gcmBlockSize]byte
+
+	for len(src) >= gcmBlockSize {
+		b.Encrypt(mask[:], counter[:])
+		gcmInc32(counter)
+
+		xorBytes(out, src[:gcmBlockSize], mask[:])
+		out = out[gcmBlockSize:]
+		src = src[gcmBlockSize:]
+	}
+
+	if len(src) > 0 {
+		b.Encrypt(mask[:], counter[:])
+		gcmInc32(counter)
+		xorBytes(out, src, mask[:])
+	}
+}
+
+// gcmInc32 treats the final four bytes of counterBlock as a big-endian value
+// and increments it.
+func gcmInc32(counterBlock *[gcmBlockSize]byte) {
+	c := uint32(counterBlock[12])<<24 | uint32(counterBlock[13])<<16 | uint32(counterBlock[14])<<8 | uint32(counterBlock[15])
+	c++
+	counterBlock[12] = byte(c >> 24)
+	counterBlock[13] = byte(c >> 16)
+	counterBlock[14] = byte(c >> 8)
+	counterBlock[15] = byte(c)
+}
+
+// gcmCrypter is implemented by a block cipher that runs GCM's counter mode
+// and GHASH in one pass (crypto/aes on arm64). GCMCrypt runs the counter
+// mode over the whole 64-byte groups at the start of src into out,
+// advancing counter, and absorbs the ciphertext (out when sealing, src
+// when opening) into the GHASH state y; hpow is H, H^2, ..., H^8 in
+// ghashPMULL's form. It returns how many bytes it did: 0 when it cannot.
+type gcmCrypter interface {
+	GCMCrypt(out []byte, src []const byte, counter *[gcmBlockSize]byte, y *[4]uint32, hpow *const [32]uint32, seal bool) int
+}
+
+// cryptAndHash runs the counter mode over src into out and absorbs the
+// ciphertext into y: in one pass when the block cipher can (gcmCrypter),
+// the rest block by block.
+func (g gcm) cryptAndHash(out []byte, src []const byte, counter *[gcmBlockSize]byte, y *[4]uint32, seal bool) {
+	done := 0
+	if g.pmull {
+		if c := g.b.(?*const gcmCrypter); c != nil {
+			done = c.GCMCrypt(out, src, counter, y, &g.hpow, seal)
+		}
+	}
+	if seal {
+		gcmCounterCrypt(g.b, out[done:], src[done:], counter)
+		ghash(&g, y, out[done:len(src)])
+	} else {
+		ghash(&g, y, src[done:])
+		gcmCounterCrypt(g.b, out[done:], src[done:], counter)
+	}
+}
+
+// finishTag absorbs the lengths into y, masks the hash with tagMask and
+// writes the tag to out.
+func (g gcm) finishTag(out []byte, tagMask *const [gcmBlockSize]byte, y [4]uint32, adLen int, ctLen int) {
+	var lenBlock [16]byte
+	bePutUint64(lenBlock[:8], uint64(adLen)*8)
+	bePutUint64(lenBlock[8:], uint64(ctLen)*8)
+	ghash(&g, &y, lenBlock[:])
+	var S [gcmBlockSize]byte
+	ghashFinish(&S, y)
+	xorBytes(out, S[:], tagMask[:])
+}
+
+// NewGCMWithRandomNonce returns the given cipher wrapped in Galois Counter
+// Mode, with randomly-generated nonces. The cipher must have been created by
+// [crypto/aes.NewCipher].
+//
+// It generates a random 96-bit nonce, which is prepended to the ciphertext by Seal,
+// and is extracted from the ciphertext by Open. The NonceSize of the AEAD is zero,
+// while the Overhead is 28 bytes (the combination of nonce size and tag size).
+//
+// A given key MUST NOT be used to encrypt more than 2^32 messages, to limit the
+// risk of a random nonce collision to negligible levels.
+//
+// goc: any 128-bit block cipher is accepted (no interface assertion to
+// check for AES).
+func NewGCMWithRandomNonce(cipher *const Block) (gcmWithRandomNonce, error) {
+	g, err := newGCM(cipher, gcmStandardNonceSize, gcmTagSize)
+	if err != nil {
+		return _, err
+	}
+	return gcmWithRandomNonce{g: g}, nil
+}
+
+type gcmWithRandomNonce struct {
+	g gcm
+}
+
+func (g gcmWithRandomNonce) NonceSize() int {
+	return 0
+}
+
+func (g gcmWithRandomNonce) Overhead() int {
+	return gcmStandardNonceSize + gcmTagSize
+}
+
+func (g gcmWithRandomNonce) Seal(move dst Vec[byte], nonce []const byte, plaintext []const byte, additionalData []const byte) Vec[byte] {
+	if len(nonce) != 0 {
+		panic("crypto/cipher: non-empty nonce passed to GCMWithRandomNonce")
+	}
+	if uint64(len(plaintext)) > uint64((1<<32)-2)*gcmBlockSize {
+		panic("crypto/cipher: message too large for GCM")
+	}
+	start := len(dst)
+	dst = grow(dst, gcmStandardNonceSize+len(plaintext)+gcmTagSize)
+	var n [gcmStandardNonceSize]byte
+	rand.Read(n[:])
+	copy(dst[start:], n[:])
+	g.g.seal(dst[start+gcmStandardNonceSize:], n[:], plaintext, additionalData)
+	return dst
+}
+
+func (g gcmWithRandomNonce) Open(move dst Vec[byte], nonce []const byte, ciphertext []const byte, additionalData []const byte) (Vec[byte], error) {
+	if len(nonce) != 0 {
+		panic("crypto/cipher: non-empty nonce passed to GCMWithRandomNonce")
+	}
+	if len(ciphertext) < gcmStandardNonceSize+gcmTagSize {
+		return Vec[byte]{}, errOpen
+	}
+	return g.g.Open(dst, ciphertext[:gcmStandardNonceSize], ciphertext[gcmStandardNonceSize:], additionalData)
+}
+
+func beUint32(b []const byte) uint32 {
+	return uint32(b[3]) | uint32(b[2])<<8 | uint32(b[1])<<16 | uint32(b[0])<<24
+}
+
+func bePutUint32(b []byte, v uint32) {
+	b[0] = byte(v >> 24)
+	b[1] = byte(v >> 16)
+	b[2] = byte(v >> 8)
+	b[3] = byte(v)
+}
+
+func bePutUint64(b []byte, v uint64) {
+	bePutUint32(b[0:4], uint32(v>>32))
+	bePutUint32(b[4:8], uint32(v))
+}
+
+// ghashMul returns the 64-bit carry-less product of x and y.
+//
+// This is a constant-time implementation, based on the bmul function in
+// BearSSL, which uses integer multiplication with masked bits.
+func ghashMul(x uint32, y uint32) uint64 {
+	x0 := uint64(x & 0x11111111)
+	x1 := uint64(x & 0x22222222)
+	x2 := uint64(x & 0x44444444)
+	x3 := uint64(x & 0x88888888)
+	y0 := uint64(y & 0x11111111)
+	y1 := uint64(y & 0x22222222)
+	y2 := uint64(y & 0x44444444)
+	y3 := uint64(y & 0x88888888)
+
+	z0 := (x0 * y0) ^ (x1 * y3) ^ (x2 * y2) ^ (x3 * y1)
+	z1 := (x0 * y1) ^ (x1 * y0) ^ (x2 * y3) ^ (x3 * y2)
+	z2 := (x0 * y2) ^ (x1 * y1) ^ (x2 * y0) ^ (x3 * y3)
+	z3 := (x0 * y3) ^ (x1 * y2) ^ (x2 * y1) ^ (x3 * y0)
+
+	z0 &= 0x1111111111111111
+	z1 &= 0x2222222222222222
+	z2 &= 0x4444444444444444
+	z3 &= 0x8888888888888888
+
+	return z0 | z1 | z2 | z3
+}
+
+// ghashUpdate absorbs input (zero-padded to a multiple of 16 bytes) into
+// the GHASH state y, with hash key h. Both are four 32-bit words, least
+// significant first.
+func ghashUpdate(y *[4]uint32, h [4]uint32, input []const byte) {
+	for len(input) > 0 {
+		var partial [16]byte
+		var block []const byte
+		if len(input) >= 16 {
+			block = input[:16]
+			input = input[16:]
+		} else {
+			copy(partial[:], input)
+			block = partial[:]
+			input = input[len(input):]
+		}
+		ghashBlock(y, h, block)
+	}
+}
+
+func ghashBlock(y *[4]uint32, h [4]uint32, block []const byte) {
+	y0 := y[0] ^ beUint32(block[12:16])
+	y1 := y[1] ^ beUint32(block[8:12])
+	y2 := y[2] ^ beUint32(block[4:8])
+	y3 := y[3] ^ beUint32(block[0:4])
+
+	// Karatsuba decomposition.
+	zLo0 := ghashMul(y0, h[0])
+	zHi0 := ghashMul(y1, h[1])
+	zSum0 := ghashMul(y0^y1, h[0]^h[1])
+
+	zLo1 := ghashMul(y2, h[2])
+	zHi1 := ghashMul(y3, h[3])
+	zSum1 := ghashMul(y2^y3, h[2]^h[3])
+
+	zLo2 := ghashMul(y0^y2, h[0]^h[2])
+	zHi2 := ghashMul(y1^y3, h[1]^h[3])
+	zSum2 := ghashMul((y0^y2)^(y1^y3), (h[0]^h[2])^(h[1]^h[3]))
+
+	mid0 := zSum0 ^ zLo0 ^ zHi0
+	r00 := zLo0 ^ (mid0 << 32)
+	r01 := zHi0 ^ (mid0 >> 32)
+	mid1 := zSum1 ^ zLo1 ^ zHi1
+	r10 := zLo1 ^ (mid1 << 32)
+	r11 := zHi1 ^ (mid1 >> 32)
+	mid2 := zSum2 ^ zLo2 ^ zHi2
+	r20 := zLo2 ^ (mid2 << 32)
+	r21 := zHi2 ^ (mid2 >> 32)
+
+	r20 ^= r00 ^ r10
+	r21 ^= r01 ^ r11
+
+	r01 ^= r20
+	r10 ^= r21
+
+	// Shift left by one bit (bit-reflected multiplication).
+	z0 := r00 << 1
+	z1 := (r01 << 1) | (r00 >> 63)
+	z2 := (r10 << 1) | (r01 >> 63)
+	z3 := (r11 << 1) | (r10 >> 63)
+
+	// Reduce modulo the GCM polynomial.
+	lw := z0
+	z2 ^= lw ^ (lw >> 1) ^ (lw >> 2) ^ (lw >> 7)
+	z1 ^= (lw << 63) ^ (lw << 62) ^ (lw << 57)
+	lw = z1
+	z3 ^= lw ^ (lw >> 1) ^ (lw >> 2) ^ (lw >> 7)
+	z2 ^= (lw << 63) ^ (lw << 62) ^ (lw << 57)
+
+	y[0] = uint32(z2)
+	y[1] = uint32(z2 >> 32)
+	y[2] = uint32(z3)
+	y[3] = uint32(z3 >> 32)
+}
+
+// ghashMulField returns the product of a and b in GHASH's field, with
+// ghashBlock: (0 ^ a) * b.
+func ghashMulField(a [4]uint32, b [4]uint32) [4]uint32 {
+	var buf [16]byte
+	ghashFinish(&buf, a)
+	var y [4]uint32
+	ghashBlock(&y, b, buf[:])
+	return y
+}
+
+func ghashFinish(out *[16]byte, y [4]uint32) {
+	for i := 0; i < 4; i++ {
+		bePutUint32(out[i*4:(i*4)+4], y[3-i])
+	}
+}

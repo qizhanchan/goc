@@ -1,0 +1,427 @@
+// Compile-time reflection codegen for `encoding/json`.
+// Expands JSON marshaling/unmarshaling per concrete TypeID at compile time —
+// zero runtime reflection tables. (`fmt` is a library over type packs, 01 B.)
+package main
+
+import (
+	"strconv"
+	"strings"
+)
+
+func (g *Codegen) emitBufAppendConst(bufPtr string, text string) {
+	if len(text) == 0 {
+		return
+	}
+	sym := g.internStringConst(text)
+	g.buf.WriteString("  call void @goc_json_buf_append(ptr " + bufPtr + ", ptr " + sym + ", " + g.iw() + " " + strconv.Itoa(len(text)) + ")\n")
+}
+
+// ---- Compile-time JSON Marshal / Unmarshal -----------------------
+
+func (g *Codegen) ensureJsonEncode(tid int) string {
+	fnName := "@goc_json_enc_" + strconv.Itoa(tid)
+	if g.emittedJsonEnc[tid] {
+		return fnName
+	}
+	g.emittedJsonEnc[tid] = true
+	g.jsonEncQueue = append(g.jsonEncQueue, tid)
+	return fnName
+}
+
+func (g *Codegen) ensureJsonDecode(tid int) string {
+	fnName := "@goc_json_dec_" + strconv.Itoa(tid)
+	if g.emittedJsonDec[tid] {
+		return fnName
+	}
+	g.emittedJsonDec[tid] = true
+	g.jsonDecQueue = append(g.jsonDecQueue, tid)
+	return fnName
+}
+
+func (g *Codegen) emitQueuedJsonHelpers() {
+	for qi := 0; qi < len(g.jsonEncQueue); qi++ {
+		g.emitJsonEncoder(g.jsonEncQueue[qi])
+	}
+	g.jsonEncQueue = Vec[int]{}
+	for qi := 0; qi < len(g.jsonDecQueue); qi++ {
+		g.emitJsonDecoder(g.jsonDecQueue[qi])
+	}
+	g.jsonDecQueue = Vec[int]{}
+}
+
+// jsonQuote is s as a JSON string literal (a struct tag may name a key
+// holding a quote, a backslash or a control character).
+func jsonQuote(s string) string {
+	var b strings.Builder
+	b.WriteString("\"")
+	hex := "0123456789abcdef"
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '"' || c == '\\' {
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		} else if c < 0x20 {
+			b.WriteString("\\u00")
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&15])
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	b.WriteString("\"")
+	return b.String()
+}
+
+func parseJsonFieldTag(fieldName string, tag string) (string, bool, bool) {
+	jtag := LookupStructTag(tag, "json")
+	if jtag == "-" {
+		return "", false, true
+	}
+	name := fieldName
+	omitEmpty := false
+	if jtag != "" {
+		parts := strings.Split(jtag, ",")
+		if len(parts) > 0 && parts[0] != "" {
+			name = parts[0]
+		}
+		for i := 1; i < len(parts); i++ {
+			if parts[i] == "omitempty" {
+				omitEmpty = true
+			}
+		}
+	}
+	return name, omitEmpty, false
+}
+
+func (g *Codegen) emitJsonEncoder(tid int) {
+	u := g.chk.TP.Underlying(tid)
+	llT := g.llvmType(tid)
+	g.buf.WriteString("define internal void @goc_json_enc_" + strconv.Itoa(tid) + "(ptr %buf, ptr %val) {\nentry:\n")
+
+	if u == TBool {
+		g.buf.WriteString("  %b8 = load i8, ptr %val\n  %b = icmp ne i8 %b8, 0\n  call void @goc_json_encode_bool(ptr %buf, i1 %b)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.IsUnsignedInt(u) {
+		// Unsigned: zero-extended and written in base 10 as unsigned
+		// (a uint64 above MaxInt64 is not negative).
+		g.buf.WriteString("  %raw = load " + llT + ", ptr %val\n")
+		if llT != "i64" {
+			g.buf.WriteString("  %v = zext " + llT + " %raw to i64\n")
+		} else {
+			g.buf.WriteString("  %v = add i64 %raw, 0\n")
+		}
+		g.buf.WriteString("  %s = alloca %GocString\n  call void @goc_fmt_uint(i64 %v, i32 10, i1 false, ptr %s)\n")
+		g.buf.WriteString("  %sv = load %GocString, ptr %s\n  %sp = extractvalue %GocString %sv, 1\n  %sn = extractvalue %GocString %sv, 2\n")
+		g.buf.WriteString("  call void @goc_json_buf_append(ptr %buf, ptr %sp, " + g.iw() + " %sn)\n  call void @goc_str_release_i(ptr %s)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.IsInt(u) {
+		g.buf.WriteString("  %raw = load " + llT + ", ptr %val\n")
+		if llT != "i64" {
+			g.buf.WriteString("  %v = sext " + llT + " %raw to i64\n")
+		} else {
+			g.buf.WriteString("  %v = add i64 %raw, 0\n")
+		}
+		g.buf.WriteString("  call void @goc_json_encode_int(ptr %buf, i64 %v)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.IsFloat(u) {
+		g.buf.WriteString("  %raw = load " + llT + ", ptr %val\n")
+		if llT == "float" {
+			g.buf.WriteString("  %v = fpext float %raw to double\n")
+		} else {
+			// x + -0.0 is x, -0 included (`+ 0.0` turned -0 into +0)
+			g.buf.WriteString("  %v = fadd double %raw, -0.0\n")
+		}
+		g.buf.WriteString("  call void @goc_json_encode_float(ptr %buf, double %v)\n  ret void\n}\n\n")
+		return
+	}
+	if u == TString {
+		g.buf.WriteString("  call void @goc_json_encode_str(ptr %buf, ptr %val)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKOpt {
+		elemFn := g.ensureJsonEncode(g.chk.TP.Types[u].Elem)
+		if g.chk.TP.Types[u].IsNicheOpt {
+			g.buf.WriteString("  %p = load ptr, ptr %val\n  %isnil = icmp eq ptr %p, null\n  br i1 %isnil, label %nb, label %sb\n")
+			g.buf.WriteString("nb:\n  call void @goc_json_encode_null(ptr %buf)\n  ret void\n")
+			g.buf.WriteString("sb:\n  call void " + elemFn + "(ptr %buf, ptr %val)\n  ret void\n}\n\n")
+		} else {
+			g.buf.WriteString("  %tp = getelementptr " + llT + ", ptr %val, i32 0, i32 0\n  %tag = load i8, ptr %tp\n  %isnil = icmp eq i8 %tag, 0\n  br i1 %isnil, label %nb, label %sb\n")
+			g.buf.WriteString("nb:\n  call void @goc_json_encode_null(ptr %buf)\n  ret void\n")
+			g.buf.WriteString("sb:\n  %vp = getelementptr " + llT + ", ptr %val, i32 0, i32 1\n  call void " + elemFn + "(ptr %buf, ptr %vp)\n  ret void\n}\n\n")
+		}
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKVec || g.chk.TP.Types[u].Kind == TKSlice || g.chk.TP.Types[u].Kind == TKArray {
+		elemT := g.chk.TP.Types[u].Elem
+		elemLL := g.llvmType(elemT)
+		elemFn := g.ensureJsonEncode(elemT)
+		g.buf.WriteString("  call void @goc_json_buf_byte(ptr %buf, i8 91)\n")
+		if g.chk.TP.Types[u].Kind == TKArray {
+			// `[N]T` encodes as a JSON array, as in Go.
+			g.buf.WriteString("  %dp = getelementptr i8, ptr %val, i64 0\n  %n = add i64 0, " + strconv.Itoa(g.chk.TP.Types[u].ArrayLen) + "\n")
+		} else if g.chk.TP.Types[u].Kind == TKVec {
+			g.buf.WriteString("  %v = load %GocVec, ptr %val\n  %dp = extractvalue %GocVec %v, 0\n  %n = extractvalue %GocVec %v, 1\n")
+		} else {
+			g.buf.WriteString("  %v = load %GocSlice, ptr %val\n  %dp = extractvalue %GocSlice %v, 0\n  %n = extractvalue %GocSlice %v, 1\n")
+		}
+		g.buf.WriteString("  %ip = alloca i64\n  store i64 0, ptr %ip\n  br label %loop\n")
+		g.buf.WriteString("loop:\n  %i = load i64, ptr %ip\n  %cmp = icmp slt i64 %i, %n\n  br i1 %cmp, label %body, label %done\n")
+		g.buf.WriteString("body:\n  %gt0 = icmp sgt i64 %i, 0\n  br i1 %gt0, label %cm, label %el\n")
+		g.buf.WriteString("cm:\n  call void @goc_json_buf_byte(ptr %buf, i8 44)\n  br label %el\n")
+		g.buf.WriteString("el:\n  %ep = getelementptr " + elemLL + ", ptr %dp, i64 %i\n  call void " + elemFn + "(ptr %buf, ptr %ep)\n")
+		g.buf.WriteString("  %ni = add i64 %i, 1\n  store i64 %ni, ptr %ip\n  br label %loop\n")
+		g.buf.WriteString("done:\n  call void @goc_json_buf_byte(ptr %buf, i8 93)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKStruct {
+		g.buf.WriteString("  call void @goc_json_buf_byte(ptr %buf, i8 123)\n")
+		g.buf.WriteString("  %firstp = alloca i8\n  store i8 1, ptr %firstp\n")
+		nF := len(g.chk.TP.Types[u].Fields)
+		for i := 0; i < nF; i++ {
+			f := g.chk.TP.Types[u].Fields[i]
+			jname, omitEmpty, skip := parseJsonFieldTag(f.Name, f.Tag)
+			if skip {
+				continue
+			}
+			fFn := g.ensureJsonEncode(f.Type)
+			idxS := strconv.Itoa(i)
+			g.buf.WriteString("  %fp" + idxS + " = getelementptr " + llT + ", ptr %val, i32 0, i32 " + strconv.Itoa(g.fieldIdx(u, i)) + "\n")
+			// Omitempty omits ONLY nil on ?T (never 0 or "")!
+			if omitEmpty && g.chk.TP.Types[f.Type].Kind == TKOpt {
+				if g.chk.TP.Types[f.Type].IsNicheOpt {
+					g.buf.WriteString("  %op" + idxS + " = load ptr, ptr %fp" + idxS + "\n  %onil" + idxS + " = icmp eq ptr %op" + idxS + ", null\n")
+				} else {
+					fLL := g.llvmType(f.Type)
+					g.buf.WriteString("  %otp" + idxS + " = getelementptr " + fLL + ", ptr %fp" + idxS + ", i32 0, i32 0\n  %otag" + idxS + " = load i8, ptr %otp" + idxS + "\n  %onil" + idxS + " = icmp eq i8 %otag" + idxS + ", 0\n")
+				}
+				g.buf.WriteString("  br i1 %onil" + idxS + ", label %fskip" + idxS + ", label %femit" + idxS + "\n")
+				g.buf.WriteString("femit" + idxS + ":\n")
+			}
+			g.buf.WriteString("  %is1_" + idxS + " = load i8, ptr %firstp\n  %needc_" + idxS + " = icmp eq i8 %is1_" + idxS + ", 0\n  br i1 %needc_" + idxS + ", label %fcm" + idxS + ", label %fkv" + idxS + "\n")
+			g.buf.WriteString("fcm" + idxS + ":\n  call void @goc_json_buf_byte(ptr %buf, i8 44)\n  br label %fkv" + idxS + "\n")
+			g.buf.WriteString("fkv" + idxS + ":\n  store i8 0, ptr %firstp\n")
+			g.emitBufAppendConst("%buf", jsonQuote(jname)+":")
+			g.buf.WriteString("  call void " + fFn + "(ptr %buf, ptr %fp" + idxS + ")\n")
+			if omitEmpty && g.chk.TP.Types[f.Type].Kind == TKOpt {
+				g.buf.WriteString("  br label %fskip" + idxS + "\nfskip" + idxS + ":\n")
+			}
+		}
+		g.buf.WriteString("  call void @goc_json_buf_byte(ptr %buf, i8 125)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKEnum {
+		// Plain variants encode as `"Name"`, payload variants as `{"Name":payload}` (examples/13-orders).
+		if g.chk.TP.Types[u].PayloadSize == 0 {
+			g.buf.WriteString("  %tag = load i8, ptr %val\n")
+		} else {
+			g.buf.WriteString("  %tp = getelementptr " + llT + ", ptr %val, i32 0, i32 0\n  %tag = load i8, ptr %tp\n")
+		}
+		g.buf.WriteString("  switch i8 %tag, label %done [\n")
+		for i := 0; i < len(g.chk.TP.Types[u].Variants); i++ {
+			g.buf.WriteString("    i8 " + strconv.Itoa(i) + ", label %v" + strconv.Itoa(i) + "\n")
+		}
+		g.buf.WriteString("  ]\n")
+		for i := 0; i < len(g.chk.TP.Types[u].Variants); i++ {
+			v := g.chk.TP.Types[u].Variants[i]
+			g.buf.WriteString("v" + strconv.Itoa(i) + ":\n")
+			if v.Payload == TInvalid || v.Payload == TVoid {
+				g.emitBufAppendConst("%buf", "\""+v.Name+"\"")
+			} else {
+				pFn := g.ensureJsonEncode(v.Payload)
+				g.emitBufAppendConst("%buf", "{\""+v.Name+"\":")
+				g.buf.WriteString("  %pp" + strconv.Itoa(i) + " = getelementptr " + llT + ", ptr %val, i32 0, i32 1\n")
+				g.buf.WriteString("  call void " + pFn + "(ptr %buf, ptr %pp" + strconv.Itoa(i) + ")\n")
+				g.buf.WriteString("  call void @goc_json_buf_byte(ptr %buf, i8 125)\n")
+			}
+			g.buf.WriteString("  br label %done\n")
+		}
+		g.buf.WriteString("done:\n  ret void\n}\n\n")
+		return
+	}
+	g.buf.WriteString("  call void @goc_json_encode_null(ptr %buf)\n  ret void\n}\n\n")
+}
+
+func (g *Codegen) emitJsonDecoder(tid int) {
+	u := g.chk.TP.Underlying(tid)
+	llT := g.llvmType(tid)
+	g.buf.WriteString("define internal void @goc_json_dec_" + strconv.Itoa(tid) + "(ptr %rd, ptr %dst) {\nentry:\n")
+	if g.chk.TP.Types[tid].NeedsDrop && u != TString {
+		// Unmarshal into a value that holds something: drop it first
+		// (the decoders below start from zero).
+		dropHelper := g.ensureDropHelper(tid)
+		g.buf.WriteString("  call void " + dropHelper + "(ptr %dst)\n  store " + llT + " zeroinitializer, ptr %dst\n")
+	}
+
+	if u == TBool {
+		g.buf.WriteString("  %b = call i1 @goc_json_read_bool(ptr %rd)\n  %b8 = zext i1 %b to i8\n  store i8 %b8, ptr %dst\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.IsInt(u) {
+		g.buf.WriteString("  %v = call i64 @goc_json_read_int(ptr %rd)\n")
+		if llT != "i64" {
+			g.buf.WriteString("  %vt = trunc i64 %v to " + llT + "\n  store " + llT + " %vt, ptr %dst\n")
+		} else {
+			g.buf.WriteString("  store i64 %v, ptr %dst\n")
+		}
+		g.buf.WriteString("  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.IsFloat(u) {
+		g.buf.WriteString("  %v = call double @goc_json_read_float(ptr %rd)\n")
+		if llT == "float" {
+			g.buf.WriteString("  %vf = fptrunc double %v to float\n  store float %vf, ptr %dst\n")
+		} else {
+			g.buf.WriteString("  store double %v, ptr %dst\n")
+		}
+		g.buf.WriteString("  ret void\n}\n\n")
+		return
+	}
+	if u == TString {
+		g.buf.WriteString("  call void @goc_str_release_i(ptr %dst)\n  call void @goc_json_read_str(ptr %rd, ptr %dst)\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKOpt {
+		elemFn := g.ensureJsonDecode(g.chk.TP.Types[u].Elem)
+		g.buf.WriteString("  %isnil = call i1 @goc_json_consume_null(ptr %rd)\n  br i1 %isnil, label %nilb, label %someb\n")
+		g.buf.WriteString("nilb:\n  store " + llT + " zeroinitializer, ptr %dst\n  ret void\n")
+		g.buf.WriteString("someb:\n")
+		if g.chk.TP.Types[u].IsNicheOpt {
+			g.buf.WriteString("  call void " + elemFn + "(ptr %rd, ptr %dst)\n  ret void\n}\n\n")
+		} else {
+			g.buf.WriteString("  %tp = getelementptr " + llT + ", ptr %dst, i32 0, i32 0\n  store i8 1, ptr %tp\n")
+			g.buf.WriteString("  %vp = getelementptr " + llT + ", ptr %dst, i32 0, i32 1\n  store " + g.llvmType(g.chk.TP.Types[u].Elem) + " zeroinitializer, ptr %vp\n")
+			g.buf.WriteString("  call void " + elemFn + "(ptr %rd, ptr %vp)\n  ret void\n}\n\n")
+		}
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKVec {
+		elemT := g.chk.TP.Types[u].Elem
+		elemLL := g.llvmType(elemT)
+		elemFn := g.ensureJsonDecode(elemT)
+		elemSz := g.chk.TP.Types[elemT].Size
+		elemAl := g.chk.TP.Types[elemT].Align
+		g.buf.WriteString("  store %GocVec zeroinitializer, ptr %dst\n")
+		g.buf.WriteString("  %lb = call i1 @goc_json_consume_byte(ptr %rd, i8 91)\n  br i1 %lb, label %open, label %done\n")
+		g.buf.WriteString("open:\n  %empty = call i1 @goc_json_consume_byte(ptr %rd, i8 93)\n  br i1 %empty, label %done, label %loop\n")
+		g.buf.WriteString("loop:\n  %curv = load %GocVec, ptr %dst\n  %clen = extractvalue %GocVec %curv, 1\n  %nlen = add " + g.iw() + " %clen, 1\n")
+		g.buf.WriteString("  call void @goc_vec_grow(ptr %dst, " + g.iw() + " " + strconv.Itoa(elemSz) + ", " + g.iw() + " " + strconv.Itoa(elemAl) + ", " + g.iw() + " %nlen)\n")
+		g.buf.WriteString("  %gv = load %GocVec, ptr %dst\n  %dp = extractvalue %GocVec %gv, 0\n  %ep = getelementptr " + elemLL + ", ptr %dp, " + g.iw() + " %clen\n")
+		g.buf.WriteString("  store " + elemLL + " zeroinitializer, ptr %ep\n")
+		g.buf.WriteString("  call void " + elemFn + "(ptr %rd, ptr %ep)\n")
+		g.buf.WriteString("  %lp = getelementptr %GocVec, ptr %dst, i32 0, i32 1\n  store " + g.iw() + " %nlen, ptr %lp\n")
+		g.buf.WriteString("  %hasc = call i1 @goc_json_consume_byte(ptr %rd, i8 44)\n  br i1 %hasc, label %loop, label %close\n")
+		g.buf.WriteString("close:\n  call i1 @goc_json_consume_byte(ptr %rd, i8 93)\n  br label %done\n")
+		g.buf.WriteString("done:\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKStruct {
+		g.buf.WriteString("  %k = alloca %GocString\n")
+		nF := len(g.chk.TP.Types[u].Fields)
+		for i := 0; i < nF; i++ {
+			f := g.chk.TP.Types[u].Fields[i]
+			_, _, skip := parseJsonFieldTag(f.Name, f.Tag)
+			if !skip {
+				g.buf.WriteString("  %want" + strconv.Itoa(i) + " = alloca %GocString\n")
+			}
+		}
+		g.buf.WriteString("  store " + llT + " zeroinitializer, ptr %dst\n")
+		g.buf.WriteString("  %lb = call i1 @goc_json_consume_byte(ptr %rd, i8 123)\n  br i1 %lb, label %open, label %done\n")
+		g.buf.WriteString("open:\n  %empty = call i1 @goc_json_consume_byte(ptr %rd, i8 125)\n  br i1 %empty, label %done, label %loop\n")
+		g.buf.WriteString("loop:\n  call void @goc_json_read_str(ptr %rd, ptr %k)\n")
+		g.buf.WriteString("  call i1 @goc_json_consume_byte(ptr %rd, i8 58)\n  br label %check0\n")
+		for i := 0; i < nF; i++ {
+			f := g.chk.TP.Types[u].Fields[i]
+			jname, _, skip := parseJsonFieldTag(f.Name, f.Tag)
+			idxS := strconv.Itoa(i)
+			nextLbl := "check" + strconv.Itoa(i+1)
+			g.buf.WriteString("check" + idxS + ":\n")
+			if skip {
+				g.buf.WriteString("  br label %" + nextLbl + "\n")
+				continue
+			}
+			fFn := g.ensureJsonDecode(f.Type)
+			ksym := g.internStringConst(jname)
+			g.buf.WriteString("  store %GocString { ptr null, ptr " + ksym + ", " + g.iw() + " " + strconv.Itoa(len(jname)) + " }, ptr %want" + idxS + "\n")
+			g.buf.WriteString("  %eq" + idxS + " = call i1 @goc_str_eq(ptr %k, ptr %want" + idxS + ")\n")
+			g.buf.WriteString("  br i1 %eq" + idxS + ", label %match" + idxS + ", label %" + nextLbl + "\n")
+			g.buf.WriteString("match" + idxS + ":\n")
+			g.buf.WriteString("  %fp" + idxS + " = getelementptr " + llT + ", ptr %dst, i32 0, i32 " + strconv.Itoa(g.fieldIdx(u, i)) + "\n")
+			g.buf.WriteString("  call void " + fFn + "(ptr %rd, ptr %fp" + idxS + ")\n  br label %after_field\n")
+		}
+		g.buf.WriteString("check" + strconv.Itoa(nF) + ":\n  call void @goc_json_skip_value(ptr %rd)\n  br label %after_field\n")
+		g.buf.WriteString("after_field:\n  call void @goc_str_release_i(ptr %k)\n")
+		g.buf.WriteString("  %hasc = call i1 @goc_json_consume_byte(ptr %rd, i8 44)\n  br i1 %hasc, label %loop, label %close\n")
+		g.buf.WriteString("close:\n  call i1 @goc_json_consume_byte(ptr %rd, i8 125)\n  br label %done\n")
+		g.buf.WriteString("done:\n  ret void\n}\n\n")
+		return
+	}
+	if g.chk.TP.Types[u].Kind == TKEnum {
+		// Every slot in the entry block (04 #26), where mem2reg finds them.
+		g.buf.WriteString("  %vs = alloca %GocString\n  %vk = alloca %GocString\n")
+		for i := 0; i < len(g.chk.TP.Types[u].Variants); i++ {
+			if g.chk.TP.Types[u].Variants[i].Payload == TInvalid || g.chk.TP.Types[u].Variants[i].Payload == TVoid {
+				g.buf.WriteString("  %ws" + strconv.Itoa(i) + " = alloca %GocString\n")
+			} else {
+				g.buf.WriteString("  %wk" + strconv.Itoa(i) + " = alloca %GocString\n")
+			}
+		}
+		g.buf.WriteString("  store " + llT + " zeroinitializer, ptr %dst\n")
+		g.buf.WriteString("  %pk = call i32 @goc_json_peek(ptr %rd)\n  %is_str = icmp eq i32 %pk, 34\n  br i1 %is_str, label %plain_str, label %obj_var\n")
+		// Plain variant string `"Paid"`
+		g.buf.WriteString("plain_str:\n  call void @goc_json_read_str(ptr %rd, ptr %vs)\n  br label %ps0\n")
+		nV := len(g.chk.TP.Types[u].Variants)
+		for i := 0; i < nV; i++ {
+			v := g.chk.TP.Types[u].Variants[i]
+			idxS := strconv.Itoa(i)
+			nextLbl := "ps" + strconv.Itoa(i+1)
+			g.buf.WriteString("ps" + idxS + ":\n")
+			if v.Payload != TInvalid && v.Payload != TVoid {
+				g.buf.WriteString("  br label %" + nextLbl + "\n")
+				continue
+			}
+			ksym := g.internStringConst(v.Name)
+			g.buf.WriteString("  store %GocString { ptr null, ptr " + ksym + ", " + g.iw() + " " + strconv.Itoa(len(v.Name)) + " }, ptr %ws" + idxS + "\n")
+			g.buf.WriteString("  %eqs" + idxS + " = call i1 @goc_str_eq(ptr %vs, ptr %ws" + idxS + ")\n")
+			g.buf.WriteString("  br i1 %eqs" + idxS + ", label %psm" + idxS + ", label %" + nextLbl + "\n")
+			g.buf.WriteString("psm" + idxS + ":\n")
+			if g.chk.TP.Types[u].PayloadSize == 0 {
+				g.buf.WriteString("  store i8 " + idxS + ", ptr %dst\n")
+			} else {
+				g.buf.WriteString("  %tp" + idxS + " = getelementptr " + llT + ", ptr %dst, i32 0, i32 0\n  store i8 " + idxS + ", ptr %tp" + idxS + "\n")
+			}
+			g.buf.WriteString("  br label %ps_done\n")
+		}
+		g.buf.WriteString("ps" + strconv.Itoa(nV) + ":\n  br label %ps_done\nps_done:\n  call void @goc_str_release_i(ptr %vs)\n  ret void\n")
+		// Object variant `{"Cancelled": {...}}`
+		g.buf.WriteString("obj_var:\n  %lb = call i1 @goc_json_consume_byte(ptr %rd, i8 123)\n  br i1 %lb, label %obj_open, label %done\n")
+		g.buf.WriteString("obj_open:\n  call void @goc_json_read_str(ptr %rd, ptr %vk)\n")
+		g.buf.WriteString("  call i1 @goc_json_consume_byte(ptr %rd, i8 58)\n  br label %ov0\n")
+		for i := 0; i < nV; i++ {
+			v := g.chk.TP.Types[u].Variants[i]
+			idxS := strconv.Itoa(i)
+			nextLbl := "ov" + strconv.Itoa(i+1)
+			g.buf.WriteString("ov" + idxS + ":\n")
+			if v.Payload == TInvalid || v.Payload == TVoid {
+				g.buf.WriteString("  br label %" + nextLbl + "\n")
+				continue
+			}
+			pFn := g.ensureJsonDecode(v.Payload)
+			ksym := g.internStringConst(v.Name)
+			g.buf.WriteString("  store %GocString { ptr null, ptr " + ksym + ", " + g.iw() + " " + strconv.Itoa(len(v.Name)) + " }, ptr %wk" + idxS + "\n")
+			g.buf.WriteString("  %eqk" + idxS + " = call i1 @goc_str_eq(ptr %vk, ptr %wk" + idxS + ")\n")
+			g.buf.WriteString("  br i1 %eqk" + idxS + ", label %ovm" + idxS + ", label %" + nextLbl + "\n")
+			g.buf.WriteString("ovm" + idxS + ":\n")
+			g.buf.WriteString("  %otp" + idxS + " = getelementptr " + llT + ", ptr %dst, i32 0, i32 0\n  store i8 " + idxS + ", ptr %otp" + idxS + "\n")
+			g.buf.WriteString("  %opp" + idxS + " = getelementptr " + llT + ", ptr %dst, i32 0, i32 1\n")
+			g.buf.WriteString("  call void " + pFn + "(ptr %rd, ptr %opp" + idxS + ")\n  br label %ov_done\n")
+		}
+		g.buf.WriteString("ov" + strconv.Itoa(nV) + ":\n  call void @goc_json_skip_value(ptr %rd)\n  br label %ov_done\n")
+		g.buf.WriteString("ov_done:\n  call void @goc_str_release_i(ptr %vk)\n  call i1 @goc_json_consume_byte(ptr %rd, i8 125)\n  br label %done\n")
+		g.buf.WriteString("done:\n  ret void\n}\n\n")
+		return
+	}
+	g.buf.WriteString("  call void @goc_json_skip_value(ptr %rd)\n  ret void\n}\n\n")
+}

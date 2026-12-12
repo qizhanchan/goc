@@ -1,0 +1,986 @@
+// goc lsp: the language server on the self-hosted front end.
+// It speaks LSP over stdin/stdout, positions in UTF-16
+// code units, documents synced incrementally.
+//
+// Each package is loaded (with the editor's unsaved buffers in place of
+// the files), type-checked and borrow-checked once per change, and what
+// it declares and refers to is distilled into an index (lsp_index.goc),
+// cached per package. Requests read the index: when the buffer no longer
+// checks (a syntax error half-way through an edit), the last good index
+// answers, its positions mapped line by line onto the buffer as it is.
+// Edits that arrive together are checked once (the check waits until no
+// further message is already buffered).
+//
+// Features (lsp_features.goc): diagnostics (errors, warnings, goc vet),
+// hover, definition, type definition, implementation, references,
+// document highlight, rename, document and workspace symbols, formatting,
+// completion, signature help, semantic tokens, inlay hints, code actions,
+// call and type hierarchy.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+type lspPosition struct {
+	Line      int `json:"line"`
+	Character int `json:"character"`
+}
+
+type lspRange struct {
+	Start lspPosition `json:"start"`
+	End   lspPosition `json:"end"`
+}
+
+type lspDocument struct {
+	Uri     string `json:"uri"`
+	Text    string `json:"text"`
+	Version int    `json:"version"`
+}
+
+type lspChange struct {
+	Text  string    `json:"text"`
+	Range ?lspRange `json:"range"`
+}
+
+type lspDiagIn struct {
+	Range   lspRange `json:"range"`
+	Message string   `json:"message"`
+}
+
+// lspContext is a request's context: references' includeDeclaration,
+// a code action's diagnostics.
+type lspContext struct {
+	IncludeDeclaration bool            `json:"includeDeclaration"`
+	Diagnostics        Vec[lspDiagIn] `json:"diagnostics"`
+}
+
+// lspItem is a call or type hierarchy item sent back by the client.
+type lspItem struct {
+	Uri            string   `json:"uri"`
+	Name           string   `json:"name"`
+	SelectionRange lspRange `json:"selectionRange"`
+}
+
+type lspFileEvent struct {
+	Uri  string `json:"uri"`
+	Type int    `json:"type"`
+}
+
+type lspFolder struct {
+	Uri string `json:"uri"`
+}
+
+type lspParams struct {
+	TextDocument     lspDocument          `json:"textDocument"`
+	Position         lspPosition          `json:"position"`
+	ContentChanges   Vec[lspChange]      `json:"contentChanges"`
+	Range            lspRange             `json:"range"`
+	Context          lspContext           `json:"context"`
+	NewName          string               `json:"newName"`
+	Query            string               `json:"query"`
+	Item             lspItem              `json:"item"`
+	RootUri          ?string              `json:"rootUri"`
+	WorkspaceFolders ?Vec[lspFolder]     `json:"workspaceFolders"`
+	Changes          Vec[lspFileEvent]   `json:"changes"`
+}
+
+type lspMessage struct {
+	Id     ?json.RawMessage `json:"id"`
+	Method string           `json:"method"`
+	Params lspParams        `json:"params"`
+}
+
+// lspEnvelope is a message without its params: enough to answer a request
+// whose params do not decode.
+type lspEnvelope struct {
+	Id     ?json.RawMessage `json:"id"`
+	Method string           `json:"method"`
+}
+
+// Framing limits: a header block longer than lspMaxHeader, or a body longer
+// than lspMaxBody, ends the session instead of growing the buffers without
+// end.
+const (
+	lspMaxHeader = 8192
+	lspMaxBody   = 64 << 20
+)
+
+type lspServer struct {
+	stdRoot string
+	root    string
+	// Open buffers: absolute paths and their texts (parallel; few entries).
+	paths   Vec[string]
+	texts   Vec[string]
+	in      stdinReader
+	pending string
+	// Checked packages, by lspServer.indexKey.
+	indexes Vec[lspIndex]
+	// Packages to check again before the next request or idle moment.
+	dirty map[string]bool
+	// Files with diagnostics published, by package key: cleared when a
+	// later check finds nothing there.
+	published map[string]string
+	// Workspace symbols: parsed declarations per file (lsp_features.goc).
+	ws lspWorkspace
+}
+
+func runLsp(stdRoot string) int {
+	s := lspServer{stdRoot: stdRoot, in: newStdinReader(), dirty: map[string]bool{}, published: map[string]string{},
+		ws: newLspWorkspace()}
+	if err := s.in.Check(); err != nil {
+		fmt.Fprintln(&os.Stderr(), "goc lsp:", err.Error())
+		return 1
+	}
+	running := true
+	for running {
+		// Check what changed once nothing more is waiting: a burst of
+		// edits costs one check.
+		if !lspHasMessage(s.pending) {
+			s.flush()
+		}
+		body, ok := s.readMessage()
+		if !ok {
+			break
+		}
+		var msg lspMessage
+		if err := json.Unmarshal(body, &msg); err != nil {
+			// Answer a request whose params do not decode, so the client
+			// does not wait for it; JSON that does not parse gets a parse
+			// error with a null id (JSON-RPC 2.0).
+			var env lspEnvelope
+			if eerr := json.Unmarshal(body, &env); eerr != nil {
+				lspSend("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}")
+			} else if id, ok := idText(&env.Id); ok {
+				lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":-32602,\"message\":\"invalid params\"}}")
+			}
+			continue
+		}
+		if msg.Method == "exit" {
+			running = false
+		} else {
+			s.handle(&msg)
+		}
+	}
+	return 0
+}
+
+// lspHasMessage: a whole message is already buffered.
+func lspHasMessage(pending string) bool {
+	h := strings.Index(pending, "\r\n\r\n")
+	if h < 0 {
+		return false
+	}
+	for _, line := range strings.Split(pending[:h], "\r\n") {
+		if strings.HasPrefix(strings.ToLower(line), "content-length:") {
+			v, err := strconv.Atoi(strings.TrimSpace(line[len("content-length:"):]))
+			if err != nil {
+				return true
+			}
+			return len(pending)-h-4 >= v
+		}
+	}
+	return true
+}
+
+// readMessage returns the next message body (Content-Length framing). The
+// header block and the body are bounded (lspMaxHeader, lspMaxBody), and the
+// body is read into one buffer of its declared size: a large message costs
+// one copy, not one per chunk.
+func (s *lspServer) readMessage() (Vec[byte], bool) {
+	buf := make(Vec[byte], 65536)
+	for {
+		hdrEnd := strings.Index(s.pending, "\r\n\r\n")
+		if hdrEnd < 0 {
+			if len(s.pending) > lspMaxHeader {
+				fmt.Fprintln(&os.Stderr(), "goc lsp: header block too long")
+				return Vec[byte]{}, false
+			}
+			k, err := s.in.Read(buf[:])
+			if k > 0 {
+				s.pending += string(buf[:k])
+			}
+			if err != nil || k <= 0 {
+				return Vec[byte]{}, false
+			}
+			continue
+		}
+		if hdrEnd > lspMaxHeader {
+			fmt.Fprintln(&os.Stderr(), "goc lsp: header block too long")
+			return Vec[byte]{}, false
+		}
+		n := -1
+		bad := false
+		for _, line := range strings.Split(s.pending[:hdrEnd], "\r\n") {
+			if strings.HasPrefix(strings.ToLower(line), "content-length:") {
+				v, err := strconv.Atoi(strings.TrimSpace(line[len("content-length:"):]))
+				if err != nil || v < 0 {
+					bad = true
+				} else {
+					n = v
+				}
+			}
+		}
+		s.pending = s.pending[hdrEnd+4:]
+		if bad || n < 0 {
+			// No usable length: skip this header and look for the next.
+			continue
+		}
+		if n > lspMaxBody {
+			fmt.Fprintln(&os.Stderr(), "goc lsp: message of "+strconv.Itoa(n)+" bytes is over the limit")
+			return Vec[byte]{}, false
+		}
+		body := make(Vec[byte], 0, n)
+		take := len(s.pending)
+		if take > n {
+			take = n
+		}
+		for i := 0; i < take; i++ {
+			body = append(body, s.pending[i])
+		}
+		s.pending = s.pending[take:]
+		for len(body) < n {
+			want := n - len(body)
+			if want > len(buf) {
+				want = len(buf)
+			}
+			k, err := s.in.Read(buf[:want])
+			for i := 0; i < k; i++ {
+				body = append(body, buf[i])
+			}
+			if err != nil || k <= 0 {
+				return Vec[byte]{}, false
+			}
+		}
+		return body, true
+	}
+	return Vec[byte]{}, false
+}
+
+// lspSend writes one framed message straight to fd 1 (os.File's Write loops
+// until everything is written): fmt.Print goes through stdio's buffer, which
+// is not flushed on a pipe, and the client would wait for the reply forever.
+func lspSend(body string) {
+	out := os.Stdout()
+	out.WriteString("Content-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body)
+}
+
+func lspQuote(s string) string {
+	out, err := json.Marshal(&s)
+	if err != nil {
+		return "\"\""
+	}
+	return string(out[:])
+}
+
+func lspReply(id string, result string) {
+	lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}")
+}
+
+// uriToPath turns a file URI into a clean absolute path: `file://` with an
+// empty or `localhost` authority, every %XX escape decoded.
+func uriToPath(uri string) string {
+	p := uri
+	if strings.HasPrefix(p, "file://") {
+		p = p[len("file://"):]
+		if strings.HasPrefix(p, "localhost/") {
+			p = p[len("localhost"):]
+		}
+	}
+	p = percentDecode(p)
+	if p == "" {
+		return p
+	}
+	if ap, err := filepath.Abs(p); err == nil {
+		p = ap
+	}
+	return filepath.Clean(p)
+}
+
+func hexDigit(c byte) int {
+	if c >= '0' && c <= '9' {
+		return int(c - '0')
+	}
+	if c >= 'a' && c <= 'f' {
+		return int(c-'a') + 10
+	}
+	if c >= 'A' && c <= 'F' {
+		return int(c-'A') + 10
+	}
+	return -1
+}
+
+// percentDecode decodes %XX escapes; a malformed escape stays as written.
+func percentDecode(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			hi := hexDigit(s[i+1])
+			lo := hexDigit(s[i+2])
+			if hi >= 0 && lo >= 0 {
+				b.WriteByte(byte(hi*16 + lo))
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// pathToURI is the file URI of an absolute path, with every byte outside
+// RFC 3986's unreserved set (and `/`) escaped.
+func pathToURI(path string) string {
+	hex := "0123456789ABCDEF"
+	var b strings.Builder
+	b.WriteString("file://")
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '.' || c == '_' || c == '~' || c == '/' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&15])
+		}
+	}
+	return b.String()
+}
+
+// idText is a request's id as JSON, echoed as sent (an integer or a string,
+// JSON-RPC 2.0), and whether there is one (a notification has none).
+func idText(id *const ?json.RawMessage) (string, bool) {
+	t := ""
+	if *id != nil {
+		t = strings.TrimSpace(string((*id)[:]))
+	}
+	if t == "" || t == "null" {
+		return "", false
+	}
+	if t[0] == '"' || t[0] == '-' || (t[0] >= '0' && t[0] <= '9') {
+		return t, true
+	}
+	return "", false
+}
+
+
+// lspDiagEnd is the 1-based end column of a diagnostic at line:col: past
+// the identifier there, else past one byte, so editors draw a squiggle
+// (a zero-width range shows nothing). col itself when the position is
+// past the end of its line.
+func lspDiagEnd(text string, line int, col int) int {
+	if line < 1 || col < 1 {
+		return col
+	}
+	off := 0
+	for l := 1; l < line; l++ {
+		nl := strings.Index(text[off:], "\n")
+		if nl < 0 {
+			return col
+		}
+		off += nl + 1
+	}
+	lineEnd := len(text)
+	if nl := strings.Index(text[off:], "\n"); nl >= 0 {
+		lineEnd = off + nl
+	}
+	at := off + col - 1
+	if at >= lineEnd {
+		return col
+	}
+	end := at
+	for end < lineEnd && isIdentByte(text[end]) {
+		end++
+	}
+	if end == at {
+		end = at + 1
+	}
+	return col + (end - at)
+}
+
+// splitDiag splits "path:line:col: message".
+func splitDiag(e string) (string, int, int, string, bool) {
+	i := strings.Index(e, ": ")
+	if i < 0 {
+		return "", 0, 0, "", false
+	}
+	head := e[:i]
+	j := strings.LastIndex(head, ":")
+	if j <= 0 {
+		return "", 0, 0, "", false
+	}
+	k := strings.LastIndex(head[:j], ":")
+	if k <= 0 {
+		return "", 0, 0, "", false
+	}
+	line, err1 := strconv.Atoi(head[k+1 : j])
+	col, err2 := strconv.Atoi(head[j+1:])
+	if err1 != nil || err2 != nil {
+		return "", 0, 0, "", false
+	}
+	return head[:k], line, col, e[i+2:], true
+}
+
+func isIdentByte(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80
+}
+
+// lspTypeDeclText is a type declaration's source: the whole of it up to
+// 40 lines, else its first line; `type Name` when the source is not there.
+func lspTypeDeclText(c *Checker, did int, src string) string {
+	var d *const DeclNode = &c.Prog.Tree.Decls[did]
+	fallback := "type " + d.Name
+	// The span's line and column (its byte offset is not kept for types).
+	pos := 0
+	for l := 1; l < d.Span.Line; l++ {
+		nl := strings.Index(src[pos:], "\n")
+		if nl < 0 {
+			return fallback
+		}
+		pos += nl + 1
+	}
+	pos += d.Span.Col - 1
+	if d.Span.Line < 1 || d.Span.Col < 1 || pos >= len(src) {
+		return fallback
+	}
+	// Through the closing brace of a struct / interface / enum body (at
+	// most 40 lines), else the line.
+	end := len(src)
+	if nl := strings.Index(src[pos:], "\n"); nl >= 0 {
+		end = pos + nl
+	}
+	if strings.HasSuffix(strings.TrimSpace(src[pos:end]), "{") {
+		depth := 0
+		lines := 0
+		for i := pos; i < len(src) && lines < 40; i++ {
+			ch := src[i]
+			if ch == '{' {
+				depth++
+			} else if ch == '}' {
+				depth--
+				if depth == 0 {
+					end = i + 1
+					break
+				}
+			} else if ch == '\n' {
+				lines++
+			}
+		}
+	}
+	text := strings.TrimSpace(src[pos:end])
+	if !strings.HasPrefix(text, "type") {
+		// A grouped declaration's span starts at the name.
+		text = "type " + text
+	}
+	return text
+}
+
+
+// --- documents ---
+
+func (s *lspServer) setDoc(path string, text string) {
+	for i := 0; i < len(s.paths); i++ {
+		if s.paths[i] == path {
+			s.texts[i] = text
+			return
+		}
+	}
+	s.paths = append(s.paths, path)
+	s.texts = append(s.texts, text)
+}
+
+func (s *lspServer) dropDoc(path string) {
+	np := Vec[string]{}
+	nt := Vec[string]{}
+	for i := 0; i < len(s.paths); i++ {
+		if s.paths[i] != path {
+			np = append(np, s.paths[i])
+			nt = append(nt, s.texts[i])
+		}
+	}
+	s.paths = move np
+	s.texts = move nt
+}
+
+func (s *const lspServer) isOpen(path string) bool {
+	for i := 0; i < len(s.paths); i++ {
+		if s.paths[i] == path {
+			return true
+		}
+	}
+	return false
+}
+
+// source is a file's text: the editor's buffer, else the file on disk.
+func (s *const lspServer) source(path string) string {
+	for i := 0; i < len(s.paths); i++ {
+		if s.paths[i] == path {
+			return s.texts[i]
+		}
+	}
+	t, err := os.ReadFileString(path)
+	if err != nil {
+		return ""
+	}
+	return t
+}
+
+// applyChanges applies didChange's content changes in order: a change
+// with a range replaces it (UTF-16 positions), one without replaces all.
+func (s *lspServer) applyChanges(path string, changes *const Vec[lspChange]) {
+	text := s.source(path)
+	for i := 0; i < len(*changes); i++ {
+		ch := (*changes)[i]
+		if r := ch.Range; r != nil {
+			a := lspOffset(text, r.Start.Line, r.Start.Character)
+			b := lspOffset(text, r.End.Line, r.End.Character)
+			if a < 0 {
+				a = len(text)
+			}
+			if b < 0 {
+				b = len(text)
+			}
+			if b < a {
+				b = a
+			}
+			text = text[:a] + ch.Text + text[b:]
+		} else {
+			text = ch.Text
+		}
+	}
+	s.setDoc(path, text)
+}
+
+func (s *const lspServer) overlay() map[string]string {
+	m := map[string]string{}
+	for i := 0; i < len(s.paths); i++ {
+		m[s.paths[i]] = s.texts[i]
+	}
+	return m
+}
+
+// --- packages and their indexes ---
+
+// indexKey names the package a file is checked in: its directory, with
+// the test files for a _test.goc file.
+func lspIndexKey(path string) string {
+	if strings.HasSuffix(path, "_test.goc") {
+		return filepath.Dir(path) + "|t"
+	}
+	return filepath.Dir(path) + "|n"
+}
+
+func lspKeyDir(key string) string {
+	return key[:len(key)-2]
+}
+
+// markDirty schedules a check of the packages a file is in.
+func (s *lspServer) markDirty(path string) {
+	if !strings.HasSuffix(path, ".goc") {
+		return
+	}
+	s.dirty[lspIndexKey(path)] = true
+	// A non-test file is in the test package too, when it was checked.
+	if !strings.HasSuffix(path, "_test.goc") {
+		tk := filepath.Dir(path) + "|t"
+		if s.findIndex(tk) >= 0 {
+			s.dirty[tk] = true
+		}
+	}
+	// Packages that load this file's package: their index has its
+	// declarations.
+	for i := 0; i < len(s.indexes); i++ {
+		if s.indexes[i].Key != lspIndexKey(path) && s.indexes[i].fileOf(path) >= 0 {
+			s.dirty[s.indexes[i].Key] = true
+		}
+	}
+}
+
+func (s *const lspServer) findIndex(key string) int {
+	for i := 0; i < len(s.indexes); i++ {
+		if s.indexes[i].Key == key {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *lspServer) storeIndex(move idx lspIndex) int {
+	for i := 0; i < len(s.indexes); i++ {
+		if s.indexes[i].Key == idx.Key {
+			s.indexes[i] = move idx
+			return i
+		}
+	}
+	// A handful of packages stay checked; the oldest goes first.
+	if len(s.indexes) >= 16 {
+		s.indexes.Remove(0)
+	}
+	s.indexes = append(s.indexes, move idx)
+	return len(s.indexes) - 1
+}
+
+// flush checks every package an edit touched.
+func (s *lspServer) flush() {
+	for len(s.dirty) > 0 {
+		key := ""
+		for k := range s.dirty {
+			key = k
+			break
+		}
+		s.check(key)
+	}
+}
+
+// check loads, checks and indexes one package and publishes its
+// diagnostics. A package that does not parse keeps its last index.
+func (s *lspServer) check(key string) {
+	delete(s.dirty, key)
+	dir := lspKeyDir(key)
+	test := strings.HasSuffix(key, "|t")
+	prog := LoadProgramOverlay(dir, s.stdRoot, test, s.overlay())
+	errs := Vec[string]{}
+	warns := Vec[string]{}
+	own := Vec[string]{}
+	if prog.MainPkg >= 0 && prog.MainPkg < len(prog.Packages) {
+		for i := 0; i < len(prog.Packages[prog.MainPkg].FileIDs); i++ {
+			own = append(own, prog.Tree.Files[prog.Packages[prog.MainPkg].FileIDs[i]].Path)
+		}
+	}
+	for _, e := range prog.Errors {
+		errs = append(errs, e)
+	}
+	if len(prog.Errors) == 0 {
+		chk := CheckProgram(&prog)
+		mir := BuildMir(&chk)
+		CheckBorrows(&chk, &mir)
+		for _, e := range chk.Errors {
+			errs = append(errs, e)
+		}
+		for _, w := range chk.Warnings {
+			warns = append(warns, w)
+		}
+		ov := s.overlay()
+		idx := lspBuildIndex(&chk, key, &ov, s.stdRoot)
+		s.storeIndex(move idx)
+	}
+	s.publish(key, dir, &own, &errs, &warns)
+}
+
+// lspDiagJSON is one diagnostic at a compiler position.
+func lspDiagJSON(text string, line int, col int, severity int, source string, msg string) string {
+	a := lspSpanOffset(text, line, col)
+	b := lspSpanOffset(text, line, lspDiagEnd(text, line, col))
+	return "{\"range\":" + lspRangeJSON(text, a, b) + ",\"severity\":" + strconv.Itoa(severity) +
+		",\"source\":" + lspQuote(source) + ",\"message\":" + lspQuote(msg) + "}"
+}
+
+// publish sends the diagnostics of every file of the package: its own
+// files (vet runs on the open ones), any file of its directory an error
+// names, and those published before (now empty, so cleared).
+func (s *lspServer) publish(key string, dir string, own *const Vec[string], errs *const Vec[string], warns *const Vec[string]) {
+	files := Vec[string]{}
+	seen := map[string]bool{}
+	for _, p := range *own {
+		if !seen[p] {
+			seen[p] = true
+			files = append(files, p)
+		}
+	}
+	for _, e := range *errs {
+		file, _, _, _, ok := splitDiag(e)
+		if ok && filepath.Dir(file) == dir && !seen[file] {
+			seen[file] = true
+			files = append(files, file)
+		}
+	}
+	for _, p := range strings.Split(s.published[key], "\n") {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			files = append(files, p)
+		}
+	}
+	now := ""
+	for _, path := range files {
+		text := s.source(path)
+		b := lspList{}
+		for _, e := range *errs {
+			file, line, col, msg, ok := splitDiag(e)
+			if !ok {
+				// A load error with no position: on the first line of the
+				// file it names.
+				if strings.HasPrefix(e, path+":") {
+					b.add(lspDiagJSON(text, 1, 1, 1, "goc", strings.TrimSpace(e[len(path)+1:])))
+				}
+				continue
+			}
+			if file == path {
+				b.add(lspDiagJSON(text, line, col, 1, "goc", msg))
+			}
+		}
+		for _, w := range *warns {
+			file, line, col, msg, ok := splitDiag(w)
+			if ok && file == path {
+				b.add(lspDiagJSON(text, line, col, 2, "goc", strings.TrimPrefix(msg, "warning: ")))
+			}
+		}
+		if s.isOpen(path) {
+			for _, v := range Vet(text) {
+				ls := lspLineStart(text, v.Line-1)
+				if ls < 0 {
+					continue
+				}
+				le := lspLineEnd(text, ls)
+				a := ls
+				for a < le && (text[a] == ' ' || text[a] == '\t') {
+					a++
+				}
+				b.add("{\"range\":" + lspRangeJSON(text, a, le) + ",\"severity\":2,\"source\":\"goc vet\",\"message\":" + lspQuote(v.Message) + "}")
+			}
+		}
+		if b.n > 0 {
+			now += path + "\n"
+		}
+		lspSend("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":" +
+			lspQuote(pathToURI(path)) + ",\"diagnostics\":" + b.json() + "}}")
+	}
+	s.published[key] = now
+}
+
+// indexFor is the index slot of the package a file is in, checked first
+// when an edit is pending; -1 when it never checked.
+func (s *lspServer) indexFor(path string) int {
+	key := lspIndexKey(path)
+	if s.dirty[key] || s.findIndex(key) < 0 {
+		s.check(key)
+	}
+	if i := s.findIndex(key); i >= 0 {
+		return i
+	}
+	// A file loaded by another package (std, a dependency): any index
+	// that has it.
+	for i := 0; i < len(s.indexes); i++ {
+		if s.indexes[i].fileOf(path) >= 0 {
+			return i
+		}
+	}
+	return -1
+}
+
+// at resolves a position in path: the index slot, the file in it and the
+// byte offset in the text it was indexed from (-1s when unknown).
+func (s *lspServer) at(path string, pos lspPosition) (int, int, int) {
+	ii := s.indexFor(path)
+	if ii < 0 {
+		return -1, -1, -1
+	}
+	f := s.indexes[ii].fileOf(path)
+	if f < 0 {
+		return ii, -1, -1
+	}
+	cur := s.source(path)
+	off := lspOffset(cur, pos.Line, pos.Character)
+	if off < 0 {
+		return ii, f, -1
+	}
+	if cur != s.indexes[ii].Texts[f] {
+		lm := newLspLineMap(s.indexes[ii].Texts[f], cur)
+		off = lspMapOffset(cur, s.indexes[ii].Texts[f], off, &lm, true)
+	}
+	return ii, f, off
+}
+
+// rangeIn is the LSP range of [a, b) of indexed file f in the file as it
+// is now; ok false when that part was edited since.
+func (s *const lspServer) rangeIn(ii int, f int, a int, b int) (string, bool) {
+	path := s.indexes[ii].Files[f]
+	cur := s.source(path)
+	if cur == s.indexes[ii].Texts[f] {
+		return lspRangeJSON(cur, a, b), true
+	}
+	lm := newLspLineMap(s.indexes[ii].Texts[f], cur)
+	na := lspMapOffset(s.indexes[ii].Texts[f], cur, a, &lm, false)
+	nb := lspMapOffset(s.indexes[ii].Texts[f], cur, b, &lm, false)
+	if na < 0 || nb < 0 {
+		return "", false
+	}
+	return lspRangeJSON(cur, na, nb), true
+}
+
+// location is an LSP Location of [a, b) in indexed file f, or "".
+func (s *const lspServer) location(ii int, f int, a int, b int) string {
+	r, ok := s.rangeIn(ii, f, a, b)
+	if !ok {
+		return ""
+	}
+	return "{\"uri\":" + lspQuote(pathToURI(s.indexes[ii].Files[f])) + ",\"range\":" + r + "}"
+}
+
+// symLocation is where a symbol's name is declared.
+func (s *const lspServer) symLocation(ii int, sym int) string {
+	f := s.indexes[ii].Syms[sym].File
+	p := s.indexes[ii].Syms[sym].Pos
+	return s.location(ii, f, p, p+len(s.indexes[ii].Syms[sym].Name))
+}
+
+// symAt is the symbol named at a position, -1 for none.
+func (s *lspServer) symAt(path string, pos lspPosition) (int, int) {
+	ii, f, off := s.at(path, pos)
+	if ii < 0 || f < 0 || off < 0 {
+		return ii, -1
+	}
+	o := s.indexes[ii].occAt(f, off)
+	if o < 0 {
+		return ii, -1
+	}
+	return ii, s.indexes[ii].Occs[o].Sym
+}
+
+// --- dispatch ---
+
+func lspCapabilities() string {
+	return "{\"positionEncoding\":\"utf-16\"," +
+		"\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":{\"includeText\":false}}," +
+		"\"hoverProvider\":true,\"definitionProvider\":true,\"declarationProvider\":true,\"typeDefinitionProvider\":true," +
+		"\"implementationProvider\":true,\"referencesProvider\":true,\"documentHighlightProvider\":true," +
+		"\"renameProvider\":{\"prepareProvider\":true},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true," +
+		"\"documentFormattingProvider\":true,\"documentRangeFormattingProvider\":true," +
+		"\"completionProvider\":{\"triggerCharacters\":[\".\"]}," +
+		"\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"],\"retriggerCharacters\":[\")\"]}," +
+		"\"semanticTokensProvider\":{\"legend\":" + lspTokenLegend + ",\"full\":true,\"range\":true}," +
+		"\"inlayHintProvider\":true,\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}," +
+		"\"callHierarchyProvider\":true,\"typeHierarchyProvider\":true," +
+		"\"workspace\":{\"workspaceFolders\":{\"supported\":true}}}"
+}
+
+func (s *lspServer) handle(msg *lspMessage) {
+	id, hasID := idText(&msg.Id)
+	if !hasID {
+		id = "null"
+	}
+	p := &msg.Params
+	path := uriToPath(p.TextDocument.Uri)
+	switch msg.Method {
+	case "initialize":
+		if r := p.RootUri; r != nil {
+			s.root = uriToPath(r)
+		}
+		if p.WorkspaceFolders != nil {
+			if len(p.WorkspaceFolders) > 0 && s.root == "" {
+				s.root = uriToPath(p.WorkspaceFolders[0].Uri)
+			}
+		}
+		lspReply(id, "{\"capabilities\":"+lspCapabilities()+",\"serverInfo\":{\"name\":\"goc\",\"version\":"+lspQuote(gocVersion)+"}}")
+	case "initialized", "$/cancelRequest", "$/setTrace", "workspace/didChangeConfiguration", "workspace/didChangeWorkspaceFolders":
+	case "shutdown":
+		lspReply(id, "null")
+	case "textDocument/didOpen":
+		s.setDoc(path, p.TextDocument.Text)
+		s.markDirty(path)
+	case "textDocument/didChange":
+		s.applyChanges(path, &p.ContentChanges)
+		s.markDirty(path)
+	case "textDocument/didSave":
+		s.markDirty(path)
+	case "textDocument/didClose":
+		s.dropDoc(path)
+		// The file on disk is the truth again.
+		s.markDirty(path)
+	case "workspace/didChangeWatchedFiles":
+		for i := 0; i < len(p.Changes); i++ {
+			fp := uriToPath(p.Changes[i].Uri)
+			if !s.isOpen(fp) {
+				s.markDirty(fp)
+			}
+			s.ws.forget(fp)
+		}
+	case "textDocument/hover":
+		lspReply(id, s.hover(path, p.Position))
+	case "textDocument/definition", "textDocument/declaration":
+		lspReply(id, s.definition(path, p.Position))
+	case "textDocument/typeDefinition":
+		lspReply(id, s.typeDefinition(path, p.Position))
+	case "textDocument/implementation":
+		lspReply(id, s.implementation(path, p.Position))
+	case "textDocument/references":
+		lspReply(id, s.references(path, p.Position, p.Context.IncludeDeclaration))
+	case "textDocument/documentHighlight":
+		lspReply(id, s.highlight(path, p.Position))
+	case "textDocument/prepareRename":
+		lspReply(id, s.prepareRename(path, p.Position))
+	case "textDocument/rename":
+		res, err := s.rename(path, p.Position, p.NewName)
+		if err != "" {
+			lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":-32602,\"message\":" + lspQuote(err) + "}}")
+		} else {
+			lspReply(id, res)
+		}
+	case "textDocument/documentSymbol":
+		lspReply(id, s.documentSymbols(path))
+	case "workspace/symbol":
+		lspReply(id, s.workspaceSymbols(p.Query))
+	case "textDocument/formatting":
+		lspReply(id, s.format(path, -1, -1))
+	case "textDocument/rangeFormatting":
+		lspReply(id, s.format(path, p.Range.Start.Line, p.Range.End.Line))
+	case "textDocument/completion":
+		lspReply(id, s.completion(path, p.Position))
+	case "textDocument/signatureHelp":
+		lspReply(id, s.signatureHelp(path, p.Position))
+	case "textDocument/semanticTokens/full":
+		lspReply(id, s.semanticTokens(path, -1, -1))
+	case "textDocument/semanticTokens/range":
+		lspReply(id, s.semanticTokens(path, p.Range.Start.Line, p.Range.End.Line))
+	case "textDocument/inlayHint":
+		lspReply(id, s.inlayHints(path, p.Range.Start.Line, p.Range.End.Line))
+	case "textDocument/codeAction":
+		lspReply(id, s.codeActions(path, &p.Context))
+	case "textDocument/prepareCallHierarchy":
+		lspReply(id, s.prepareHierarchy(path, p.Position, false))
+	case "callHierarchy/incomingCalls":
+		lspReply(id, s.incomingCalls(&p.Item))
+	case "callHierarchy/outgoingCalls":
+		lspReply(id, s.outgoingCalls(&p.Item))
+	case "textDocument/prepareTypeHierarchy":
+		lspReply(id, s.prepareHierarchy(path, p.Position, true))
+	case "typeHierarchy/supertypes":
+		lspReply(id, s.typeHierarchy(&p.Item, true))
+	case "typeHierarchy/subtypes":
+		lspReply(id, s.typeHierarchy(&p.Item, false))
+	default:
+		if hasID {
+			lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}")
+		}
+	}
+}
+
+// lspList builds a JSON array.
+type lspList struct {
+	b strings.Builder
+	n int
+}
+
+func (l *lspList) add(item string) {
+	if item == "" {
+		return
+	}
+	if l.n > 0 {
+		l.b.WriteString(",")
+	}
+	l.n++
+	l.b.WriteString(item)
+}
+
+func (l *const lspList) json() string {
+	return "[" + l.b.String() + "]"
+}
+

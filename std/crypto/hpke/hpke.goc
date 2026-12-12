@@ -1,0 +1,1246 @@
+// Package hpke implements Hybrid Public Key Encryption (HPKE) as defined in
+// [RFC 9180].
+//
+// [RFC 9180]: https://www.rfc-editor.org/rfc/rfc9180.html
+//
+// Ported from Go's crypto/hpke (BSD license). goc differences:
+//   - KEM, KDF, AEAD, PublicKey and PrivateKey are concrete value types
+//     (Go: interfaces with unexported methods, so the set of
+//     implementations is closed in both). Constructors return values.
+//   - NewDHKEMPrivateKey and NewHybridPrivateKey accept only an
+//     ecdh.PrivateKey as the ecdh.KeyExchanger (Go also accepts opaque
+//     implementations); NewMLKEMPublicKey/PrivateKey and the hybrid
+//     constructors recognise the crypto/mlkem key types with a type switch.
+//   - Keys are held as encodings and re-expanded for each encapsulation and
+//     decapsulation.
+//   - ChaCha20Poly1305 is implemented in this package (Go uses
+//     golang.org/x/crypto/chacha20poly1305).
+package hpke
+
+import (
+	"crypto"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/hkdf"
+	"crypto/mlkem"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha3"
+	"crypto/sha512"
+	"errors"
+	"hash"
+)
+
+// hex4 formats id as %04x (goc's fmt has no width flags yet).
+func hex4(id uint16) string {
+	const digits = "0123456789abcdef"
+	var b [4]byte
+	for i := 0; i < 4; i++ {
+		b[i] = digits[(id>>uint(12-4*i))&0xf]
+	}
+	return string(b[:])
+}
+
+func beAppendUint16(move b Vec[byte], v uint16) Vec[byte] {
+	return append(b, byte(v>>8), byte(v))
+}
+
+// A KDF is a key derivation function, as defined in RFC 9180, Section 4.
+type KDF struct {
+	id uint16
+}
+
+// NewKDF returns the KDF implementation for the given KDF ID.
+//
+// Applications are encouraged to use specific implementations like [HKDFSHA256]
+// instead, unless runtime agility is required.
+func NewKDF(id uint16) (KDF, error) {
+	switch id {
+	case 0x0001, 0x0002, 0x0003, 0x0010, 0x0011:
+		return KDF{id: id}, nil
+	}
+	return KDF{}, errors.New("unsupported KDF " + hex4(id))
+}
+
+// HKDFSHA256 returns an HKDF-SHA256 KDF implementation.
+func HKDFSHA256() KDF { return KDF{id: 0x0001} }
+
+// HKDFSHA384 returns an HKDF-SHA384 KDF implementation.
+func HKDFSHA384() KDF { return KDF{id: 0x0002} }
+
+// HKDFSHA512 returns an HKDF-SHA512 KDF implementation.
+func HKDFSHA512() KDF { return KDF{id: 0x0003} }
+
+// SHAKE128 returns a SHAKE128 KDF implementation.
+func SHAKE128() KDF { return KDF{id: 0x0010} }
+
+// SHAKE256 returns a SHAKE256 KDF implementation.
+func SHAKE256() KDF { return KDF{id: 0x0011} }
+
+// ID returns the KDF identifier.
+func (kdf KDF) ID() uint16 {
+	return kdf.id
+}
+
+// valid reports whether kdf is one of the supported KDFs (and not the zero
+// KDF{}, which would otherwise silently act as HKDF-SHA512 while writing
+// 0x0000 into the suite ID).
+func (kdf KDF) valid() bool {
+	switch kdf.id {
+	case 0x0001, 0x0002, 0x0003, 0x0010, 0x0011:
+		return true
+	}
+	return false
+}
+
+func (kdf KDF) oneStage() bool {
+	return kdf.id == 0x0010 || kdf.id == 0x0011
+}
+
+// size returns Nh.
+func (kdf KDF) size() int {
+	switch kdf.id {
+	case 0x0001, 0x0010:
+		return 32
+	case 0x0002:
+		return 48
+	}
+	return 64
+}
+
+// hash is the KDF's hash function (Go returns func() hash.Hash; goc
+// boxes the named function, which allocates nothing, 20 AB3).
+func (kdf KDF) hash() Box[func() Box[hash.Hash]] {
+	switch kdf.id {
+	case 0x0001:
+		return new(sha256.New)
+	case 0x0002:
+		return new(sha512.New384)
+	}
+	return new(sha512.New)
+}
+
+func (kdf KDF) labeledDerive(suiteID []const byte, inputKey []const byte, label string, context []const byte, length uint16) (Vec[byte], error) {
+	if !kdf.oneStage() {
+		return Vec[byte]{}, errors.New("hpke: internal error: labeledDerive called on two-stage KDF")
+	}
+	H := sha3.NewSHAKE256()
+	if kdf.id == 0x0010 {
+		H = sha3.NewSHAKE128()
+	}
+	H.Write(inputKey)
+	H.Write([]const byte("HPKE-v1"))
+	H.Write(suiteID)
+	var l [2]byte
+	l[0] = byte(len(label) >> 8)
+	l[1] = byte(len(label))
+	H.Write(l[:])
+	H.Write([]const byte(label))
+	l[0] = byte(length >> 8)
+	l[1] = byte(length)
+	H.Write(l[:])
+	H.Write(context)
+	out := make(Vec[byte], int(length))
+	H.Read(out[:])
+	return out, nil
+}
+
+func (kdf KDF) labeledExtract(suiteID []const byte, salt []const byte, label string, inputKey []const byte) (Vec[byte], error) {
+	if kdf.oneStage() {
+		return Vec[byte]{}, errors.New("hpke: internal error: labeledExtract called on one-stage KDF")
+	}
+	labeledIKM := make(Vec[byte], 0, 7+len(suiteID)+len(label)+len(inputKey))
+	labeledIKM = append(labeledIKM, []const byte("HPKE-v1")...)
+	labeledIKM = append(labeledIKM, suiteID...)
+	labeledIKM = append(labeledIKM, []const byte(label)...)
+	labeledIKM = append(labeledIKM, inputKey...)
+	h := kdf.hash()
+	return hkdf.Extract(func() Box[hash.Hash] { return h() }, labeledIKM[:], salt)
+}
+
+func (kdf KDF) labeledExpand(suiteID []const byte, randomKey []const byte, label string, info []const byte, length uint16) (Vec[byte], error) {
+	if kdf.oneStage() {
+		return Vec[byte]{}, errors.New("hpke: internal error: labeledExpand called on one-stage KDF")
+	}
+	labeledInfo := make(Vec[byte], 0, 2+7+len(suiteID)+len(label)+len(info))
+	labeledInfo = beAppendUint16(labeledInfo, length)
+	labeledInfo = append(labeledInfo, []const byte("HPKE-v1")...)
+	labeledInfo = append(labeledInfo, suiteID...)
+	labeledInfo = append(labeledInfo, []const byte(label)...)
+	labeledInfo = append(labeledInfo, info...)
+	h := kdf.hash()
+	return hkdf.Expand(func() Box[hash.Hash] { return h() }, randomKey, string(labeledInfo[:]), int(length))
+}
+
+// The AEAD is one of the AEADs defined in RFC 9180, Section 5.
+type AEAD struct {
+	id uint16
+}
+
+// NewAEAD returns the AEAD implementation for the given AEAD ID.
+//
+// Applications are encouraged to use specific implementations like [AES128GCM]
+// or [ChaCha20Poly1305] instead, unless runtime agility is required.
+func NewAEAD(id uint16) (AEAD, error) {
+	switch id {
+	case 0x0001, 0x0002, 0x0003, 0xFFFF:
+		return AEAD{id: id}, nil
+	}
+	return AEAD{}, errors.New("unsupported AEAD " + hex4(id))
+}
+
+// AES128GCM returns an AES-128-GCM AEAD implementation.
+func AES128GCM() AEAD { return AEAD{id: 0x0001} }
+
+// AES256GCM returns an AES-256-GCM AEAD implementation.
+func AES256GCM() AEAD { return AEAD{id: 0x0002} }
+
+// ChaCha20Poly1305 returns a ChaCha20Poly1305 AEAD implementation.
+func ChaCha20Poly1305() AEAD { return AEAD{id: 0x0003} }
+
+// ExportOnly returns a placeholder AEAD implementation that cannot encrypt or
+// decrypt, but only export secrets with [Sender.Export] or [Recipient.Export].
+//
+// When this is used, [Sender.Seal] and [Recipient.Open] return errors.
+func ExportOnly() AEAD { return AEAD{id: 0xFFFF} }
+
+// ID returns the AEAD identifier.
+func (a AEAD) ID() uint16 {
+	return a.id
+}
+
+// valid reports whether a is one of the supported AEADs (and not the zero
+// AEAD{}, whose key size is 0).
+func (a AEAD) valid() bool {
+	switch a.id {
+	case 0x0001, 0x0002, 0x0003, 0xFFFF:
+		return true
+	}
+	return false
+}
+
+func (a AEAD) keySize() int {
+	switch a.id {
+	case 0x0001:
+		return 16
+	case 0x0002, 0x0003:
+		return 32
+	}
+	return 0
+}
+
+func (a AEAD) nonceSize() int {
+	if a.id == 0xFFFF {
+		return 0
+	}
+	return 12
+}
+
+func (a AEAD) seal(key []const byte, nonce []const byte, plaintext []const byte, aad []const byte) (Vec[byte], error) {
+	if a.id == 0x0003 {
+		return chachaSeal(Vec[byte]{}, key, nonce, plaintext, aad)
+	}
+	if a.id != 0x0001 && a.id != 0x0002 {
+		return Vec[byte]{}, errUnsupportedAEAD
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	g, err2 := cipher.NewGCM(&block)
+	if err2 != nil {
+		return Vec[byte]{}, err2
+	}
+	return g.Seal(Vec[byte]{}, nonce, plaintext, aad), nil
+}
+
+func (a AEAD) open(key []const byte, nonce []const byte, ciphertext []const byte, aad []const byte) (Vec[byte], error) {
+	if a.id == 0x0003 {
+		return chachaOpen(key, nonce, ciphertext, aad)
+	}
+	if a.id != 0x0001 && a.id != 0x0002 {
+		return Vec[byte]{}, errUnsupportedAEAD
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	g, err2 := cipher.NewGCM(&block)
+	if err2 != nil {
+		return Vec[byte]{}, err2
+	}
+	return g.Open(Vec[byte]{}, nonce, ciphertext, aad)
+}
+
+var errUnsupportedAEAD = errors.New("hpke: unsupported AEAD")
+var errUnsupportedKDF = errors.New("hpke: unsupported KDF")
+var errUnsupportedKEM = errors.New("hpke: unsupported KEM")
+var errMessageLimit = errors.New("hpke: message limit reached")
+
+// A KEM is a Key Encapsulation Mechanism, one that's comprised of a public key
+// algorithm and a key derivation function.
+type KEM struct {
+	id uint16
+}
+
+// kemInfo describes a KEM (Go's dhKEM, mlkemKEM and hybridKEM).
+type kemInfo struct {
+	dh      bool
+	pqSize  int // ML-KEM parameter set: 768, 1024, or 0
+	curve   ecdh.Curve
+	hasT    bool
+	kdf     KDF    // DHKEM
+	nsecret uint16 // DHKEM
+	nsk     uint16 // DHKEM
+	label   string // hybrid
+	seedT   int    // hybrid: curveSeedSize
+	pointT  int    // curvePointSize
+}
+
+func (kem KEM) info() kemInfo {
+	switch kem.id {
+	case 0x0010:
+		return kemInfo{dh: true, curve: ecdh.P256(), hasT: true, kdf: HKDFSHA256(), nsecret: 32, nsk: 32, pointT: 65}
+	case 0x0011:
+		return kemInfo{dh: true, curve: ecdh.P384(), hasT: true, kdf: HKDFSHA384(), nsecret: 48, nsk: 48, pointT: 97}
+	case 0x0012:
+		return kemInfo{dh: true, curve: ecdh.P521(), hasT: true, kdf: HKDFSHA512(), nsecret: 64, nsk: 66, pointT: 133}
+	case 0x0020:
+		return kemInfo{dh: true, curve: ecdh.X25519(), hasT: true, kdf: HKDFSHA256(), nsecret: 32, nsk: 32, pointT: 32}
+	case 0x0041:
+		return kemInfo{pqSize: 768}
+	case 0x0042:
+		return kemInfo{pqSize: 1024}
+	case 0x647a:
+		return kemInfo{pqSize: 768, curve: ecdh.X25519(), hasT: true, label: `\./` + `/^\`, seedT: 32, pointT: 32}
+	case 0x0050:
+		return kemInfo{pqSize: 768, curve: ecdh.P256(), hasT: true, label: "MLKEM768-P256", seedT: 32, pointT: 65}
+	case 0x0051:
+		return kemInfo{pqSize: 1024, curve: ecdh.P384(), hasT: true, label: "MLKEM1024-P384", seedT: 48, pointT: 97}
+	}
+	return kemInfo{}
+}
+
+func pqEncapsKeySize(size int) int {
+	if size == 768 {
+		return mlkem.EncapsulationKeySize768
+	}
+	if size == 1024 {
+		return mlkem.EncapsulationKeySize1024
+	}
+	return 0
+}
+
+func pqCiphertextSize(size int) int {
+	if size == 768 {
+		return mlkem.CiphertextSize768
+	}
+	if size == 1024 {
+		return mlkem.CiphertextSize1024
+	}
+	return 0
+}
+
+// NewKEM returns the KEM implementation for the given KEM ID.
+//
+// Applications are encouraged to use specific implementations like [DHKEM] or
+// [MLKEM768X25519] instead, unless runtime agility is required.
+func NewKEM(id uint16) (KEM, error) {
+	switch id {
+	case 0x0010, 0x0011, 0x0012, 0x0020, 0x0041, 0x0042, 0x647a, 0x0050, 0x0051:
+		return KEM{id: id}, nil
+	}
+	return KEM{}, errors.New("unsupported KEM")
+}
+
+// DHKEM returns a KEM implementing one of
+//
+//   - DHKEM(P-256, HKDF-SHA256)
+//   - DHKEM(P-384, HKDF-SHA384)
+//   - DHKEM(P-521, HKDF-SHA512)
+//   - DHKEM(X25519, HKDF-SHA256)
+//
+// depending on curve.
+func DHKEM(curve ecdh.Curve) KEM {
+	switch {
+	case curve == ecdh.P256():
+		return KEM{id: 0x0010}
+	case curve == ecdh.P384():
+		return KEM{id: 0x0011}
+	case curve == ecdh.P521():
+		return KEM{id: 0x0012}
+	case curve == ecdh.X25519():
+		return KEM{id: 0x0020}
+	}
+	return KEM{} // unsupported curve
+}
+
+// MLKEM768 returns a KEM implementing ML-KEM-768 from draft-ietf-hpke-pq.
+func MLKEM768() KEM { return KEM{id: 0x0041} }
+
+// MLKEM1024 returns a KEM implementing ML-KEM-1024 from draft-ietf-hpke-pq.
+func MLKEM1024() KEM { return KEM{id: 0x0042} }
+
+// MLKEM768X25519 returns a KEM implementing MLKEM768-X25519 (a.k.a. X-Wing)
+// from draft-ietf-hpke-pq.
+func MLKEM768X25519() KEM { return KEM{id: 0x647a} }
+
+// MLKEM768P256 returns a KEM implementing MLKEM768-P256 from draft-ietf-hpke-pq.
+func MLKEM768P256() KEM { return KEM{id: 0x0050} }
+
+// MLKEM1024P384 returns a KEM implementing MLKEM1024-P384 from draft-ietf-hpke-pq.
+func MLKEM1024P384() KEM { return KEM{id: 0x0051} }
+
+// ID returns the KEM identifier.
+func (kem KEM) ID() uint16 {
+	return kem.id
+}
+
+func (kem KEM) encSize() int {
+	inf := kem.info()
+	return pqCiphertextSize(inf.pqSize) + inf.pointT
+}
+
+var errUnsupportedCurve = errors.New("unsupported curve")
+
+// GenerateKey generates a new key pair.
+func (kem KEM) GenerateKey() (PrivateKey, error) {
+	inf := kem.info()
+	if kem.id == 0 {
+		return PrivateKey{}, errUnsupportedCurve
+	}
+	if inf.dh {
+		priv, err := inf.curve.GenerateKey(nil)
+		if err != nil {
+			return PrivateKey{}, err
+		}
+		return NewDHKEMPrivateKey(&priv)
+	}
+	if !inf.hasT {
+		var seed [mlkem.SeedSize]byte
+		rand.Read(seed[:])
+		return kem.NewPrivateKey(seed[:])
+	}
+	var seed [32]byte
+	rand.Read(seed[:])
+	return kem.NewPrivateKey(seed[:])
+}
+
+// NewPublicKey deserializes a public key from bytes.
+//
+// It implements DeserializePublicKey, as defined in RFC 9180.
+func (kem KEM) NewPublicKey(data []const byte) (PublicKey, error) {
+	inf := kem.info()
+	if kem.id == 0 {
+		return PublicKey{}, errUnsupportedCurve
+	}
+	if inf.dh {
+		pub, err := inf.curve.NewPublicKey(data)
+		if err != nil {
+			return PublicKey{}, err
+		}
+		return NewDHKEMPublicKey(pub)
+	}
+	ekSize := pqEncapsKeySize(inf.pqSize)
+	if inf.hasT && len(data) != ekSize+inf.pointT {
+		return PublicKey{}, errors.New("invalid public key size")
+	}
+	pq := data[:min(len(data), ekSize)]
+	if !inf.hasT {
+		pq = data
+	}
+	if err := checkMLKEMPublicKey(inf.pqSize, pq); err != nil {
+		return PublicKey{}, err
+	}
+	pk := PublicKey{kem: kem}
+	pk.pq = append(pk.pq, pq...)
+	if inf.hasT {
+		if _, err := inf.curve.NewPublicKey(data[ekSize:]); err != nil {
+			return PublicKey{}, err
+		}
+		pk.t = append(pk.t, data[ekSize:]...)
+	}
+	return pk, nil
+}
+
+func checkMLKEMPublicKey(size int, data []const byte) error {
+	if size == 768 {
+		_, err := mlkem.NewEncapsulationKey768(data)
+		return err
+	}
+	_, err := mlkem.NewEncapsulationKey1024(data)
+	return err
+}
+
+// NewPrivateKey deserializes a private key from bytes.
+//
+// It implements DeserializePrivateKey, as defined in RFC 9180.
+func (kem KEM) NewPrivateKey(data []const byte) (PrivateKey, error) {
+	inf := kem.info()
+	if kem.id == 0 {
+		return PrivateKey{}, errUnsupportedCurve
+	}
+	if inf.dh {
+		priv, err := inf.curve.NewPrivateKey(data)
+		if err != nil {
+			return PrivateKey{}, err
+		}
+		return NewDHKEMPrivateKey(&priv)
+	}
+	if !inf.hasT {
+		if inf.pqSize == 768 {
+			dk, err := mlkem.NewDecapsulationKey768(data)
+			if err != nil {
+				return PrivateKey{}, err
+			}
+			return NewMLKEMPrivateKey(&dk)
+		}
+		dk, err := mlkem.NewDecapsulationKey1024(data)
+		if err != nil {
+			return PrivateKey{}, err
+		}
+		return NewMLKEMPrivateKey(&dk)
+	}
+
+	if len(data) != 32 {
+		return PrivateKey{}, errors.New("hpke: invalid hybrid KEM secret length")
+	}
+	s := sha3.NewSHAKE256()
+	s.Write(data)
+	seedPQ := make(Vec[byte], mlkem.SeedSize)
+	s.Read(seedPQ[:])
+	k := PrivateKey{kem: kem, hasSeed: true}
+	k.seed = append(k.seed, data...)
+	k.pq = move seedPQ
+	pqPub, err := mlkemPublicBytes(inf.pqSize, k.pq[:])
+	if err != nil {
+		return PrivateKey{}, err
+	}
+	seedT := make(Vec[byte], inf.seedT)
+	for {
+		s.Read(seedT[:])
+		t, err := inf.curve.NewPrivateKey(seedT[:])
+		if err != nil {
+			continue
+		}
+		k.t = t.Bytes()
+		k.pub = PublicKey{kem: kem, pq: move pqPub, t: t.PublicKey().Bytes()}
+		return k, nil
+	}
+}
+
+func mlkemPublicBytes(size int, seed []const byte) (Vec[byte], error) {
+	if size == 768 {
+		dk, err := mlkem.NewDecapsulationKey768(seed)
+		if err != nil {
+			return Vec[byte]{}, err
+		}
+		return dk.EncapsulationKey().Bytes(), nil
+	}
+	dk, err := mlkem.NewDecapsulationKey1024(seed)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	return dk.EncapsulationKey().Bytes(), nil
+}
+
+// DeriveKeyPair derives a new key pair from the given input keying material.
+//
+// It implements DeriveKeyPair, as defined in RFC 9180.
+func (kem KEM) DeriveKeyPair(ikm []const byte) (PrivateKey, error) {
+	inf := kem.info()
+	if kem.id == 0 {
+		return PrivateKey{}, errUnsupportedCurve
+	}
+	suiteID := beAppendUint16(Vec[byte]("KEM"), kem.id)
+	if !inf.dh {
+		n := uint16(32)
+		if !inf.hasT {
+			n = 64
+		}
+		dk, err := SHAKE256().labeledDerive(suiteID[:], ikm, "DeriveKeyPair", []const byte{}, n)
+		if err != nil {
+			return PrivateKey{}, err
+		}
+		return kem.NewPrivateKey(dk[:])
+	}
+
+	prk, err := inf.kdf.labeledExtract(suiteID[:], []const byte{}, "dkp_prk", ikm)
+	if err != nil {
+		return PrivateKey{}, err
+	}
+	if kem.id == 0x0020 {
+		s, err := inf.kdf.labeledExpand(suiteID[:], prk[:], "sk", []const byte{}, inf.nsk)
+		if err != nil {
+			return PrivateKey{}, err
+		}
+		return kem.NewPrivateKey(s[:])
+	}
+	var counter uint8
+	for counter < 4 {
+		var c [1]byte
+		c[0] = counter
+		s, err := inf.kdf.labeledExpand(suiteID[:], prk[:], "candidate", c[:], inf.nsk)
+		if err != nil {
+			return PrivateKey{}, err
+		}
+		if kem.id == 0x0012 {
+			s[0] &= 0x01
+		}
+		r, err2 := kem.NewPrivateKey(s[:])
+		if err2 != nil {
+			counter++
+			continue
+		}
+		return r, nil
+	}
+	panic("chance of four rejections is < 2^-128")
+}
+
+// extractAndExpand is DHKEM's ExtractAndExpand.
+func (kem KEM) extractAndExpand(dhKey []const byte, kemContext []const byte) (Vec[byte], error) {
+	inf := kem.info()
+	suiteID := beAppendUint16(Vec[byte]("KEM"), kem.id)
+	eaePRK, err := inf.kdf.labeledExtract(suiteID[:], []const byte{}, "eae_prk", dhKey)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	return inf.kdf.labeledExpand(suiteID[:], eaePRK[:], "shared_secret", kemContext, inf.nsecret)
+}
+
+func (kem KEM) hybridSharedSecret(ssPQ []const byte, ssT []const byte, ctT []const byte, ekT []const byte) Vec[byte] {
+	h := sha3.New256()
+	h.Write(ssPQ)
+	h.Write(ssT)
+	h.Write(ctT)
+	h.Write(ekT)
+	h.Write([]const byte(kem.info().label))
+	return h.Sum(Vec[byte]{})
+}
+
+// A PublicKey is an instantiation of a KEM (one of the three Go interfaces
+// in RFC 9180's terms) with an encoded public key.
+type PublicKey struct {
+	kem KEM
+	pq  Vec[byte] // ML-KEM encapsulation key
+	t   Vec[byte] // ECDH public key
+}
+
+// NewDHKEMPublicKey returns a PublicKey implementing
+//
+//   - DHKEM(P-256, HKDF-SHA256)
+//   - DHKEM(P-384, HKDF-SHA384)
+//   - DHKEM(P-521, HKDF-SHA512)
+//   - DHKEM(X25519, HKDF-SHA256)
+//
+// depending on the underlying curve of pub ([ecdh.X25519], [ecdh.P256],
+// [ecdh.P384], or [ecdh.P521]).
+func NewDHKEMPublicKey(pub ecdh.PublicKey) (PublicKey, error) {
+	kem := DHKEM(pub.Curve())
+	if kem.id == 0 {
+		return PublicKey{}, errUnsupportedCurve
+	}
+	return PublicKey{kem: kem, t: pub.Bytes()}, nil
+}
+
+// NewMLKEMPublicKey returns a PublicKey implementing ML-KEM-768 or
+// ML-KEM-1024 from draft-ietf-hpke-pq, depending on the type of pub
+// ([mlkem.EncapsulationKey768] or [mlkem.EncapsulationKey1024]).
+func NewMLKEMPublicKey(pub crypto.Encapsulator) (PublicKey, error) {
+	switch k := pub.(type) {
+	case *const mlkem.EncapsulationKey768:
+		return PublicKey{kem: MLKEM768(), pq: k.Bytes()}, nil
+	case *const mlkem.EncapsulationKey1024:
+		return PublicKey{kem: MLKEM1024(), pq: k.Bytes()}, nil
+	default:
+	}
+	return PublicKey{}, errors.New("unsupported public key type")
+}
+
+// NewHybridPublicKey returns a PublicKey implementing one of
+//
+//   - MLKEM768-X25519 (a.k.a. X-Wing)
+//   - MLKEM768-P256
+//   - MLKEM1024-P384
+//
+// from draft-ietf-hpke-pq, depending on the underlying curve of t
+// ([ecdh.X25519], [ecdh.P256], or [ecdh.P384]) and the type of pq (either
+// [mlkem.EncapsulationKey768] or [mlkem.EncapsulationKey1024]).
+func NewHybridPublicKey(pq crypto.Encapsulator, t ecdh.PublicKey) (PublicKey, error) {
+	kem, err := hybridKEMFor(t.Curve(), encapsulatorSize(pq))
+	if err != nil {
+		return PublicKey{}, err
+	}
+	return PublicKey{kem: kem, pq: pq.Bytes(), t: t.Bytes()}, nil
+}
+
+func encapsulatorSize(pq crypto.Encapsulator) int {
+	switch pq.(type) {
+	case *const mlkem.EncapsulationKey768:
+		return 768
+	case *const mlkem.EncapsulationKey1024:
+		return 1024
+	default:
+	}
+	return 0
+}
+
+func hybridKEMFor(curve ecdh.Curve, pqSize int) (KEM, error) {
+	switch {
+	case curve == ecdh.X25519():
+		if pqSize != 768 {
+			return KEM{}, errors.New("invalid PQ KEM for X25519 hybrid")
+		}
+		return MLKEM768X25519(), nil
+	case curve == ecdh.P256():
+		if pqSize != 768 {
+			return KEM{}, errors.New("invalid PQ KEM for P-256 hybrid")
+		}
+		return MLKEM768P256(), nil
+	case curve == ecdh.P384():
+		if pqSize != 1024 {
+			return KEM{}, errors.New("invalid PQ KEM for P-384 hybrid")
+		}
+		return MLKEM1024P384(), nil
+	}
+	return KEM{}, errUnsupportedCurve
+}
+
+// KEM returns the instantiated KEM.
+func (pk PublicKey) KEM() KEM {
+	return pk.kem
+}
+
+// Bytes returns the public key as the output of SerializePublicKey.
+func (pk PublicKey) Bytes() Vec[byte] {
+	b := make(Vec[byte], 0, len(pk.pq)+len(pk.t))
+	b = append(b, pk.pq[:]...)
+	b = append(b, pk.t[:]...)
+	return b
+}
+
+func mlkemEncapsulate(size int, ek []const byte) (Vec[byte], Vec[byte], error) {
+	if size == 768 {
+		k, err := mlkem.NewEncapsulationKey768(ek)
+		if err != nil {
+			return Vec[byte]{}, Vec[byte]{}, err
+		}
+		ss, ct := k.Encapsulate()
+		return ss, ct, nil
+	}
+	k, err := mlkem.NewEncapsulationKey1024(ek)
+	if err != nil {
+		return Vec[byte]{}, Vec[byte]{}, err
+	}
+	ss, ct := k.Encapsulate()
+	return ss, ct, nil
+}
+
+func (pk PublicKey) encap() (Vec[byte], Vec[byte], error) {
+	if _, err := NewKEM(pk.kem.id); err != nil {
+		return Vec[byte]{}, Vec[byte]{}, errUnsupportedKEM // e.g. a zero PublicKey{}
+	}
+	inf := pk.kem.info()
+	if inf.dh {
+		pub, err := inf.curve.NewPublicKey(pk.t[:])
+		if err != nil {
+			return Vec[byte]{}, Vec[byte]{}, err
+		}
+		privEph, err2 := inf.curve.GenerateKey(nil)
+		if err2 != nil {
+			return Vec[byte]{}, Vec[byte]{}, err2
+		}
+		dhVal, err3 := privEph.ECDH(&pub)
+		if err3 != nil {
+			return Vec[byte]{}, Vec[byte]{}, err3
+		}
+		encPubEph := privEph.PublicKey().Bytes()
+		kemContext := make(Vec[byte], 0, len(encPubEph)+len(pk.t))
+		kemContext = append(kemContext, encPubEph[:]...)
+		kemContext = append(kemContext, pk.t[:]...)
+		ss, err4 := pk.kem.extractAndExpand(dhVal[:], kemContext[:])
+		if err4 != nil {
+			return Vec[byte]{}, Vec[byte]{}, err4
+		}
+		return ss, encPubEph, nil
+	}
+	if !inf.hasT {
+		return mlkemEncapsulate(inf.pqSize, pk.pq[:])
+	}
+
+	pub, err := inf.curve.NewPublicKey(pk.t[:])
+	if err != nil {
+		return Vec[byte]{}, Vec[byte]{}, err
+	}
+	skE, err2 := inf.curve.GenerateKey(nil)
+	if err2 != nil {
+		return Vec[byte]{}, Vec[byte]{}, err2
+	}
+	ssT, err3 := skE.ECDH(&pub)
+	if err3 != nil {
+		return Vec[byte]{}, Vec[byte]{}, err3
+	}
+	ctT := skE.PublicKey().Bytes()
+	ssPQ, ctPQ, err4 := mlkemEncapsulate(inf.pqSize, pk.pq[:])
+	if err4 != nil {
+		return Vec[byte]{}, Vec[byte]{}, err4
+	}
+	ss := pk.kem.hybridSharedSecret(ssPQ[:], ssT[:], ctT[:], pk.t[:])
+	ct := move ctPQ
+	ct = append(ct, ctT[:]...)
+	return ss, ct, nil
+}
+
+// A PrivateKey is an instantiation of a KEM with a private key.
+type PrivateKey struct {
+	kem     KEM
+	pq      Vec[byte] // ML-KEM decapsulation key seed
+	t       Vec[byte] // ECDH private key
+	seed    Vec[byte] // hybrid KEM seed, if hasSeed
+	hasSeed bool
+	pub     PublicKey
+}
+
+// NewDHKEMPrivateKey returns a PrivateKey implementing
+//
+//   - DHKEM(P-256, HKDF-SHA256)
+//   - DHKEM(P-384, HKDF-SHA384)
+//   - DHKEM(P-521, HKDF-SHA512)
+//   - DHKEM(X25519, HKDF-SHA256)
+//
+// depending on the underlying curve of priv ([ecdh.X25519], [ecdh.P256],
+// [ecdh.P384], or [ecdh.P521]). (goc: priv must be an ecdh.PrivateKey.)
+func NewDHKEMPrivateKey(priv ecdh.KeyExchanger) (PrivateKey, error) {
+	kem := DHKEM(priv.Curve())
+	if kem.id == 0 {
+		return PrivateKey{}, errUnsupportedCurve
+	}
+	switch k := priv.(type) {
+	case *const ecdh.PrivateKey:
+		return PrivateKey{kem: kem, t: k.Bytes(), pub: PublicKey{kem: kem, t: k.PublicKey().Bytes()}}, nil
+	default:
+	}
+	return PrivateKey{}, errors.New("ecdh: private key does not support Bytes")
+}
+
+// NewMLKEMPrivateKey returns a PrivateKey implementing ML-KEM-768 or
+// ML-KEM-1024 from draft-ietf-hpke-pq, depending on the type of priv
+// ([mlkem.DecapsulationKey768] or [mlkem.DecapsulationKey1024]).
+func NewMLKEMPrivateKey(priv crypto.Decapsulator) (PrivateKey, error) {
+	switch k := priv.(type) {
+	case *const mlkem.DecapsulationKey768:
+		return PrivateKey{kem: MLKEM768(), pq: k.Bytes(), pub: PublicKey{kem: MLKEM768(), pq: k.EncapsulationKey().Bytes()}}, nil
+	case *const mlkem.DecapsulationKey1024:
+		return PrivateKey{kem: MLKEM1024(), pq: k.Bytes(), pub: PublicKey{kem: MLKEM1024(), pq: k.EncapsulationKey().Bytes()}}, nil
+	default:
+	}
+	return PrivateKey{}, errors.New("unsupported public key type")
+}
+
+// NewHybridPrivateKey returns a PrivateKey implementing one of
+//
+//   - MLKEM768-X25519 (a.k.a. X-Wing)
+//   - MLKEM768-P256
+//   - MLKEM1024-P384
+//
+// from draft-ietf-hpke-pq, depending on the underlying curve of t
+// ([ecdh.X25519], [ecdh.P256], or [ecdh.P384]) and the type of pq (either
+// [mlkem.DecapsulationKey768] or [mlkem.DecapsulationKey1024]).
+//
+// This function is meant for applications that already have instantiated
+// crypto/ecdh and crypto/mlkem private keys. Otherwise, applications should
+// use the [KEM.NewPrivateKey] method of e.g. [MLKEM768X25519].
+func NewHybridPrivateKey(pq crypto.Decapsulator, t ecdh.KeyExchanger) (PrivateKey, error) {
+	size := 0
+	k := PrivateKey{}
+	switch d := pq.(type) {
+	case *const mlkem.DecapsulationKey768:
+		size = 768
+		k.pq = d.Bytes()
+		k.pub.pq = d.EncapsulationKey().Bytes()
+	case *const mlkem.DecapsulationKey1024:
+		size = 1024
+		k.pq = d.Bytes()
+		k.pub.pq = d.EncapsulationKey().Bytes()
+	default:
+	}
+	kem, err := hybridKEMFor(t.Curve(), size)
+	if err != nil {
+		return PrivateKey{}, err
+	}
+	switch tk := t.(type) {
+	case *const ecdh.PrivateKey:
+		k.t = tk.Bytes()
+		k.pub.t = tk.PublicKey().Bytes()
+	default:
+		return PrivateKey{}, errors.New("ecdh: private key does not support Bytes")
+	}
+	k.kem = kem
+	k.pub.kem = kem
+	return k, nil
+}
+
+// KEM returns the instantiated KEM.
+func (k PrivateKey) KEM() KEM {
+	return k.kem
+}
+
+// Bytes returns the private key as the output of SerializePrivateKey, as
+// defined in RFC 9180.
+//
+// Note that for X25519 this might not match the input to NewPrivateKey.
+// This is a requirement of RFC 9180, Section 7.1.2.
+func (k PrivateKey) Bytes() (Vec[byte], error) {
+	inf := k.kem.info()
+	if inf.dh {
+		b := make(Vec[byte], 0, len(k.t))
+		b = append(b, k.t[:]...)
+		if k.kem.id == 0x0020 {
+			b[0] &= 248
+			b[31] &= 127
+			b[31] |= 64
+		}
+		return b, nil
+	}
+	if !inf.hasT {
+		b := make(Vec[byte], 0, len(k.pq))
+		b = append(b, k.pq[:]...)
+		return b, nil
+	}
+	if !k.hasSeed {
+		return Vec[byte]{}, errors.New("private key seed not available")
+	}
+	b := make(Vec[byte], 0, len(k.seed))
+	b = append(b, k.seed[:]...)
+	return b, nil
+}
+
+// PublicKey returns the corresponding PublicKey.
+func (k PrivateKey) PublicKey() PublicKey {
+	pk := PublicKey{kem: k.pub.kem}
+	pk.pq = append(pk.pq, k.pub.pq[:]...)
+	pk.t = append(pk.t, k.pub.t[:]...)
+	return pk
+}
+
+func mlkemDecapsulate(size int, seed []const byte, ct []const byte) (Vec[byte], error) {
+	if size == 768 {
+		dk, err := mlkem.NewDecapsulationKey768(seed)
+		if err != nil {
+			return Vec[byte]{}, err
+		}
+		return dk.Decapsulate(ct)
+	}
+	dk, err := mlkem.NewDecapsulationKey1024(seed)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	return dk.Decapsulate(ct)
+}
+
+func (k PrivateKey) decap(enc []const byte) (Vec[byte], error) {
+	if _, err := NewKEM(k.kem.id); err != nil {
+		return Vec[byte]{}, errUnsupportedKEM // e.g. a zero PrivateKey{}
+	}
+	inf := k.kem.info()
+	if inf.dh {
+		priv, err := inf.curve.NewPrivateKey(k.t[:])
+		if err != nil {
+			return Vec[byte]{}, err
+		}
+		pubEph, err2 := inf.curve.NewPublicKey(enc)
+		if err2 != nil {
+			return Vec[byte]{}, err2
+		}
+		dhVal, err3 := priv.ECDH(&pubEph)
+		if err3 != nil {
+			return Vec[byte]{}, err3
+		}
+		kemContext := make(Vec[byte], 0, len(enc)+len(k.pub.t))
+		kemContext = append(kemContext, enc...)
+		kemContext = append(kemContext, k.pub.t[:]...)
+		return k.kem.extractAndExpand(dhVal[:], kemContext[:])
+	}
+	if !inf.hasT {
+		return mlkemDecapsulate(inf.pqSize, k.pq[:], enc)
+	}
+
+	ctSize := pqCiphertextSize(inf.pqSize)
+	if len(enc) != ctSize+inf.pointT {
+		return Vec[byte]{}, errors.New("invalid encapsulated key size")
+	}
+	ctPQ := enc[:ctSize]
+	ctT := enc[ctSize:]
+	ssPQ, err := mlkemDecapsulate(inf.pqSize, k.pq[:], ctPQ)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	pub, err2 := inf.curve.NewPublicKey(ctT)
+	if err2 != nil {
+		return Vec[byte]{}, err2
+	}
+	priv, err3 := inf.curve.NewPrivateKey(k.t[:])
+	if err3 != nil {
+		return Vec[byte]{}, err3
+	}
+	ssT, err4 := priv.ECDH(&pub)
+	if err4 != nil {
+		return Vec[byte]{}, err4
+	}
+	return k.kem.hybridSharedSecret(ssPQ[:], ssT[:], ctT, k.pub.t[:]), nil
+}
+
+// context is the HPKE encryption context shared by Sender and Recipient.
+type context struct {
+	suiteID   Vec[byte]
+	kdf       KDF
+	aead      AEAD
+	key       Vec[byte]
+	baseNonce Vec[byte]
+	expSecret Vec[byte]
+	seqNum    uint64
+}
+
+func suiteID(kemID uint16, kdfID uint16, aeadID uint16) Vec[byte] {
+	s := make(Vec[byte], 0, 4+2+2+2)
+	s = append(s, []const byte("HPKE")...)
+	s = beAppendUint16(s, kemID)
+	s = beAppendUint16(s, kdfID)
+	s = beAppendUint16(s, aeadID)
+	return s
+}
+
+func newContext(sharedSecret []const byte, kemID uint16, kdf KDF, aead AEAD, info []const byte) (context, error) {
+	// Reject zero-value (or otherwise unknown) suites instead of silently
+	// falling back to some algorithm or to a zero-length key.
+	if !kdf.valid() {
+		return context{}, errUnsupportedKDF
+	}
+	if !aead.valid() {
+		return context{}, errUnsupportedAEAD
+	}
+	sid := suiteID(kemID, kdf.ID(), aead.ID())
+
+	if kdf.oneStage() {
+		secrets := make(Vec[byte], 0, 2+2+len(sharedSecret))
+		secrets = beAppendUint16(secrets, 0) // empty psk
+		secrets = beAppendUint16(secrets, uint16(len(sharedSecret)))
+		secrets = append(secrets, sharedSecret...)
+
+		// info is length-prefixed with 16 bits: never truncate it.
+		if len(info) > 0xFFFF {
+			return context{}, errors.New("hpke: info too long")
+		}
+		ksContext := make(Vec[byte], 0, 1+2+2+len(info))
+		ksContext = append(ksContext, 0)                   // mode 0
+		ksContext = beAppendUint16(ksContext, 0)           // empty psk_id
+		ksContext = beAppendUint16(ksContext, uint16(len(info)))
+		ksContext = append(ksContext, info...)
+
+		ks, nn := aead.keySize(), aead.nonceSize()
+		secret, err := kdf.labeledDerive(sid[:], secrets[:], "secret", ksContext[:],
+			uint16(ks+nn+kdf.size()))
+		if err != nil {
+			return context{}, err
+		}
+		c := context{suiteID: move sid, kdf: kdf, aead: aead}
+		c.key = append(c.key, secret[:ks]...)
+		c.baseNonce = append(c.baseNonce, secret[ks:ks+nn]...)
+		c.expSecret = append(c.expSecret, secret[ks+nn:]...)
+		return c, nil
+	}
+
+	pskIDHash, err := kdf.labeledExtract(sid[:], []const byte{}, "psk_id_hash", []const byte{})
+	if err != nil {
+		return context{}, err
+	}
+	infoHash, err2 := kdf.labeledExtract(sid[:], []const byte{}, "info_hash", info)
+	if err2 != nil {
+		return context{}, err2
+	}
+	ksContext := Vec[byte]{0}
+	ksContext = append(ksContext, pskIDHash[:]...)
+	ksContext = append(ksContext, infoHash[:]...)
+
+	secret, err3 := kdf.labeledExtract(sid[:], sharedSecret, "secret", []const byte{})
+	if err3 != nil {
+		return context{}, err3
+	}
+	key, err4 := kdf.labeledExpand(sid[:], secret[:], "key", ksContext[:], uint16(aead.keySize()))
+	if err4 != nil {
+		return context{}, err4
+	}
+	baseNonce, err5 := kdf.labeledExpand(sid[:], secret[:], "base_nonce", ksContext[:], uint16(aead.nonceSize()))
+	if err5 != nil {
+		return context{}, err5
+	}
+	expSecret, err6 := kdf.labeledExpand(sid[:], secret[:], "exp", ksContext[:], uint16(kdf.size()))
+	if err6 != nil {
+		return context{}, err6
+	}
+	return context{suiteID: sid, kdf: kdf, aead: aead, key: key, baseNonce: baseNonce, expSecret: expSecret}, nil
+}
+
+func (ctx context) export(exporterContext string, length int) (Vec[byte], error) {
+	if length < 0 || length > 0xFFFF {
+		return Vec[byte]{}, errors.New("invalid length")
+	}
+	if ctx.kdf.oneStage() {
+		return ctx.kdf.labeledDerive(ctx.suiteID[:], ctx.expSecret[:], "sec", []const byte(exporterContext), uint16(length))
+	}
+	return ctx.kdf.labeledExpand(ctx.suiteID[:], ctx.expSecret[:], "sec", []const byte(exporterContext), uint16(length))
+}
+
+func (ctx context) nextNonce() Vec[byte] {
+	nonce := make(Vec[byte], 12)
+	for i := 0; i < 8; i++ {
+		nonce[4+i] = byte(ctx.seqNum >> uint(56-8*i))
+	}
+	for i := 0; i < len(ctx.baseNonce); i++ {
+		nonce[i] ^= ctx.baseNonce[i]
+	}
+	return nonce
+}
+
+// Sender is a sending HPKE context. It is instantiated with a specific KEM
+// encapsulation key (i.e. the public key), and it is stateful, incrementing the
+// nonce counter for each [Sender.Seal] call.
+type Sender struct {
+	ctx context
+}
+
+// Recipient is a receiving HPKE context. It is instantiated with a specific KEM
+// decapsulation key (i.e. the secret key), and it is stateful, incrementing the
+// nonce counter for each successful [Recipient.Open] call.
+type Recipient struct {
+	ctx context
+}
+
+// NewSender returns a sending HPKE context for the provided KEM encapsulation
+// key (i.e. the public key), and using the ciphersuite defined by the
+// combination of KEM, KDF, and AEAD.
+//
+// The info parameter is additional public information that must match between
+// sender and recipient.
+//
+// The returned enc ciphertext can be used to instantiate a matching receiving
+// HPKE context with the corresponding KEM decapsulation key.
+func NewSender(pk PublicKey, kdf KDF, aead AEAD, info []const byte) (Vec[byte], Sender, error) {
+	sharedSecret, encapsulatedKey, err := pk.encap()
+	if err != nil {
+		return Vec[byte]{}, Sender{}, err
+	}
+	c, err2 := newContext(sharedSecret[:], pk.KEM().ID(), kdf, aead, info)
+	if err2 != nil {
+		return Vec[byte]{}, Sender{}, err2
+	}
+	return encapsulatedKey, Sender{ctx: c}, nil
+}
+
+// NewRecipient returns a receiving HPKE context for the provided KEM
+// decapsulation key (i.e. the secret key), and using the ciphersuite defined by
+// the combination of KEM, KDF, and AEAD.
+//
+// The enc parameter must have been produced by a matching sending HPKE context
+// with the corresponding KEM encapsulation key. The info parameter is
+// additional public information that must match between sender and recipient.
+func NewRecipient(enc []const byte, k PrivateKey, kdf KDF, aead AEAD, info []const byte) (Recipient, error) {
+	sharedSecret, err := k.decap(enc)
+	if err != nil {
+		return Recipient{}, err
+	}
+	c, err2 := newContext(sharedSecret[:], k.KEM().ID(), kdf, aead, info)
+	if err2 != nil {
+		return Recipient{}, err2
+	}
+	return Recipient{ctx: c}, nil
+}
+
+// Seal encrypts the provided plaintext, optionally binding to the additional
+// public data aad.
+//
+// Seal uses incrementing counters for each successful call, and must not be
+// called concurrently.
+func (s *Sender) Seal(aad []const byte, plaintext []const byte) (Vec[byte], error) {
+	if s.ctx.aead.id == 0xFFFF {
+		return Vec[byte]{}, errors.New("export-only instantiation")
+	}
+	// RFC 9180, Section 5.2: the sequence number must never wrap (that
+	// would reuse a nonce). It is a uint64 here, so stop one short of it.
+	if s.ctx.seqNum == ^uint64(0) {
+		return Vec[byte]{}, errMessageLimit
+	}
+	nonce := s.ctx.nextNonce()
+	ciphertext, err := s.ctx.aead.seal(s.ctx.key[:], nonce[:], plaintext, aad)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	s.ctx.seqNum++
+	return ciphertext, nil
+}
+
+// Seal instantiates a single-use HPKE sending HPKE context like [NewSender],
+// and then encrypts the provided plaintext like [Sender.Seal] (with no aad).
+// Seal returns the concatenation of the encapsulated key and the ciphertext.
+func Seal(pk PublicKey, kdf KDF, aead AEAD, info []const byte, plaintext []const byte) (Vec[byte], error) {
+	enc, s, err := NewSender(pk, kdf, aead, info)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	ct, err2 := s.Seal([]const byte{}, plaintext)
+	if err2 != nil {
+		return Vec[byte]{}, err2
+	}
+	enc = append(enc, ct[:]...)
+	return enc, nil
+}
+
+// Export produces a secret value derived from the shared key between sender and
+// recipient. length must be at most 65,535.
+func (s Sender) Export(exporterContext string, length int) (Vec[byte], error) {
+	return s.ctx.export(exporterContext, length)
+}
+
+// Open decrypts the provided ciphertext, optionally binding to the additional
+// public data aad, or returns an error if decryption fails.
+//
+// Open uses incrementing counters for each successful call, and must not be
+// called concurrently.
+func (r *Recipient) Open(aad []const byte, ciphertext []const byte) (Vec[byte], error) {
+	if r.ctx.aead.id == 0xFFFF {
+		return Vec[byte]{}, errors.New("export-only instantiation")
+	}
+	if r.ctx.seqNum == ^uint64(0) {
+		return Vec[byte]{}, errMessageLimit
+	}
+	nonce := r.ctx.nextNonce()
+	plaintext, err := r.ctx.aead.open(r.ctx.key[:], nonce[:], ciphertext, aad)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	r.ctx.seqNum++
+	return plaintext, nil
+}
+
+// Open instantiates a single-use HPKE receiving HPKE context like [NewRecipient],
+// and then decrypts the provided ciphertext like [Recipient.Open] (with no aad).
+// ciphertext must be the concatenation of the encapsulated key and the actual
+// ciphertext.
+func Open(k PrivateKey, kdf KDF, aead AEAD, info []const byte, ciphertext []const byte) (Vec[byte], error) {
+	encSize := k.KEM().encSize()
+	if len(ciphertext) < encSize {
+		return Vec[byte]{}, errors.New("ciphertext too short")
+	}
+	r, err := NewRecipient(ciphertext[:encSize], k, kdf, aead, info)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	return r.Open([]const byte{}, ciphertext[encSize:])
+}
+
+// Export produces a secret value derived from the shared key between sender and
+// recipient. length must be at most 65,535.
+func (r Recipient) Export(exporterContext string, length int) (Vec[byte], error) {
+	return r.ctx.export(exporterContext, length)
+}

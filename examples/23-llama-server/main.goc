@@ -1,0 +1,585 @@
+// llama-server: an LLM inference server that speaks the OpenAI Responses
+// API, with llama.cpp doing the inference (llama.goc). It is the most
+// complete example here: C interop with contracts and a small C shim, an
+// owned C resource with a drop, an async HTTP server with server-sent
+// events, and JSON both ways.
+//
+//	POST /v1/responses   create a response; "stream": true for events
+//	GET  /v1/models      the loaded model
+//	GET  /health
+//
+//	goc build -o llama-server examples/23-llama-server
+//	./llama-server -model qwen3-0.6b.gguf -addr 127.0.0.1:8080
+//
+// See README.md for getting llama.cpp and a model, and for requests.
+//
+// One model context generates for one request at a time: a request waits
+// while another one is generating. The server runs on one event loop;
+// between tokens it yields, so other connections are served meanwhile.
+package main
+
+import (
+	"cell"
+	"encoding/json"
+	"exec"
+	"flag"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"mem"
+	"net/http"
+	"os"
+	"path/filepath"
+	"rc"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ---- the API's JSON
+
+// ResponseRequest is the body of POST /v1/responses (the fields this
+// server uses; the others are ignored).
+type ResponseRequest struct {
+	Model           string          `json:"model"`
+	Input           json.RawMessage `json:"input"` // a string, or a list of messages
+	Instructions    ?string         `json:"instructions,omitempty"`
+	MaxOutputTokens ?int            `json:"max_output_tokens,omitempty"`
+	Temperature     ?float64        `json:"temperature,omitempty"`
+	TopP            ?float64        `json:"top_p,omitempty"`
+	Stream          bool            `json:"stream"`
+}
+
+// InputItem is one message of the input list.
+type InputItem struct {
+	Type    string          `json:"type"`    // "message" (or left out)
+	Role    string          `json:"role"`    // user, assistant, system, developer
+	Content json.RawMessage `json:"content"` // a string, or a list of InputPart
+}
+
+type InputPart struct {
+	Type string `json:"type"` // input_text (output_text in an assistant turn)
+	Text string `json:"text"`
+}
+
+type ContentPart struct {
+	Type        string       `json:"type"` // output_text or reasoning_text
+	Text        string       `json:"text"`
+	Annotations ?Vec[string] `json:"annotations,omitempty"`
+}
+
+type OutputItem struct {
+	Type    string            `json:"type"` // message or reasoning
+	ID      string            `json:"id"`
+	Status  string            `json:"status,omitempty"`
+	Role    string            `json:"role,omitempty"`
+	Summary ?Vec[string]      `json:"summary,omitempty"`
+	Content Vec[ContentPart]  `json:"content"`
+}
+
+type Usage struct {
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
+	TotalTokens  int `json:"total_tokens"`
+}
+
+type IncompleteDetails struct {
+	Reason string `json:"reason"`
+}
+
+type Response struct {
+	ID                string             `json:"id"`
+	Object            string             `json:"object"`
+	CreatedAt         int64              `json:"created_at"`
+	Status            string             `json:"status"` // in_progress, completed, incomplete
+	Model             string             `json:"model"`
+	Output            Vec[OutputItem]    `json:"output"`
+	Usage             ?Usage             `json:"usage"`
+	IncompleteDetails ?IncompleteDetails `json:"incomplete_details"`
+	Error             ?ErrorBody         `json:"error"`
+}
+
+type ErrorBody struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+}
+
+type ErrorReply struct {
+	Error ErrorBody `json:"error"`
+}
+
+// ---- the server
+
+// Server is what the handlers share: one thread, so an Rc (a reference
+// count, not atomic) and a RefCell (a run-time checked mutable borrow).
+type Server struct {
+	llm  rc.Rc[cell.RefCell[Model]]
+	name string // the model's id in the API
+	cfg  Config
+}
+
+type Config struct {
+	MaxOutputTokens int
+	Temperature     float64
+	TopP            float64
+}
+
+func main() {
+	fs := flag.NewFlagSet("llama-server")
+	fs.String("model", os.Getenv("LLAMA_MODEL"), "GGUF model file (default $LLAMA_MODEL)")
+	fs.String("addr", "127.0.0.1:8080", "address to listen on")
+	fs.String("name", "", "model id in the API (default: the file name)")
+	fs.Int("ctx", 4096, "context size in tokens (input + output)")
+	fs.Int("ngl", -1, "layers to offload to the GPU (-1: all)")
+	fs.Int("max-tokens", 1024, "default max_output_tokens")
+	fs.Float64("temp", 0.7, "default temperature (0: greedy)")
+	fs.Bool("v", false, "show llama.cpp's log")
+	if err := fs.Parse(os.Args()[1:]); err != nil {
+		os.Exit(2)
+	}
+	path := fs.GetString("model")
+	if path == "" {
+		fmt.Fprintln(&os.Stderr(), "llama-server: give a GGUF model with -model (or $LLAMA_MODEL)")
+		os.Exit(2)
+	}
+	name := fs.GetString("name")
+	if name == "" {
+		name = strings.TrimSuffix(filepath.Base(path), ".gguf")
+	}
+	m, err := Load(path, fs.GetInt("ctx"), fs.GetInt("ngl"), fs.GetBool("v"))
+	if err != nil || m == nil {
+		fmt.Fprintln(&os.Stderr(), "llama-server:", err)
+		os.Exit(1)
+	}
+	fmt.Fprintln(&os.Stderr(), "llama-server:", m.Desc(), "as", strconv.Quote(name), "on http://"+fs.GetString("addr"))
+
+	srv := Server{
+		llm:  rc.New[cell.RefCell[Model]](cell.NewRefCell[Model](move m)),
+		name: name,
+		cfg:  Config{MaxOutputTokens: fs.GetInt("max-tokens"), Temperature: fs.GetFloat64("temp"), TopP: 0.95},
+	}
+	mux := http.NewServeMux()
+	s1 := srv
+	mux.HandleFunc("GET /health", async func(w *http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, `{"status":"ok"}`)
+	})
+	mux.HandleFunc("GET /v1/models", move async func(w *http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, `{"object":"list","data":[{"id":`+js(s1.name)+`,"object":"model","owned_by":"local"}]}`)
+	})
+	s2 := srv
+	mux.HandleFunc("POST /v1/responses", move async func(w *http.ResponseWriter, r *http.Request) {
+		await s2.respond(w, r)
+	})
+	if err := http.ListenAndServe(fs.GetString("addr"), http.HandlerOf(move mux)); err != nil {
+		fmt.Fprintln(&os.Stderr(), "llama-server:", err)
+		os.Exit(1)
+	}
+}
+
+// with runs f on the model, borrowed for the length of the call.
+func (s *const Server) with(f func(m *Model)) {
+	s.llm.With(func(c *const cell.RefCell[Model]) { c.With(f) })
+}
+
+// respond serves POST /v1/responses.
+async func (s *const Server) respond(w *http.ResponseWriter, r *http.Request) {
+	var req ResponseRequest
+	if r.Body == nil {
+		writeError(w, 400, "the request has no body")
+		return
+	}
+	body, err := io.ReadAll(&r.Body)
+	if err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	if err := json.Unmarshal(body[:], &req); err != nil {
+		writeError(w, 400, "bad JSON: "+err.Error())
+		return
+	}
+	msgs, err := messages(&req)
+	if err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	opt := Options{
+		MaxTokens:   req.MaxOutputTokens ?? s.cfg.MaxOutputTokens,
+		Temperature: float32(req.Temperature ?? s.cfg.Temperature),
+		TopP:        float32(req.TopP ?? s.cfg.TopP),
+		Seed:        uint32(rand.Uint64()),
+	}
+	if opt.MaxTokens <= 0 {
+		writeError(w, 400, "max_output_tokens must be positive")
+		return
+	}
+	prompt := ""
+	var perr error
+	s.with(func(m *Model) { prompt, perr = m.Prompt(msgs[:]) })
+	if perr != nil {
+		writeError(w, 500, perr.Error())
+		return
+	}
+
+	rt := await exec.Current()
+	ex := rt
+	if ex == nil {
+		writeError(w, 500, "not on an executor")
+		return
+	}
+	// One generation at a time: wait for the one in progress.
+	for {
+		busy := false
+		s.with(func(m *Model) { busy = m.Busy() })
+		if !busy {
+			break
+		}
+		await ex.Sleep(20 * time.Millisecond)
+	}
+	var berr error
+	s.with(func(m *Model) { berr = m.Begin(prompt, opt) })
+	if berr != nil {
+		s.with(func(m *Model) { m.End() })
+		writeError(w, 400, berr.Error())
+		return
+	}
+	defer s.with(func(m *Model) { m.End() })
+
+	resp := Response{
+		ID:        "resp_" + randomID(),
+		Object:    "response",
+		CreatedAt: time.Now().Unix(),
+		Status:    "in_progress",
+		Model:     s.name,
+	}
+	var out Emitter
+	if req.Stream {
+		out = Emitter{stream: true}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(200)
+		out.event(w, "response.created", `,"response":`+marshal(&resp))
+		out.event(w, "response.in_progress", `,"response":`+marshal(&resp))
+	}
+
+	ctl := http.NewResponseController(w)
+	var split Splitter
+	for {
+		var piece ?string
+		s.with(func(m *Model) { piece = m.Next() })
+		if piece == nil {
+			break
+		}
+		reasoning, text := split.Feed(piece)
+		out.reasoning(w, reasoning)
+		out.text(w, text)
+		if req.Stream {
+			if err := await ctl.Flush(); err != nil {
+				return // the client went away: End (deferred) stops the generation
+			}
+		}
+		// Flush need not wait (the socket takes the bytes at once): yield,
+		// so the event loop serves other connections between tokens.
+		await ex.Sleep(0)
+	}
+	reasoning, text := split.Finish()
+	out.reasoning(w, reasoning)
+	out.text(w, text)
+
+	stopped, input, output := false, 0, 0
+	s.with(func(m *Model) { stopped, input, output = m.Stopped, m.Input, m.Output })
+	resp.Status = "completed"
+	if !stopped {
+		resp.Status = "incomplete"
+		resp.IncompleteDetails = IncompleteDetails{Reason: "max_output_tokens"}
+	}
+	resp.Usage = Usage{InputTokens: input, OutputTokens: output, TotalTokens: input + output}
+	out.finish(w, &resp)
+	if req.Stream {
+		ev := "response.completed"
+		if !stopped {
+			ev = "response.incomplete"
+		}
+		out.event(w, ev, `,"response":`+marshal(&resp))
+		await ctl.Flush()
+		return
+	}
+	writeJSON(w, 200, marshal(&resp))
+}
+
+// messages turns the request's instructions and input into a conversation.
+func messages(req *const ResponseRequest) (Vec[Message], error) {
+	var msgs Vec[Message]
+	if ins := req.Instructions; ins != nil && ins != "" {
+		msgs = append(msgs, Message{Role: "system", Content: ins})
+	}
+	raw := strings.TrimSpace(string(req.Input[:]))
+	if raw == "" || raw == "null" {
+		return msgs, errors("input is required")
+	}
+	if raw[0] == '"' {
+		var s string
+		if err := json.Unmarshal([]const byte(raw), &s); err != nil {
+			return msgs, err
+		}
+		if s == "" {
+			return msgs, errors("input is empty")
+		}
+		return append(msgs, Message{Role: "user", Content: s}), nil
+	}
+	var items Vec[InputItem]
+	if err := json.Unmarshal([]const byte(raw), &items); err != nil {
+		return msgs, errors("input: " + err.Error())
+	}
+	for _, it := range items {
+		if it.Type != "" && it.Type != "message" {
+			return msgs, errors("input items of type " + strconv.Quote(it.Type) + " are not supported")
+		}
+		role := it.Role
+		switch role {
+		case "developer":
+			role = "system"
+		case "user", "assistant", "system":
+		default:
+			return msgs, errors("unknown role " + strconv.Quote(role))
+		}
+		content, err := contentText(it.Content[:])
+		if err != nil {
+			return msgs, err
+		}
+		msgs = append(msgs, Message{Role: role, Content: content})
+	}
+	if len(msgs) == 0 {
+		return msgs, errors("input is empty")
+	}
+	return msgs, nil
+}
+
+// contentText is a message's text: its content string, or its text parts
+// joined.
+func contentText(raw []const byte) (string, error) {
+	t := strings.TrimSpace(string(raw))
+	if t != "" && t[0] == '"' {
+		var s string
+		err := json.Unmarshal([]const byte(t), &s)
+		return s, err
+	}
+	var parts Vec[InputPart]
+	if err := json.Unmarshal([]const byte(t), &parts); err != nil {
+		return "", errors("content: " + err.Error())
+	}
+	var sb strings.Builder
+	for _, p := range parts {
+		switch p.Type {
+		case "input_text", "output_text", "text":
+			sb.WriteString(p.Text)
+		default:
+			return "", errors("content parts of type " + strconv.Quote(p.Type) + " are not supported")
+		}
+	}
+	return sb.String(), nil
+}
+
+// ---- output
+
+// Splitter separates a reasoning model's thinking (<think>...</think> at
+// the start of its answer, as Qwen3 and DeepSeek-R1 write it) from the
+// answer, piece by piece.
+type Splitter struct {
+	state int // 0: not known yet, 1: thinking, 2: answering
+	buf   string
+	lead  bool // the answer has started (leading newlines are dropped)
+}
+
+const thinkOpen, thinkClose = "<think>", "</think>"
+
+// Feed takes the next piece and returns what it adds to the reasoning and
+// to the answer.
+func (s *Splitter) Feed(piece string) (string, string) {
+	s.buf += piece
+	if s.state == 0 {
+		t := strings.TrimLeft(s.buf, " \n")
+		if strings.HasPrefix(t, thinkOpen) {
+			s.state, s.buf = 1, t[len(thinkOpen):]
+		} else if len(t) >= len(thinkOpen) || !strings.HasPrefix(thinkOpen, t) {
+			s.state = 2
+		} else {
+			return "", ""
+		}
+	}
+	if s.state == 1 {
+		if i := strings.Index(s.buf, thinkClose); i >= 0 {
+			reasoning := s.buf[:i]
+			s.buf, s.state = s.buf[i+len(thinkClose):], 2
+			return reasoning, s.answer()
+		}
+		// Hold back what may be the start of </think>; it is ASCII, so
+		// the cut is not inside a character.
+		k := len(s.buf)
+		for j := 1; j < len(thinkClose) && j <= len(s.buf); j++ {
+			if strings.HasSuffix(s.buf, thinkClose[:j]) {
+				k = len(s.buf) - j
+			}
+		}
+		reasoning := s.buf[:k]
+		s.buf = s.buf[k:]
+		return reasoning, ""
+	}
+	return "", s.answer()
+}
+
+func (s *Splitter) answer() string {
+	t := s.buf
+	s.buf = ""
+	if !s.lead {
+		t = strings.TrimLeft(t, "\n")
+		s.lead = t != ""
+	}
+	return t
+}
+
+// Finish returns what is left at the end.
+func (s *Splitter) Finish() (string, string) {
+	t := s.buf
+	s.buf = ""
+	if s.state == 1 {
+		return t, ""
+	}
+	if !s.lead {
+		t = strings.TrimLeft(t, " \n")
+	}
+	return "", t
+}
+
+// Emitter builds the response's output items and, when streaming, sends
+// the events that announce them (response.output_text.delta and the rest).
+type Emitter struct {
+	stream    bool
+	seq       int
+	items     Vec[OutputItem]
+	reasonAt  ?int // index of the reasoning item, once it started
+	messageAt ?int // index of the message item, once it started
+	reasonBuf strings.Builder
+	textBuf   strings.Builder
+}
+
+func (e *Emitter) event(w *http.ResponseWriter, typ string, fields string) {
+	if !e.stream {
+		return
+	}
+	data := `{"type":` + js(typ) + `,"sequence_number":` + strconv.Itoa(e.seq) + fields + `}`
+	e.seq++
+	w.Write([]const byte("event: " + typ + "\ndata: " + data + "\n\n"))
+}
+
+// start adds an output item and announces it.
+func (e *Emitter) start(w *http.ResponseWriter, typ string, id string) int {
+	item := OutputItem{Type: typ, ID: id, Status: "in_progress"}
+	if typ == "message" {
+		item.Role = "assistant"
+	} else {
+		item.Summary = Vec[string]{}
+	}
+	e.items = append(e.items, move item)
+	i := len(e.items) - 1
+	e.event(w, "response.output_item.added", `,"output_index":`+strconv.Itoa(i)+`,"item":`+marshal(&e.items[i]))
+	return i
+}
+
+func (e *Emitter) reasoning(w *http.ResponseWriter, delta string) {
+	if e.reasonAt == nil && strings.TrimSpace(delta) == "" {
+		return // no reasoning item for an empty <think></think>
+	}
+	if delta == "" {
+		return
+	}
+	if e.reasonAt == nil {
+		e.reasonAt = e.start(w, "reasoning", "rs_"+randomID())
+		delta = strings.TrimLeft(delta, " \n")
+	}
+	if i := e.reasonAt; i != nil {
+		e.reasonBuf.WriteString(delta)
+		e.event(w, "response.reasoning_text.delta", `,"item_id":`+js(e.items[i].ID)+`,"output_index":`+strconv.Itoa(i)+`,"content_index":0,"delta":`+js(delta))
+	}
+}
+
+func (e *Emitter) text(w *http.ResponseWriter, delta string) {
+	if delta == "" {
+		return
+	}
+	if e.messageAt == nil {
+		e.closeReasoning(w)
+		i := e.start(w, "message", "msg_"+randomID())
+		e.messageAt = i
+		e.event(w, "response.content_part.added", `,"item_id":`+js(e.items[i].ID)+`,"output_index":`+strconv.Itoa(i)+`,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}`)
+	}
+	if i := e.messageAt; i != nil {
+		e.textBuf.WriteString(delta)
+		e.event(w, "response.output_text.delta", `,"item_id":`+js(e.items[i].ID)+`,"output_index":`+strconv.Itoa(i)+`,"content_index":0,"delta":`+js(delta)+`,"logprobs":[]`)
+	}
+}
+
+// closeReasoning completes the reasoning item, if there is one open.
+func (e *Emitter) closeReasoning(w *http.ResponseWriter) {
+	i := e.reasonAt
+	if i == nil || e.items[i].Status == "completed" {
+		return
+	}
+	text := strings.TrimRight(e.reasonBuf.String(), " \n")
+	e.items[i].Status = "completed"
+	e.items[i].Content = Vec[ContentPart]{{Type: "reasoning_text", Text: text}}
+	id := js(e.items[i].ID)
+	e.event(w, "response.reasoning_text.done", `,"item_id":`+id+`,"output_index":`+strconv.Itoa(i)+`,"content_index":0,"text":`+js(text))
+	e.event(w, "response.output_item.done", `,"output_index":`+strconv.Itoa(i)+`,"item":`+marshal(&e.items[i]))
+}
+
+// finish completes the items and moves them into the response.
+func (e *Emitter) finish(w *http.ResponseWriter, resp *Response) {
+	e.closeReasoning(w)
+	if i := e.messageAt; i != nil {
+		text := strings.TrimRight(e.textBuf.String(), " \n")
+		part := ContentPart{Type: "output_text", Text: text, Annotations: Vec[string]{}}
+		e.items[i].Status = "completed"
+		e.items[i].Content = Vec[ContentPart]{move part}
+		id := js(e.items[i].ID)
+		e.event(w, "response.output_text.done", `,"item_id":`+id+`,"output_index":`+strconv.Itoa(i)+`,"content_index":0,"text":`+js(text)+`,"logprobs":[]`)
+		e.event(w, "response.content_part.done", `,"item_id":`+id+`,"output_index":`+strconv.Itoa(i)+`,"content_index":0,"part":`+marshal(&e.items[i].Content[0]))
+		e.event(w, "response.output_item.done", `,"output_index":`+strconv.Itoa(i)+`,"item":`+marshal(&e.items[i]))
+	}
+	resp.Output = mem.Take(&e.items)
+}
+
+// ---- helpers
+
+func marshal[T any](v *const T) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "null"
+	}
+	return string(b[:])
+}
+
+// js is s as a JSON string literal.
+func js(s string) string { return marshal(&s) }
+
+func writeJSON(w *http.ResponseWriter, code int, body string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	w.Write([]const byte(body + "\n"))
+}
+
+func writeError(w *http.ResponseWriter, code int, msg string) {
+	typ := "invalid_request_error"
+	if code >= 500 {
+		typ = "server_error"
+	}
+	reply := ErrorReply{Error: ErrorBody{Message: msg, Type: typ}}
+	writeJSON(w, code, marshal(&reply))
+}
+
+func randomID() string {
+	return fmt.Sprintf("%016x", rand.Uint64())
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+func errors(msg string) error { return fmt.Errorf("%s", msg) }

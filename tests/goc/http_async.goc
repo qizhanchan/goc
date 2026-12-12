@@ -1,0 +1,174 @@
+// net/http on std/exec (Spec27): the server and
+// eight client tasks share one executor; handlers are async (a slow one
+// does not hold up the others), clients reuse keep-alive connections,
+// and Shutdown ends ServeOn. Then ServePerCore serves a port with two
+// loops, each with its own handler state.
+package main
+
+import (
+	"cell"
+	"context"
+	"exec"
+	"fmt"
+	"future"
+	"io"
+	"mem"
+	"net"
+	"net/http"
+	"net/netip"
+	"rc"
+	"strconv"
+	"thread"
+	"time"
+)
+
+type stats struct {
+	hits   int
+	conns  int
+	failed int
+	sum    int
+}
+
+type shared = rc.Rc[cell.RefCell[stats]]
+
+func update(st shared, f func(s *stats)) {
+	(*st).With(f)
+}
+
+async func get(c *http.Client, url string) (string, error) {
+	resp, err := await c.Get(url)
+	if err != nil {
+		return "", err
+	}
+	var b Vec[byte]
+	var rerr error
+	if resp.Body != nil {
+		b, rerr = io.ReadAll(&resp.Body)
+	}
+	return string(b), rerr
+}
+
+// adder makes 50 requests over one client (one keep-alive connection).
+async func adder(rt exec.Rt, addr string, st shared) {
+	c := http.NewClient(rt)
+	for i := 0; i < 50; i++ {
+		body, err := await get(&c, addr+"/add?n="+strconv.Itoa(i))
+		if err != nil || body != strconv.Itoa(i+1) {
+			update(st, func(s *stats) { s.failed++ })
+			continue
+		}
+		update(st, func(s *stats) { s.sum += i + 1 })
+	}
+}
+
+async func slow(rt exec.Rt, addr string, st shared) {
+	c := http.NewClient(rt)
+	if body, err := await get(&c, addr+"/slow"); err != nil || body != "slow" {
+		update(st, func(s *stats) { s.failed++ })
+	}
+}
+
+// clients runs n tasks made by f and waits for them.
+async func clients(rt exec.Rt, n int, f func(i int) future.Task[struct{}]) {
+	hs := Vec[exec.JoinHandle[struct{}]]{}
+	for i := 0; i < n; i++ {
+		hs.push(exec.Spawn[struct{}](&rt, f(i)))
+	}
+	for i := 0; i < len(hs); i++ {
+		_ = await hs[i].Join()
+	}
+}
+
+func main() {
+	rt, err := exec.New()
+	if err != nil {
+		panic(err.Error())
+	}
+	defer rt.Close()
+	ln, lerr := rt.ListenTCP(netip.MustParseAddrPort("127.0.0.1:0"))
+	if lerr != nil {
+		panic(lerr.Error())
+	}
+	addr := "http://" + ln.Addr().String()
+	st := rc.New[cell.RefCell[stats]](cell.NewRefCell[stats](stats{}))
+	mux := http.NewServeMux()
+	s1 := st
+	mux.HandleFunc("/add", move async func(w *http.ResponseWriter, r *http.Request) {
+		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
+		update(s1, func(s *stats) { s.hits++ })
+		fmt.Fprintf(w, "%d", n+1)
+	})
+	mux.HandleFunc("/slow", move async func(w *http.ResponseWriter, r *http.Request) {
+		await rt.Sleep(50 * time.Millisecond)
+		fmt.Fprintf(w, "slow")
+	})
+	s2 := st
+	srv := http.Server{
+		Handler: http.HandlerOf(move mux),
+		ConnState: new(move func(c *const exec.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				update(s2, func(s *stats) { s.conns++ })
+			}
+		}),
+	}
+	var serveErr error
+	var hold ?exec.Listener = move ln
+	_ = rt.Block(async func() {
+		_, _ = await future.Join[struct{}, struct{}](async func() struct{} {
+			if l := mem.Take(&hold); l != nil {
+				serveErr = await srv.ServeOn(rt, move l)
+			}
+			return struct{}{}
+		}, async func() struct{} {
+			await clients(rt, 8, func(i int) future.Task[struct{}] { return future.New(adder(rt, addr, st)) })
+			// Eight slow requests at once on one loop: they wait together.
+			start := time.Now()
+			await clients(rt, 8, func(i int) future.Task[struct{}] { return future.New(slow(rt, addr, st)) })
+			took := time.Since(start)
+			fmt.Println("slow batch waited together:", took >= 50*time.Millisecond, took < 400*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			fmt.Println("shutdown:", await srv.Shutdown(ctx))
+			cancel()
+			return struct{}{}
+		})
+	})
+	fmt.Println("serve:", serveErr)
+	(*st).With(func(s *stats) {
+		fmt.Println("hits:", s.hits, "sum:", s.sum, "failed:", s.failed)
+		fmt.Println("connections are reused:", s.conns <= 16)
+	})
+	_, gerr := http.Get(addr + "/add?n=1")
+	fmt.Println("after shutdown:", gerr != nil)
+
+	// ServePerCore: two loops, each with a handler of its own. The
+	// process ends with the server still running.
+	pl, plErr := net.Listen("tcp", "127.0.0.1:0")
+	if plErr != nil {
+		panic(plErr)
+	}
+	port := pl.Addr()
+	pl.Close()
+	h := thread.Spawn(new(move func() {
+		_ = http.ServePerCore(port, 2, func(rt exec.Rt, i int) http.Server {
+			n := rc.New[cell.Cell[int]](cell.NewCell[int](0))
+			return http.Server{Handler: new(move async func(w *http.ResponseWriter, r *http.Request) {
+				(*n).Set((*n).Get() + 1)
+				fmt.Fprintf(w, "loop %d", i)
+			})}
+		})
+	}))
+	h.Detach()
+	seen := map[string]bool{}
+	for i := 0; i < 200 && len(seen) < 2; i++ {
+		resp, gerr := http.Get("http://" + port + "/")
+		if gerr != nil {
+			time.Sleep(5 * time.Millisecond) // not listening yet
+			continue
+		}
+		if resp.Body != nil {
+			b, _ := io.ReadAll(&resp.Body)
+			seen[string(b)] = true
+		}
+	}
+	fmt.Println("per-core: both loops served:", seen["loop 0"] && seen["loop 1"])
+}

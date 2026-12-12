@@ -1,0 +1,1024 @@
+// Package exec runs external commands. It wraps os.StartProcess to make it
+// easier to remap stdin and stdout, connect I/O with pipes, and do other
+// adjustments.
+//
+// Ported from Go's os/exec (BSD license). Differences, forced by goc's
+// rules or kept for programs written against the Stage-0 API:
+//   - Stdin, Stdout and Stderr are borrowed (?*io.Reader, ?*io.Writer); a
+//     nil one is inherited from this process (Go: the null device).
+//   - Env empty means this process's environment (Go: nil). ExtraFiles
+//     holds borrowed Files.
+//   - The data between the command and Stdin/Stdout/Stderr is copied by
+//     Wait (Go: by goroutines started in Start), polling the pipes; Stdin
+//     is copied by a thread of its own that Wait joins. WaitDelay bounds
+//     the wait for output pipes the exited process left open; a Stdin
+//     whose Read never returns still keeps Wait waiting.
+//   - The pipes of StdinPipe, StdoutPipe and StderrPipe are os.File values.
+//   - The Stage-0 helpers stay: Arg, AddArgs, SetDir, SetEnv, MergeStderr,
+//     OutputString and ExitCode.
+package exec
+
+import (
+	"context"
+	"errors"
+	"io"
+	"mem"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"thread"
+	"time"
+)
+
+@runtime("goc_exec_run")
+func runRaw(argv []const string, env []const string, dir string, mode int, out *string, code *int) error
+
+unsafe @extern("poll")
+func cpoll(fds *pollFds, n uint32, timeout int32) int32
+
+unsafe @extern("waitid")
+func cwaitid(idtype int32, id int32, info *sigInfo, options int32) int32
+
+// Error is returned by LookPath when it fails to classify a file as an
+// executable.
+type Error struct {
+	// Name is the file name for which the error occurred.
+	Name string
+	// Err is the underlying error.
+	Err error
+}
+
+func (e Error) Error() string {
+	return "exec: " + strconv.Quote(e.Name) + ": " + e.Err.Error()
+}
+
+func (e Error) Unwrap() error { return e.Err }
+
+// ErrWaitDelay is returned by [Cmd.Wait] if the process exits with a
+// successful status code but its output pipes are not closed before the
+// command's WaitDelay expires.
+var ErrWaitDelay = errors.New("exec: WaitDelay expired before I/O complete")
+
+// ErrNotFound is the error resulting if a path search failed to find an executable file.
+var ErrNotFound = errors.New("executable file not found in $PATH")
+
+// ErrDot indicates that a path lookup resolved to an executable
+// in the current directory due to ‘.’ being in the path, either
+// implicitly or explicitly. See the package documentation for details.
+var ErrDot = errors.New("cannot run executable found relative to current directory")
+
+// Cmd represents an external command being prepared or run.
+//
+// A Cmd cannot be reused after calling its [Cmd.Run], [Cmd.Output] or [Cmd.CombinedOutput]
+// methods.
+type Cmd struct {
+	// Path is the path of the command to run.
+	//
+	// This is the only field that must be set to a non-zero
+	// value. If Path is relative, it is evaluated relative
+	// to Dir.
+	Path string
+
+	// Args holds command line arguments, including the command as Args[0].
+	// If the Args field is empty, Run uses {Path}.
+	//
+	// In typical use, both Path and Args are set by calling Command.
+	Args Vec[string]
+
+	// Env specifies the environment of the process.
+	// Each entry is of the form "key=value".
+	// If Env is empty, the new process uses the current process's
+	// environment (goc: Go's nil).
+	// If Env contains duplicate environment keys, only the last
+	// value in the slice for each duplicate key is used.
+	Env Vec[string]
+
+	// Dir specifies the working directory of the command.
+	// If Dir is the empty string, Run runs the command in the
+	// calling process's current directory.
+	Dir string
+
+	// Stdin specifies the process's standard input.
+	// If Stdin is nil, the process reads from this process's standard
+	// input (Go: the null device).
+	Stdin ?*io.Reader
+
+	// Stdout and Stderr specify the process's standard output and error.
+	// If either is nil, the process writes to this process's (Go: the null
+	// device).
+	Stdout ?*io.Writer
+	Stderr ?*io.Writer
+
+	// ExtraFiles specifies additional open files to be inherited by the
+	// new process. It does not include standard input, standard output, or
+	// standard error. If non-empty, entry i becomes file descriptor 3+i.
+	ExtraFiles Vec[?*os.File]
+
+	// SysProcAttr holds optional, operating system-specific attributes.
+	SysProcAttr os.SysProcAttr
+
+	// Process is the underlying process, once started (Pid 0 before).
+	Process os.Process
+
+	// ProcessState contains information about an exited process.
+	// If the process was started successfully, Wait or Run will
+	// populate its ProcessState when the command completes.
+	ProcessState ?os.ProcessState
+
+	// Err holds the LookPath error, if any; Start reports it.
+	Err error
+
+	// If Cancel is set (CommandContext sets it), the process is killed
+	// when the command's Context is done. (Go: a func, by default calling
+	// Process.Kill.)
+	Cancel bool
+
+	// If WaitDelay is non-zero, it bounds the time spent waiting on two sources
+	// of unexpected delay in Wait: a child process that fails to exit after the
+	// associated Context is canceled, and a child process that exits but leaves
+	// its I/O pipes unclosed.
+	WaitDelay time.Duration
+
+	ctx      ?context.Context
+	extraEnv Vec[string] // SetEnv
+	merge    bool        // MergeStderr
+	exitCode int
+
+	started  bool
+	finished bool
+
+	// The child's ends of the standard descriptors (fd -1: inherit this
+	// process's) and the parent's ends that Wait pumps (fd -1: none). An
+	// os.File closes itself when dropped.
+	childFiles Vec[os.File]
+	inW        ?os.File // feeds Stdin
+	outR       ?os.File // reads stdout
+	errR       ?os.File // reads stderr
+	captureO   bool    // stdout goes to outBuf (Output, CombinedOutput)
+	captureE   bool    // stderr goes to errBuf (Output)
+	combined   bool    // stderr shares stdout's pipe
+	piped      [3]bool // set by StdinPipe, StdoutPipe, StderrPipe (Go sets Stdin etc.)
+	outBuf     Vec[byte]
+	errBuf     Vec[byte]
+}
+
+// Command returns the [Cmd] struct to execute the named program with
+// the given arguments.
+//
+// It sets only the Path and Args in the returned structure.
+//
+// If name contains no path separators, Command uses [LookPath] to
+// resolve name to a complete path if possible. Otherwise it uses name
+// directly as Path.
+//
+// The returned Cmd's Args field is constructed from the command name
+// followed by the elements of arg, so arg should not include the
+// command name itself. For example, Command("echo", "hello").
+// Args[0] is always name, not the possibly resolved Path.
+func Command(name string, arg ...string) Cmd {
+	c := Cmd{Path: name, exitCode: -1}
+	c.Args.push(name)
+	for _, a := range arg {
+		c.Args.push(a)
+	}
+	if filepath.Base(name) == name {
+		lp, err := LookPath(name)
+		if lp != "" {
+			// Update cmd.Path even if err is non-nil.
+			c.Path = lp
+		}
+		if err != nil {
+			c.Err = err
+		}
+	}
+	return c
+}
+
+// CommandContext is like [Command] but includes a context.
+//
+// The provided context is used to interrupt the process
+// (by calling [os.Process.Kill])
+// if the context becomes done before the command completes on its own.
+func CommandContext(ctx context.Context, name string, arg ...string) Cmd {
+	c := Command(name, arg...)
+	c.ctx = ctx
+	c.Cancel = true
+	return c
+}
+
+// Arg appends an argument (Stage-0 API).
+func (c *Cmd) Arg(a string) {
+	c.Args.push(a)
+}
+
+// AddArgs appends arguments (Stage-0 API).
+func (c *Cmd) AddArgs(as []const string) {
+	for _, a := range as {
+		c.Args.push(a)
+	}
+}
+
+// SetDir runs the command in directory `dir` (Stage-0 API).
+func (c *Cmd) SetDir(dir string) {
+	c.Dir = dir
+}
+
+// SetEnv sets an environment variable for the command, on top of Env or
+// this process's environment (Stage-0 API).
+func (c *Cmd) SetEnv(key string, value string) {
+	c.extraEnv.push(key + "=" + value)
+}
+
+// MergeStderr sends the command's standard error where its standard output
+// goes, for OutputString (Stage-0 API).
+func (c *Cmd) MergeStderr() {
+	c.merge = true
+}
+
+// ExitCode is the exit status of the command that ran, or -1 (Stage-0 API).
+func (c *const Cmd) ExitCode() int {
+	return c.exitCode
+}
+
+// OutputString runs the command and returns its standard output (and its
+// standard error too after MergeStderr); an error names the command, as
+// "cmd args: exit status 1" (Stage-0 API). Only Path, Args, Env, Dir and
+// SetEnv apply.
+func (c *Cmd) OutputString() (string, error) {
+	if c.Err != nil {
+		return "", c.Err
+	}
+	mode := 1
+	if c.merge {
+		mode = 2
+	}
+	argv := Vec[string]{}
+	argv.push(c.Path)
+	for i := 1; i < len(c.Args); i++ {
+		argv.push(c.Args[i])
+	}
+	out := ""
+	code := -1
+	env := Vec[string]{}
+	for _, e := range c.Env {
+		env.push(e)
+	}
+	for _, e := range c.extraEnv {
+		env.push(e)
+	}
+	err := runRaw(argv, env, c.Dir, mode, &out, &code)
+	c.exitCode = code
+	if err != nil && code >= 0 {
+		err = errors.New(strings.Join(c.Args, " ") + ": " + err.Error())
+	}
+	return out, err
+}
+
+// String returns a human-readable description of c.
+// It is intended only for debugging.
+// In particular, it is not suitable for use as input to a shell.
+func (c *const Cmd) String() string {
+	if c.Err != nil {
+		// failed to resolve path; report the original requested path (plus args)
+		return strings.Join(c.Args, " ")
+	}
+	// report the exact executable path (plus args)
+	var b strings.Builder
+	b.WriteString(c.Path)
+	for i := 1; i < len(c.Args); i++ {
+		b.WriteByte(' ')
+		b.WriteString(c.Args[i])
+	}
+	return b.String()
+}
+
+// Environ returns a copy of the environment in which the command would be run
+// as it is currently configured.
+func (c *const Cmd) Environ() Vec[string] {
+	env := Vec[string]{}
+	if len(c.Env) == 0 {
+		env = os.Environ()
+		// If the caller didn't specify an environment,
+		// set PWD to the value of Dir so that programs
+		// can find their working directory without a getwd syscall.
+		if c.Dir != "" {
+			if pwd, err := filepath.Abs(c.Dir); err == nil {
+				env.push("PWD=" + pwd)
+			}
+		}
+	} else {
+		for _, e := range c.Env {
+			env.push(e)
+		}
+	}
+	for _, e := range c.extraEnv {
+		env.push(e)
+	}
+	return dedupEnv(env[:])
+}
+
+// dedupEnv returns a copy of env with any duplicates removed, in favor of
+// later values.
+func dedupEnv(env []const string) Vec[string] {
+	// Construct the output in reverse order, to preserve the
+	// last occurrence of each key.
+	rev := Vec[string]{}
+	saw := map[string]bool{}
+	for n := len(env); n > 0; n-- {
+		kv := env[n-1]
+		i := strings.Index(kv, "=")
+		if i == 0 {
+			// A key may start with "=" (Windows); "=foo" alone has no
+			// "=" after the key, so it is not a key=value pair (Go's
+			// Index+1 made its key "" and dropped other such entries).
+			if j := strings.Index(kv[1:], "="); j >= 0 {
+				i = j + 1
+			} else {
+				i = -1
+			}
+		}
+		if i < 0 {
+			if kv != "" {
+				rev.push(kv)
+			}
+			continue
+		}
+		k := kv[:i]
+		if saw[k] {
+			continue
+		}
+		saw[k] = true
+		rev.push(kv)
+	}
+	out := Vec[string]{}
+	for i := len(rev) - 1; i >= 0; i-- {
+		out.push(rev[i])
+	}
+	return out
+}
+
+// noFile is the placeholder File (fd -1).
+func noFile() os.File {
+	return os.NewFile(^uintptr(0), "")
+}
+
+func isOpen(f *const os.File) bool {
+	return f.Fd() != ^uintptr(0)
+}
+
+func closeIf(f *os.File) {
+	if isOpen(f) {
+		f.Close()
+	}
+}
+
+func (c *Cmd) initChildFiles() {
+	for len(c.childFiles) < 3 {
+		c.childFiles.push(noFile())
+	}
+}
+
+func (c *Cmd) closeAll() {
+	for i := 0; i < len(c.childFiles); i++ {
+		closeIf(&c.childFiles[i])
+	}
+	// Dropping a File closes it.
+	c.inW = nil
+	c.outR = nil
+	c.errR = nil
+}
+
+// Start starts the specified command but does not wait for it to complete.
+//
+// If Start returns successfully, the c.Process field will be set.
+//
+// After a successful call to Start the [Cmd.Wait] method must be called in
+// order to release associated system resources.
+func (c *Cmd) Start() error {
+	// Check for doubled Start calls before we defer failure cleanup. If the prior
+	// call to Start succeeded, we don't want to spuriously close its pipes.
+	if c.started {
+		return errors.New("exec: already started")
+	}
+	if c.Path == "" && c.Err == nil {
+		c.Err = errors.New("exec: no command")
+	}
+	if c.Err != nil {
+		c.closeAll()
+		return c.Err
+	}
+	if ctx := c.ctx; ctx != nil {
+		if err := ctx.Err(); err != nil {
+			c.closeAll()
+			return err
+		}
+	}
+
+	// Standard descriptors: the *Pipe methods may have set some already;
+	// otherwise inherit, or a pipe to copy through.
+	c.initChildFiles()
+	if !isOpen(&c.childFiles[0]) && c.Stdin != nil {
+		r, w, err := os.Pipe()
+		if err != nil {
+			c.closeAll()
+			return err
+		}
+		c.childFiles[0] = move r
+		c.inW = move w
+	}
+	if !isOpen(&c.childFiles[1]) && (c.Stdout != nil || c.captureO) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			c.closeAll()
+			return err
+		}
+		c.childFiles[1] = move w
+		c.outR = move r
+	}
+	if !isOpen(&c.childFiles[2]) && !c.combined && (c.Stderr != nil || c.captureE) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			c.closeAll()
+			return err
+		}
+		c.childFiles[2] = move w
+		c.errR = move r
+	}
+
+	argv := Vec[string]{}
+	for _, a := range c.Args {
+		argv.push(a)
+	}
+	if len(argv) == 0 {
+		argv.push(c.Path)
+	}
+	lp := c.Path
+	if c.Dir != "" && !filepath.IsAbs(lp) && strings.Contains(lp, "/") {
+		// Relative paths are evaluated relative to Dir.
+		lp = filepath.Join(c.Dir, lp)
+	}
+	in := os.Stdin()
+	out := os.Stdout()
+	er := os.Stderr()
+	pr := os.Process{}
+	var serr error
+	{
+		attr := os.ProcAttr{Dir: c.Dir, Sys: c.SysProcAttr}
+		attr.Env = c.Environ()
+		if isOpen(&c.childFiles[0]) {
+			attr.Files.push(&c.childFiles[0])
+		} else {
+			attr.Files.push(&in)
+		}
+		if isOpen(&c.childFiles[1]) {
+			attr.Files.push(&c.childFiles[1])
+		} else {
+			attr.Files.push(&out)
+		}
+		if isOpen(&c.childFiles[2]) {
+			attr.Files.push(&c.childFiles[2])
+		} else if c.combined && isOpen(&c.childFiles[1]) {
+			attr.Files.push(&c.childFiles[1])
+		} else {
+			attr.Files.push(&er)
+		}
+		for i := 0; i < len(c.ExtraFiles); i++ {
+			if ef := c.ExtraFiles[i]; ef != nil {
+				attr.Files.push(ef)
+			} else {
+				attr.Files.push(nil)
+			}
+		}
+		p, err := os.StartProcess(lp, argv[:], &attr)
+		pr = p
+		serr = err
+	}
+	if serr != nil {
+		c.closeAll()
+		return serr
+	}
+	c.Process = pr
+	c.started = true
+	// The child has its copies: close ours.
+	for i := 0; i < len(c.childFiles); i++ {
+		closeIf(&c.childFiles[i])
+	}
+	return nil
+}
+
+// StdinPipe returns a pipe that will be connected to the command's
+// standard input when the command starts.
+// A caller need only call Close to force the pipe to close sooner.
+// For example, if the command being run will not exit until standard input
+// is closed, the caller must close the pipe.
+// (goc: the File closes when dropped; Wait does not close it.)
+func (c *Cmd) StdinPipe() (os.File, error) {
+	if c.Stdin != nil || c.piped[0] {
+		return noFile(), errors.New("exec: Stdin already set")
+	}
+	if c.started {
+		return noFile(), errors.New("exec: StdinPipe after process started")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return noFile(), err
+	}
+	c.initChildFiles()
+	c.piped[0] = true
+	c.childFiles[0] = move r
+	return w, nil
+}
+
+// StdoutPipe returns a pipe that will be connected to the command's
+// standard output when the command starts.
+//
+// It is incorrect to call Wait before all reads from the pipe have
+// completed. (goc: the File closes when dropped; Wait does not close it.)
+func (c *Cmd) StdoutPipe() (os.File, error) {
+	if c.Stdout != nil || c.piped[1] {
+		return noFile(), errors.New("exec: Stdout already set")
+	}
+	if c.started {
+		return noFile(), errors.New("exec: StdoutPipe after process started")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return noFile(), err
+	}
+	c.initChildFiles()
+	c.piped[1] = true
+	c.childFiles[1] = move w
+	return r, nil
+}
+
+// StderrPipe returns a pipe that will be connected to the command's
+// standard error when the command starts.
+//
+// It is incorrect to call Wait before all reads from the pipe have
+// completed. (goc: the File closes when dropped; Wait does not close it.)
+func (c *Cmd) StderrPipe() (os.File, error) {
+	if c.Stderr != nil || c.piped[2] {
+		return noFile(), errors.New("exec: Stderr already set")
+	}
+	if c.started {
+		return noFile(), errors.New("exec: StderrPipe after process started")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return noFile(), err
+	}
+	c.initChildFiles()
+	c.piped[2] = true
+	c.childFiles[2] = move w
+	return r, nil
+}
+
+// pollFds holds up to three struct pollfd (4-byte aligned for libc).
+@align(8)
+type pollFds struct {
+	b [24]byte
+}
+
+// sigInfo holds a siginfo_t (8-byte aligned for libc).
+@align(8)
+type sigInfo struct {
+	b [256]byte
+}
+
+func putPollFd(p *pollFds, i int, fd int64, events int) {
+	b := &p.b
+	v := uint32(int32(fd))
+	b[i*8] = byte(v)
+	b[i*8+1] = byte(v >> 8)
+	b[i*8+2] = byte(v >> 16)
+	b[i*8+3] = byte(v >> 24)
+	b[i*8+4] = byte(events)
+	b[i*8+5] = byte(events >> 8)
+	b[i*8+6] = 0
+	b[i*8+7] = 0
+}
+
+func pollRevents(p *const pollFds, i int) int {
+	b := &p.b
+	return int(b[i*8+6]) | int(b[i*8+7])<<8
+}
+
+// takeFile moves a File out of its place, leaving no file.
+func takeFile(p *os.File) os.File {
+	return mem.Replace(p, noFile())
+}
+
+// stdinRef is Cmd.Stdin handed to the thread that copies it. Go reads
+// Stdin on a goroutine too. unsafe @assume: Wait joins that thread before
+// it returns and does not touch Stdin meanwhile, so the reader is used by
+// one thread at a time and the borrow outlives its use.
+unsafe @assume(Sendable, Shareable)
+type stdinRef struct {
+	r ?*io.Reader
+}
+
+// read reads from the reader (io.EOF if there is none).
+func (s *stdinRef) read(p []byte) (int, error) {
+	if rr := s.r; rr != nil {
+		return rr.Read(p)
+	}
+	return 0, io.EOF
+}
+
+// pollOne waits up to timeoutMs for events on fd; it returns the
+// returned events (0 at the time limit).
+func pollOne(fd int64, events int, timeoutMs int32) int {
+	var pfd pollFds
+	putPollFd(&pfd, 0, fd, events)
+	if cpoll(&pfd, 1, timeoutMs) <= 0 {
+		return 0
+	}
+	return pollRevents(&pfd, 0)
+}
+
+// copyStdin copies stdin to the command's input pipe w until stdin ends,
+// the command stops reading or stop is set. It runs on a thread of its own
+// (Go: a goroutine started by Start), so a Stdin that blocks never keeps
+// Wait from draining the command's output.
+func copyStdin(src stdinRef, move w os.File, stop *const atomic.Bool) error {
+	var firstErr error
+	buf := make(Vec[byte], 32*1024)
+	done := false
+	wfd := int64(w.Fd())
+	view := buf[:]
+	for !done && !stop.Load() {
+		n, rerr := src.read(view)
+		off := 0
+		for off < n && !stop.Load() {
+			ev := pollOne(wfd, 4, 20) // POLLOUT
+			if ev&(8|0x10|0x20) != 0 {
+				// The command closed its input: stop feeding it (Go
+				// ignores the EPIPE too).
+				done = true
+				break
+			}
+			if ev&4 == 0 {
+				continue
+			}
+			// A pipe reported writable takes PIPE_BUF (>= 512) bytes
+			// without blocking.
+			end := min(off+512, n)
+			m, werr := w.Write(view[off:end])
+			off += m
+			if werr != nil {
+				done = true
+				break
+			}
+		}
+		if rerr != nil {
+			if rerr != io.EOF {
+				firstErr = rerr
+			}
+			break
+		}
+	}
+	w.Close()
+	return firstErr
+}
+
+// pump copies the command's output to Stdout/Stderr (and, on a thread of
+// its own, Stdin to the command) until the output pipes reach EOF. If
+// WaitDelay is set and the process has exited but its output pipes stay
+// open that long (a grandchild holding them), pump closes them and
+// reports that the delay expired.
+func (c *Cmd) pump() (error, bool) {
+	var inErr error
+	var outErr error
+	expired := false
+	var stop atomic.Bool
+	if taken := mem.Take(&c.inW); taken != nil {
+		inW := move taken
+		src := stdinRef{r: c.Stdin}
+		// The two threads share stop (an atomic is not copied, 04 G1).
+		thread.Both(func() {
+			inErr = copyStdin(src, takeFile(&inW), &stop)
+		}, func() {
+			outErr, expired = c.pumpOutput(&stop)
+		})
+	} else {
+		outErr, expired = c.pumpOutput(&stop)
+	}
+	if inErr != nil && outErr == nil {
+		outErr = inErr
+	}
+	return outErr, expired
+}
+
+// pumpOutput copies stdout and stderr; see pump.
+func (c *Cmd) pumpOutput(stop *const atomic.Bool) (error, bool) {
+	var firstErr error
+	buf := make(Vec[byte], 32*1024)
+	var exitedAt time.Time
+	for c.outR != nil || c.errR != nil {
+		var pfd pollFds
+		n := 0
+		idxOut := -1
+		idxErr := -1
+		if c.outR != nil {
+			putPollFd(&pfd, n, int64(c.outR.Fd()), 1) // POLLIN
+			idxOut = n
+			n++
+		}
+		if c.errR != nil {
+			putPollFd(&pfd, n, int64(c.errR.Fd()), 1)
+			idxErr = n
+			n++
+		}
+		r := cpoll(&pfd, uint32(n), 20)
+		if r < 0 {
+			continue // EINTR
+		}
+		c.checkCancel()
+		if r == 0 {
+			if c.WaitDelay > 0 {
+				if exitedAt.IsZero() {
+					if c.exited() {
+						exitedAt = time.Now()
+					}
+				} else if time.Since(exitedAt) >= c.WaitDelay {
+					// The process is gone but something holds its
+					// output open: stop waiting for it (Go's
+					// ErrWaitDelay).
+					c.outR = nil
+					c.errR = nil
+					stop.Store(true)
+					return firstErr, true
+				}
+			}
+			continue
+		}
+		if idxOut >= 0 && pollRevents(&pfd, idxOut) != 0 && c.outR != nil {
+			m, err := c.outR.Read(buf[:])
+			if m > 0 {
+				if c.captureO {
+					for i := 0; i < m; i++ {
+						c.outBuf.push(buf[i])
+					}
+				} else if w := c.Stdout; w != nil {
+					if _, werr := w.Write(buf[:m]); werr != nil && firstErr == nil {
+						firstErr = werr
+					}
+				}
+			}
+			if err != nil {
+				c.outR = nil
+			}
+		}
+		if idxErr >= 0 && pollRevents(&pfd, idxErr) != 0 && c.errR != nil {
+			m, err := c.errR.Read(buf[:])
+			if m > 0 {
+				if c.captureE {
+					for i := 0; i < m && len(c.errBuf) < 32<<10; i++ {
+						c.errBuf.push(buf[i])
+					}
+				} else if w := c.Stderr; w != nil {
+					if _, werr := w.Write(buf[:m]); werr != nil && firstErr == nil {
+						firstErr = werr
+					}
+				}
+			}
+			if err != nil {
+				c.errR = nil
+			}
+		}
+	}
+	// The output is done; the Stdin copy may go on until the command
+	// stops reading.
+	return firstErr, false
+}
+
+// checkCancel kills the process once the command's context is done.
+func (c *Cmd) checkCancel() {
+	if ctx := c.ctx; ctx != nil {
+		if ctx.Err() != nil && c.Cancel && c.Process.Pid > 0 {
+			c.Process.Kill()
+		}
+	}
+}
+
+// exited reports whether the process has exited, without reaping it.
+func (c *const Cmd) exited() bool {
+	var infob sigInfo
+	// P_PID is 1, WEXITED 4 and WNOHANG 1 on Darwin and Linux; WNOWAIT is
+	// 0x20 on Darwin and 0x1000000 on Linux.
+	r := cwaitid(1, int32(c.Process.Pid), &infob, 4|1|0x20)
+	if r != 0 {
+		r = cwaitid(1, int32(c.Process.Pid), &infob, 4|1|0x1000000)
+		if r != 0 {
+			return true // let Wait report the error
+		}
+	}
+	info := &infob.b
+	// si_pid: offset 12 on Darwin, 16 on Linux (zero padding at 12).
+	for i := 12; i < 20; i++ {
+		if info[i] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Wait waits for the command to exit and waits for any copying to
+// stdin or copying from stdout or stderr to complete.
+//
+// The command must have been started by [Cmd.Start].
+//
+// The returned error is nil if the command runs, has no problems
+// copying stdin, stdout, and stderr, and exits with a zero exit
+// status.
+//
+// If the command fails to run or doesn't complete successfully, the
+// error is of type [*ExitError]. Other error types may be
+// returned for I/O problems.
+//
+// Wait releases any resources associated with the [Cmd].
+func (c *Cmd) Wait() error {
+	if !c.started {
+		return errors.New("exec: not started")
+	}
+	if c.finished {
+		return errors.New("exec: Wait was already called")
+	}
+	c.finished = true
+
+	copyErr, delayExpired := c.pump()
+	if c.ctx != nil {
+		for !c.exited() {
+			c.checkCancel()
+			time.Sleep(time.Millisecond)
+		}
+	}
+	state, err := c.Process.Wait()
+	c.closeAll()
+	if err != nil {
+		return err
+	}
+	c.exitCode = state.ExitCode()
+	c.ProcessState = state
+	if !state.Success() {
+		ee := ExitError{ProcessState: state}
+		if c.captureE {
+			for _, b := range c.errBuf {
+				ee.Stderr.push(b)
+			}
+		}
+		return new(ee)
+	}
+	if delayExpired && copyErr == nil {
+		return ErrWaitDelay
+	}
+	return copyErr
+}
+
+// Run starts the specified command and waits for it to complete.
+//
+// The returned error is nil if the command runs, has no problems
+// copying stdin, stdout, and stderr, and exits with a zero exit
+// status.
+//
+// If the command starts but does not complete successfully, the error is of
+// type [*ExitError]. Other error types may be returned for other situations.
+func (c *Cmd) Run() error {
+	if err := c.Start(); err != nil {
+		return err
+	}
+	return c.Wait()
+}
+
+// Output runs the command and returns its standard output.
+// Any returned error will usually be of type [*ExitError].
+// If c.Stderr was nil and the returned error is of type
+// [*ExitError], Output populates the Stderr field of the
+// returned error.
+func (c *Cmd) Output() (Vec[byte], error) {
+	if c.Stdout != nil {
+		return Vec[byte]{}, errors.New("exec: Stdout already set")
+	}
+	c.captureO = true
+	if c.Stderr == nil {
+		c.captureE = true
+	}
+	err := c.Run()
+	out := Vec[byte]{}
+	for _, b := range c.outBuf {
+		out.push(b)
+	}
+	return out, err
+}
+
+// CombinedOutput runs the command and returns its combined standard
+// output and standard error.
+func (c *Cmd) CombinedOutput() (Vec[byte], error) {
+	if c.Stdout != nil {
+		return Vec[byte]{}, errors.New("exec: Stdout already set")
+	}
+	if c.Stderr != nil {
+		return Vec[byte]{}, errors.New("exec: Stderr already set")
+	}
+	c.captureO = true
+	c.combined = true
+	err := c.Run()
+	out := Vec[byte]{}
+	for _, b := range c.outBuf {
+		out.push(b)
+	}
+	return out, err
+}
+
+// An ExitError reports an unsuccessful exit by a command.
+type ExitError struct {
+	// ProcessState holds the state of the exited process (Go embeds
+	// *os.ProcessState; its methods are forwarded below).
+	ProcessState os.ProcessState
+
+	// Stderr holds a subset of the standard error output from the
+	// Cmd.Output method if standard error was not otherwise being
+	// collected.
+	Stderr Vec[byte]
+}
+
+func (e ExitError) Error() string {
+	return e.ProcessState.String()
+}
+
+// ExitCode returns the exit code of the exited process, or -1
+// if the process hasn't exited or was terminated by a signal.
+func (e ExitError) ExitCode() int { return e.ProcessState.ExitCode() }
+
+// Exited reports whether the program has exited.
+func (e ExitError) Exited() bool { return e.ProcessState.Exited() }
+
+// Pid returns the process id of the exited process.
+func (e ExitError) Pid() int { return e.ProcessState.Pid() }
+
+func (e ExitError) String() string { return e.ProcessState.String() }
+
+// Success reports whether the program exited successfully.
+func (e ExitError) Success() bool { return e.ProcessState.Success() }
+
+// Sys returns system-dependent exit information about the process.
+func (e ExitError) Sys() int { return e.ProcessState.Sys() }
+
+
+// SystemTime returns the system CPU time of the exited process and its children.
+func (e ExitError) SystemTime() time.Duration { return e.ProcessState.SystemTime() }
+
+// UserTime returns the user CPU time of the exited process and its children.
+func (e ExitError) UserTime() time.Duration { return e.ProcessState.UserTime() }
+
+func findExecutable(file string) error {
+	d, err := os.Stat(file)
+	if err != nil {
+		return err
+	}
+	m := d.Mode()
+	if m.IsDir() {
+		return errors.New("is a directory")
+	}
+	if m&0111 != 0 {
+		return nil
+	}
+	return os.ErrPermission
+}
+
+// LookPath searches for an executable named file in the
+// directories named by the PATH environment variable.
+// If file contains a slash, it is tried directly and the PATH is not consulted.
+// Otherwise, on success, the result is an absolute path.
+//
+// LookPath returns an error with Err [ErrDot] if the resolved path is
+// relative to the current directory.
+func LookPath(file string) (string, error) {
+	if file == "" {
+		return "", new(Error{Name: file, Err: ErrNotFound})
+	}
+	if strings.Contains(file, "/") {
+		err := findExecutable(file)
+		if err == nil {
+			return file, nil
+		}
+		return "", new(Error{Name: file, Err: err})
+	}
+	path := os.Getenv("PATH")
+	for _, dir := range filepath.SplitList(path) {
+		if dir == "" {
+			// Unix shell semantics: path element "" means "."
+			dir = "."
+		}
+		p := filepath.Join(dir, file)
+		if err := findExecutable(p); err == nil {
+			if !filepath.IsAbs(p) {
+				return p, new(Error{Name: file, Err: ErrDot})
+			}
+			return p, nil
+		}
+	}
+	return "", new(Error{Name: file, Err: ErrNotFound})
+}

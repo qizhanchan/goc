@@ -1,0 +1,552 @@
+// Ported from Go's crypto/rsa/fips.go and
+// crypto/internal/fips140/rsa/pkcs1v22.go (BSD license): RSASSA-PSS and
+// RSAES-OAEP (RFC 8017).
+package rsa
+
+import (
+	"crypto"
+	"crypto/subtle"
+	"errors"
+	"hash"
+	"io"
+)
+
+const (
+	// PSSSaltLengthAuto causes the salt in a PSS signature to be as large
+	// as possible when signing, and to be auto-detected when verifying.
+	//
+	// When signing in FIPS 140-3 mode, the salt length is capped at the length
+	// of the hash function used in the signature.
+	PSSSaltLengthAuto = 0
+	// PSSSaltLengthEqualsHash causes the salt length to equal the length
+	// of the hash used in the signature.
+	PSSSaltLengthEqualsHash = -1
+)
+
+// PSSOptions contains options for creating and verifying PSS signatures.
+type PSSOptions struct {
+	// SaltLength controls the length of the salt used in the PSS signature. It
+	// can either be a positive number of bytes, or one of the special
+	// PSSSaltLength constants.
+	SaltLength int
+
+	// Hash is the hash function used to generate the message digest. If not
+	// zero, it overrides the hash function passed to SignPSS. It's required
+	// when using PrivateKey.Sign.
+	Hash crypto.Hash
+}
+
+// HashFunc returns opts.Hash so that [PSSOptions] implements [crypto.SignerOpts].
+func (opts PSSOptions) HashFunc() crypto.Hash {
+	return opts.Hash
+}
+
+func saltLength(opts ?*const PSSOptions) int {
+	if opts == nil {
+		return PSSSaltLengthAuto
+	}
+	return opts.SaltLength
+}
+
+func incCounter(c *[4]byte) {
+	c[3]++
+	if c[3] != 0 {
+		return
+	}
+	c[2]++
+	if c[2] != 0 {
+		return
+	}
+	c[1]++
+	if c[1] != 0 {
+		return
+	}
+	c[0]++
+}
+
+// mgf1XOR XORs the bytes in out with a mask generated using the MGF1 function
+// specified in PKCS #1 v2.1.
+func mgf1XOR(out []byte, hash *hash.Hash, seed []const byte) {
+	var counter [4]byte
+	done := 0
+	for done < len(out) {
+		hash.Reset()
+		hash.Write(seed)
+		hash.Write(counter[0:4])
+		digest := hash.Sum(Vec[byte]{})
+
+		for i := 0; i < len(digest) && done < len(out); i++ {
+			out[done] ^= digest[i]
+			done++
+		}
+		incCounter(&counter)
+	}
+}
+
+func emsaPSSEncode(mHash []const byte, emBits int, salt []const byte, hash *hash.Hash) (Vec[byte], error) {
+	// See RFC 8017, Section 9.1.1.
+	hLen := hash.Size()
+	sLen := len(salt)
+	emLen := (emBits + 7) / 8
+
+	// 2.  Let mHash = Hash(M), an octet string of length hLen.
+	if len(mHash) != hLen {
+		return Vec[byte]{}, errors.New("crypto/rsa: input must be hashed with given hash")
+	}
+
+	// 3.  If emLen < hLen + sLen + 2, output "encoding error" and stop.
+	// (Written so that a huge sLen cannot overflow the sum.)
+	if sLen > emLen-hLen-2 {
+		return Vec[byte]{}, ErrMessageTooLong
+	}
+
+	em := make(Vec[byte], emLen)
+	psLen := emLen - sLen - hLen - 2
+
+	// 5.  Let M' = (0x)00 00 00 00 00 00 00 00 || mHash || salt;
+	// 6.  Let H = Hash(M'), an octet string of length hLen.
+	var prefix [8]byte
+	hash.Reset()
+	hash.Write(prefix[:])
+	hash.Write(mHash)
+	hash.Write(salt)
+	h := hash.Sum(Vec[byte]{})
+
+	// 7.-8.  DB = PS || 0x01 || salt
+	db := em[:psLen+1+sLen]
+	db[psLen] = 0x01
+	copy(db[psLen+1:], salt)
+
+	// 9.-10.  maskedDB = DB \xor MGF(H, emLen - hLen - 1).
+	mgf1XOR(db, hash, h[:])
+
+	// 11.  Set the leftmost 8 * emLen - emBits bits of the leftmost octet in
+	//      maskedDB to zero.
+	em[0] &= byte(0xff >> uint(8*emLen-emBits))
+
+	// 12.  EM = maskedDB || H || 0xbc.
+	copy(em[psLen+1+sLen:emLen-1], h[:])
+	em[emLen-1] = 0xbc
+	return em, nil
+}
+
+const pssSaltLengthAutodetect = -1
+
+func emsaPSSVerify(mHash []const byte, em []byte, emBits int, sLen0 int, hash *hash.Hash) error {
+	// See RFC 8017, Section 9.1.2.
+	sLen := sLen0
+	hLen := hash.Size()
+	emLen := (emBits + 7) / 8
+	if emLen != len(em) {
+		return errors.New("rsa: internal error: inconsistent length")
+	}
+
+	// 2.  Let mHash = Hash(M), an octet string of length hLen.
+	if hLen != len(mHash) {
+		return ErrVerification
+	}
+
+	// 3.  If emLen < hLen + sLen + 2, output "inconsistent" and stop.
+	// (Written so that a huge sLen cannot overflow the sum.)
+	if sLen > emLen-hLen-2 {
+		return ErrVerification
+	}
+
+	// 4.  If the rightmost octet of EM does not have hexadecimal value
+	//     0xbc, output "inconsistent" and stop.
+	if em[emLen-1] != 0xbc {
+		return ErrVerification
+	}
+
+	// 5.  Let maskedDB be the leftmost emLen - hLen - 1 octets of EM, and
+	//     let H be the next hLen octets.
+	h := toVec(em[emLen-hLen-1 : emLen-1])
+
+	// 6.  If the leftmost 8 * emLen - emBits bits of the leftmost octet in
+	//     maskedDB are not all equal to zero, output "inconsistent" and
+	//     stop.
+	bitMask := byte(0xff >> uint(8*emLen-emBits))
+	if em[0] & ^bitMask != 0 {
+		return ErrVerification
+	}
+
+	// 7.-8.  dbMask = MGF(H, emLen - hLen - 1); DB = maskedDB \xor dbMask.
+	db := em[:emLen-hLen-1]
+	mgf1XOR(db, hash, h[:])
+
+	// 9.  Set the leftmost 8 * emLen - emBits bits of the leftmost octet in DB
+	//     to zero.
+	db[0] &= bitMask
+
+	// If we don't know the salt length, look for the 0x01 delimiter.
+	if sLen == pssSaltLengthAutodetect {
+		psLen := -1
+		for i := 0; i < len(db); i++ {
+			if db[i] == 0x01 {
+				psLen = i
+				break
+			}
+		}
+		if psLen < 0 {
+			return ErrVerification
+		}
+		sLen = len(db) - psLen - 1
+	}
+
+	// 10. If the emLen - hLen - sLen - 2 leftmost octets of DB are not zero
+	//     or if the octet at position emLen - hLen - sLen - 1 (the leftmost
+	//     position is "position 1") does not have hexadecimal value 0x01,
+	//     output "inconsistent" and stop.
+	psLen := emLen - hLen - sLen - 2
+	for i := 0; i < psLen; i++ {
+		if db[i] != 0x00 {
+			return ErrVerification
+		}
+	}
+	if db[psLen] != 0x01 {
+		return ErrVerification
+	}
+
+	// 11.  Let salt be the last sLen octets of DB.
+	salt := db[len(db)-sLen:]
+
+	// 12.-13.  M' = (0x)00 00 00 00 00 00 00 00 || mHash || salt; H' = Hash(M').
+	hash.Reset()
+	var prefix [8]byte
+	hash.Write(prefix[:])
+	hash.Write(mHash)
+	hash.Write(salt)
+	h0 := hash.Sum(Vec[byte]{})
+
+	// 14. If H = H', output "consistent." Otherwise, output "inconsistent."
+	if subtle.ConstantTimeCompare(h0[:], h[:]) != 1 {
+		return ErrVerification
+	}
+	return nil
+}
+
+// pssMaxSaltLength returns the maximum salt length for a given public key and
+// hash function.
+func pssMaxSaltLength(pub PublicKey, hashSize int) (int, error) {
+	saltLength := (pub.N.BitLen()-1+7)/8 - 2 - hashSize
+	if saltLength < 0 {
+		return 0, ErrMessageTooLong
+	}
+	return saltLength, nil
+}
+
+// SignPSS calculates the signature of digest using PSS.
+//
+// digest must be the result of hashing the input message using the given hash
+// function. The opts argument may be nil, in which case sensible defaults are
+// used. If opts.Hash is set, it overrides hash.
+//
+// The signature is randomized depending on the message, key, and salt size,
+// using bytes from random. Most applications should use [crypto/rand.Reader]
+// as random (goc: or nil, for the system source).
+func SignPSS(random ?*io.Reader, priv PrivateKey, hash0 crypto.Hash, digest []const byte, opts ?*const PSSOptions) (Vec[byte], error) {
+	if err := checkPublicKeySize(priv.PublicKey); err != nil {
+		return Vec[byte]{}, err
+	}
+	hash := hash0
+	if opts != nil {
+		if opts.Hash != 0 { // bugs/rsa-2
+			hash = opts.Hash
+		}
+	}
+	if !hash.Available() {
+		return Vec[byte]{}, errors.New("crypto/rsa: requested hash function unavailable: " + hash.String())
+	}
+	h := hash.New()
+
+	k, err := fipsPrivateKey(priv)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+
+	sLen := saltLength(opts)
+	switch sLen {
+	case PSSSaltLengthAuto:
+		n, err2 := pssMaxSaltLength(priv.PublicKey, h.Size())
+		if err2 != nil {
+			return Vec[byte]{}, err2
+		}
+		sLen = n
+	case PSSSaltLengthEqualsHash:
+		sLen = h.Size()
+	default:
+		// If we get here saltLength is either > 0 or < -1, in the
+		// latter case we fail out.
+		if sLen <= 0 {
+			return Vec[byte]{}, errors.New("crypto/rsa: invalid PSS salt length")
+		}
+	}
+	// Reject a salt that cannot fit before allocating it (a huge
+	// opts.SaltLength must not turn into a huge allocation).
+	if maxSalt, err2 := pssMaxSaltLength(priv.PublicKey, h.Size()); err2 != nil || sLen > maxSalt {
+		return Vec[byte]{}, ErrMessageTooLong
+	}
+
+	salt := make(Vec[byte], sLen)
+	if err := randomRead(random, salt[:]); err != nil {
+		return Vec[byte]{}, err
+	}
+
+	emBits := priv.PublicKey.N.BitLen() - 1
+	em, err3 := emsaPSSEncode(digest, emBits, salt[:], &h)
+	if err3 != nil {
+		return Vec[byte]{}, err3
+	}
+
+	// RFC 8017: "Note that the octet length of EM will be one less than k if
+	// modBits - 1 is divisible by 8 and equal to k otherwise, where k is the
+	// length in octets of the RSA modulus n."
+	if emLen, ks := len(em), priv.PublicKey.Size(); emLen < ks {
+		emNew := make(Vec[byte], ks)
+		copy(emNew[ks-emLen:], em[:])
+		em = move emNew
+	}
+	return decrypt(k, em[:], true)
+}
+
+// VerifyPSS verifies a PSS signature.
+//
+// A valid signature is indicated by returning a nil error. digest must be the
+// result of hashing the input message using the given hash function. The opts
+// argument may be nil, in which case sensible defaults are used. opts.Hash is
+// ignored.
+//
+// The inputs are not considered confidential, and may leak through timing side
+// channels, or if an attacker has control of part of the inputs.
+func VerifyPSS(pub PublicKey, hash crypto.Hash, digest []const byte, sig []const byte, opts ?*const PSSOptions) error {
+	if err := checkPublicKeySize(pub); err != nil {
+		return err
+	}
+	if !hash.Available() {
+		return errors.New("crypto/rsa: requested hash function unavailable: " + hash.String())
+	}
+	h := hash.New()
+	if err := fipsPublicKey(pub); err != nil {
+		return err
+	}
+
+	sLen := saltLength(opts)
+	switch sLen {
+	case PSSSaltLengthAuto:
+		return verifyPSS(pub, &h, digest, sig, pssSaltLengthAutodetect)
+	case PSSSaltLengthEqualsHash:
+		return verifyPSS(pub, &h, digest, sig, h.Size())
+	default:
+		if sLen < 0 {
+			return errors.New("crypto/rsa: salt length cannot be negative")
+		}
+		return verifyPSS(pub, &h, digest, sig, sLen)
+	}
+}
+
+func verifyPSS(pub PublicKey, hash *hash.Hash, digest []const byte, sig []const byte, saltLength int) error {
+	if err := checkPublicKey(pub.N, pub.E); err != nil {
+		return err
+	}
+
+	if len(sig) != pub.Size() {
+		return ErrVerification
+	}
+
+	emBits := pub.N.BitLen() - 1
+	emLen := (emBits + 7) / 8
+	em, err := encrypt(pub, sig)
+	if err != nil {
+		return ErrVerification
+	}
+
+	// Like in signPSSWithSalt, deal with mismatches between emLen and the size
+	// of the modulus. The spec would have us wire emLen into the encoding
+	// function, but we'd rather always encode to the size of the modulus and
+	// then strip leading zeroes if necessary. This only happens for weird
+	// modulus sizes anyway.
+	start := 0
+	for len(em)-start > emLen && len(em)-start > 0 {
+		if em[start] != 0 {
+			return ErrVerification
+		}
+		start++
+	}
+	return emsaPSSVerify(digest, em[start:], emBits, saltLength, hash)
+}
+
+// EncryptOAEP encrypts the given message with RSA-OAEP.
+//
+// OAEP is parameterised by a hash function that is used as a random oracle.
+// Encryption and decryption of a given message must use the same hash function
+// and sha256.New() is a reasonable choice.
+//
+// The random parameter is used as a source of entropy to ensure that
+// encrypting the same message twice doesn't result in the same ciphertext.
+// Most applications should use [crypto/rand.Reader] as random (goc: or
+// nil, for the system source).
+//
+// The label parameter may contain arbitrary data that will not be encrypted,
+// but which gives important context to the message. For example, if a given
+// public key is used to encrypt two types of messages then distinct label
+// values could be used to ensure that a ciphertext for one purpose cannot be
+// used for another by an attacker. If not required it can be empty.
+//
+// The message must be no longer than the length of the public modulus minus
+// twice the hash length, minus a further 2.
+func EncryptOAEP(hash *hash.Hash, random ?*io.Reader, pub PublicKey, msg []const byte, label []const byte) (Vec[byte], error) {
+	return encryptOAEP(hash, nil, random, pub, msg, label)
+}
+
+// EncryptOAEPWithOptions encrypts the given message with RSA-OAEP using the
+// provided options.
+//
+// This function should only be used over [EncryptOAEP] when there is a need to
+// specify the OAEP and MGF1 hashes separately.
+//
+// See [EncryptOAEP] for additional details.
+func EncryptOAEPWithOptions(random ?*io.Reader, pub PublicKey, msg []const byte, opts OAEPOptions) (Vec[byte], error) {
+	if !opts.Hash.Available() {
+		return Vec[byte]{}, errors.New("crypto/rsa: requested hash function unavailable: " + opts.Hash.String())
+	}
+	if opts.MGFHash != 0 && !opts.MGFHash.Available() {
+		return Vec[byte]{}, errors.New("crypto/rsa: requested hash function unavailable: " + opts.MGFHash.String())
+	}
+	h := opts.Hash.New()
+	if opts.MGFHash == 0 {
+		return encryptOAEP(&h, nil, random, pub, msg, opts.Label[:])
+	}
+	m := opts.MGFHash.New()
+	return encryptOAEP(&h, &m, random, pub, msg, opts.Label[:])
+}
+
+// encryptOAEP uses hash for MGF1 too when mgfHash is nil.
+func encryptOAEP(hash *hash.Hash, mgfHash ?*hash.Hash, random ?*io.Reader, pub PublicKey, msg []const byte, label []const byte) (Vec[byte], error) {
+	if err := checkPublicKeySize(pub); err != nil {
+		return Vec[byte]{}, err
+	}
+	if err := fipsPublicKey(pub); err != nil {
+		return Vec[byte]{}, err
+	}
+	if err := checkPublicKey(pub.N, pub.E); err != nil {
+		return Vec[byte]{}, err
+	}
+	hLen := hash.Size()
+	k := pub.Size()
+	if len(msg) > k-2*hLen-2 {
+		return Vec[byte]{}, ErrMessageTooLong
+	}
+
+	hash.Reset()
+	hash.Write(label)
+	lHash := hash.Sum(Vec[byte]{})
+
+	em := make(Vec[byte], k)
+	db := make(Vec[byte], k-1-hLen)
+	copy(db[0:hLen], lHash[:])
+	db[len(db)-len(msg)-1] = 1
+	copy(db[len(db)-len(msg):], msg)
+
+	seed := make(Vec[byte], hLen)
+	if err := randomRead(random, seed[:]); err != nil {
+		hash.Reset()
+		return Vec[byte]{}, err
+	}
+
+	if m := mgfHash; m != nil {
+		mgf1XOR(db[:], m, seed[:])
+		mgf1XOR(seed[:], m, db[:])
+		m.Reset()
+	} else {
+		mgf1XOR(db[:], hash, seed[:])
+		mgf1XOR(seed[:], hash, db[:])
+	}
+	hash.Reset()
+	copy(em[1:1+hLen], seed[:])
+	copy(em[1+hLen:], db[:])
+	return encrypt(pub, em[:])
+}
+
+// DecryptOAEP decrypts ciphertext using RSA-OAEP.
+//
+// OAEP is parameterised by a hash function that is used as a random oracle.
+// Encryption and decryption of a given message must use the same hash function
+// and sha256.New() is a reasonable choice.
+//
+// The random parameter is legacy and ignored, and it can be nil.
+//
+// The label parameter must match the value given when encrypting. See
+// [EncryptOAEP] for details.
+func DecryptOAEP(hash *hash.Hash, random ?*io.Reader, priv PrivateKey, ciphertext []const byte, label []const byte) (Vec[byte], error) {
+	out, err := decryptOAEP2(hash, nil, priv, ciphertext, label)
+	hash.Reset()
+	return out, err
+}
+
+func decryptOAEP(hash *hash.Hash, mgfHash *hash.Hash, priv PrivateKey, ciphertext []const byte, label []const byte) (Vec[byte], error) {
+	return decryptOAEP2(hash, mgfHash, priv, ciphertext, label)
+}
+
+// decryptOAEP2 uses hash for MGF1 too when mgfHash is nil.
+func decryptOAEP2(hash *hash.Hash, mgfHash ?*hash.Hash, priv PrivateKey, ciphertext []const byte, label []const byte) (Vec[byte], error) {
+	if err := checkPublicKeySize(priv.PublicKey); err != nil {
+		return Vec[byte]{}, err
+	}
+	k, err := fipsPrivateKey(priv)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+
+	hLen := hash.Size()
+	ks := priv.PublicKey.Size()
+	if len(ciphertext) > ks || ks < hLen*2+2 {
+		return Vec[byte]{}, ErrDecryption
+	}
+
+	em, err2 := decrypt(k, ciphertext, false)
+	if err2 != nil {
+		return Vec[byte]{}, err2
+	}
+
+	hash.Reset()
+	hash.Write(label)
+	lHash := hash.Sum(Vec[byte]{})
+
+	firstByteIsZero := subtle.ConstantTimeByteEq(em[0], 0)
+
+	seed := toVec(em[1 : hLen+1])
+	db := toVec(em[hLen+1:])
+
+	if m := mgfHash; m != nil {
+		mgf1XOR(seed[:], m, db[:])
+		mgf1XOR(db[:], m, seed[:])
+	} else {
+		mgf1XOR(seed[:], hash, db[:])
+		mgf1XOR(db[:], hash, seed[:])
+	}
+
+	lHash2Good := subtle.ConstantTimeCompare(lHash[:], db[0:hLen])
+
+	// The remainder of the plaintext must be zero or more 0x00, followed
+	// by 0x01, followed by the message.
+	//   lookingForIndex: 1 iff we are still looking for the 0x01
+	//   index: the offset of the first 0x01 byte
+	//   invalid: 1 iff we saw a non-zero byte before the 0x01.
+	lookingForIndex := 1
+	index := 0
+	invalid := 0
+	rest := db[hLen:]
+
+	for i := 0; i < len(rest); i++ {
+		equals0 := subtle.ConstantTimeByteEq(rest[i], 0)
+		equals1 := subtle.ConstantTimeByteEq(rest[i], 1)
+		index = subtle.ConstantTimeSelect(lookingForIndex&equals1, i, index)
+		lookingForIndex = subtle.ConstantTimeSelect(equals1, 0, lookingForIndex)
+		invalid = subtle.ConstantTimeSelect(lookingForIndex&^equals0, 1, invalid)
+	}
+
+	if firstByteIsZero&lHash2Good&^invalid&^lookingForIndex != 1 {
+		return Vec[byte]{}, ErrDecryption
+	}
+	return toVec(rest[index+1:]), nil
+}

@@ -1,0 +1,660 @@
+package mysql
+
+// The driver.Conn methods, the result rows and the DSN.
+
+import (
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"exec"
+	"io"
+	"math"
+	"net/netip"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Close closes the connection. It does not wait for the server.
+func (c *Conn) Close() error {
+	if !c.closed {
+		c.c.Close()
+		c.closed = true
+	}
+	c.broken = true
+	return nil
+}
+
+// fail marks the connection broken after an error in the middle of an
+// exchange, and closes its socket.
+func (c *Conn) fail(err error) error {
+	c.broken = true
+	if !c.closed {
+		c.c.Close()
+		c.closed = true
+	}
+	return err
+}
+
+// ready does what is queued before a new command: skips the rest of a
+// closed result set and closes evicted statements. It returns
+// driver.ErrBadConn if the connection is broken (nothing has been sent).
+async func (c *Conn) ready() error {
+	if c.broken {
+		return driver.ErrBadConn
+	}
+	if len(c.pendingOut) > 0 {
+		var out Vec[byte]
+		out, c.pendingOut = c.pendingOut, out
+		if err := await c.c.WriteAll(out[:]); err != nil {
+			return c.fail(err)
+		}
+	}
+	if c.skipRows {
+		c.skipRows = false
+		for c.inRows {
+			if err := await c.readPacket(); err != nil {
+				return c.fail(err)
+			}
+			p := c.pkt[:]
+			if isEOF(p) {
+				c.inRows = false
+			} else if len(p) > 0 && p[0] == 0xff {
+				c.inRows = false
+			}
+		}
+	}
+	if c.inRows {
+		// A command while rows are unread (package sql reads them to the
+		// end or closes them first).
+		return errors.New("mysql: a command while a result set is open")
+	}
+	for len(c.toClose) > 0 {
+		id := c.toClose[len(c.toClose)-1]
+		c.toClose.Truncate(len(c.toClose) - 1)
+		// COM_STMT_CLOSE has no response.
+		c.seq = 0
+		c.out.Clear()
+		c.out = append(c.out, 0x19)
+		putLE(&c.out, uint64(id), 4)
+		if err := await c.writePacket(); err != nil {
+			return c.fail(err)
+		}
+	}
+	for c.rollbacks > 0 {
+		// The reply to an AbortTx's ROLLBACK (after the rows it followed).
+		c.rollbacks--
+		if err := await c.readPacket(); err != nil {
+			return c.fail(err)
+		}
+		p := c.pkt[:]
+		if len(p) == 0 || (p[0] != 0 && p[0] != 0xff) {
+			return c.fail(errProto)
+		}
+	}
+	return nil
+}
+
+// command sends a statement of this package with COM_QUERY (the text
+// protocol: MySQL cannot prepare START TRANSACTION). Only fixed strings
+// reach it, nothing from outside.
+async func (c *Conn) command(q string) error {
+	if err := await c.ready(); err != nil {
+		return err
+	}
+	return await c.send(q)
+}
+
+// send runs fixed statement q (command, without ready).
+async func (c *Conn) send(q string) error {
+	c.seq = 0
+	c.out.Clear()
+	c.out = append(c.out, 0x03)
+	c.out = append(c.out, []const byte(q)...)
+	if err := await c.writePacket(); err != nil {
+		return c.fail(err)
+	}
+	if err := await c.readPacket(); err != nil {
+		return c.fail(err)
+	}
+	p := c.pkt[:]
+	if len(p) > 0 && p[0] == 0xff {
+		return serverError(p)
+	}
+	if len(p) == 0 || p[0] != 0 {
+		return c.fail(errProto)
+	}
+	return nil
+}
+
+// serverStmt returns the server statement for q, preparing it if it is
+// not in the cache (ready has run).
+async func (c *Conn) serverStmt(q string) (stmt, error) {
+	if st := &c.stmts[q]; st != nil {
+		return *st, nil
+	}
+	if len(c.stmts) >= maxCachedStmts {
+		// Evict one; it is closed before the next command.
+		victim := ""
+		for k := range c.stmts {
+			victim = k
+			break
+		}
+		if st := &c.stmts[victim]; st != nil {
+			c.toClose.push(st.id)
+		}
+		delete(c.stmts, victim)
+	}
+	c.seq = 0
+	c.out.Clear()
+	c.out = append(c.out, 0x16)
+	c.out = append(c.out, []const byte(q)...)
+	if err := await c.writePacket(); err != nil {
+		return _, c.fail(err)
+	}
+	if err := await c.readPacket(); err != nil {
+		return _, c.fail(err)
+	}
+	p := c.pkt[:]
+	if len(p) > 0 && p[0] == 0xff {
+		return _, serverError(p)
+	}
+	if len(p) < 12 || p[0] != 0 {
+		return _, c.fail(errProto)
+	}
+	st := stmt{id: uint32(le(p[1:5])), nCols: int(le(p[5:7])), nParams: int(le(p[7:9]))}
+	// Parameter and column definitions, each list ended by EOF.
+	for _, cnt := range [2]int{st.nParams, st.nCols} {
+		if cnt == 0 {
+			continue
+		}
+		for k := 0; k <= cnt; k++ {
+			if err := await c.readPacket(); err != nil {
+				return _, c.fail(err)
+			}
+		}
+	}
+	c.stmts[q] = st
+	return st, nil
+}
+
+// Prepare prepares query and returns a handle for it.
+async func (c *Conn) Prepare(query string) (driver.Stmt, error) {
+	if err := await c.ready(); err != nil {
+		return _, err
+	}
+	st, err := await c.serverStmt(query)
+	if err != nil {
+		return _, err
+	}
+	c.nextH++
+	c.handles[c.nextH] = query
+	return driver.Stmt{ID: c.nextH, NumInput: st.nParams}, nil
+}
+
+// CloseStmt forgets a handle. The server statement stays in the cache.
+func (c *Conn) CloseStmt(st driver.Stmt) error {
+	delete(c.handles, st.ID)
+	return nil
+}
+
+func (c *Conn) putExecute(st stmt, args []const driver.Value) {
+	c.out.Clear()
+	c.out = append(c.out, 0x17)
+	putLE(&c.out, uint64(st.id), 4)
+	c.out = append(c.out, 0) // no cursor
+	putLE(&c.out, 1, 4)      // iteration count
+	if st.nParams == 0 {
+		return
+	}
+	bitmap := make(Vec[byte], (st.nParams+7)/8)
+	for i := 0; i < len(args); i++ {
+		if args[i] == driver.Value.NullV {
+			bitmap[i/8] |= byte(1) << uint(i%8)
+		}
+	}
+	c.out = append(c.out, bitmap[:]...)
+	c.out = append(c.out, 1) // types follow
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case NullV:
+			c.out = append(c.out, 0x06, 0)
+		case Int64V:
+			c.out = append(c.out, 0x08, 0) // LONGLONG
+		case Float64V:
+			c.out = append(c.out, 0x05, 0) // DOUBLE
+		case BoolV:
+			c.out = append(c.out, 0x01, 0) // TINY
+		case BytesV:
+			c.out = append(c.out, 0xfc, 0) // BLOB
+		case StringV:
+			c.out = append(c.out, 0xfd, 0) // VAR_STRING
+		case TimeV:
+			c.out = append(c.out, 0x0c, 0) // DATETIME
+		}
+	}
+	for i := 0; i < len(args); i++ {
+		switch v := args[i].(type) {
+		case NullV:
+		case Int64V:
+			putLE(&c.out, uint64(v), 8)
+		case Float64V:
+			putLE(&c.out, math.Float64bits(v), 8)
+		case BoolV:
+			if v {
+				c.out = append(c.out, 1)
+			} else {
+				c.out = append(c.out, 0)
+			}
+		case BytesV:
+			putLenenc(&c.out, uint64(len(v)))
+			c.out = append(c.out, []const byte(v)...)
+		case StringV:
+			putLenenc(&c.out, uint64(len(v)))
+			c.out = append(c.out, []const byte(v)...)
+		case TimeV:
+			t := v.UTC()
+			c.out = append(c.out, 11)
+			putLE(&c.out, uint64(t.Year()), 2)
+			c.out = append(c.out, byte(t.Month()), byte(t.Day()), byte(t.Hour()), byte(t.Minute()), byte(t.Second()))
+			putLE(&c.out, uint64(t.Nanosecond()/1000), 4)
+		}
+	}
+}
+
+// execute runs handle h with args; it returns the result set's column
+// count (0 for a statement without rows, whose OK packet is in c.pkt).
+async func (c *Conn) execute(h int64, args []const driver.Value) (int, error) {
+	if err := await c.ready(); err != nil {
+		return 0, err
+	}
+	q := ""
+	if s := &c.handles[h]; s != nil {
+		q = *s
+	} else {
+		return 0, errors.New("mysql: statement is closed")
+	}
+	st, err := await c.serverStmt(q)
+	if err != nil {
+		return 0, err
+	}
+	if len(args) != st.nParams {
+		return 0, errors.New("mysql: the statement takes " + strconv.Itoa(st.nParams) + " arguments, got " + strconv.Itoa(len(args)))
+	}
+	c.seq = 0
+	c.putExecute(st, args)
+	if err := await c.writePacket(); err != nil {
+		return 0, c.fail(err)
+	}
+	if err := await c.readPacket(); err != nil {
+		return 0, c.fail(err)
+	}
+	p := c.pkt[:]
+	if len(p) == 0 {
+		return 0, c.fail(errProto)
+	}
+	if p[0] == 0xff {
+		return 0, serverError(p)
+	}
+	if p[0] == 0x00 {
+		return 0, nil
+	}
+	pos := 0
+	n, ok := lenenc(p, &pos)
+	if !ok {
+		return 0, c.fail(errProto)
+	}
+	return int(n), nil
+}
+
+// readColumns reads a result set's column definitions and the EOF after
+// them; the rows follow.
+async func (c *Conn) readColumns(nCols int) error {
+	c.cols.Clear()
+	for k := 0; k < nCols; k++ {
+		if err := await c.readPacket(); err != nil {
+			return c.fail(err)
+		}
+		p := c.pkt[:]
+		pos := 0
+		name := ""
+		for f := 0; f < 6; f++ { // catalog, schema, table, org_table, name, org_name
+			lo, hi, ok := lenencStr(p, &pos)
+			if !ok {
+				return c.fail(errProto)
+			}
+			if f == 4 {
+				name = string(p[lo:hi])
+			}
+		}
+		pos++ // length of the fixed fields
+		if pos+10 > len(p) {
+			return c.fail(errProto)
+		}
+		typ := p[pos+6]
+		flags := int(p[pos+7]) | int(p[pos+8])<<8
+		c.cols.push(colDef{name: name, typ: typ, unsigned: flags&0x20 != 0})
+	}
+	if err := await c.readPacket(); err != nil { // EOF after the columns
+		return c.fail(err)
+	}
+	c.inRows = true
+	return nil
+}
+
+// Exec runs a statement that returns no rows (rows it returns anyway are
+// read and dropped).
+async func (c *Conn) Exec(st driver.Stmt, args []const driver.Value) (driver.Result, error) {
+	nCols, err := await c.execute(st.ID, args)
+	if err != nil {
+		return _, err
+	}
+	if nCols != 0 {
+		if err := await c.readColumns(nCols); err != nil {
+			return _, err
+		}
+		c.skipRows = true
+		if err := await c.ready(); err != nil {
+			return _, err
+		}
+		return driver.Result{}, nil
+	}
+	p := c.pkt[:]
+	pos := 1
+	aff, ok1 := lenenc(p, &pos)
+	id, ok2 := lenenc(p, &pos)
+	if !ok1 || !ok2 {
+		return _, c.fail(errProto)
+	}
+	return driver.Result{RowsAffected: int64(aff), LastInsertId: int64(id)}, nil
+}
+
+// Query runs a statement and returns its column names; Next reads the rows.
+async func (c *Conn) Query(st driver.Stmt, args []const driver.Value) (Vec[string], error) {
+	nCols, err := await c.execute(st.ID, args)
+	if err != nil {
+		return _, err
+	}
+	names := Vec[string]{}
+	if nCols == 0 {
+		c.cols.Clear()
+		return names, nil
+	}
+	if err := await c.readColumns(nCols); err != nil {
+		return _, err
+	}
+	for i := 0; i < len(c.cols); i++ {
+		names.push(c.cols[i].name)
+	}
+	return names, nil
+}
+
+// Next reads the next row into dest; io.EOF after the last one.
+async func (c *Conn) Next(dest []driver.Value) error {
+	if !c.inRows {
+		return io.EOF
+	}
+	if err := await c.readPacket(); err != nil {
+		return c.fail(err)
+	}
+	p := c.pkt[:]
+	if isEOF(p) {
+		c.inRows = false
+		return io.EOF
+	}
+	if len(p) > 0 && p[0] == 0xff {
+		c.inRows = false
+		return serverError(p)
+	}
+	if err := decodeRow(p, c.cols[:], c.parseTime, dest); err != nil {
+		return c.fail(err)
+	}
+	return nil
+}
+
+// CloseRows arranges for the rest of the result set to be skipped before
+// the next command.
+func (c *Conn) CloseRows() error {
+	if c.inRows {
+		c.skipRows = true
+	}
+	return nil
+}
+
+// Begin starts a transaction (isolation level and read-only as asked).
+async func (c *Conn) Begin(opts driver.TxOptions) error {
+	level := ""
+	switch int(opts.Isolation) {
+	case 0:
+	case 1:
+		level = "READ UNCOMMITTED"
+	case 2:
+		level = "READ COMMITTED"
+	case 4:
+		level = "REPEATABLE READ"
+	case 6:
+		level = "SERIALIZABLE"
+	default:
+		return errors.New("mysql: unsupported isolation level " + strconv.Itoa(int(opts.Isolation)))
+	}
+	if level != "" {
+		if err := await c.command("SET TRANSACTION ISOLATION LEVEL " + level); err != nil {
+			return err
+		}
+	}
+	if opts.ReadOnly {
+		return await c.command("START TRANSACTION READ ONLY")
+	}
+	return await c.command("START TRANSACTION")
+}
+
+// Commit commits the transaction.
+async func (c *Conn) Commit() error { return await c.command("COMMIT") }
+
+// Rollback rolls the transaction back.
+async func (c *Conn) Rollback() error { return await c.command("ROLLBACK") }
+
+// AbortTx sends ROLLBACK now, without waiting for the reply (ready reads
+// it before the next command), so the server releases the transaction's
+// locks at once. What does not fit in the socket's buffer is sent before
+// the next command. A broken connection is closed: the server rolls back.
+func (c *Conn) AbortTx() error {
+	if c.broken {
+		return nil
+	}
+	q := "ROLLBACK"
+	ln := 1 + len(q)
+	frame := Vec[byte]{byte(ln), byte(ln >> 8), byte(ln >> 16), 0, 0x03}
+	frame = append(frame, []const byte(q)...)
+	sent := 0
+	if len(c.pendingOut) == 0 {
+		n, err := c.c.TryWrite(frame[:])
+		if err != nil {
+			c.fail(err)
+			return nil
+		}
+		sent = n
+	}
+	c.pendingOut = append(c.pendingOut, frame[sent:]...)
+	c.rollbacks++
+	return nil
+}
+
+func pad2(n int) string {
+	if n < 10 {
+		return "0" + strconv.Itoa(n)
+	}
+	return strconv.Itoa(n)
+}
+
+func decodeRow(p []const byte, cols []const colDef, parseTime bool, dest []driver.Value) error {
+	nb := (len(cols) + 7 + 2) / 8
+	if len(p) < 1+nb || p[0] != 0 || len(dest) < len(cols) {
+		return errProto
+	}
+	bitmap := p[1 : 1+nb]
+	pos := 1 + nb
+	for i := 0; i < len(cols); i++ {
+		bit := i + 2
+		if bitmap[bit/8]&(byte(1)<<uint(bit%8)) != 0 {
+			dest[i] = driver.Value.NullV
+			continue
+		}
+		size := 0
+		switch cols[i].typ {
+		case 0x01:
+			size = 1
+		case 0x02, 0x0d:
+			size = 2
+		case 0x03, 0x09, 0x04:
+			size = 4
+		case 0x08, 0x05:
+			size = 8
+		}
+		if size > 0 {
+			if pos+size > len(p) {
+				return errProto
+			}
+			raw := le(p[pos : pos+size])
+			pos += size
+			if cols[i].typ == 0x05 {
+				dest[i] = driver.Value.Float64V(math.Float64frombits(raw))
+				continue
+			}
+			if cols[i].typ == 0x04 {
+				dest[i] = driver.Value.Float64V(float64(math.Float32frombits(uint32(raw))))
+				continue
+			}
+			if cols[i].unsigned && size == 8 && raw > uint64(math.MaxInt64) {
+				dest[i] = driver.Value.BytesV(strconv.FormatUint(raw, 10))
+				continue
+			}
+			v := int64(raw)
+			if !cols[i].unsigned && size < 8 {
+				shift := uint(64 - 8*size)
+				v = int64(raw<<shift) >> shift // sign-extend
+			}
+			dest[i] = driver.Value.Int64V(v)
+			continue
+		}
+		switch cols[i].typ {
+		case 0x07, 0x0a, 0x0c: // TIMESTAMP, DATE, DATETIME
+			if pos >= len(p) {
+				return errProto
+			}
+			n := int(p[pos])
+			if pos+1+n > len(p) {
+				return errProto
+			}
+			d := p[pos+1 : pos+1+n]
+			pos += 1 + n
+			y, mo, da, h, mi, s, us := 0, 0, 0, 0, 0, 0, 0
+			if n >= 4 {
+				y, mo, da = int(le(d[0:2])), int(d[2]), int(d[3])
+			}
+			if n >= 7 {
+				h, mi, s = int(d[4]), int(d[5]), int(d[6])
+			}
+			if n >= 11 {
+				us = int(le(d[7:11]))
+			}
+			if parseTime {
+				dest[i] = driver.Value.TimeV(time.Date(y, time.Month(mo), da, h, mi, s, us*1000, time.UTC))
+				continue
+			}
+			txt := strconv.Itoa(y) + "-" + pad2(mo) + "-" + pad2(da)
+			if cols[i].typ != 0x0a {
+				txt += " " + pad2(h) + ":" + pad2(mi) + ":" + pad2(s)
+			}
+			dest[i] = driver.Value.BytesV(txt)
+		default: // decimals, strings, blobs, JSON, TIME: length-encoded
+			lo, hi, ok := lenencStr(p, &pos)
+			if !ok {
+				return errProto
+			}
+			dest[i] = driver.Value.BytesV(string(p[lo:hi]))
+		}
+	}
+	return nil
+}
+
+// ---- opening a DB -----------------------------------------------------------
+
+// ParseDSN parses a data source name of the form
+//
+//	user[:password]@tcp(ip:port)/dbname[?parseTime=true]
+//
+// (ip may be localhost). The password may be empty or missing.
+func ParseDSN(dsn string) (Config, error) {
+	var cfg Config
+	at := strings.LastIndex(dsn, "@")
+	if at < 0 {
+		return _, errors.New("mysql: DSN without '@': user[:password]@tcp(ip:port)/dbname")
+	}
+	cred := dsn[:at]
+	rest := dsn[at+1:]
+	if u, p, ok := strings.Cut(cred, ":"); ok {
+		cfg.User = u
+		cfg.Password = p
+	} else {
+		cfg.User = cred
+	}
+	if !strings.HasPrefix(rest, "tcp(") {
+		return _, errors.New("mysql: DSN: only tcp(ip:port) addresses are supported")
+	}
+	end := strings.Index(rest, ")")
+	if end < 0 {
+		return _, errors.New("mysql: DSN: missing ')'")
+	}
+	hostport := rest[4:end]
+	if strings.HasPrefix(hostport, "localhost:") {
+		hostport = "127.0.0.1" + hostport[len("localhost"):]
+	}
+	addr, err := netip.ParseAddrPort(hostport)
+	if err != nil {
+		return _, errors.New("mysql: DSN: bad address " + strconv.Quote(hostport) + ": " + err.Error())
+	}
+	cfg.Addr = addr
+	rest = rest[end+1:]
+	if !strings.HasPrefix(rest, "/") {
+		return _, errors.New("mysql: DSN: missing '/dbname'")
+	}
+	rest = rest[1:]
+	db, params, _ := strings.Cut(rest, "?")
+	cfg.DB = db
+	if params != "" {
+		for _, kv := range strings.Split(params, "&") {
+			k, v, _ := strings.Cut(kv, "=")
+			switch k {
+			case "parseTime":
+				cfg.ParseTime = v == "true" || v == "1"
+			default:
+				return _, errors.New("mysql: DSN: unknown parameter " + strconv.Quote(k))
+			}
+		}
+	}
+	return cfg, nil
+}
+
+// NewConnector returns what sql.OpenDB takes: a function that opens a
+// connection with cfg on ex.
+func NewConnector(ex exec.Rt, move cfg Config) Box[async func() (Conn, error) & Owned] {
+	return new(move async func() (Conn, error) {
+		return await Connect(&ex, &cfg)
+	})
+}
+
+// OpenDB returns a database handle for cfg on ex: a pool of connections
+// of ex's thread. It does not connect yet.
+func OpenDB(ex exec.Rt, move cfg Config) sql.DB[Conn] {
+	return sql.OpenDB[Conn](NewConnector(ex, move cfg))
+}
+
+// Open parses dsn (see ParseDSN) and returns a database handle on ex.
+func Open(ex exec.Rt, dsn string) (sql.DB[Conn], error) {
+	cfg, err := ParseDSN(dsn)
+	if err != nil {
+		return _, err
+	}
+	return OpenDB(ex, move cfg), nil
+}

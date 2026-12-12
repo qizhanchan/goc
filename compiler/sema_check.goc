@@ -1,0 +1,2797 @@
+// Go's static rules the checker enforces on top of name resolution and type
+// inference: assignability of basic types, constant overflow,
+// operator operands, argument and result counts, terminating statements,
+// `break`/`continue` targets, and exhaustive enum switches.
+//
+// Assignability covers basic types and options of them, views, interfaces,
+// boxes, pointers and function values (see checkAssign); explicit type
+// conversions `T(x)` are checked by convertible.
+package main
+
+import (
+	"strconv"
+	"strings"
+)
+
+// basicKind is the underlying builtin of a number, bool or string type, or
+// TInvalid for any other type.
+func (c *const Checker) basicKind(t int) int {
+	if t <= TInvalid || t >= len(c.TP.Types) {
+		return TInvalid
+	}
+	u := c.TP.Underlying(t)
+	if u >= TBool && u <= TString {
+		return u
+	}
+	if u >= TUntypedInt && u <= TUntypedString {
+		return u
+	}
+	return TInvalid
+}
+
+func (c *const Checker) isConstExpr(eid int) bool {
+	if eid == NoNode {
+		return false
+	}
+	var e *const ExprNode = &c.Prog.Tree.Exprs[eid]
+	switch e.Kind {
+	case ExIntLit, ExFloatLit, ExRuneLit, ExStringLit:
+		return true
+	case ExParen:
+		return c.isConstExpr(e.X)
+	case ExIdent:
+		return c.getRes(eid).Kind == ResConst
+	case ExSelector:
+		// `math.MaxInt64`: a constant of another package (Go).
+		return c.getRes(eid).Kind == ResConst
+	case ExUnary:
+		return (e.Op == TokMinus || e.Op == TokPlus || e.Op == TokCaret || e.Op == TokBang) && c.isConstExpr(e.X)
+	case ExBinary:
+		return e.Op != TokNullCoal && c.isConstExpr(e.X) && c.isConstExpr(e.Y)
+	}
+	return false
+}
+
+// intRange gives the bounds of a sized integer type; ok is false for others.
+func (c *const Checker) intRange(u int) (int64, int64, bool) {
+	switch u {
+	case TInt8:
+		return -128, 127, true
+	case TInt16:
+		return -32768, 32767, true
+	case TInt32:
+		return -2147483648, 2147483647, true
+	case TInt:
+		// As wide as a pointer (04 1.1).
+		if c.TP.IntSize == 4 {
+			return -2147483648, 2147483647, true
+		}
+		return -9223372036854775807 - 1, 9223372036854775807, true
+	case TInt64:
+		return -9223372036854775807 - 1, 9223372036854775807, true
+	case TUint8:
+		return 0, 255, true
+	case TUint16:
+		return 0, 65535, true
+	case TUint32:
+		return 0, 4294967295, true
+	case TUint:
+		if c.TP.IntSize == 4 {
+			return 0, 4294967295, true
+		}
+		return 0, 9223372036854775807, true
+	case TUintptr:
+		if c.TP.UintptrSize == 4 {
+			return 0, 4294967295, true
+		}
+		return 0, 9223372036854775807, true
+	case TUint64:
+		// The upper bound of a 64-bit unsigned type is past int64; only
+		// negative values overflow it here.
+		return 0, 9223372036854775807, true
+	}
+	return 0, 0, false
+}
+
+// checkConstFits reports a constant that does not fit type `to` (Go:
+// "cannot use 300 (untyped int constant) as int8 value ... (overflows)").
+func (c *Checker) checkConstFits(eid int, to int) {
+	if !c.isConstExpr(eid) {
+		return
+	}
+	u := c.basicKind(to)
+	if u == TInvalid {
+		return
+	}
+	cv, cvt := c.evalConstExpr(eid, 0)
+	sp := c.Prog.Tree.Exprs[eid].Span
+	if constIsBig(cv) || cv.Kind == CKFloat {
+		// Exact values (11 S7).
+		if c.TP.IsInt(u) {
+			if _, msg := c.constToInt(cv, cvt, u); msg != "" {
+				c.constErrorAt(eid, msg)
+			}
+		} else if c.TP.IsFloat(u) {
+			if _, ok := c.constRoundFloat(cv, cvt, u); !ok {
+				constText := c.constText(cv, cvt)
+				c.constErrorAt(eid, "constant "+constText+" overflows "+c.TP.TypeName(to))
+			}
+		}
+		return
+	}
+	if lo, hi, ok := c.intRange(u); ok {
+		v := cv.IntVal
+		if cv.Kind == CKFloat {
+			if cv.FltVal != float64(int64(cv.FltVal)) {
+				c.errorAt(sp, "constant "+strconv.FormatFloat(cv.FltVal, 'g', -1)+" truncated to integer "+c.TP.TypeName(to))
+				return
+			}
+			v = int64(cv.FltVal)
+		} else if cv.Kind != CKInt {
+			return
+		}
+		if cv.IsU64 {
+			// Above MaxInt64: fits only a 64-bit unsigned type.
+			uu := c.TP.Underlying(to)
+			c.TP.ComputeLayout(uu)
+			if !(c.TP.IsUnsignedInt(uu) && c.TP.Types[uu].Size == 8) {
+				c.errorAt(sp, "constant "+c.Prog.Tree.Exprs[eid].Text+" overflows "+c.TP.TypeName(to))
+			}
+			return
+		}
+		if v < lo || v > hi {
+			c.errorAt(sp, "constant "+strconv.Itoa(int(v))+" overflows "+c.TP.TypeName(to))
+		}
+	}
+}
+
+// Type parameter type-set capability helpers (Spec24.2.2, 24.2.5).
+func (c *const Checker) tpUnionAllNumeric(tid int) bool {
+	if tid <= TInvalid || c.TP.Types[tid].Kind != TKTypeParam || len(c.TP.Types[tid].UnionElems) == 0 {
+		return false
+	}
+	for i := 0; i < len(c.TP.Types[tid].UnionElems); i++ {
+		if !c.TP.IsNumeric(c.TP.Types[tid].UnionElems[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *const Checker) tpUnionAllInt(tid int) bool {
+	if tid <= TInvalid || c.TP.Types[tid].Kind != TKTypeParam || len(c.TP.Types[tid].UnionElems) == 0 {
+		return false
+	}
+	for i := 0; i < len(c.TP.Types[tid].UnionElems); i++ {
+		if !c.TP.IsInt(c.TP.Types[tid].UnionElems[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *const Checker) tpUnionAllOrdered(tid int) bool {
+	if tid <= TInvalid || c.TP.Types[tid].Kind != TKTypeParam || len(c.TP.Types[tid].UnionElems) == 0 {
+		return false
+	}
+	for i := 0; i < len(c.TP.Types[tid].UnionElems); i++ {
+		e := c.TP.Types[tid].UnionElems[i]
+		if !c.TP.IsNumeric(e) && c.TP.Underlying(e) != TString {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *const Checker) tpUnionAllBool(tid int) bool {
+	if tid <= TInvalid || c.TP.Types[tid].Kind != TKTypeParam || len(c.TP.Types[tid].UnionElems) == 0 {
+		return false
+	}
+	for i := 0; i < len(c.TP.Types[tid].UnionElems); i++ {
+		if c.TP.Underlying(c.TP.Types[tid].UnionElems[i]) != TBool {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *const Checker) tpUnionAllUntypedFit(from int, tid int) bool {
+	if tid <= TInvalid || c.TP.Types[tid].Kind != TKTypeParam || len(c.TP.Types[tid].UnionElems) == 0 {
+		return false
+	}
+	for i := 0; i < len(c.TP.Types[tid].UnionElems); i++ {
+		if !untypedFits(from, c.TP.Underlying(c.TP.Types[tid].UnionElems[i])) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *const Checker) tpSupportsBinaryOp(tid int, op int) bool {
+	switch op {
+	case TokEqEq, TokNotEq:
+		return c.TP.Comparable(tid)
+	case TokLt, TokLtEq, TokGt, TokGtEq, TokPlus:
+		return c.tpUnionAllOrdered(tid)
+	case TokMinus, TokStar, TokSlash:
+		return c.tpUnionAllNumeric(tid)
+	case TokPercent, TokAmp, TokPipe, TokCaret, TokAmpCaret, TokShl, TokShr:
+		return c.tpUnionAllInt(tid)
+	case TokAndAnd, TokOrOr:
+		return c.tpUnionAllBool(tid)
+	}
+	return false
+}
+
+// untypedFits reports whether an untyped constant kind can become basic `u`.
+func untypedFits(from int, u int) bool {
+	switch from {
+	case TUntypedInt:
+		return (u >= TInt && u <= TFloat64) || u == TUntypedInt || u == TUntypedFloat
+	case TUntypedFloat:
+		return (u >= TInt && u <= TFloat64) || u == TUntypedFloat
+	case TUntypedBool:
+		return u == TBool || u == TUntypedBool
+	case TUntypedString:
+		return u == TString || u == TUntypedString
+	}
+	return false
+}
+
+// assignTarget is the type a constant assigned to `to` is checked against:
+// optionals wrap a value, so the constant must fit the innermost element.
+func (c *const Checker) assignTarget(to int) int {
+	t := to
+	for depth := 0; depth < 32; depth++ {
+		u := c.TP.Underlying(t)
+		if c.TP.Types[u].Kind != TKOpt {
+			return u
+		}
+		t = c.TP.Types[u].Elem
+	}
+	return t
+}
+
+// sameType reports whether two types denote the same type. Named types are
+// compared by their underlying type, which is what the code generator uses
+// when it lowers a conversion.
+func (c *const Checker) sameType(a int, b int) bool {
+	if a == b {
+		return true
+	}
+	if a <= TInvalid || b <= TInvalid {
+		return false
+	}
+	// Distinct defined types are distinct (`type UserID int64` is not
+	// `type OrderID int64`, nor int64) (02 P1-4).
+	if c.TP.Types[a].Kind == TKNamed || c.TP.Types[b].Kind == TKNamed {
+		return false
+	}
+	return c.TP.Underlying(a) == c.TP.Underlying(b)
+}
+
+func (c *const Checker) sameFuncType(a int, b int) bool {
+	var ta *const TypeInfo = &c.TP.Types[a]
+	var tb *const TypeInfo = &c.TP.Types[b]
+	if len(ta.Params) != len(tb.Params) || len(ta.Results) != len(tb.Results) || ta.IsVariadic != tb.IsVariadic {
+		return false
+	}
+	// `async func(…)` and `func(…)` differ in calling convention: the one
+	// returns a coroutine frame, the other the result (34 AO4).
+	if ta.IsAsync != tb.IsAsync {
+		return false
+	}
+	for i := 0; i < len(ta.Params); i++ {
+		if !c.sameType(ta.Params[i], tb.Params[i]) {
+			return false
+		}
+		// `func(move v T)` takes ownership, `func(v T)` borrows: not the
+		// same calling convention (02 P1-4).
+		va := i < len(ta.ParamIsVar) && ta.ParamIsVar[i] != 0
+		vb := i < len(tb.ParamIsVar) && tb.ParamIsVar[i] != 0
+		if va != vb {
+			return false
+		}
+	}
+	for i := 0; i < len(ta.Results); i++ {
+		if !c.sameType(ta.Results[i], tb.Results[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// ifaceEmbeds reports whether interface `from` is, or embeds (transitively),
+// interface `to`.
+func (c *const Checker) ifaceEmbeds(from int, to int) bool {
+	return c.ifaceEmbedsDepth(from, to, 0)
+}
+
+func (c *const Checker) ifaceEmbedsDepth(from int, to int, depth int) bool {
+	if from == to {
+		return true
+	}
+	if depth > 32 || from < 0 || from >= len(c.TP.Types) {
+		return false
+	}
+	n := len(c.TP.Types[from].EmbeddedIfaces)
+	for i := 0; i < n; i++ {
+		sub := c.TP.Types[from].EmbeddedIfaces[i]
+		if sub == to || c.ifaceEmbedsDepth(sub, to, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+// anyWordInt reports whether a stored `any` can hold a value of type t:
+// only a word-sized integer, which is how the code generator lays `any` out.
+func (c *Checker) anyWordInt(t int) bool {
+	if t == TUntypedInt {
+		return true
+	}
+	u := c.TP.Underlying(t)
+	if !c.TP.IsInt(u) {
+		return false
+	}
+	c.TP.ComputeLayout(u)
+	return c.TP.Types[u].Size == 8
+}
+
+// ifaceSatisfies reports whether a value of interface type `from` can be
+// used as interface `to`: `from` embeds `to`, or (Go's structural rule) has
+// each of `to`'s methods with the same signature. A read-only method of
+// `to` needs a read-only one; a writing (`*`) one is met by either.
+func (c *const Checker) ifaceSatisfies(from int, to int) bool {
+	if c.ifaceEmbeds(from, to) {
+		return true
+	}
+	// `to` promises properties only if `from` does (24.2.9, 24.2.11).
+	if c.TP.Types[to].IfaceSendable && !c.TP.Types[from].IfaceSendable ||
+		c.TP.Types[to].IfaceShareable && !c.TP.Types[from].IfaceShareable ||
+		c.TP.Types[to].IfaceOwned && !c.TP.Types[from].IfaceOwned ||
+		c.TP.Types[to].IfaceComparable && !c.TP.Types[from].IfaceComparable ||
+		c.TP.Types[to].IfaceCopy && !c.TP.Types[from].IfaceCopy ||
+		c.TP.Types[to].IfaceZero && !c.TP.Types[from].IfaceZero {
+		return false
+	}
+	if len(c.TP.Types[to].UnionElems) > 0 {
+		return false
+	}
+	for mi := 0; mi < len(c.TP.Types[to].Methods); mi++ {
+		var want *const IfaceMethodInfo = &c.TP.Types[to].Methods[mi]
+		found := false
+		for fi := 0; fi < len(c.TP.Types[from].Methods); fi++ {
+			var have *const IfaceMethodInfo = &c.TP.Types[from].Methods[fi]
+			if have.Name != want.Name {
+				continue
+			}
+			found = true
+			if have.IsMut && !want.IsMut {
+				return false
+			}
+			if len(have.Params) != len(want.Params) || len(have.Results) != len(want.Results) {
+				return false
+			}
+			for pi := 0; pi < len(want.Params); pi++ {
+				if !c.sameType(have.Params[pi], want.Params[pi]) {
+					return false
+				}
+				hv := pi < len(have.VarParams) && have.VarParams[pi] != 0
+				wv := pi < len(want.VarParams) && want.VarParams[pi] != 0
+				if hv != wv {
+					return false
+				}
+			}
+			for ri := 0; ri < len(want.Results); ri++ {
+				if !c.sameType(have.Results[ri], want.Results[ri]) {
+					return false
+				}
+			}
+			break
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// implements reports whether concrete type `ct` has every method of interface
+// `it` with a matching signature. A pointer and its pointee share one method
+// table here, as they do in the code generator's vtable lookup.
+func (c *Checker) implements(ct int, it int) bool {
+	if c.curFunc >= 0 || c.curGlobal >= 0 {
+		// A value of ct may become an interface here (27 AG2).
+		c.noteInitTypeDep(ct)
+	}
+	// A named non-struct type (`type C float64`) keeps its own methods:
+	// strip names only down to the type that declares them.
+	if c.TP.Types[ct].Kind == TKNamed && !c.hasMethods(ct) {
+		ct = c.TP.Underlying(ct)
+	}
+	if c.TP.Types[ct].Kind == TKPtr {
+		ct = c.TP.Types[ct].Elem
+		if c.TP.Types[ct].Kind == TKNamed && !c.hasMethods(ct) {
+			ct = c.TP.Underlying(ct)
+		}
+	}
+	// An instance of a generic struct gets its forwarding methods here,
+	// when it first meets an interface (09 2.4).
+	if c.TP.Types[ct].Kind == TKStruct && !c.promotedDone[ct] && c.methodsReady {
+		c.addPromotedMethodsFor(ct)
+	}
+	// An interface that embeds properties takes only types that satisfy them
+	// (24.2.9, 24.2.11).
+	if c.TP.Types[it].IfaceSendable && !c.isSendableType(ct) ||
+		c.TP.Types[it].IfaceShareable && !c.isShareableType(ct) ||
+		c.TP.Types[it].IfaceOwned && !c.isOwnedType(ct) ||
+		c.TP.Types[it].IfaceComparable && !c.TP.Comparable(ct) ||
+		c.TP.Types[it].IfaceCopy && !c.TP.Copyable(ct) ||
+		c.TP.Types[it].IfaceZero && !c.TP.HasZero(ct) {
+		return false
+	}
+	// A type parameter satisfies an interface if its constraint provides all
+	// required methods (and properties checked above) (24.2.5).
+	if c.TP.Types[ct].Kind == TKTypeParam {
+		for mi := 0; mi < len(c.TP.Types[it].Methods); mi++ {
+			var want *const IfaceMethodInfo = &c.TP.Types[it].Methods[mi]
+			found := false
+			for fi := 0; fi < len(c.TP.Types[ct].Methods); fi++ {
+				var have *const IfaceMethodInfo = &c.TP.Types[ct].Methods[fi]
+				if have.Name != want.Name {
+					continue
+				}
+				found = true
+				if have.IsAsync != want.IsAsync || (have.IsAsync && c.inConstraint == 0) {
+					return false
+				}
+				if have.IsMut && !want.IsMut {
+					return false
+				}
+				if have.Variadic != want.Variadic || len(have.Params) != len(want.Params) || len(have.Results) != len(want.Results) {
+					return false
+				}
+				for pi := 0; pi < len(want.Params); pi++ {
+					if !c.sameType(have.Params[pi], want.Params[pi]) {
+						return false
+					}
+					hv := pi < len(have.VarParams) && have.VarParams[pi] != 0
+					wv := pi < len(want.VarParams) && want.VarParams[pi] != 0
+					if hv != wv {
+						return false
+					}
+				}
+				for ri := 0; ri < len(want.Results); ri++ {
+					if !c.sameType(have.Results[ri], want.Results[ri]) {
+						return false
+					}
+				}
+				break
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+	nM := len(c.TP.Types[it].Methods)
+	if hk := c.TP.Types[ct].Kind; hk == TKRc || hk == TKWeak || hk == TKMutex {
+		// The handles' methods are the library's shims (10 1.5).
+		for mi := 0; mi < nM; mi++ {
+			c.handleMethod(ct, c.TP.Types[it].Methods[mi].Name)
+		}
+	}
+	for mi := 0; mi < nM; mi++ {
+		mName := c.TP.Types[it].Methods[mi].Name
+		fnID, ok := c.Methods[strconv.Itoa(ct)+":"+mName]
+		if !ok {
+			return false
+		}
+		var fn *const FuncInfo = &c.Funcs[fnID]
+		// 34 AO12: async on both sides or neither; an interface with an
+		// async method is a constraint only (a dynamic call cannot await).
+		if fn.IsAsync != c.TP.Types[it].Methods[mi].IsAsync || fn.IsAsync && c.inConstraint == 0 {
+			return false
+		}
+		if fn.IsPackTmpl || len(fn.TypeParams) > 0 {
+			return false // a method with a type pack or its own type params has no interface entry (23.2.4, 24.2.10)
+		}
+		if fn.IsUnsafe {
+			// Called through the interface it would skip
+			// unsafe(...).
+			return false
+		}
+		if fn.TrackCaller {
+			// A call through the interface has no call site to pass
+			// (Spec34.7.2).
+			return false
+		}
+		// A read-only interface method (no `*`) is callable through
+		// *const I, so the receiver may not be a writable pointer (02 C4).
+		if !c.TP.Types[it].Methods[mi].IsMut && fn.RecvIsPtr && !(fn.RecvType > TInvalid && c.TP.Types[fn.RecvType].IsConst) {
+			return false
+		}
+		if len(fn.ParamTypes) != len(c.TP.Types[it].Methods[mi].Params) || len(fn.ResultTypes) != len(c.TP.Types[it].Methods[mi].Results) {
+			return false
+		}
+		// The same calling convention: variadic-ness and which parameters
+		// take ownership (`var`) (02 P1-4).
+		if fn.IsVariadic != c.TP.Types[it].Methods[mi].Variadic {
+			return false
+		}
+		for pi := 0; pi < len(fn.ParamTypes); pi++ {
+			fv := pi < len(fn.ParamIsVar) && fn.ParamIsVar[pi] != 0
+			iv := pi < len(c.TP.Types[it].Methods[mi].VarParams) && c.TP.Types[it].Methods[mi].VarParams[pi] != 0
+			if fv != iv {
+				return false
+			}
+		}
+
+		for pi := 0; pi < len(c.TP.Types[it].Methods[mi].Params); pi++ {
+			if !c.sameType(fn.ParamTypes[pi], c.TP.Types[it].Methods[mi].Params[pi]) {
+				return false
+			}
+		}
+		for ri := 0; ri < len(c.TP.Types[it].Methods[mi].Results); ri++ {
+			if !c.sameType(fn.ResultTypes[ri], c.TP.Types[it].Methods[mi].Results[ri]) {
+				return false
+			}
+		}
+		if c.ifaceFromMismatch(fnID) {
+			return false
+		}
+	}
+	return true
+}
+
+// ifaceFromMismatch: the method's result borrows from somewhere other
+// than its receiver (`from b`, or by elision from a parameter), while an
+// interface method's result borrows from the receiver (23 2.4, 12 2.7): a
+// call through the interface would not keep that argument borrowed.
+func (c *const Checker) ifaceFromMismatch(fnID int) bool {
+	var fn *const FuncInfo = &c.Funcs[fnID]
+	borrowing := false
+	for ri := 0; ri < len(fn.ResultTypes); ri++ {
+		if !c.isOwnedType(fn.ResultTypes[ri]) {
+			borrowing = true
+		}
+	}
+	if !borrowing {
+		return false
+	}
+	if len(fn.FromParams) > 0 {
+		for fi := 0; fi < len(fn.FromParams); fi++ {
+			if fn.FromParams[fi] != fn.RecvName {
+				return true
+			}
+		}
+		return false
+	}
+	if fn.RecvIsPtr || !c.isOwnedType(fn.RecvType) {
+		return false
+	}
+	for pi := 0; pi < len(fn.ParamTypes); pi++ {
+		if !c.isOwnedType(fn.ParamTypes[pi]) && c.TP.Types[c.TP.Underlying(fn.ParamTypes[pi])].Kind != TKFunc {
+			return true
+		}
+	}
+	return false
+}
+
+// fromMismatchWhy explains a failed conversion to an interface when a
+// method's result borrows from a parameter rather than the receiver.
+func (c *Checker) fromMismatchWhy(from int, to int) string {
+	it := c.TP.Underlying(to)
+	for depth := 0; depth < 3 && it > TInvalid && c.TP.Types[it].Kind != TKIface; depth++ {
+		k := c.TP.Types[it].Kind
+		if k != TKOpt && k != TKBox && k != TKPtr {
+			return ""
+		}
+		it = c.TP.Underlying(c.TP.Types[it].Elem)
+	}
+	ct := c.TP.Underlying(from)
+	for depth := 0; depth < 3 && ct > TInvalid; depth++ {
+		k := c.TP.Types[ct].Kind
+		if k != TKOpt && k != TKBox && k != TKPtr {
+			break
+		}
+		ct = c.TP.Types[ct].Elem
+	}
+	if it <= TInvalid || c.TP.Types[it].Kind != TKIface || ct <= TInvalid {
+		return ""
+	}
+	for mi := 0; mi < len(c.TP.Types[it].Methods); mi++ {
+		mName := c.TP.Types[it].Methods[mi].Name
+		if fnID, ok := c.Methods[strconv.Itoa(ct)+":"+mName]; ok && c.ifaceFromMismatch(fnID) {
+			return ": method " + mName + "'s result borrows from a parameter, but an interface method's result borrows from the receiver (23 2.4)"
+		}
+	}
+	return ""
+}
+
+// readOnlyRecvWhy explains a failed conversion of from to an interface (or a
+// pointer to or Box of one) when the reason is 02 C4's read-only rule: a
+// method the interface declares without `*` has a writable pointer
+// receiver. It returns "" when that is not the reason.
+func (c *Checker) readOnlyRecvWhy(from int, to int) string {
+	it := c.TP.Underlying(to)
+	for depth := 0; depth < 3 && it > TInvalid; depth++ {
+		k := c.TP.Types[it].Kind
+		if k != TKOpt && k != TKBox && k != TKPtr {
+			break
+		}
+		it = c.TP.Underlying(c.TP.Types[it].Elem)
+	}
+	if it <= TInvalid || c.TP.Types[it].Kind != TKIface {
+		return ""
+	}
+	ct := from
+	for depth := 0; depth < 2 && ct > TInvalid; depth++ {
+		k := c.TP.Types[c.TP.Underlying(ct)].Kind
+		if k != TKBox && k != TKPtr || c.hasMethods(ct) {
+			break
+		}
+		ct = c.TP.Types[c.TP.Underlying(ct)].Elem
+	}
+	if ct <= TInvalid {
+		return ""
+	}
+	if c.TP.Types[ct].Kind == TKNamed && !c.hasMethods(ct) {
+		ct = c.TP.Underlying(ct)
+	}
+	if cu := c.TP.Underlying(ct); c.TP.Types[cu].Kind != TKIface {
+		if c.TP.Types[it].IfaceSendable && !c.isSendableType(ct) {
+			return ": " + c.TP.TypeName(ct) + " is not Sendable, and the interface embeds Sendable (24 AE5)"
+		}
+		if c.TP.Types[it].IfaceShareable && !c.isShareableType(ct) {
+			return ": " + c.TP.TypeName(ct) + " is not Shareable, and the interface embeds Shareable (24 AE5)"
+		}
+	} else if c.TP.Types[it].IfaceSendable && !c.TP.Types[cu].IfaceSendable || c.TP.Types[it].IfaceShareable && !c.TP.Types[cu].IfaceShareable {
+		return ": " + c.TP.TypeName(ct) + " does not embed the Sendable / Shareable that the target interface embeds (24 AE5)"
+	}
+	for mi := 0; mi < len(c.TP.Types[it].Methods); mi++ {
+		var m *const IfaceMethodInfo = &c.TP.Types[it].Methods[mi]
+		fnID, ok := c.Methods[strconv.Itoa(ct)+":"+m.Name]
+		if !ok {
+			return ""
+		}
+		var fn *const FuncInfo = &c.Funcs[fnID]
+		if !m.IsMut && fn.RecvIsPtr && !(fn.RecvType > TInvalid && c.TP.Types[fn.RecvType].IsConst) {
+			return ": method " + m.Name + " has a writable receiver (*" + c.TP.TypeName(ct) + "), but the interface declares it read-only; give it a *const receiver, or declare the interface method `*" + m.Name + "` (02 C4)"
+		}
+	}
+	return ""
+}
+
+// assignableToIface: a value, pointer or `Box[I]` used where interface `to`
+// is required. A `Box[Concrete]` to a bare interface needs an intermediate
+// `Box[I]` (the code generator has no direct form for it).
+func (c *Checker) assignableToIface(from int, to int) bool {
+	fk := c.TP.Types[from].Kind
+	if fk == TKIface {
+		return c.ifaceSatisfies(from, to)
+	}
+	if fk == TKBox {
+		se := c.TP.Underlying(c.TP.Types[from].Elem)
+		if c.TP.Types[se].Kind == TKIface {
+			return c.ifaceSatisfies(se, to)
+		}
+		return false
+	}
+	if fk == TKPtr {
+		se := c.TP.Underlying(c.TP.Types[from].Elem)
+		if c.TP.Types[se].Kind == TKIface {
+			return c.ifaceSatisfies(se, to) // `*io.ReadWriter` as an io.Reader
+		}
+		if c.TP.Types[from].IsConst && c.ifaceNeedsMutRecv(c.TP.Types[from].Elem, to) {
+			return false // a *const T cannot call T's mutating methods (02 P0-8)
+		}
+		return c.implements(c.TP.Types[from].Elem, to)
+	}
+	return c.implements(from, to)
+}
+
+// assignableToIfacePtr: a value of type from used where *I (isConst
+// false) or *const I is required (02 C5). A pointer to a type satisfying I,
+// a pointer to an interface (or to a Box of one, 04 G5 c) satisfying I
+// convert; a *const never becomes a *I. A value or a Box does not: `&x`,
+// `&b` are written, except that an argument borrows implicitly as *const I
+// (implicitConstBorrow, 04 G5 g).
+func (c *Checker) assignableToIfacePtr(from int, te int, isConst bool) bool {
+	fk := c.TP.Types[from].Kind
+	switch fk {
+	case TKPtr:
+		if c.TP.Types[from].IsConst && !isConst {
+			return false
+		}
+		fe := c.TP.Types[from].Elem
+		fu := c.TP.Underlying(fe)
+		if c.TP.Types[fu].Kind == TKIface {
+			return c.ifaceSatisfies(fu, te)
+		}
+		if c.TP.Types[fu].Kind == TKBox {
+			// 04 G5 c: *Box[I] -> *I.
+			be := c.TP.Underlying(c.TP.Types[fu].Elem)
+			return c.TP.Types[be].Kind == TKIface && c.ifaceSatisfies(be, te)
+		}
+		return c.implements(fe, te)
+	case TKIface:
+		return c.ifaceSatisfies(from, te)
+	}
+	return false
+}
+
+// ifaceNeedsMutRecv reports whether satisfying interface `to` with T uses a
+// method of T whose receiver is a mutable pointer.
+func (c *const Checker) ifaceNeedsMutRecv(t int, to int) bool {
+	iu := c.TP.Underlying(to)
+	if iu <= TInvalid || c.TP.Types[iu].Kind != TKIface {
+		return false
+	}
+	for mi := 0; mi < len(c.TP.Types[iu].Methods); mi++ {
+		name := c.TP.Types[iu].Methods[mi].Name
+		if fnID, ok := c.Methods[strconv.Itoa(t)+":"+name]; ok {
+			rt := c.Funcs[fnID].RecvType
+			if c.Funcs[fnID].RecvIsPtr && !(rt > TInvalid && c.TP.Types[rt].IsConst) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// assignableTo reports whether a value of type `from` may be used where `to`
+// is required without an explicit conversion, including optionals, views,
+// interfaces, boxes and function values.
+func (c *Checker) assignableTo(eid int, from int, to int) bool {
+	if from == to {
+		return true
+	}
+	if from <= TInvalid || to <= TInvalid {
+		return false
+	}
+	if c.TP.Types[from].SendBound {
+		// `Task[R] & Sendable` is a Task[R] (27 3.8); not the other way.
+		return c.TP.Types[from].Underlying == to || c.assignableTo(eid, c.TP.Types[from].Underlying, to)
+	}
+	if c.TP.Types[to].SendBound {
+		return false
+	}
+	if to == TAny {
+		// `any` is the compile-time formatting/reflection argument type;
+		// its values carry their static type to the code generator.
+		return true
+	}
+	if from == TUntypedNil {
+		u := c.TP.Underlying(to)
+		return to == TError || c.TP.Types[u].Kind == TKOpt
+	}
+	f := c.TP.Underlying(from)
+	t := c.TP.Underlying(to)
+	if f == t {
+		// Same underlying type: assignable when one side is not a named
+		// type, as in Go (`type K int`: K and int are not assignable to
+		// each other; `type Ints []int` and []int are).
+		fk0 := c.TP.Types[from].Kind
+		tk0 := c.TP.Types[to].Kind
+		return !((fk0 == TKNamed || fk0 == TKBuiltin) && (tk0 == TKNamed || tk0 == TKBuiltin))
+	}
+	if c.TP.IsUntyped(from) {
+		return false
+	}
+	tk := c.TP.Types[t].Kind
+	if tk == TKOpt {
+		return c.assignableTo(eid, from, c.TP.Types[t].Elem)
+	}
+	fk := c.TP.Types[f].Kind
+	if fk == TKOpt {
+		// `?T -> T` is only allowed where the checker has narrowed the
+		// expression; otherwise the nil case would be lost.
+		if pk := c.exprPathKey(eid); pk != "" && c.isNarrowed(pk) {
+			return c.assignableTo(eid, c.TP.Types[f].Elem, to)
+		}
+		return false
+	}
+	// A named non-struct type (`type C float64`) satisfies interfaces with
+	// its own methods, which its underlying type does not have.
+	fi := f
+	if c.TP.Types[from].Kind == TKNamed && c.hasMethods(from) {
+		fi = from
+	}
+	switch tk {
+	case TKPtr:
+		te := c.TP.Underlying(c.TP.Types[t].Elem)
+		if c.TP.Types[te].Kind == TKIface {
+			return c.assignableToIfacePtr(fi, te, c.TP.Types[t].IsConst)
+		}
+		if fk != TKPtr {
+			return false
+		}
+		if !c.sameType(c.TP.Types[f].Elem, c.TP.Types[t].Elem) {
+			// 04 G5 c: `*Box[T]` -> `*T`, `*const Box[T]` -> `*const T`.
+			fe := c.TP.Underlying(c.TP.Types[f].Elem)
+			if c.TP.Types[fe].Kind != TKBox || !c.sameType(c.TP.Types[fe].Elem, c.TP.Types[t].Elem) {
+				return false
+			}
+		}
+		return !c.TP.Types[f].IsConst || c.TP.Types[t].IsConst
+	case TKSlice:
+		if fk == TKVec {
+			// Vec[T] to a read-only view is implicit; a writable
+			// view needs `v[:]`.
+			return c.TP.Types[t].IsConst && c.sameType(c.TP.Types[f].Elem, c.TP.Types[t].Elem)
+		}
+		if fk == TKSlice {
+			if !c.sameType(c.TP.Types[f].Elem, c.TP.Types[t].Elem) {
+				return false
+			}
+			return c.TP.Types[t].IsConst || !c.TP.Types[f].IsConst
+		}
+		return false
+	case TKVec:
+		return fk == TKVec && c.sameType(c.TP.Types[f].Elem, c.TP.Types[t].Elem)
+	case TKIface:
+		return c.assignableToIface(fi, t)
+	case TKBox:
+		if fk != TKBox {
+			return false
+		}
+		se := c.TP.Underlying(c.TP.Types[f].Elem)
+		de := c.TP.Underlying(c.TP.Types[t].Elem)
+		if c.TP.Types[de].Kind == TKFunc {
+			// Box[func(…)] -> Box[F], F a named function type of the same
+			// signature (20 AB1, AB3).
+			// The bounds are checked on what was boxed: `new(move func() {…})`.
+			inner := eid
+			for inner != NoNode && c.Prog.Tree.Exprs[inner].Kind == ExParen {
+				inner = c.Prog.Tree.Exprs[inner].X
+			}
+			if inner != NoNode && c.Prog.Tree.Exprs[inner].Kind == ExCall && len(c.Prog.Tree.Exprs[inner].Args) == 1 {
+				if fx := c.Prog.Tree.Exprs[inner].X; c.Prog.Tree.Exprs[fx].Kind == ExIdent && c.Prog.Tree.Exprs[fx].Text == "new" {
+					inner = c.Prog.Tree.Exprs[inner].Args[0]
+				}
+			}
+			return c.TP.Types[se].Kind == TKFunc && !c.TP.Types[de].RawClosure && c.sameFuncType(se, de) && c.funcBoundsMet(inner, se, de) == ""
+		}
+		if c.TP.Types[de].Kind != TKIface {
+			return false
+		}
+		if c.TP.Types[se].Kind == TKIface {
+			return se == de
+		}
+		// Box[Concrete] -> Box[I]: T's borrows would no longer be seen in
+		// the static type, so T must be Owned (02 C5).
+		return c.implements(se, de) && c.isOwnedType(c.TP.Types[f].Elem)
+	case TKFunc:
+		if fk == TKBox && !c.TP.Types[t].RawClosure {
+			// A Box[func(…)] given for a callback lends its function for
+			// the call (20 AB2).
+			be := c.TP.Underlying(c.TP.Types[f].Elem)
+			return c.TP.Types[be].Kind == TKFunc && !c.TP.Types[be].RawClosure && c.sameFuncType(be, t) && c.funcBoundsMet(NoNode, be, t) == ""
+		}
+		return fk == TKFunc && c.sameFuncType(f, t) && c.funcBoundsMet(eid, f, t) == ""
+	}
+	return false
+}
+
+// funcBoundsMet checks a function value used where function type `to`
+// carries bounds (`func() & Owned & Sendable`): a value of a type with
+// the same bounds, a top-level function, or a function literal whose
+// captures meet them. Returns "" when they hold, else why not.
+func (c *Checker) funcBoundsMet(eid int, from int, to int) string {
+	var ft *const TypeInfo = &c.TP.Types[from]
+	if (!c.TP.Types[to].FuncSendable || ft.FuncSendable) && (!c.TP.Types[to].FuncOwned || ft.FuncOwned) &&
+		(!c.TP.Types[to].FuncShareable || ft.FuncShareable) {
+		return ""
+	}
+	x := eid
+	for x != NoNode && c.Prog.Tree.Exprs[x].Kind == ExParen {
+		x = c.Prog.Tree.Exprs[x].X
+	}
+	if x == NoNode {
+		return "not a function literal"
+	}
+	if c.getRes(x).Kind == ResFunc {
+		return "" // no captures
+	}
+	clID := -1
+	for i := 0; i < len(c.Closures); i++ {
+		if c.Closures[i].ExprID == x {
+			clID = i
+			break
+		}
+	}
+	if clID < 0 {
+		return "a value of type `" + c.TP.TypeName(from) + "` is not known to be `" + c.TP.TypeName(to) + "`; pass a function literal"
+	}
+	for i := 0; i < len(c.Closures[clID].Captures); i++ {
+		cp := c.Closures[clID].Captures[i]
+		byRef := cp.ByRef && !c.Closures[clID].IsMove
+		if c.TP.Types[to].FuncOwned && byRef {
+			return "it borrows `" + cp.Name + "`, and `Owned` needs `move func`"
+		}
+		// isOwnedType, not typeHasBorrow: a raw pointer is Owned when what it
+		// points to is (24 AE1), so a closure may own a handle built on one.
+		if c.TP.Types[to].FuncOwned && !c.isOwnedType(cp.Type) {
+			return "it captures `" + cp.Name + "`, which holds a borrow, and is not Owned"
+		}
+		if c.TP.Types[to].FuncSendable {
+			// A captured reference crosses with the closure: a writable one
+			// needs the value Sendable, a read-only one needs it Shareable.
+			if byRef && !cp.IsMutRef {
+				if !c.isShareableType(cp.Type) {
+					return "it shares `" + cp.Name + "`, which is not Shareable"
+				}
+			} else if !c.isSendableType(cp.Type) {
+				return "it captures `" + cp.Name + "`, which is not Sendable"
+			}
+		}
+		if c.TP.Types[to].FuncShareable && !c.isShareableType(cp.Type) {
+			return "it captures `" + cp.Name + "`, which is not Shareable"
+		}
+		if c.TP.Types[to].FuncShareable && c.closureWritesCapture(c.Closures[clID].FuncID, cp.Name) {
+			// Copies of a Shareable function run at once on many threads.
+			// Calling a sync/atomic value's methods is not such a change.
+			return "it changes `" + cp.Name + "`, and a Shareable function may run on several threads at once"
+		}
+	}
+	return ""
+}
+
+// closureWritesCapture reports whether closure function fnID changes its
+// capture name (by reference or its own copy).
+func (c *const Checker) closureWritesCapture(fnID int, name string) bool {
+	for i := 0; i < len(c.Funcs[fnID].Locals); i++ {
+		li := c.Funcs[fnID].Locals[i]
+		if li.IsCapture && li.Name == name {
+			return li.RaceWritten
+		}
+	}
+	return false
+}
+
+// typeHasBorrow reports whether values of `tid` hold a borrow (not
+// Owned): pointers, views, interfaces and unbounded function values.
+func (c *const Checker) typeHasBorrow(tid int, depth int) bool {
+	if tid <= TInvalid || tid >= len(c.TP.Types) {
+		return false
+	}
+	if depth > 24 {
+		return true // too deep to tell: not known to be Owned
+	}
+	var ti *const TypeInfo = &c.TP.Types[c.TP.Underlying(tid)]
+	switch ti.Kind {
+	case TKPtr, TKSlice, TKUnsafePtr, TKIface, TKRefGuard, TKRefMutGuard:
+		return true // a RefCell guard borrows its cell
+	case TKTypeParam:
+		return !ti.TPOwned
+	case TKFunc:
+		return !ti.FuncOwned && !ti.RawClosure
+	case TKOpt, TKArray, TKCell, TKRefCell, TKVec, TKBox, TKList, TKRc, TKMutex, TKArena, TKWeak:
+		return c.typeHasBorrow(ti.Elem, depth+1)
+	case TKMap:
+		return c.typeHasBorrow(ti.Key, depth+1) || c.typeHasBorrow(ti.Elem, depth+1)
+	case TKStruct:
+		for i := 0; i < len(ti.Fields); i++ {
+			if c.typeHasBorrow(ti.Fields[i].Type, depth+1) {
+				return true
+			}
+		}
+	case TKEnum:
+		for i := 0; i < len(ti.Variants); i++ {
+			if ti.Variants[i].Payload > TVoid && c.typeHasBorrow(ti.Variants[i].Payload, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkAssign reports a value of type `from` (expression `eid`) used where
+// `to` is required: basic types and their optionals, views, interfaces,
+// boxes and function values.
+func (c *Checker) checkAssign(eid int, from int, to int, ctx string) {
+	if eid != NoNode && from == TVoid && to > TInvalid && to != TVoid {
+		// A call of a function without results used as a value (02 P1-6).
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "this call has no value to use in "+ctx)
+		return
+	}
+	if eid == NoNode || from <= TInvalid || to <= TInvalid || from == TVoid || to == TVoid {
+		return
+	}
+	c.writablePtrHandedOn(eid, to)
+	if to == TAny && ctx != "argument" && from != TAny && from != TUntypedNil && !c.anyWordInt(from) {
+		// An `any` argument carries its static type to the code generator,
+		// which specializes the call; a stored `any` has no type with it.
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot store a value of type "+c.TP.TypeName(from)+" in `any` ("+ctx+"): `any` is only for formatting arguments")
+		return
+	}
+	target := c.assignTarget(to)
+	if to == TAny && c.TP.IsUntyped(from) {
+		// An untyped constant formatted as `any` takes its default type.
+		target = c.defaultTypeFor(eid, from)
+	}
+	if c.assignableTo(eid, from, to) {
+		if ctx != "argument" && c.TP.Types[c.TP.Underlying(from)].Kind == TKVec && c.TP.Types[c.TP.Underlying(to)].Kind == TKSlice {
+			// 04 G5 b: only an argument borrows a Vec implicitly; a view
+			// kept in a variable, field or result is written out.
+			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "a Vec is viewed implicitly only as an argument: write "+c.exprShort(eid)+"[:] in "+ctx+" (04 G5)")
+			return
+		}
+		if ctx != "argument" {
+			c.checkTempIfaceBorrow(eid, from, to, ctx)
+		}
+		c.checkFuncValueSources(eid, to)
+		c.checkConstFits(eid, target)
+		return
+	}
+	// A C++ pointer upcast or an owned `@implements` object stored in a
+	// C++ pointer (`opts.comparator = &cmp`).
+	if conv, ok := c.cppArgConv(from, to); ok && (conv.Kind == 5 || conv.Kind == 6) {
+		c.CppArgConvs[eid] = conv
+		return
+	}
+	if c.TP.IsUntyped(from) && c.TP.Types[target].Kind == TKTypeParam {
+		if !c.tpUnionAllUntypedFit(from, target) {
+			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot use "+c.TP.TypeName(from)+" constant as "+c.TP.TypeName(to)+" value in "+ctx)
+			return
+		}
+		for ui := 0; ui < len(c.TP.Types[target].UnionElems); ui++ {
+			c.checkConstFits(eid, c.TP.Types[target].UnionElems[ui])
+		}
+		return
+	}
+	bt := c.basicKind(target)
+	bf := c.basicKind(from)
+	if bt == TInvalid || bf == TInvalid {
+		uf := c.TP.Underlying(from)
+		ut := c.TP.Underlying(to)
+		if c.TP.Types[uf].Kind == TKFunc && c.TP.Types[ut].Kind == TKFunc && c.sameFuncType(uf, ut) {
+			if why := c.funcBoundsMet(eid, uf, ut); why != "" {
+				c.errorAt(c.Prog.Tree.Exprs[eid].Span, "function value is not `"+c.TP.TypeName(to)+"` in "+ctx+": "+why)
+				return
+			}
+		}
+		hint := ""
+		if c.TP.Types[uf].Kind == TKBox && c.TP.Types[c.TP.Underlying(to)].Kind == TKOpt {
+			ut = c.TP.Underlying(c.TP.Types[c.TP.Underlying(to)].Elem)
+		}
+		if c.TP.Types[uf].Kind == TKBox && c.TP.Types[ut].Kind == TKBox {
+			se := c.TP.Types[uf].Elem
+			de := c.TP.Underlying(c.TP.Types[ut].Elem)
+			if c.TP.Types[de].Kind == TKIface && c.implements(c.TP.Underlying(se), de) && !c.isOwnedType(se) {
+				hint = ": " + c.TP.TypeName(se) + " is not Owned (" + c.notOwnedWhy(se) + "), and a Box[I] holds only Owned values (02 C5)"
+			}
+		}
+		if hint == "" {
+			hint = c.readOnlyRecvWhy(from, to)
+		}
+		if hint == "" {
+			hint = c.fromMismatchWhy(from, to)
+		}
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot use value of type "+c.TP.SigTypeName(from)+" as "+c.TP.SigTypeName(to)+" value in "+ctx+hint)
+		return
+	}
+	if c.TP.IsUntyped(from) || c.TP.IsUntyped(target) {
+		if c.TP.IsUntyped(from) && !untypedFits(from, bt) {
+			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot use "+c.TP.TypeName(from)+" constant as "+c.TP.TypeName(to)+" value in "+ctx)
+			return
+		}
+		c.checkConstFits(eid, target)
+		return
+	}
+	if !c.sameType(from, target) {
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot use value of type "+c.TP.TypeName(from)+" as "+c.TP.TypeName(to)+" value in "+ctx)
+		return
+	}
+	// Two named types (`K`, `int`) are not assignable to each other even
+	// over the same basic type (Go's rule); `?K` takes a K.
+	toBase := to
+	for d := 0; d < 32 && c.TP.Types[toBase].Kind == TKOpt; d++ {
+		toBase = c.TP.Types[toBase].Elem
+	}
+	fk0 := c.TP.Types[from].Kind
+	tk0 := c.TP.Types[toBase].Kind
+	if from != toBase && (fk0 == TKNamed || fk0 == TKBuiltin) && (tk0 == TKNamed || tk0 == TKBuiltin) && !(from == TBool && c.untypedBoolExpr(eid)) {
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot use value of type "+c.TP.TypeName(from)+" as "+c.TP.TypeName(to)+" value in "+ctx+": convert it with "+c.TP.TypeName(toBase)+"(…)")
+		return
+	}
+	c.checkConstFits(eid, target)
+}
+
+// untypedBoolExpr: eid is a comparison, `!`, `&&` or `||` of bool values,
+// whose result Go types as an untyped bool (it goes into a named boolean
+// type without a conversion).
+func (c *const Checker) untypedBoolExpr(eid int) bool {
+	for eid != NoNode && c.Prog.Tree.Exprs[eid].Kind == ExParen {
+		eid = c.Prog.Tree.Exprs[eid].X
+	}
+	if eid == NoNode {
+		return false
+	}
+	var e *const ExprNode = &c.Prog.Tree.Exprs[eid]
+	switch e.Kind {
+	case ExBinary:
+		switch e.Op {
+		case TokEqEq, TokNotEq, TokLt, TokLtEq, TokGt, TokGtEq:
+			return true
+		case TokAndAnd, TokOrOr:
+			return c.untypedBoolExpr(e.X) && c.untypedBoolExpr(e.Y)
+		}
+	case ExUnary:
+		return e.Op == TokBang && c.untypedBoolExpr(e.X)
+	}
+	return false
+}
+
+// convertible reports whether an explicit conversion `to(from)` is defined:
+// assignable values, numeric conversions, runes to string, string <-> byte
+// views, and owned Vecs to views. Unlike assignment, a writable view may be
+// requested explicitly.
+func (c *Checker) convertible(eid int, from int, to int) bool {
+	if from == to {
+		return true
+	}
+	if from <= TInvalid || to <= TInvalid {
+		return false
+	}
+	if c.assignableTo(eid, from, to) {
+		return true
+	}
+	if c.TP.Underlying(from) == c.TP.Underlying(to) && !c.TP.IsUntyped(from) {
+		return true // `string(e)`, `K(i)`: the same underlying type
+	}
+	// An untyped constant converts to a type of its kind: `T(true)` in a
+	// generic body with T bound to bool (encoding/json's decodeBool).
+	if untypedFits(from, c.TP.Underlying(to)) {
+		return true
+	}
+	if c.TP.Underlying(to) == TString && c.cppIsStdString(from) {
+		return true // string(s) for a C++ std::string (or a pointer to one)
+	}
+	f := c.TP.Underlying(from)
+	t := c.TP.Underlying(to)
+	if f != t && (c.TP.Types[f].UserDrop || c.TP.Types[t].UserDrop) {
+		// A value of a type with drop comes only from its composite
+		// literal (22 AD5), and keeps its drop.
+		return false
+	}
+	fk := c.TP.Types[f].Kind
+	tk := c.TP.Types[t].Kind
+	if fk == TKTypeParam {
+		if len(c.TP.Types[f].UnionElems) == 0 {
+			return false
+		}
+		for ui := 0; ui < len(c.TP.Types[f].UnionElems); ui++ {
+			if !c.convertible(eid, c.TP.Types[f].UnionElems[ui], to) {
+				return false
+			}
+		}
+		return true
+	}
+	if tk == TKTypeParam {
+		if len(c.TP.Types[t].UnionElems) == 0 {
+			return false
+		}
+		for ui := 0; ui < len(c.TP.Types[t].UnionElems); ui++ {
+			if !c.convertible(eid, from, c.TP.Types[t].UnionElems[ui]) {
+				return false
+			}
+		}
+		return true
+	}
+	isStr := f == TString || f == TUntypedString
+	if isStr && tk == TKSlice {
+		return c.TP.Types[t].Elem == TUint8 && c.TP.Types[t].IsConst
+	}
+	if isStr && tk == TKVec {
+		return c.TP.Types[t].Elem == TUint8
+	}
+	if t == TString && (fk == TKSlice || fk == TKVec) {
+		return c.TP.Types[f].Elem == TUint8
+	}
+	// `string(r)`: r's UTF-8 encoding, as Go; only for a rune (31 AK5:
+	// string(65) is an error, write string(rune(i)) or strconv.Itoa).
+	if t == TString && c.TP.IsInt(f) {
+		return f == TInt32 || (f == TUntypedInt && c.isRuneConst(eid))
+	}
+	if c.TP.IsNumeric(f) && c.TP.IsNumeric(t) {
+		return true
+	}
+	if fk == TKVec && tk == TKSlice {
+		return c.sameType(c.TP.Types[f].Elem, c.TP.Types[t].Elem)
+	}
+	return false
+}
+
+// checkBinaryOperands applies Go's operand rules to `x op y` with checked
+// types lt and rt: matching basic types, and operators defined on them.
+func (c *Checker) checkBinaryOperands(eid int, op int, lt int, rt int) {
+	bl := c.basicKind(lt)
+	br := c.basicKind(rt)
+	sp := c.Prog.Tree.Exprs[eid].Span
+	if lt > TInvalid && rt > TInvalid && (c.TP.Types[lt].Kind == TKTypeParam || c.TP.Types[rt].Kind == TKTypeParam) {
+		if op == TokShl || op == TokShr {
+			if c.TP.Types[lt].Kind == TKTypeParam && !c.tpUnionAllInt(lt) {
+				c.errorAt(sp, "invalid operation: shifted operand of type "+c.TP.TypeName(lt)+" must be integer")
+			} else if c.TP.Types[lt].Kind != TKTypeParam && !c.TP.IsInt(bl) && bl != TUntypedFloat {
+				c.errorAt(sp, "invalid operation: shifted operand of type "+c.TP.TypeName(lt)+" must be integer")
+			}
+			if c.TP.Types[rt].Kind == TKTypeParam && !c.tpUnionAllInt(rt) {
+				c.errorAt(sp, "invalid operation: shift count of type "+c.TP.TypeName(rt)+" must be integer")
+			} else if c.TP.Types[rt].Kind != TKTypeParam && !c.TP.IsInt(br) && br != TUntypedFloat {
+				c.errorAt(sp, "invalid operation: shift count of type "+c.TP.TypeName(rt)+" must be integer")
+			}
+			return
+		}
+		if c.TP.Types[lt].Kind == TKTypeParam && c.TP.Types[rt].Kind == TKTypeParam {
+			if lt != rt {
+				c.errorAt(sp, "invalid operation: mismatched types "+c.TP.TypeName(lt)+" and "+c.TP.TypeName(rt))
+				return
+			}
+			if !c.tpSupportsBinaryOp(lt, op) {
+				if op == TokEqEq || op == TokNotEq {
+					c.errorAt(sp, "invalid operation: "+c.TP.TypeName(lt)+" cannot be compared with "+tokenText(op)+" (add constraint comparable)")
+				} else {
+					c.errorAt(sp, "invalid operation: operator "+tokenText(op)+" not defined on "+c.TP.TypeName(lt))
+				}
+			}
+			return
+		}
+		tpSide := lt
+		other := rt
+		otherEx := c.Prog.Tree.Exprs[eid].Y
+		if c.TP.Types[rt].Kind == TKTypeParam {
+			tpSide = rt
+			other = lt
+			otherEx = c.Prog.Tree.Exprs[eid].X
+		}
+		if c.TP.IsUntyped(other) {
+			if !c.tpUnionAllUntypedFit(other, tpSide) {
+				c.errorAt(sp, "invalid operation: cannot use "+c.TP.TypeName(other)+" constant with "+c.TP.TypeName(tpSide))
+				return
+			}
+			if !c.tpSupportsBinaryOp(tpSide, op) {
+				if op == TokEqEq || op == TokNotEq {
+					c.errorAt(sp, "invalid operation: "+c.TP.TypeName(tpSide)+" cannot be compared with "+tokenText(op)+" (add constraint comparable)")
+				} else {
+					c.errorAt(sp, "invalid operation: operator "+tokenText(op)+" not defined on "+c.TP.TypeName(tpSide))
+				}
+				return
+			}
+			for ui := 0; ui < len(c.TP.Types[tpSide].UnionElems); ui++ {
+				c.checkConstFits(otherEx, c.TP.Types[tpSide].UnionElems[ui])
+			}
+			return
+		}
+		if op == TokEqEq || op == TokNotEq {
+			c.checkEqOperands(sp, op, lt, rt)
+			return
+		}
+		c.errorAt(sp, "invalid operation: mismatched types "+c.TP.TypeName(lt)+" and "+c.TP.TypeName(rt))
+		return
+	}
+	if bl == TInvalid || br == TInvalid {
+		// A struct, pointer, Vec... has no arithmetic or ordering; == and
+		// != are checked with comparability elsewhere (02 P1-6).
+		if lt > TInvalid && rt > TInvalid && op != TokEqEq && op != TokNotEq {
+			bad := lt
+			if bl != TInvalid {
+				bad = rt
+			}
+			c.errorAt(sp, "invalid operation: operator "+tokenText(op)+" not defined on "+c.TP.TypeName(bad))
+		}
+		if lt > TInvalid && rt > TInvalid && (op == TokEqEq || op == TokNotEq) {
+			c.checkEqOperands(sp, op, lt, rt)
+		}
+		return
+	}
+	if c.isConstExpr(eid) && !c.untypedKindClash(lt, rt) {
+		// A constant operation is evaluated exactly here; its errors
+		// (division by zero, negative shift, overflow) are reported (11 S7).
+		c.evalConstExpr(eid, 0)
+	}
+	if op == TokShl || op == TokShr {
+		if !c.TP.IsInt(bl) && bl != TUntypedFloat {
+			c.errorAt(sp, "invalid operation: shifted operand of type "+c.TP.TypeName(lt)+" must be integer")
+		} else if bl == TUntypedFloat {
+			// An untyped float shifts only when it is a whole number (`1.0 << 2`).
+			if fv, _ := c.evalConstExpr(c.Prog.Tree.Exprs[eid].X, 0); fv.Kind == CKFloat && fv.FltVal != float64(int64(fv.FltVal)) {
+				c.errorAt(sp, "invalid operation: shifted operand "+c.Prog.Tree.Exprs[c.Prog.Tree.Exprs[eid].X].Text+" is not an integer")
+			}
+		}
+		if !c.TP.IsInt(br) && br != TUntypedFloat {
+			c.errorAt(sp, "invalid operation: shift count of type "+c.TP.TypeName(rt)+" must be integer")
+		}
+		return
+	}
+	if !c.TP.IsUntyped(lt) && !c.TP.IsUntyped(rt) && lt != rt {
+		c.errorAt(sp, "invalid operation: mismatched types "+c.TP.TypeName(lt)+" and "+c.TP.TypeName(rt))
+		return
+	}
+	if c.untypedKindClash(bl, br) {
+		// 11 S7: `3 + "a"` — kinds of constants that do not combine.
+		c.errorAt(sp, "invalid operation: mismatched kinds "+c.TP.TypeName(lt)+" and "+c.TP.TypeName(rt))
+		return
+	}
+	// An untyped constant operand takes the other operand's type (Go):
+	// it must fit it, as `maxInt/count` does not where int is 32 bits
+	// (04 1.1, docs/spec 33 1.1).
+	if c.TP.IsUntyped(lt) && !c.TP.IsUntyped(rt) && c.isConstExpr(c.Prog.Tree.Exprs[eid].X) {
+		c.checkConstFits(c.Prog.Tree.Exprs[eid].X, rt)
+	} else if c.TP.IsUntyped(rt) && !c.TP.IsUntyped(lt) && c.isConstExpr(c.Prog.Tree.Exprs[eid].Y) {
+		c.checkConstFits(c.Prog.Tree.Exprs[eid].Y, lt)
+	}
+	u := bl
+	if c.TP.IsUntyped(lt) {
+		u = br
+	}
+	isStr := u == TString || u == TUntypedString
+	isBool := u == TBool || u == TUntypedBool
+	isInt := c.TP.IsInt(u)
+	isNum := c.TP.IsNumeric(u) || u == TUntypedFloat || u == TUntypedInt
+	ok := true
+	switch op {
+	case TokPlus:
+		ok = isNum || isStr
+	case TokMinus, TokStar, TokSlash:
+		ok = isNum
+	case TokPercent, TokAmp, TokPipe, TokCaret, TokAmpCaret:
+		ok = isInt
+	case TokAndAnd, TokOrOr:
+		ok = isBool
+	case TokLt, TokLtEq, TokGt, TokGtEq:
+		ok = isNum || isStr
+	}
+	if !ok {
+		c.errorAt(sp, "invalid operation: operator "+tokenText(op)+" not defined on "+c.TP.TypeName(lt))
+		return
+	}
+	if (op == TokSlash || op == TokPercent) && isInt && !c.isConstExpr(eid) && c.isConstExpr(c.Prog.Tree.Exprs[eid].Y) {
+		cv, _ := c.evalConstExpr(c.Prog.Tree.Exprs[eid].Y, 0)
+		if cv.Kind == CKInt && cv.IntVal == 0 && !constIsBig(cv) {
+			c.errorAt(sp, "invalid operation: division by zero")
+		}
+	}
+}
+
+// untypedKindClash: two operand kinds (one at least untyped) that cannot
+// meet: a string or bool with anything not a string or bool (11 S7).
+func (c *const Checker) untypedKindClash(a int, b int) bool {
+	if !c.TP.IsUntyped(a) && !c.TP.IsUntyped(b) {
+		return false
+	}
+	cls := func(t int) int {
+		if t == TString || t == TUntypedString {
+			return 1
+		}
+		if t == TBool || t == TUntypedBool {
+			return 2
+		}
+		if c.TP.IsNumeric(t) || t == TUntypedInt || t == TUntypedFloat {
+			return 3
+		}
+		return 0
+	}
+	ca := cls(a)
+	cb := cls(b)
+	return ca != 0 && cb != 0 && ca != cb
+}
+
+func tokenText(op int) string {
+	switch op {
+	case TokPlus:
+		return "+"
+	case TokMinus:
+		return "-"
+	case TokStar:
+		return "*"
+	case TokSlash:
+		return "/"
+	case TokPercent:
+		return "%"
+	case TokAmp:
+		return "&"
+	case TokPipe:
+		return "|"
+	case TokCaret:
+		return "^"
+	case TokAmpCaret:
+		return "&^"
+	case TokAndAnd:
+		return "&&"
+	case TokOrOr:
+		return "||"
+	case TokLt:
+		return "<"
+	case TokLtEq:
+		return "<="
+	case TokGt:
+		return ">"
+	case TokGtEq:
+		return ">="
+	case TokEqEq:
+		return "=="
+	case TokNotEq:
+		return "!="
+	case TokShl:
+		return "<<"
+	case TokShr:
+		return ">>"
+	}
+	return "operator"
+}
+
+// checkCondition requires a boolean condition (`if`, `for`).
+func (c *Checker) checkCondition(eid int, t int, what string) {
+	if t <= TInvalid || t >= len(c.TP.Types) {
+		return // already reported
+	}
+	if c.TP.Underlying(t) != TBool && t != TUntypedBool {
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "non-boolean condition in "+what)
+	}
+}
+
+// checkArgCount reports a call with the wrong number of arguments.
+func (c *Checker) checkArgCount(eid int, fnID int) {
+	nArgs := len(c.Prog.Tree.Exprs[eid].Args)
+	nParams := len(c.Funcs[fnID].ParamTypes)
+	if nArgs == 1 && nParams > 1 {
+		// `f(g())` where g returns as many values as f takes.
+		at := c.getRes(c.Prog.Tree.Exprs[eid].Args[0]).Type
+		if at > TInvalid && c.TP.Types[at].Kind == TKTuple && len(c.TP.Types[at].Results) == nParams {
+			return
+		}
+	}
+	name := c.Funcs[fnID].Name
+	sp := c.Prog.Tree.Exprs[eid].Span
+	if c.Funcs[fnID].IsVariadic {
+		if nArgs < nParams-1 {
+			c.errorAt(sp, "not enough arguments in call to "+name)
+		}
+		return
+	}
+	if nArgs < nParams {
+		c.errorAt(sp, "not enough arguments in call to "+name)
+	} else if nArgs > nParams {
+		c.errorAt(sp, "too many arguments in call to "+name)
+	}
+}
+
+// checkReturnCount reports a `return` with the wrong number of values.
+func (c *Checker) checkReturnCount(sid int) {
+	nE := len(c.Prog.Tree.Stmts[sid].Exprs)
+	var fn *const FuncInfo = &c.Funcs[c.curFunc]
+	nR := len(fn.ResultTypes)
+	sp := c.Prog.Tree.Stmts[sid].Span
+	if nE == 0 {
+		if nR > 0 && len(fn.ResultLocals) == 0 {
+			c.errorAt(sp, "not enough return values")
+		}
+		return
+	}
+	if nR == 0 {
+		c.errorAt(sp, "too many return values")
+		return
+	}
+	if nE == 1 && nR > 1 {
+		t := c.getRes(c.Prog.Tree.Stmts[sid].Exprs[0]).Type
+		if t <= TInvalid || c.TP.Types[t].Kind != TKTuple || len(c.TP.Types[t].Results) != nR {
+			c.errorAt(sp, "not enough return values")
+		}
+		return
+	}
+	if nE < nR {
+		c.errorAt(sp, "not enough return values")
+	} else if nE > nR {
+		c.errorAt(sp, "too many return values")
+	}
+}
+
+// isTerminating is Go's terminating statement (spec, "Terminating
+// statements"): a function with results must end in one.
+func (c *Checker) isTerminating(sid int) bool {
+	if sid == NoNode {
+		return false
+	}
+	switch c.Prog.Tree.Stmts[sid].Kind {
+	case StReturn:
+		return true
+	case StBranch:
+		return c.Prog.Tree.Stmts[sid].Op == TokGoto
+	case StExpr:
+		return c.callNoReturn(c.Prog.Tree.Stmts[sid].X)
+	case StBlock:
+		n := len(c.Prog.Tree.Stmts[sid].Stmts)
+		return n > 0 && c.isTerminating(c.Prog.Tree.Stmts[sid].Stmts[n-1])
+	case StIf:
+		return c.Prog.Tree.Stmts[sid].Else != NoNode && c.isTerminating(c.Prog.Tree.Stmts[sid].Body) && c.isTerminating(c.Prog.Tree.Stmts[sid].Else)
+	case StConstIf:
+		// Only the branch the constant condition picks is compiled (02 P2-6).
+		if c.Prog.Tree.Stmts[sid].Cond != NoNode {
+			if cv, _ := c.evalConstExpr(c.Prog.Tree.Stmts[sid].Cond, 0); cv.Kind == CKBool {
+				if cv.BoolVal {
+					return c.isTerminating(c.Prog.Tree.Stmts[sid].Body)
+				}
+				return c.Prog.Tree.Stmts[sid].Else != NoNode && c.isTerminating(c.Prog.Tree.Stmts[sid].Else)
+			}
+		}
+		return c.Prog.Tree.Stmts[sid].Else != NoNode && c.isTerminating(c.Prog.Tree.Stmts[sid].Body) && c.isTerminating(c.Prog.Tree.Stmts[sid].Else)
+	case StFor:
+		return c.Prog.Tree.Stmts[sid].Cond == NoNode && !c.hasBreak(c.Prog.Tree.Stmts[sid].Body, "", true)
+	case StLabeled:
+		if c.Prog.Tree.Stmts[sid].Body == NoNode {
+			return false
+		}
+		bid := c.Prog.Tree.Stmts[sid].Body
+		if c.Prog.Tree.Stmts[bid].Kind == StFor {
+			return c.Prog.Tree.Stmts[bid].Cond == NoNode && !c.hasBreak(c.Prog.Tree.Stmts[bid].Body, "", true) && !c.hasBreak(c.Prog.Tree.Stmts[bid].Body, c.Prog.Tree.Stmts[sid].Label, false)
+		}
+		if c.Prog.Tree.Stmts[bid].Kind == StSwitch {
+			return c.isTerminating(bid) && !c.hasBreakInCases(c.Prog.Tree.Stmts[bid], c.Prog.Tree.Stmts[sid].Label)
+		}
+		return c.isTerminating(c.Prog.Tree.Stmts[sid].Body)
+	case StSwitch, StConstSwitch:
+		hasDefault := false
+		// A type switch on an enum names every variant (checkEnumSwitch),
+		// so it is exhaustive like one with a default.
+		// So is a value switch on an enum: it must cover every variant
+		// too, and the code after it is unreachable (06 J8).
+		if c.Prog.Tree.Stmts[sid].X != NoNode && c.Prog.Tree.Stmts[sid].Kind == StSwitch {
+			tt := c.getRes(c.Prog.Tree.Stmts[sid].X).Type
+			if tt > TInvalid && c.TP.Types[tt].Kind == TKPtr {
+				tt = c.TP.Types[tt].Elem
+			}
+			if tt > TInvalid && c.TP.Types[c.TP.Underlying(tt)].Kind == TKEnum {
+				hasDefault = true
+			}
+		}
+		for ccI, ccN := 0, len(c.Prog.Tree.Stmts[sid].Cases); ccI < ccN; ccI++ {
+			if c.Prog.Tree.Stmts[sid].Cases[ccI].IsDefault {
+				hasDefault = true
+			}
+			n := len(c.Prog.Tree.Stmts[sid].Cases[ccI].Body)
+			if n == 0 {
+				return false
+			}
+			lastID := c.Prog.Tree.Stmts[sid].Cases[ccI].Body[n-1]
+			if !(c.Prog.Tree.Stmts[lastID].Kind == StBranch && c.Prog.Tree.Stmts[lastID].Op == TokFallthrough) && !c.isTerminating(lastID) {
+				return false
+			}
+			for bi := 0; bi < n; bi++ {
+				if c.hasBreak(c.Prog.Tree.Stmts[sid].Cases[ccI].Body[bi], "", true) {
+					return false
+				}
+			}
+		}
+		return hasDefault
+	}
+	return false
+}
+
+func (c *const Checker) hasBreakInCases(st StmtNode, label string) bool {
+	for _, cc := range st.Cases {
+		for _, b := range cc.Body {
+			if c.hasBreak(b, label, false) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasBreak reports a `break` in `sid` that leaves the enclosing statement:
+// unlabeled ones not inside a nested loop/switch/select (when `plain`), or
+// ones naming `label`.
+func (c *const Checker) hasBreak(sid int, label string, plain bool) bool {
+	if sid == NoNode {
+		return false
+	}
+	var st *const StmtNode = &c.Prog.Tree.Stmts[sid]
+	if st.Kind == StBranch && st.Op == TokBreak {
+		if st.Label == "" {
+			return plain
+		}
+		return st.Label == label
+	}
+	nested := st.Kind == StFor || st.Kind == StForRange || st.Kind == StSwitch || st.Kind == StConstSwitch
+	innerPlain := plain && !nested
+	for _, x := range st.Stmts {
+		if c.hasBreak(x, label, innerPlain) {
+			return true
+		}
+	}
+	for _, x := range []int{st.Body, st.Else} {
+		if c.hasBreak(x, label, innerPlain) {
+			return true
+		}
+	}
+	for _, cc := range st.Cases {
+		for _, x := range cc.Body {
+			if c.hasBreak(x, label, innerPlain) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkEnumSwitch requires a type switch on an enum to name every variant or
+// have a default.
+func (c *Checker) checkEnumSwitch(sid int, enumT int, covered map[int]bool, hasDefault bool) {
+	if hasDefault {
+		return
+	}
+	missing := Vec[string]{}
+	for i, v := range c.TP.Types[enumT].Variants {
+		if !covered[i] {
+			missing = append(missing, v.Name)
+		}
+	}
+	if len(missing) > 0 {
+		c.errorAt(c.Prog.Tree.Stmts[sid].Span, "switch on enum `"+c.TP.Types[enumT].Name+"` misses "+strings.Join(missing, ", ")+"; add the cases or a default")
+	}
+}
+
+// Branch targets: the loops and switches around the statement being checked.
+type branchTarget struct {
+	Label    string
+	IsLoop   bool
+}
+
+func (c *Checker) pushBranchTarget(label string, isLoop bool) {
+	c.branchTargets = append(c.branchTargets, branchTarget{Label: label, IsLoop: isLoop})
+}
+
+func (c *Checker) popBranchTarget() {
+	n := len(c.branchTargets)
+	kept := Vec[branchTarget]{}
+	for i := 0; i < n-1; i++ {
+		kept = append(kept, c.branchTargets[i])
+	}
+	c.branchTargets = move kept
+}
+
+func (c *Checker) checkBranchStmt(sid int) {
+	var st *const StmtNode = &c.Prog.Tree.Stmts[sid]
+	sp := st.Span
+	switch st.Op {
+	case TokBreak, TokContinue:
+		word := "break"
+		if st.Op == TokContinue {
+			word = "continue"
+		}
+		for i := len(c.branchTargets) - 1; i >= c.branchBase; i-- {
+			t := c.branchTargets[i]
+			if st.Label != "" && t.Label != st.Label {
+				continue
+			}
+			if st.Op == TokContinue && !t.IsLoop {
+				if st.Label != "" {
+					c.errorAt(sp, "invalid continue label "+st.Label)
+					return
+				}
+				continue
+			}
+			return
+		}
+		if st.Label != "" {
+			c.errorAt(sp, "invalid "+word+" label "+st.Label)
+		} else if st.Op == TokBreak {
+			c.errorAt(sp, "break is not in a loop, switch, or select")
+		} else {
+			c.errorAt(sp, "continue is not in a loop")
+		}
+	case TokFallthrough:
+		if sid != c.fallOK {
+			c.errorAt(sp, "fallthrough statement out of place")
+		}
+	case TokGoto:
+		if !c.funcHasLabel(c.Funcs[c.curFunc].Body, st.Label) {
+			c.errorAt(sp, "label "+st.Label+" not defined")
+		}
+	}
+}
+
+func (c *const Checker) funcHasLabel(sid int, label string) bool {
+	if sid == NoNode {
+		return false
+	}
+	var st *const StmtNode = &c.Prog.Tree.Stmts[sid]
+	if st.Kind == StLabeled && st.Label == label {
+		return true
+	}
+	for _, x := range st.Stmts {
+		if c.funcHasLabel(x, label) {
+			return true
+		}
+	}
+	for _, x := range []int{st.Body, st.Else} {
+		if c.funcHasLabel(x, label) {
+			return true
+		}
+	}
+	for _, cc := range st.Cases {
+		for _, x := range cc.Body {
+			if c.funcHasLabel(x, label) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkCompoundAssign: `x op= y` has the operand rules of `x op y`, and the
+// left side must be assignable.
+func (c *Checker) checkCompoundAssign(sid int, lhsID int, rhsID int, lt int, rt int) {
+	op := c.Prog.Tree.Stmts[sid].Op
+	if op < TokPlusEq || op > TokAmpCaretEq {
+		return
+	}
+	bop := op - (TokPlusEq - TokPlus)
+	bl := c.basicKind(lt)
+	br := c.basicKind(rt)
+	sp := c.Prog.Tree.Stmts[sid].Span
+	if lt > TInvalid && c.TP.Types[lt].Kind == TKTypeParam {
+		if !c.tpSupportsBinaryOp(lt, bop) {
+			c.errorAt(sp, "invalid operation: operator "+tokenText(bop)+" not defined on "+c.TP.TypeName(lt))
+			return
+		}
+		if c.TP.IsUntyped(rt) {
+			if !c.tpUnionAllUntypedFit(rt, lt) {
+				c.errorAt(sp, "invalid operation: cannot use "+c.TP.TypeName(rt)+" constant with "+c.TP.TypeName(lt))
+				return
+			}
+			for ui := 0; ui < len(c.TP.Types[lt].UnionElems); ui++ {
+				c.checkConstFits(rhsID, c.TP.Types[lt].UnionElems[ui])
+			}
+			return
+		}
+		if lt != rt {
+			c.errorAt(sp, "invalid operation: mismatched types "+c.TP.TypeName(lt)+" and "+c.TP.TypeName(rt))
+		}
+		return
+	}
+	if bl == TInvalid || br == TInvalid {
+		if lt > TInvalid && rt > TInvalid {
+			bad := lt
+			if bl != TInvalid {
+				bad = rt
+			}
+			c.errorAt(sp, "invalid operation: operator "+tokenText(bop)+" not defined on "+c.TP.TypeName(bad))
+		}
+		return
+	}
+	if !c.TP.IsUntyped(rt) && lt != rt {
+		c.errorAt(sp, "invalid operation: mismatched types "+c.TP.TypeName(lt)+" and "+c.TP.TypeName(rt))
+		return
+	}
+	isStr := bl == TString
+	isInt := c.TP.IsInt(bl)
+	isNum := c.TP.IsNumeric(bl)
+	ok := true
+	switch bop {
+	case TokPlus:
+		ok = isNum || isStr
+	case TokMinus, TokStar, TokSlash:
+		ok = isNum
+	case TokPercent, TokAmp, TokPipe, TokCaret, TokAmpCaret:
+		ok = isInt
+	}
+	if !ok {
+		c.errorAt(sp, "invalid operation: operator "+tokenText(bop)+" not defined on "+c.TP.TypeName(lt))
+		return
+	}
+	if c.TP.IsUntyped(rt) {
+		c.checkConstFits(rhsID, lt)
+	}
+	_ = lhsID
+}
+
+// checkNewVars: `a, b := ...` must declare at least one new variable in
+// the current scope (Go: "no new variables on left side of :=").
+func (c *Checker) checkNewVars(sid int) {
+	if c.Prog.Tree.Stmts[sid].FromVar {
+		// `var a, b = f()` declares every name (07 1.8).
+		for li := 0; li < len(c.Prog.Tree.Stmts[sid].LHS); li++ {
+			lhs := c.Prog.Tree.Stmts[sid].LHS[li]
+			if c.Prog.Tree.Exprs[lhs].Kind != ExIdent || c.Prog.Tree.Exprs[lhs].Text == "_" {
+				continue
+			}
+			name := c.Prog.Tree.Exprs[lhs].Text
+			if _, ok := c.scopes[c.curScope].Vars[name]; ok {
+				c.errorAt(c.Prog.Tree.Exprs[lhs].Span, name+" redeclared in this block")
+			}
+		}
+		return
+	}
+	for _, lhs := range c.Prog.Tree.Stmts[sid].LHS {
+		var e *const ExprNode = &c.Prog.Tree.Exprs[lhs]
+		if e.Kind != ExIdent || e.Text == "_" {
+			continue
+		}
+		if _, ok := c.scopes[c.curScope].Vars[e.Text]; !ok {
+			return
+		}
+	}
+	c.errorAt(c.Prog.Tree.Stmts[sid].Span, "no new variables on left side of :=")
+}
+
+// checkMissingReturn: a function with results must end in a terminating
+// statement.
+func (c *Checker) checkMissingReturn(fnID int) {
+	if c.Funcs[fnID].IsNoReturn {
+		// 15 X2: a @noreturn function has no results and never reaches
+		// its end (one without a body: the extern contract says so).
+		sp := c.Prog.Tree.Decls[c.Funcs[fnID].DeclID].Span
+		if len(c.Funcs[fnID].ResultTypes) > 0 {
+			c.errorAt(sp, "a @noreturn function has no results (15 X2)")
+		}
+		if c.Funcs[fnID].Body != NoNode && !c.isTerminating(c.Funcs[fnID].Body) {
+			c.errorAt(sp, "a @noreturn function must not reach the end of its body: end it with panic, a @noreturn call or an endless loop (15 X2)")
+		}
+		return
+	}
+	if len(c.Funcs[fnID].ResultTypes) == 0 || c.Funcs[fnID].Body == NoNode {
+		return
+	}
+	if !c.isTerminating(c.Funcs[fnID].Body) {
+		c.errorAt(c.Prog.Tree.Stmts[c.Funcs[fnID].Body].Span, "missing return")
+	}
+}
+
+// checkConstAssign: a constant is not assignable.
+func (c *Checker) checkConstAssign(lhsID int) {
+	for lhsID != NoNode && c.Prog.Tree.Exprs[lhsID].Kind == ExParen {
+		lhsID = c.Prog.Tree.Exprs[lhsID].X
+	}
+	if lhsID == NoNode {
+		return
+	}
+	if c.Prog.Tree.Exprs[lhsID].Kind == ExIdent && c.getRes(lhsID).Kind == ResConst && c.Prog.Tree.Exprs[lhsID].Text != "_" {
+		c.errorAt(c.Prog.Tree.Exprs[lhsID].Span, "cannot assign to "+c.Prog.Tree.Exprs[lhsID].Text+" (neither addressable nor a map index expression)")
+	}
+}
+
+// hasMethods reports whether type t declares any method.
+func (c *const Checker) hasMethods(t int) bool {
+	return c.HasMethods[t]
+}
+
+// unparenExpr strips parentheses.
+func (c *const Checker) unparenExpr(eid int) int {
+	for eid != NoNode && c.Prog.Tree.Exprs[eid].Kind == ExParen {
+		eid = c.Prog.Tree.Exprs[eid].X
+	}
+	return eid
+}
+
+// checkCommaOkIndex checks `v, ok := x[k]` (17 Z8): x is a map; with v
+// not `_`, V is copyable and has a zero value.
+func (c *Checker) checkCommaOkIndex(rhsID int, vt int, blank0 bool) {
+	bt := c.getRes(rhsID).ExtraID
+	if bt <= TInvalid || c.TP.Types[bt].Kind != TKMap {
+		c.errorAt(c.Prog.Tree.Exprs[rhsID].Span, "comma-ok is only for a map index: v, ok := m[k] (17 Z8)")
+		return
+	}
+	if blank0 || vt <= TInvalid {
+		return
+	}
+	if c.TP.OwnsResource(vt) || !c.TP.HasZero(vt) {
+		c.errorAt(c.Prog.Tree.Exprs[rhsID].Span, "v, ok := m[k] copies the value, and "+c.TP.TypeName(vt)+" is not copyable or has no zero value: write _, ok := m[k], or look it up with p := &m[k] (17 Z8)")
+	}
+}
+
+// checkAddrOfMapPart rejects `&m[k].f`, `&m[k][i]` (17 Z6): look the entry
+// up first (`p := &m[k]`), then take `&p.f`.
+func (c *Checker) checkAddrOfMapPart(xid int) {
+	e := c.unparenExpr(xid)
+	if e == NoNode || c.Prog.Tree.Exprs[e].Kind != ExSelector && c.Prog.Tree.Exprs[e].Kind != ExIndex {
+		return
+	}
+	if c.pathRootIsMapElem(c.Prog.Tree.Exprs[e].X) {
+		c.errorAt(c.Prog.Tree.Exprs[xid].Span, "cannot take the address of part of a map entry: look it up first, p := &m[k], then &p.f (17 Z6)")
+	}
+}
+
+// isMapIndex reports a map index expression m[k] (m possibly a pointer).
+func (c *const Checker) isMapIndex(e int) bool {
+	if c.Prog.Tree.Exprs[e].Kind != ExIndex {
+		return false
+	}
+	bt := c.getRes(c.unparenExpr(c.Prog.Tree.Exprs[e].X)).Type
+	if bt <= TInvalid {
+		return false
+	}
+	if c.TP.Types[bt].Kind == TKPtr {
+		bt = c.TP.Types[bt].Elem
+	}
+	return c.TP.Types[c.TP.Underlying(bt)].Kind == TKMap
+}
+
+// pathRootIsMapElem reports a place expression whose root, after its
+// trailing .f and [i] in place (not through a pointer, Box or view), is a
+// map element m[k] (17 Z4).
+func (c *const Checker) pathRootIsMapElem(eid int) bool {
+	e := c.unparenExpr(eid)
+	for depth := 0; e != NoNode && depth < 64; depth++ {
+		if c.isMapIndex(e) {
+			return true
+		}
+		k := c.Prog.Tree.Exprs[e].Kind
+		if k != ExSelector && k != ExIndex {
+			return false
+		}
+		base := c.unparenExpr(c.Prog.Tree.Exprs[e].X)
+		bt := c.getRes(base).Type
+		if bt <= TInvalid {
+			return false
+		}
+		bk := c.TP.Types[c.TP.Underlying(bt)].Kind
+		if bk == TKPtr || bk == TKBox || bk == TKSlice {
+			return false // the path leaves the map through a pointer
+		}
+		e = base
+	}
+	return false
+}
+
+// checkNilCompare: `x == nil` needs x to be a ?T or an error (17 Z1).
+func (c *Checker) checkNilCompare(eid int, operand int, other int) {
+	if c.getRes(c.unparenExpr(operand)).Narrowed {
+		return // a ?T seen narrowed where the test is checked again
+	}
+	if other <= TInvalid || other == TError || other == TUntypedNil || other == TAny || c.TP.Types[c.TP.Underlying(other)].Kind == TKOpt {
+		return
+	}
+	if c.TP.Underlying(other) == TError {
+		return
+	}
+	hint := ""
+	if c.TP.Types[c.TP.Underlying(other)].Kind == TKUnsafePtr {
+		hint = ": test p.IsNil()"
+	}
+	k := c.TP.Types[c.TP.Underlying(other)].Kind
+	if k == TKMap || k == TKVec || k == TKSlice || other == TString {
+		hint = ": test len(x) == 0"
+	}
+	c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot compare "+c.TP.TypeName(other)+" with nil: nil belongs only to ?T and error (17 Z1)"+hint)
+}
+
+// isPlaceExpr: e names storage (a variable, a field or element of one, a
+// dereference), not a temporary value (04 G7).
+// checkFuncValueSources: a named function used as a function value has
+// the borrow sources the function type's elision gives (12 2.7, 15 2.5):
+// `from err` on an error parameter, or a `from` naming a parameter the type
+// does not borrow from, would let a call through the value drop the
+// argument while the result still points into it.
+func (c *Checker) checkFuncValueSources(eid int, to int) {
+	e := c.unparenExpr(eid)
+	if e == NoNode {
+		return
+	}
+	r := c.getRes(e)
+	if r.Kind != ResFunc || r.TargetID < 0 || r.TargetID >= len(c.Funcs) {
+		return
+	}
+	tt := c.optBase(to)
+	if tt <= TInvalid || c.TP.Types[c.TP.Underlying(tt)].Kind != TKFunc {
+		return
+	}
+	var fn *const FuncInfo = &c.Funcs[r.TargetID]
+	if len(fn.FromParams) == 0 || fn.RecvType != TInvalid {
+		return
+	}
+	cand := ""
+	for pi := 0; pi < len(fn.ParamTypes) && pi < len(fn.ParamNames); pi++ {
+		pt := fn.ParamTypes[pi]
+		if !c.isOwnedType(pt) && c.TP.Types[c.TP.Underlying(pt)].Kind != TKFunc {
+			cand = fn.ParamNames[pi]
+		}
+	}
+	for fi := 0; fi < len(fn.FromParams); fi++ {
+		if fn.FromParams[fi] != cand {
+			c.errorAt(c.Prog.Tree.Exprs[eid].Span, fn.Name+"'s result borrows from "+fn.FromParams[fi]+", but a call through "+c.TP.TypeName(to)+" borrows its result from "+ifEmpty(cand, "no parameter")+" (12 2.7, 15 2.5)")
+			return
+		}
+	}
+}
+
+func ifEmpty(s string, alt string) string {
+	if s == "" {
+		return alt
+	}
+	return s
+}
+
+// checkTempIfaceBorrow: a temporary is borrowed as *I or *const I only as
+// a call's argument (23 2.5); in an initialization, assignment, return or
+// composite literal it would dangle as soon as the statement ends.
+func (c *Checker) checkTempIfaceBorrow(eid int, from int, to int, ctx string) {
+	tb := c.optBase(to)
+	if tb <= TInvalid || c.TP.Types[c.TP.Underlying(tb)].Kind != TKPtr || !c.isDynIface(c.TP.Types[c.TP.Underlying(tb)].Elem) {
+		return
+	}
+	fb := c.optBase(from)
+	if fb <= TInvalid || c.TP.Types[c.TP.Underlying(fb)].Kind != TKPtr || c.isDynIface(c.TP.Types[c.TP.Underlying(fb)].Elem) {
+		return
+	}
+	e := c.unparenExpr(eid)
+	if e == NoNode || c.Prog.Tree.Exprs[e].Kind != ExUnary || c.Prog.Tree.Exprs[e].Op != TokAmp || c.isPlaceExpr(c.Prog.Tree.Exprs[e].X) {
+		return
+	}
+	n := c.TP.TypeName(c.TP.Types[c.TP.Underlying(tb)].Elem)
+	c.errorAt(c.Prog.Tree.Exprs[eid].Span, "a temporary is borrowed as "+c.TP.TypeName(tb)+" only as a call's argument, not in "+ctx+": assign it to a variable first, or write new(...) for a Box["+n+"] (23 2.5)")
+}
+
+func (c *const Checker) isPlaceExpr(eid int) bool {
+	e := c.unparenExpr(eid)
+	if e == NoNode {
+		return false
+	}
+	switch c.Prog.Tree.Exprs[e].Kind {
+	case ExIdent:
+		k := c.getRes(e).Kind
+		return k == ResLocal || k == ResGlobal
+	case ExSelector:
+		r := c.getRes(e)
+		if r.Kind == ResGlobal {
+			return true
+		}
+		if r.Kind != ResField && r.Kind != ResCppField {
+			return false
+		}
+		if r.AutoDeref {
+			return true
+		}
+		return c.isPlaceExpr(c.Prog.Tree.Exprs[e].X)
+	case ExIndex:
+		bt := c.getRes(c.unparenExpr(c.Prog.Tree.Exprs[e].X)).Type
+		if bt > TInvalid {
+			k := c.TP.Types[c.TP.Underlying(bt)].Kind
+			if k == TKPtr || k == TKSlice || k == TKMap {
+				return true
+			}
+		}
+		return c.isPlaceExpr(c.Prog.Tree.Exprs[e].X)
+	case ExUnary:
+		return c.Prog.Tree.Exprs[e].Op == TokStar
+	case ExUnsafe:
+		return c.isPlaceExpr(c.Prog.Tree.Exprs[e].X)
+	}
+	return false
+}
+
+// ---- narrowing invalidation (08 L4) ----------------------------------------
+
+// textPath is a place expression as a path of names ("u.n", "p.*"), or "".
+func (c *const Checker) textPath(eid int) string {
+	if eid == NoNode {
+		return ""
+	}
+	var e *const ExprNode = &c.Prog.Tree.Exprs[eid]
+	switch e.Kind {
+	case ExIdent:
+		return e.Text
+	case ExParen, ExUnsafe:
+		return c.textPath(e.X)
+	case ExSelector:
+		if b := c.textPath(e.X); b != "" {
+			return b + "." + e.Text
+		}
+	case ExIndex, ExSlice:
+		if b := c.textPath(e.X); b != "" {
+			return b + ".[]"
+		}
+	case ExUnary:
+		if e.Op == TokStar {
+			if b := c.textPath(e.X); b != "" {
+				return b + ".*"
+			}
+		}
+	}
+	return ""
+}
+
+// writtenPathsExpr adds the places expression eid may change: `&x`, `x[:]`,
+// `move x`, and everything a function literal in it assigns.
+func (c *const Checker) writtenPathsExpr(eid int, out *map[string]bool) {
+	if eid == NoNode {
+		return
+	}
+	var e *const ExprNode = &c.Prog.Tree.Exprs[eid]
+	if e.MoveExpr {
+		if n := c.textPath(eid); n != "" {
+			(*out)[n] = true
+		}
+	}
+	if e.Kind == ExUnary && e.Op == TokAmp || e.Kind == ExSlice {
+		if n := c.textPath(e.X); n != "" {
+			(*out)[n] = true
+		}
+	}
+	if e.Kind == ExFuncLit {
+		c.writtenPathsStmt(e.Body, out)
+		return
+	}
+	c.writtenPathsExpr(e.X, out)
+	c.writtenPathsExpr(e.Y, out)
+	c.writtenPathsExpr(e.Z, out)
+	for i := 0; i < len(e.Args); i++ {
+		c.writtenPathsExpr(e.Args[i], out)
+	}
+}
+
+// writtenPathsStmt adds the places statement sid may change.
+func (c *const Checker) writtenPathsStmt(sid int, out *map[string]bool) {
+	if sid == NoNode {
+		return
+	}
+	var st *const StmtNode = &c.Prog.Tree.Stmts[sid]
+	if st.Kind == StAssign {
+		for i := 0; i < len(st.LHS); i++ {
+			if n := c.textPath(st.LHS[i]); n != "" {
+				(*out)[n] = true
+			}
+		}
+	}
+	if st.Kind == StIncDec {
+		if n := c.textPath(st.X); n != "" {
+			(*out)[n] = true
+		}
+	}
+	for i := 0; i < len(st.LHS); i++ {
+		c.writtenPathsExpr(st.LHS[i], out)
+	}
+	for i := 0; i < len(st.RHS); i++ {
+		c.writtenPathsExpr(st.RHS[i], out)
+	}
+	for i := 0; i < len(st.Exprs); i++ {
+		c.writtenPathsExpr(st.Exprs[i], out)
+	}
+	c.writtenPathsExpr(st.X, out)
+	c.writtenPathsExpr(st.Cond, out)
+	c.writtenPathsStmt(st.Init, out)
+	c.writtenPathsStmt(st.Post, out)
+	c.writtenPathsStmt(st.Body, out)
+	c.writtenPathsStmt(st.Else, out)
+	for i := 0; i < len(st.Stmts); i++ {
+		c.writtenPathsStmt(st.Stmts[i], out)
+	}
+	for ci := 0; ci < len(st.Cases); ci++ {
+		for i := 0; i < len(st.Cases[ci].Exprs); i++ {
+			c.writtenPathsExpr(st.Cases[ci].Exprs[i], out)
+		}
+		for i := 0; i < len(st.Cases[ci].Body); i++ {
+			c.writtenPathsStmt(st.Cases[ci].Body[i], out)
+		}
+	}
+	if st.Kind == StDecl && st.DeclID != NoNode {
+		for i := 0; i < len(c.Prog.Tree.Decls[st.DeclID].Values); i++ {
+			c.writtenPathsExpr(c.Prog.Tree.Decls[st.DeclID].Values[i], out)
+		}
+	}
+}
+
+// keyText is a narrowing path key with its root local spelled by name.
+func (c *const Checker) keyText(key string) string {
+	root := key
+	rest := ""
+	if i := strings.Index(key, "."); i >= 0 {
+		root = key[:i]
+		rest = key[i:]
+	}
+	if len(root) > 1 && root[0] == 'L' && c.curFunc >= 0 {
+		if id, err := strconv.Atoi(root[1:]); err == nil && id >= 0 && id < len(c.Funcs[c.curFunc].Locals) {
+			return c.Funcs[c.curFunc].Locals[id].Name + rest
+		}
+	}
+	return key
+}
+
+// clearNarrowedPaths ends every narrowing of one of paths or a place under
+// it, in every enclosing scope (a loop's back edge, a closure that assigns
+// a captured variable, 08 L4).
+func (c *Checker) clearNarrowedPaths(paths *const map[string]bool) {
+	if len(*paths) == 0 {
+		return
+	}
+	for w, _ := range *paths {
+		if !strings.Contains(w, ".") {
+			if lid := c.lookupLocal(w); lid >= 0 {
+				c.credTouched(lid)
+			}
+		}
+	}
+	for sc := c.curScope; sc >= 0; sc = c.scopes[sc].Parent {
+		keys := Vec[string]{}
+		for k, v := range c.scopes[sc].Narrowed {
+			if !v {
+				continue
+			}
+			kt := c.keyText(k)
+			for w, _ := range *paths {
+				if kt == w || strings.HasPrefix(kt, w+".") {
+					keys = append(keys, k)
+					break
+				}
+			}
+		}
+		for i := 0; i < len(keys); i++ {
+			c.scopes[sc].Narrowed[keys[i]] = false
+		}
+		if c.scopes[sc].Parent == sc {
+			break
+		}
+	}
+}
+
+// clearNarrowedUnder ends the narrowing of the paths strictly under path
+// (path.f, path.f.g): its value may be changed in place (08 L4 rule 2).
+func (c *Checker) clearNarrowedUnder(path string) {
+	if path == "" {
+		return
+	}
+	c.narrowLog = append(c.narrowLog, ">"+path)
+	for sc := c.curScope; sc >= 0; sc = c.scopes[sc].Parent {
+		keys := Vec[string]{}
+		for k, v := range c.scopes[sc].Narrowed {
+			if v && strings.HasPrefix(k, path+".") {
+				keys = append(keys, k)
+			}
+		}
+		for i := 0; i < len(keys); i++ {
+			c.scopes[sc].Narrowed[keys[i]] = false
+		}
+		if c.scopes[sc].Parent == sc {
+			break
+		}
+	}
+}
+
+// checkEqOperands: == and != on operands that are not numbers, strings or
+// bools (24 AE3). Both have the same type, except `*T` with `*const T` and
+// `?T` with `T` (08 L2); the type must be comparable.
+func (c *Checker) checkEqOperands(sp Span, op int, lt int, rt int) {
+	if c.TP.IsUntyped(lt) || c.TP.IsUntyped(rt) {
+		// A constant against ?T of a basic type (`o == 3`, 08 L2).
+		other := lt
+		if c.TP.IsUntyped(lt) {
+			other = rt
+		}
+		if c.TP.Types[c.TP.Underlying(other)].Kind == TKOpt {
+			other = c.TP.Types[c.TP.Underlying(other)].Elem
+		}
+		if c.basicKind(other) == TInvalid {
+			c.errorAt(sp, "invalid operation: mismatched types "+c.TP.TypeName(lt)+" and "+c.TP.TypeName(rt)+" (24 AE3)")
+		}
+		return
+	}
+	same := lt == rt
+	t := lt
+	if !same {
+		lk := c.TP.Types[lt].Kind
+		rk := c.TP.Types[rt].Kind
+		if lk == TKPtr && rk == TKPtr && c.TP.Types[lt].Elem == c.TP.Types[rt].Elem {
+			same = true
+		} else if lk == TKOpt && c.TP.Types[lt].Elem == rt {
+			same = true
+		} else if rk == TKOpt && c.TP.Types[rt].Elem == lt {
+			same, t = true, rt
+		}
+	}
+	if !same {
+		c.errorAt(sp, "invalid operation: mismatched types "+c.TP.TypeName(lt)+" and "+c.TP.TypeName(rt)+" (24 AE3)")
+		return
+	}
+	if !c.TP.Comparable(t) {
+		if c.TP.Types[t].Kind == TKTypeParam {
+			c.errorAt(sp, "invalid operation: "+c.TP.TypeName(t)+" cannot be compared with == (add constraint comparable)")
+		} else {
+			c.errorAt(sp, "invalid operation: "+c.TP.TypeName(t)+" cannot be compared with == (24 AE3)")
+		}
+	}
+}
+
+// exprShort: the source text of a simple expression (a name, a selector),
+// else "v", for hints.
+func (c *const Checker) exprShort(eid int) string {
+	x := c.unparenExpr(eid)
+	switch c.Prog.Tree.Exprs[x].Kind {
+	case ExIdent:
+		return c.Prog.Tree.Exprs[x].Text
+	case ExSelector:
+		if b := c.Prog.Tree.Exprs[x].X; c.Prog.Tree.Exprs[b].Kind == ExIdent {
+			return c.Prog.Tree.Exprs[b].Text + "." + c.Prog.Tree.Exprs[x].Text
+		}
+	}
+	return "v"
+}
+
+// ---- conditional results (17 Z10) -------------------------------------------
+//
+// A result before the final error whose type has no zero value has a value
+// only when the error is nil. The facts are narrowing keys: "=nil:L<e>" (the
+// error local e is nil here), "=nn:L<e>" (it is not), "=ok:L<v>" (the
+// conditional local v is confirmed), "=brk:L<v>" (its error was reassigned
+// before the check: it can never be confirmed).
+
+// condResults gives, for a multi-value call type rt, whether each result is
+// conditional; nil when the list does not end in error.
+func (c *const Checker) condResults(rt int) Vec[bool] {
+	out := Vec[bool]{}
+	if rt <= TInvalid || c.TP.Types[rt].Kind != TKTuple {
+		return out
+	}
+	n := len(c.TP.Types[rt].Results)
+	if n < 2 || c.TP.Types[rt].Results[n-1] != TError {
+		return out
+	}
+	any := false
+	for i := 0; i < n; i++ {
+		cond := i < n-1 && !c.TP.HasZero(c.TP.Types[rt].Results[i])
+		any = any || cond
+		out = append(out, cond)
+	}
+	if !any {
+		return Vec[bool]{}
+	}
+	return out
+}
+
+func (c *const Checker) localOfLHS(eid int) int {
+	if c.Prog.Tree.Exprs[eid].Kind != ExIdent || c.Prog.Tree.Exprs[eid].Text == "_" {
+		return -1
+	}
+	if r := c.getRes(eid); r.Kind == ResLocal {
+		return r.TargetID
+	}
+	return -1
+}
+
+// condResultBind checks `v, err := f()` / `v, err = f()` where f has
+// conditional results, and makes each bound v unconfirmed with err as its
+// credential.
+func (c *Checker) condResultBind(sid int, rt int) {
+	conds := c.condResults(rt)
+	n := len(conds)
+	if n == 0 || len(c.Prog.Tree.Stmts[sid].LHS) != n {
+		return
+	}
+	errLHS := c.Prog.Tree.Stmts[sid].LHS[n-1]
+	errBlank := c.Prog.Tree.Exprs[errLHS].Kind == ExIdent && c.Prog.Tree.Exprs[errLHS].Text == "_"
+	errLid := c.localOfLHS(errLHS)
+	// err is assigned once here, for every result it confirms: the
+	// assignment breaks only older facts (17 Z10).
+	if errLid >= 0 {
+		c.credTouched(errLid)
+	}
+	for i := 0; i < n-1; i++ {
+		if !conds[i] {
+			continue
+		}
+		lhs := c.Prog.Tree.Stmts[sid].LHS[i]
+		if c.Prog.Tree.Exprs[lhs].Kind == ExIdent && c.Prog.Tree.Exprs[lhs].Text == "_" {
+			continue
+		}
+		vl := c.localOfLHS(lhs)
+		tn := c.TP.TypeName(c.TP.Types[rt].Results[i])
+		if vl < 0 {
+			c.errorAt(c.Prog.Tree.Exprs[lhs].Span, "a conditional result can be bound only to a local variable or _: "+tn+" has no zero value, so the result has no value when the error is not nil (17 Z10)")
+			continue
+		}
+		if errBlank {
+			c.errorAt(c.Prog.Tree.Exprs[errLHS].Span, "the error of a conditional result cannot be discarded: "+c.Funcs[c.curFunc].Locals[vl].Name+" ("+tn+") has a value only when the error is nil; bind the error and check it (17 Z10)")
+			continue
+		}
+		if errLid < 0 {
+			c.errorAt(c.Prog.Tree.Exprs[errLHS].Span, "the error of a conditional result must be bound to a local variable (17 Z10)")
+			continue
+		}
+		c.addCondLocal(vl, errLid)
+	}
+}
+
+// rejectCondSpread: `g(f())` with f's conditional results (17 Z10).
+func (c *Checker) rejectCondSpread(ax int, at int) {
+	if len(c.condResults(at)) > 0 {
+		c.errorAt(c.Prog.Tree.Exprs[ax].Span, "a call with conditional results cannot fill another call's arguments: bind them and check the error first (17 Z10)")
+	}
+}
+
+func (c *Checker) addCondLocal(v int, cred int) {
+	if c.curFunc < 0 {
+		return
+	}
+	found := false
+	if p := &c.condLocals[c.curFunc]; p != nil {
+		for i := 0; i+1 < len(p); i += 2 {
+			if p[i] == v {
+				p[i+1] = cred
+				found = true
+				break
+			}
+		}
+		if !found {
+			p.push(v)
+			p.push(cred)
+			found = true
+		}
+	}
+	if !found {
+		c.condLocals[c.curFunc] = Vec[int]{v, cred}
+	}
+	c.setKeyAll("=ok:L"+strconv.Itoa(v), false)
+	c.setKeyAll("=brk:L"+strconv.Itoa(v), false)
+}
+
+func (c *Checker) condCredOf(lid int) int {
+	if c.curFunc < 0 {
+		return -1
+	}
+	if p := &c.condLocals[c.curFunc]; p != nil {
+		for i := 0; i+1 < len(p); i += 2 {
+			if p[i] == lid {
+				return p[i+1]
+			}
+		}
+	}
+	return -1
+}
+
+// setKeyAll sets a fact in this scope and every enclosing one.
+// leaveScopeFacts: popScope carries the "=brk:" facts of the scope it
+// leaves to the enclosing one, unless the scope's code always exits.
+func (c *Checker) leaveScopeFacts(sc int) {
+	exiting := c.exitingScope
+	c.exitingScope = false
+	parent := c.scopes[sc].Parent
+	if exiting || !c.brkSeen || parent < 0 || parent == sc {
+		return
+	}
+	keys := Vec[string]{}
+	for k, v := range c.scopes[sc].Narrowed {
+		if v && strings.HasPrefix(k, "=brk:") {
+			keys.push(k)
+		}
+	}
+	for i := 0; i < len(keys); i++ {
+		c.scopes[parent].Narrowed[keys[i]] = true
+	}
+}
+
+func (c *Checker) setKeyAll(key string, val bool) {
+	for sc := c.curScope; sc >= 0; sc = c.scopes[sc].Parent {
+		c.scopes[sc].Narrowed[key] = val
+		if c.scopes[sc].Parent == sc {
+			break
+		}
+	}
+}
+
+func (c *Checker) setFacts(keys Vec[string]) {
+	for i := 0; i < len(keys); i++ {
+		c.setNarrowed(keys[i], true)
+	}
+}
+
+// credTouched: local lid is about to be reassigned or borrowed writably.
+// A conditional result whose credential it is gets confirmed for good if
+// lid is known nil here, and can never be confirmed otherwise.
+func (c *Checker) credTouched(lid int) {
+	if c.curFunc < 0 {
+		return
+	}
+	es := strconv.Itoa(lid)
+	vars := Vec[int]{}
+	if p := &c.condLocals[c.curFunc]; p != nil {
+		for i := 0; i+1 < len(p); i += 2 {
+			if p[i+1] == lid {
+				vars.push(p[i])
+			}
+		}
+	}
+	if len(vars) > 0 {
+		okNil := c.isNarrowed("=nil:L" + es)
+		for i := 0; i < len(vars); i++ {
+			vs := strconv.Itoa(vars[i])
+			if c.isNarrowed("=ok:L" + vs) {
+				continue
+			}
+			if okNil && !c.isNarrowed("=brk:L"+vs) {
+				// Confirmed in every scope up to the one where the
+				// error is known nil: each path through it confirms.
+				for sc := c.curScope; sc >= 0; sc = c.scopes[sc].Parent {
+					c.scopes[sc].Narrowed["=ok:L"+vs] = true
+					if held, ok := c.scopes[sc].Narrowed["=nil:L"+es]; ok && held || c.scopes[sc].Parent == sc {
+						break
+					}
+				}
+			} else {
+				// Reaches the code after this block unless the block
+				// always exits (popScope, exitingScope).
+				c.setNarrowed("=brk:L"+vs, true)
+				c.brkSeen = true
+			}
+		}
+	}
+	for sc := c.curScope; sc >= 0; sc = c.scopes[sc].Parent {
+		if _, ok := c.scopes[sc].Narrowed["=nil:L"+es]; ok {
+			c.scopes[sc].Narrowed["=nil:L"+es] = false
+		}
+		if _, ok := c.scopes[sc].Narrowed["=nn:L"+es]; ok {
+			c.scopes[sc].Narrowed["=nn:L"+es] = false
+		}
+		if c.scopes[sc].Parent == sc {
+			break
+		}
+	}
+}
+
+// condAssigned: a whole assignment to a conditional local gives it a value.
+func (c *Checker) condAssigned(lhsID int) {
+	if lid := c.localOfLHS(lhsID); lid >= 0 && c.condCredOf(lid) >= 0 {
+		c.setNarrowed("=ok:L"+strconv.Itoa(lid), true)
+	}
+}
+
+// checkCondUse reports a use of an unconfirmed conditional result.
+func (c *Checker) checkCondUse(eid int, lid int) {
+	cred := c.condCredOf(lid)
+	if cred < 0 {
+		return
+	}
+	vs := strconv.Itoa(lid)
+	if c.isNarrowed("=ok:L" + vs) {
+		return
+	}
+	broken := c.isNarrowed("=brk:L" + vs)
+	if !broken && c.isNarrowed("=nil:L"+strconv.Itoa(cred)) {
+		return
+	}
+	name := c.Funcs[c.curFunc].Locals[lid].Name
+	en := c.Funcs[c.curFunc].Locals[cred].Name
+	if broken {
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, name+" can no longer be confirmed: "+en+" was assigned again before it was checked (17 Z10)")
+		return
+	}
+	c.errorAt(c.Prog.Tree.Exprs[eid].Span, name+" is a conditional result: it has a value only when "+en+" == nil; check "+en+" before using it (17 Z10)")
+}
+
+// errNilFacts gives the facts about error locals that hold when cond is
+// truth: `e == nil` / `e != nil` and their combinations by !, && and ||
+// (08 L4's table).
+func (c *const Checker) errNilFacts(cond int, truth bool) Vec[string] {
+	out := Vec[string]{}
+	if cond == NoNode {
+		return out
+	}
+	k := c.Prog.Tree.Exprs[cond].Kind
+	if k == ExParen {
+		return c.errNilFacts(c.Prog.Tree.Exprs[cond].X, truth)
+	}
+	if k == ExUnary && c.Prog.Tree.Exprs[cond].Op == TokBang {
+		return c.errNilFacts(c.Prog.Tree.Exprs[cond].X, !truth)
+	}
+	if k != ExBinary {
+		return out
+	}
+	op := c.Prog.Tree.Exprs[cond].Op
+	lx := c.Prog.Tree.Exprs[cond].X
+	rx := c.Prog.Tree.Exprs[cond].Y
+	if op == TokAndAnd || op == TokOrOr {
+		a := c.errNilFacts(lx, truth)
+		b := c.errNilFacts(rx, truth)
+		if (op == TokAndAnd) == truth {
+			for i := 0; i < len(a); i++ {
+				out.push(a[i])
+			}
+			for i := 0; i < len(b); i++ {
+				out.push(b[i])
+			}
+		} else {
+			for i := 0; i < len(a); i++ {
+				for j := 0; j < len(b); j++ {
+					if a[i] == b[j] {
+						out.push(a[i])
+						break
+					}
+				}
+			}
+		}
+		return out
+	}
+	if op != TokEqEq && op != TokNotEq {
+		return out
+	}
+	x := NoNode
+	if c.Prog.Tree.Exprs[rx].Kind == ExIdent && c.Prog.Tree.Exprs[rx].Text == "nil" {
+		x = lx
+	} else if c.Prog.Tree.Exprs[lx].Kind == ExIdent && c.Prog.Tree.Exprs[lx].Text == "nil" {
+		x = rx
+	}
+	for x != NoNode && c.Prog.Tree.Exprs[x].Kind == ExParen {
+		x = c.Prog.Tree.Exprs[x].X
+	}
+	if x == NoNode || c.Prog.Tree.Exprs[x].Kind != ExIdent || c.getRes(x).Type != TError {
+		return out
+	}
+	// The variable the condition tested, not what the name means where
+	// the facts are applied (`if err := f(); err != nil { return }`).
+	lid := -1
+	if r := c.getRes(x); r.Kind == ResLocal {
+		lid = r.TargetID
+	} else {
+		lid = c.lookupLocal(c.Prog.Tree.Exprs[x].Text)
+	}
+	if lid < 0 {
+		return out
+	}
+	if (op == TokEqEq) == truth {
+		out.push("=nil:L" + strconv.Itoa(lid))
+	} else {
+		out.push("=nn:L" + strconv.Itoa(lid))
+	}
+	return out
+}
+
+// errKnownNonNil: the error operand of `return _, e` is known not nil.
+func (c *const Checker) errKnownNonNil(eid int) bool {
+	for eid != NoNode && c.Prog.Tree.Exprs[eid].Kind == ExParen {
+		eid = c.Prog.Tree.Exprs[eid].X
+	}
+	if eid == NoNode || c.Prog.Tree.Exprs[eid].Kind != ExIdent {
+		return false
+	}
+	lid := c.lookupLocal(c.Prog.Tree.Exprs[eid].Text)
+	return lid >= 0 && c.isNarrowed("=nn:L"+strconv.Itoa(lid))
+}
+
+// ---- C function pointers and exports (21 AC1, AC2, AC4, AC5) ---------------
+
+// leakableElem: why Box[t] cannot be turned into a raw pointer and back, or
+// "". A Box of an interface or a function is two words, not one pointer.
+func (c *const Checker) leakableElem(t int) string {
+	u := c.TP.Underlying(t)
+	if u <= TInvalid {
+		return ""
+	}
+	if k := c.TP.Types[u].Kind; k == TKIface || k == TKFunc {
+		return "a Box of an interface or a function is not a single pointer"
+	}
+	return ""
+}
+
+// cCallbackSigProblem: why function fid cannot be called from C, or "".
+func (c *const Checker) cCallbackSigProblem(fid int) string {
+	return c.cCallbackSigProblem2(fid, false)
+}
+
+// cCallbackSigProblem2: with methodExpr, fid is the method of a method
+// expression `T.M` (31 1.2), its receiver C's first argument: a pointer, or
+// a scalar value.
+func (c *const Checker) cCallbackSigProblem2(fid int, methodExpr bool) string {
+	var fn *const FuncInfo = &c.Funcs[fid]
+	if fn.RecvType != TInvalid {
+		if !methodExpr {
+			return "a method cannot be called from C: name it as the method expression T.M"
+		}
+		if fn.DeclID >= 0 && fn.DeclID < len(c.Prog.Tree.Decls) && c.Prog.Tree.Decls[fn.DeclID].RecvMove {
+			return "its receiver is a move receiver"
+		}
+		if why := c.externTypeProblem(fn.RecvType, true); why != "" {
+			return "receiver of type " + c.TP.TypeName(fn.RecvType) + ": " + why
+		}
+	}
+	if (len(fn.TypeParams) > 0 || fn.IsGeneric) && !fn.IsMono {
+		return "it has type parameters: name an instance, f[int]"
+	}
+	if fn.IsVariadic {
+		return "it is variadic"
+	}
+	if fn.ExternSym != "" {
+		return "it is itself a C function"
+	}
+	for pi := 0; pi < len(fn.ParamTypes); pi++ {
+		pt := fn.ParamTypes[pi]
+		if pi < len(fn.ParamIsVar) && fn.ParamIsVar[pi] != 0 {
+			return "parameter " + strconv.Itoa(pi+1) + " is a move parameter"
+		}
+		if c.TP.Types[c.TP.Underlying(pt)].Kind == TKSlice {
+			// C passes it as a pointer and a size_t length (31 1.1).
+			if !c.isCLayout(c.TP.Types[c.TP.Underlying(pt)].Elem, 0) {
+				return "parameter " + strconv.Itoa(pi+1) + " of type " + c.TP.TypeName(pt) + ": its elements do not have C layout"
+			}
+			continue
+		}
+		if why := c.externTypeProblem(pt, true); why != "" {
+			return "parameter " + strconv.Itoa(pi+1) + " of type " + c.TP.TypeName(pt) + ": " + why
+		}
+	}
+	if len(fn.ResultTypes) > 1 {
+		return "it has more than one result"
+	}
+	for ri := 0; ri < len(fn.ResultTypes); ri++ {
+		if why := c.externTypeProblem(fn.ResultTypes[ri], false); why != "" {
+			return "result of type " + c.TP.TypeName(fn.ResultTypes[ri]) + ": " + why
+		}
+	}
+	return ""
+}
+
+// checkFuncOf types `unsafe.FuncOf(f)`: f names a package-level function
+// whose signature C can call (21 AC2).
+func (c *Checker) checkFuncOf(eid int) int {
+	ax := c.unparenExpr(c.Prog.Tree.Exprs[eid].Args[0])
+	at := c.checkExpr(ax, TInvalid)
+	r := c.getRes(ax)
+	sp := c.Prog.Tree.Exprs[eid].Span
+	if (r.Kind != ResFunc && r.Kind != ResMethodExpr) || r.TargetID < 0 || r.TargetID >= len(c.Funcs) {
+		c.errorAt(sp, "unsafe.FuncOf takes a named function, not a function value or literal (21 AC2)")
+		return TInvalid
+	}
+	if why := c.cCallbackSigProblem2(r.TargetID, r.Kind == ResMethodExpr); why != "" {
+		c.errorAt(sp, "unsafe.FuncOf("+c.Funcs[r.TargetID].Name+"): "+why+" (21 AC2, 03 E2)")
+		return TInvalid
+	}
+	ft := c.TP.Underlying(at)
+	if ft <= TInvalid || c.TP.Types[ft].Kind != TKFunc {
+		return TInvalid
+	}
+	resT := c.TP.GenUnary(TKUnsafePtr, "unsafe.Ptr", ft)
+	c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: resT, Name: "unsafe.FuncOf", ExtraID: r.TargetID})
+	return resT
+}
+
+func isCIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		ok := ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (i > 0 && ch >= '0' && ch <= '9')
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// checkExportDecls applies 21 AC4 to `unsafe @export("sym")`.
+func (c *Checker) checkExportDecls() {
+	seen := map[string]bool{}
+	for fid := 0; fid < len(c.Funcs); fid++ {
+		did := c.Funcs[fid].DeclID
+		if c.Funcs[fid].IsMono || did < 0 || did >= len(c.Prog.Tree.Decls) || c.Prog.Tree.Decls[did].Kind != DcFunc {
+			continue
+		}
+		for ai := 0; ai < len(c.Prog.Tree.Decls[did].Attrs); ai++ {
+			if c.Prog.Tree.Decls[did].Attrs[ai].Name != "export" {
+				continue
+			}
+			sp := c.Prog.Tree.Decls[did].Attrs[ai].Span
+			sym := c.Funcs[fid].ExportSym
+			if c.Funcs[fid].Body == NoNode {
+				c.errorAt(sp, "@export is for a function with a body (21 AC4)")
+				continue
+			}
+			if !isCIdent(sym) {
+				c.errorAt(sp, "@export(\""+sym+"\"): the symbol must be a C identifier (21 AC4)")
+				continue
+			}
+			if strings.HasPrefix(sym, "goc_") || strings.HasPrefix(sym, "goc_") || sym == "main" {
+				c.errorAt(sp, "@export(\""+sym+"\"): the name belongs to the runtime or the program's entry (21 AC4, 03 E8)")
+				continue
+			}
+			if seen[sym] {
+				c.errorAt(sp, "@export(\""+sym+"\"): another function in this build is exported under the same name (21 AC4)")
+				continue
+			}
+			seen[sym] = true
+			if why := c.cCallbackSigProblem(fid); why != "" {
+				c.errorAt(sp, "@export: "+why+" (21 AC4, 03 E2)")
+			}
+		}
+	}
+}

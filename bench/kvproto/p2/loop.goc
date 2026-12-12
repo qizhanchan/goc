@@ -1,0 +1,269 @@
+//goc:ldflags linux --defsym=__error=__errno_location
+
+// A minimal event loop on kqueue (macOS), written as a framework would:
+// the system's calls through @extern (docs/spec 23 AN4/AN5). This is the
+// part a standard-library event loop would provide; main.goc is the
+// application. One Loop belongs to one thread.
+//
+// Prototype limits: kqueue only (no epoll), IPv4 only, level-triggered
+// read and write filters.
+package main
+
+unsafe @extern("kqueue")
+func c_kqueue() int32
+
+unsafe @extern("kevent")
+func c_kevent(kq int32, changes *const byte, nchanges int32, events *byte, nevents int32, timeout uintptr) int32
+
+unsafe @extern("socket")
+func c_socket(domain, typ, proto int32) int32
+
+unsafe @extern("setsockopt")
+func c_setsockopt(fd int32, level, name int32, val []const byte) int32
+
+unsafe @extern("bind")
+func c_bind(fd int32, sa []const byte) int32
+
+unsafe @extern("connect")
+func c_connect(fd int32, sa []const byte) int32
+
+unsafe @extern("listen")
+func c_listen(fd int32, backlog int32) int32
+
+unsafe @extern("accept")
+func c_accept(fd int32, sa *byte, salen *uint32) int32
+
+unsafe @extern("read")
+func c_read(fd int32, buf []byte) int
+
+unsafe @extern("write")
+func c_write(fd int32, buf []const byte) int
+
+unsafe @extern("close")
+func c_close(fd int32) int32
+
+// fcntl is variadic: on Darwin/arm64 the variadic argument is passed on the
+// stack, elsewhere in the third register, so the value goes in both places
+// (as std/net does).
+unsafe @extern("fcntl")
+func c_fcntl3(fd int32, cmd int32, arg int64, a3, a4, a5, a6, a7 int64, sarg int64) int32
+
+unsafe @extern("fcntl")
+func c_fcntl2(fd int32, cmd int32) int32
+
+unsafe @extern("__error")
+unsafe func c_errnoPtr() unsafe.Ptr[int32]
+
+func errno() int32 {
+	return unsafe(c_errnoPtr().Load())
+}
+
+const (
+	eAgain     = 35 // EAGAIN on Darwin
+	eIntr      = 4
+	filtRead   = -1
+	filtWrite  = -2
+	evAdd      = 0x0001
+	evEnable   = 0x0004
+	evClear    = 0x0020
+	evDisable  = 0x0008
+	evError    = 0x4000
+	evEOF      = 0x8000
+	keventSize = 32 // struct kevent on 64-bit Darwin
+	maxEvents  = 256
+)
+
+// Loop is one kqueue and its pending changes.
+type Loop struct {
+	kq       int32
+	changes  Vec[byte] // maxEvents slots of keventSize bytes
+	nchanges int
+	events   Vec[byte]
+}
+
+func newLoop() Loop {
+	return Loop{
+		kq:      c_kqueue(),
+		changes: make(Vec[byte], maxEvents*keventSize),
+		events:  make(Vec[byte], maxEvents*keventSize),
+	}
+}
+
+func putLE(b *Vec[byte], off int, v uint64, n int) {
+	for i := 0; i < n; i++ {
+		(*b)[off+i] = byte(v >> (8 * uint(i)))
+	}
+}
+
+func getLE(b *const Vec[byte], off int, n int) uint64 {
+	v := uint64(0)
+	for i := 0; i < n; i++ {
+		v |= uint64((*b)[off+i]) << (8 * uint(i))
+	}
+	return v
+}
+
+// change queues a filter change; wait applies the queued ones.
+func (l *Loop) change(fd int32, filter int, flags int) {
+	if l.nchanges == maxEvents {
+		c_kevent(l.kq, &l.changes[0], int32(l.nchanges), &l.events[0], 0, 0)
+		l.nchanges = 0
+	}
+	off := l.nchanges * keventSize
+	putLE(&l.changes, off, uint64(fd), 8)
+	putLE(&l.changes, off+8, uint64(uint16(int16(filter))), 2)
+	putLE(&l.changes, off+10, uint64(flags), 2)
+	putLE(&l.changes, off+12, 0, 4)
+	putLE(&l.changes, off+16, 0, 8)
+	putLE(&l.changes, off+24, 0, 8)
+	l.nchanges++
+}
+
+// WatchRead reports fd whenever it is readable (or at EOF).
+func (l *Loop) WatchRead(fd int32) {
+	l.change(fd, filtRead, evAdd|evEnable)
+}
+
+// WatchWrite turns reports of fd being writable on or off.
+func (l *Loop) WatchWrite(fd int32, on bool) {
+	if on {
+		l.change(fd, filtWrite, evAdd|evEnable)
+	} else {
+		l.change(fd, filtWrite, evAdd|evDisable)
+	}
+}
+
+// WatchEdge reports fd each time it becomes readable and each time it
+// becomes writable (edge-triggered, EV_CLEAR): a waiter reads or writes
+// until the call would block, then waits for the next report.
+func (l *Loop) WatchEdge(fd int32) {
+	l.change(fd, filtRead, evAdd|evEnable|evClear)
+	l.change(fd, filtWrite, evAdd|evEnable|evClear)
+}
+
+// Wait applies the queued changes and blocks until some descriptors are
+// ready; it returns how many events Event can read.
+func (l *Loop) Wait() int {
+	for {
+		n := c_kevent(l.kq, &l.changes[0], int32(l.nchanges), &l.events[0], maxEvents, 0)
+		l.nchanges = 0
+		if n >= 0 {
+			return int(n)
+		}
+		if errno() != eIntr {
+			return 0
+		}
+	}
+}
+
+// Event returns event i of the last Wait: the descriptor, whether it is a
+// write report (else a read report), and whether the peer hung up.
+func (l *const Loop) Event(i int) (int32, bool, bool) {
+	off := i * keventSize
+	fd := int32(getLE(&l.events, off, 8))
+	filter := int16(uint16(getLE(&l.events, off+8, 2)))
+	flags := getLE(&l.events, off+10, 2)
+	return fd, filter == filtWrite, flags&(evEOF|evError) != 0
+}
+
+func setNonblock(fd int32) {
+	fl := c_fcntl2(fd, 3) // F_GETFL
+	c_fcntl3(fd, 4, int64(fl|4), 0, 0, 0, 0, 0, int64(fl|4)) // F_SETFL O_NONBLOCK
+}
+
+func setInt(fd int32, level, name int32, v int) {
+	var b [4]byte
+	b[0] = byte(v)
+	b[1] = byte(v >> 8)
+	c_setsockopt(fd, level, name, b[:])
+}
+
+// ListenTCP4 opens a nonblocking listening socket on 127.0.0.1:port.
+func ListenTCP4(port int) int32 {
+	fd := c_socket(2, 1, 0) // AF_INET, SOCK_STREAM
+	if fd < 0 {
+		return -1
+	}
+	setInt(fd, 0xffff, 4, 1) // SOL_SOCKET, SO_REUSEADDR
+	var sa [16]byte
+	sa[0] = 16 // sin_len
+	sa[1] = 2  // AF_INET
+	sa[2] = byte(port >> 8)
+	sa[3] = byte(port)
+	sa[4] = 127
+	sa[7] = 1
+	if c_bind(fd, sa[:]) != 0 || c_listen(fd, 1024) != 0 {
+		c_close(fd)
+		return -1
+	}
+	setNonblock(fd)
+	return fd
+}
+
+// DialTCP4 connects to 127.0.0.1:port and returns the socket, nonblocking
+// and with TCP_NODELAY, or -1. (The connect itself blocks: to the local
+// host it is immediate. A real loop would connect nonblocking and wait for
+// writability.)
+func DialTCP4(port int) int32 {
+	fd := c_socket(2, 1, 0)
+	if fd < 0 {
+		return -1
+	}
+	var sa [16]byte
+	sa[0] = 16
+	sa[1] = 2
+	sa[2] = byte(port >> 8)
+	sa[3] = byte(port)
+	sa[4] = 127
+	sa[7] = 1
+	if c_connect(fd, sa[:]) != 0 {
+		c_close(fd)
+		return -1
+	}
+	setNonblock(fd)
+	setInt(fd, 6, 1, 1)
+	return fd
+}
+
+// Accept returns a pending connection, nonblocking and with TCP_NODELAY,
+// or -1 when none is pending.
+func Accept(lfd int32) int32 {
+	var sa [128]byte
+	n := uint32(len(sa))
+	fd := c_accept(lfd, &sa[0], &n)
+	if fd < 0 {
+		return -1
+	}
+	setNonblock(fd)
+	setInt(fd, 6, 1, 1) // IPPROTO_TCP, TCP_NODELAY
+	return fd
+}
+
+// Read reads into buf: the count, 0 at EOF, -1 if it would block, -2 on
+// an error.
+func Read(fd int32, buf []byte) int {
+	n := c_read(fd, buf)
+	if n >= 0 {
+		return n
+	}
+	if errno() == eAgain {
+		return -1
+	}
+	return -2
+}
+
+// Write writes from buf: the count, -1 if it would block, -2 on an error.
+func Write(fd int32, buf []const byte) int {
+	n := c_write(fd, buf)
+	if n >= 0 {
+		return n
+	}
+	if errno() == eAgain {
+		return -1
+	}
+	return -2
+}
+
+func Close(fd int32) {
+	c_close(fd)
+}

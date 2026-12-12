@@ -1,0 +1,809 @@
+// `goc test` and `goc bench`.
+//
+// A test binary is the target package compiled as `main`, plus a generated
+// `main` that registers every TestX/BenchmarkX/ExampleX with `testing.M`.
+// The package is copied to a
+// temporary subdirectory so its files can be combined without touching the
+// source. Test functions, package clauses and `func main` are found with
+// the parser and lexer, not by matching lines, so text in raw strings and
+// comments is never taken for code.
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+type TestOptions struct {
+	bench     bool
+	path      string
+	stdRoot   string
+	rtLib     string
+	out       string
+	optLevel  int
+	debug     bool
+	sanitize  string
+	verbose   bool
+	runPat    string
+	benchPat  string
+	benchTime string
+	count     int
+	benchmem  bool
+	isolate   bool   // -isolate: each test in a process of its own (Spec34.4.8)
+	gocprof    string // -cpuprofile, -memprofile as GOCPROF (Spec34.9.5)
+}
+
+// testFileScan is what one source file of a test package holds.
+type testFileScan struct {
+	pkg    string
+	isTest bool // a _test.goc file (only those register tests)
+	// Byte range of the package clause's name, and of `main` in a
+	// top-level `func main()` (-1 when there is none).
+	pkgPos  int
+	pkgEnd  int
+	mainPos int
+	tests   Vec[string]
+	benches Vec[string]
+	// Examples with an output comment: names, expected output, unordered.
+	examples  Vec[string]
+	exWant    Vec[string]
+	exUnorder Vec[bool]
+	errs      Vec[string]
+}
+
+// isTestName reports whether name is prefix followed by nothing or by a
+// character that is not a lower-case letter (TestX, not Testx), as in Go.
+func isTestName(name string, prefix string) bool {
+	if !strings.HasPrefix(name, prefix) {
+		return false
+	}
+	if len(name) == len(prefix) {
+		return true
+	}
+	c := name[len(prefix)]
+	return !(c >= 'a' && c <= 'z')
+}
+
+func paramCount(ps *const Vec[Param]) int {
+	n := 0
+	for _, p := range *ps {
+		if len(p.Names) == 0 {
+			n++
+		} else {
+			n += len(p.Names)
+		}
+	}
+	return n
+}
+
+// commentText is a comment's text without its markers, as lines.
+func commentLines(text string) Vec[string] {
+	out := Vec[string]{}
+	if strings.HasPrefix(text, "//") {
+		out.push(strings.TrimSuffix(text[2:], "\r"))
+		return out
+	}
+	t := strings.TrimSuffix(strings.TrimPrefix(text, "/*"), "*/")
+	for _, l := range strings.Split(t, "\n") {
+		out.push(strings.TrimSuffix(l, "\r"))
+	}
+	return out
+}
+
+// exampleOutput finds the `// Output:` (or `// Unordered output:`) comment
+// that ends an example's body, as `go test` does: the comments after the
+// body's last token. lbrace is the token index of the body's `{`. It returns
+// the expected output, whether it is unordered, and whether there is such a
+// comment (an example without one is compiled but not run).
+func exampleOutput(lex *const LexResult, lbrace int) (string, bool, bool) {
+	toks := &lex.Tokens
+	depth := 0
+	rb := -1
+	for i := lbrace; i < len(*toks); i++ {
+		k := (*toks)[i].Kind
+		if k == TokLBrace {
+			depth++
+		} else if k == TokRBrace {
+			depth--
+			if depth == 0 {
+				rb = i
+				break
+			}
+		}
+	}
+	if rb < 0 {
+		return "", false, false
+	}
+	last := rb - 1
+	for last > lbrace && (*toks)[last].Kind == TokSemi {
+		last--
+	}
+	codeEnd := (*toks)[last].End
+	bodyEnd := (*toks)[rb].Pos
+	lines := Vec[string]{}
+	for _, c := range lex.Comments {
+		if c.Pos >= codeEnd && c.Pos < bodyEnd {
+			for _, l := range commentLines(c.Text) {
+				lines.push(l)
+			}
+		}
+	}
+	for i := 0; i < len(lines); i++ {
+		t := strings.TrimSpace(lines[i])
+		lower := strings.ToLower(t)
+		unordered := strings.HasPrefix(lower, "unordered output:")
+		if !unordered && !strings.HasPrefix(lower, "output:") {
+			continue
+		}
+		var b strings.Builder
+		colon := strings.Index(t, ":")
+		b.WriteString(strings.TrimSpace(t[colon+1:]))
+		for j := i + 1; j < len(lines); j++ {
+			b.WriteString("\n")
+			b.WriteString(strings.TrimPrefix(lines[j], " "))
+		}
+		// As go test: surrounding blank lines do not count.
+		return strings.TrimSpace(b.String()), unordered, true
+	}
+	return "", false, false
+}
+
+// scanTestFile parses one file of the package under test.
+func scanTestFile(path string, src string) testFileScan {
+	s := testFileScan{pkgPos: -1, pkgEnd: -1, mainPos: -1}
+	var tree Tree
+	fid, perrs := ParseFile(&tree, path, src)
+	for _, e := range perrs {
+		s.errs.push(e)
+	}
+	s.pkg = tree.Files[fid].Package
+	lex := Lex(src)
+	byPos := map[int]int{}
+	for i := 0; i < len(lex.Tokens); i++ {
+		byPos[lex.Tokens[i].Pos] = i
+		if lex.Tokens[i].Kind == TokPackage && s.pkgPos < 0 && i+1 < len(lex.Tokens) && lex.Tokens[i+1].Kind == TokIdent {
+			s.pkgPos = lex.Tokens[i+1].Pos
+			s.pkgEnd = lex.Tokens[i+1].End
+		}
+	}
+	nDecls := len(tree.Files[fid].Decls)
+	for di := 0; di < nDecls; di++ {
+		did := tree.Files[fid].Decls[di]
+		d := &tree.Decls[did]
+		if d.Kind != DcFunc || d.RecvType != NoNode || len(d.TypeParams) > 0 {
+			continue
+		}
+		// The `func` keyword and the name after it.
+		ki, ok := byPos[d.Span.Pos]
+		if !ok || ki+1 >= len(lex.Tokens) || lex.Tokens[ki+1].Text != d.Name {
+			continue
+		}
+		if d.Name == "main" {
+			s.mainPos = lex.Tokens[ki+1].Pos
+			continue
+		}
+		if d.Body == NoNode {
+			continue
+		}
+		bodyPos := tree.Stmts[d.Body].Span.Pos
+		header := src[d.Span.Pos:bodyPos]
+		nParams := paramCount(&d.Params)
+		nResults := paramCount(&d.Results)
+		if isTestName(d.Name, "Test") && nParams == 1 && nResults == 0 && strings.Contains(header, "*testing.T") {
+			s.tests.push(d.Name)
+		} else if isTestName(d.Name, "Benchmark") && nParams == 1 && nResults == 0 && strings.Contains(header, "*testing.B") {
+			s.benches.push(d.Name)
+		} else if isTestName(d.Name, "Example") && nParams == 0 && nResults == 0 {
+			lb, lok := byPos[bodyPos]
+			if !lok {
+				continue
+			}
+			want, unordered, has := exampleOutput(&lex, lb)
+			if has {
+				s.examples.push(d.Name)
+				s.exWant.push(want)
+				s.exUnorder.push(unordered)
+			}
+		}
+	}
+	return s
+}
+
+// testSources lists the package's .goc files, including tests, and its
+// directory.
+func testSources(target string) (Vec[string], string) {
+	if strings.HasSuffix(target, ".goc") {
+		return Vec[string]{target}, filepath.Dir(target)
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		fmt.Fprintln(&os.Stderr(), "goc:", err.Error())
+		return Vec[string]{}, target
+	}
+	// The files this build compiles, as the loader chooses them (03 2.3):
+	// a test in a file the target leaves out is not run.
+	tags := hostBuildTags()
+	if t, _ := resolveTarget(""); t != "" {
+		tags = targetBuildTags(t)
+	}
+	files := Vec[string]{}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".goc") || !fileNameMatches(e.Name(), &tags) {
+			continue
+		}
+		full := filepath.Join(target, e.Name())
+		if src, err := os.ReadFileString(full); err == nil && !buildLineMatches(src, &tags) {
+			continue
+		}
+		files.push(full)
+	}
+	return files, target
+}
+
+// isExternalTest reports whether a test file's package clause names an
+// external test package (`package x_test`), from the parsed clause.
+func isExternalTest(text string) bool {
+	s := scanTestFile("x_test.goc", text)
+	return strings.HasSuffix(s.pkg, "_test")
+}
+
+// fileMode is a file's permission bits (0644 when it cannot be read).
+func fileMode(path string) os.FileMode {
+	if fi, err := os.Stat(path); err == nil {
+		return fi.Mode().Perm()
+	}
+	return 0644
+}
+
+// copyTestPackage copies the package into dir, renaming the package to
+// main (a test binary is package main) and the package's own main away from
+// the generated one. It returns every file's scan (isTest marks the tests).
+func copyTestPackage(files Vec[string], dir string) (Vec[testFileScan], bool) {
+	scans := Vec[testFileScan]{}
+	if len(files) > 0 {
+		// The package's other files (C headers it imports, say), with their
+		// own modes. goc.mod and goc.sum stay where they are: the copy is in a
+		// subdirectory of the package, inside the same module.
+		srcDir := filepath.Dir(files[0])
+		entries, eerr := os.ReadDir(srcDir)
+		if eerr == nil {
+			for _, e := range entries {
+				name := e.Name()
+				if e.IsDir() || strings.HasSuffix(name, ".goc") || name == "goc.mod" || name == "goc.sum" || strings.HasPrefix(name, ".") {
+					continue
+				}
+				if strings.HasSuffix(name, ".s") || strings.HasSuffix(name, ".S") {
+					// Assembly files go with the package's own files,
+					// below (docs/spec 33 3.3.3).
+					continue
+				}
+				src := filepath.Join(srcDir, name)
+				text, rerr := os.ReadFileString(src)
+				if rerr != nil {
+					continue
+				}
+				if werr := os.WriteFile(filepath.Join(dir, name), text, int(fileMode(src))); werr != nil {
+					fmt.Fprintln(&os.Stderr(), "goc:", werr.Error())
+					return scans, false
+				}
+			}
+		}
+	}
+	texts := Vec[string]{}
+	all := Vec[testFileScan]{}
+	for _, f := range files {
+		text, err := os.ReadFileString(f)
+		if err != nil {
+			fmt.Fprintln(&os.Stderr(), "goc:", err.Error())
+			return scans, false
+		}
+		s := scanTestFile(f, text)
+		if len(s.errs) > 0 {
+			for _, e := range s.errs {
+				fmt.Fprintln(&os.Stderr(), e)
+			}
+			return scans, false
+		}
+		texts.push(text)
+		all.push(move s)
+	}
+	// Test files of an external test package (`package x_test`) use the
+	// package through its import, as in Go: when every test file is one,
+	// the package's own files are not compiled into the test binary. A
+	// directory with both kinds would need two packages in one binary,
+	// which this driver cannot build yet: an error, not a silent merge.
+	nExt := 0
+	nInt := 0
+	for i, f := range files {
+		if !strings.HasSuffix(f, "_test.goc") {
+			continue
+		}
+		all[i].isTest = true
+		if strings.HasSuffix(all[i].pkg, "_test") {
+			nExt++
+		} else {
+			nInt++
+		}
+	}
+	if nExt > 0 && nInt > 0 {
+		fmt.Fprintln(&os.Stderr(), "goc: "+filepath.Dir(files[0])+": test files of both package "+strings.TrimSuffix(all[0].pkg, "_test")+" and an external _test package are not supported together yet")
+		return scans, false
+	}
+	external := nExt > 0
+	// The package's assembly files belong to its @asm functions: with an
+	// external test package the package is imported, not copied, and so
+	// are they (docs/spec 33 3.3.3).
+	if !external && len(files) > 0 {
+		srcDir := filepath.Dir(files[0])
+		if entries, eerr := os.ReadDir(srcDir); eerr == nil {
+			for _, e := range entries {
+				name := e.Name()
+				if e.IsDir() || !(strings.HasSuffix(name, ".s") || strings.HasSuffix(name, ".S")) {
+					continue
+				}
+				src := filepath.Join(srcDir, name)
+				text, rerr := os.ReadFileString(src)
+				if rerr != nil {
+					continue
+				}
+				if werr := os.WriteFile(filepath.Join(dir, name), text, 0644); werr != nil {
+					fmt.Fprintln(&os.Stderr(), "goc:", werr.Error())
+					return scans, false
+				}
+			}
+		}
+	}
+	for i, f := range files {
+		isTest := strings.HasSuffix(f, "_test.goc")
+		if external && !isTest {
+			continue
+		}
+		text := texts[i]
+		s := &all[i]
+		var b strings.Builder
+		at := 0
+		if s.pkgPos >= 0 {
+			b.WriteString(text[:s.pkgPos])
+			b.WriteString("main")
+			at = s.pkgEnd
+		}
+		if s.mainPos >= at {
+			b.WriteString(text[at:s.mainPos])
+			b.WriteString("goc_package_main")
+			at = s.mainPos + len("main")
+		}
+		b.WriteString(text[at:])
+		name := filepath.Base(f)
+		if isTest {
+			// The loader only reads _test.goc files for test programs;
+			// this one is already being included, so drop the suffix.
+			name = "zz_test_" + strings.TrimSuffix(name, "_test.goc") + ".goc"
+		}
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, b.String(), 0644); err != nil {
+			fmt.Fprintln(&os.Stderr(), "goc:", err.Error())
+			return scans, false
+		}
+	}
+	return all, true
+}
+
+// goStringLit writes s as a double-quoted string literal.
+func goStringLit(s string) string {
+	hex := "0123456789abcdef"
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '"' || c == '\\' {
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		} else if c == '\n' {
+			b.WriteString("\\n")
+		} else if c == '\t' {
+			b.WriteString("\\t")
+		} else if c < 32 || c == 127 {
+			b.WriteString("\\x")
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&15])
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// testMainSource registers the tests, examples and benchmarks found. The
+// names are identifiers from the parser; every string is quoted.
+func testMainSource(scans *const Vec[testFileScan]) string {
+	var b strings.Builder
+	b.WriteString("package main\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n")
+	b.WriteString("func main() {\n\tm := testing.NewM(os.Args())\n")
+	for _, s := range *scans {
+		if !s.isTest {
+			continue
+		}
+		for i, name := range s.examples {
+			u := "false"
+			if s.exUnorder[i] {
+				u = "true"
+			}
+			b.WriteString("\tm.Example(" + goStringLit(name) + ", new(" + name + "), " + goStringLit(s.exWant[i]) + ", " + u + ")\n")
+		}
+		for _, t := range s.tests {
+			b.WriteString("\tm.Test(" + goStringLit(t) + ", new(" + t + "))\n")
+		}
+		for _, bn := range s.benches {
+			b.WriteString("\tm.Bench(" + goStringLit(bn) + ", new(" + bn + "))\n")
+		}
+	}
+	b.WriteString("\tos.Exit(m.Run())\n}\n")
+	return b.String()
+}
+
+// buildBinary is the build half of the driver: load, check, emit LLVM IR,
+// compile it and link. It keeps the same passes as `goc build`, sanitizers
+// included (instrumented through clang and linked with -fsanitize).
+func buildBinary(path string, stdRoot string, rtLib string, binPath string, optLevel int, debug bool, sanitize string, workDir string) (bool, Vec[string]) {
+	prog := LoadProgram(path, stdRoot, false)
+	if len(prog.Errors) > 0 {
+		for _, e := range prog.Errors {
+			fmt.Fprintln(&os.Stderr(), e)
+		}
+		return false, Vec[string]{}
+	}
+	chk := CheckProgram(&prog)
+	if len(chk.Errors) > 0 {
+		for _, e := range chk.Errors {
+			fmt.Fprintln(&os.Stderr(), e)
+		}
+		return false, Vec[string]{}
+	}
+	mir := BuildMir(&chk)
+	CheckBorrows(&chk, &mir)
+	if len(chk.Errors) > 0 {
+		for _, e := range chk.Errors {
+			fmt.Fprintln(&os.Stderr(), e)
+		}
+		return false, Vec[string]{}
+	}
+	tk, _ := targetKind(chk.Prog.Target)
+	pcln := tk == tkHost && sanitize == ""
+	ir := GenerateLLVMIR(&chk, &mir, debug, pcln)
+	objDir, err := os.MkdirTemp("", "goc-obj-*")
+	if err != nil {
+		fmt.Fprintln(&os.Stderr(), "goc:", err.Error())
+		return false, Vec[string]{}
+	}
+	bopts := BuildOptions{optLevel: optLevel, debug: debug, pcln: pcln, sanitize: sanitize, rtLib: rtLib}
+	if lerr := CompileAndLink(ir, &prog, &bopts, objDir, binPath); lerr != nil {
+		if !strings.HasPrefix(lerr.Error(), "llvm compile failed") {
+			os.RemoveAll(objDir)
+		}
+		fmt.Fprintln(&os.Stderr(), "goc:", lerr.Error())
+		return false, Vec[string]{}
+	}
+	os.RemoveAll(objDir)
+	argv, rerr := RunnerArgv(&prog, binPath, workDir)
+	if rerr != nil {
+		fmt.Fprintln(&os.Stderr(), "goc:", rerr.Error())
+		return false, Vec[string]{}
+	}
+	return true, argv
+}
+
+func runTestMode(opts TestOptions) int {
+	files, dir := testSources(opts.path)
+	if len(files) == 0 {
+		return 1
+	}
+	// Test files of both the package and an external x_test package (Go
+	// links both into one binary): two binaries here, the package with its
+	// own tests, then the external tests against the package as imported.
+	internal := Vec[string]{}
+	external := Vec[string]{}
+	nInt := 0
+	nExt := 0
+	for _, f := range files {
+		if !strings.HasSuffix(f, "_test.goc") {
+			internal.push(f)
+			external.push(f)
+			continue
+		}
+		text, rerr := os.ReadFileString(f)
+		if rerr != nil {
+			fmt.Fprintln(&os.Stderr(), "goc:", rerr.Error())
+			return 1
+		}
+		if strings.HasSuffix(scanTestFile(f, text).pkg, "_test") {
+			external.push(f)
+			nExt++
+		} else {
+			internal.push(f)
+			nInt++
+		}
+	}
+	if nInt > 0 && nExt > 0 {
+		// With -o, the external tests (the examples) are built at that
+		// path and the package's own tests beside it, with -internal.
+		iopts := opts
+		if opts.out != "" {
+			iopts.out = opts.out + "-internal"
+		}
+		st := runTestFiles(iopts, internal, dir)
+		if st2 := runTestFiles(opts, external, dir); st == 0 {
+			st = st2
+		}
+		return st
+	}
+	return runTestFiles(opts, files, dir)
+}
+
+// runTestFiles builds the test binary of files (a package's) and runs it.
+func runTestFiles(opts TestOptions, files Vec[string], dir string) int {
+	tmpDir, err := os.MkdirTemp(dir, ".goc-test-*")
+	if err != nil {
+		fmt.Fprintln(&os.Stderr(), "goc:", err.Error())
+		return 1
+	}
+	defer os.RemoveAll(tmpDir)
+
+	scans, ok := copyTestPackage(files, tmpDir)
+	if !ok {
+		return 1
+	}
+	if absStage, e1 := filepath.Abs(tmpDir); e1 == nil {
+		if absDir, e2 := filepath.Abs(dir); e2 == nil {
+			pkgName := ""
+			for i := 0; i < len(scans); i++ {
+				if scans[i].pkg != "" && scans[i].pkg != "main" {
+					pkgName = strings.TrimSuffix(scans[i].pkg, "_test")
+					break
+				}
+			}
+			SetTestDisplay(absStage, absDir, pkgName)
+		}
+	}
+	mainPath := filepath.Join(tmpDir, "zz_testmain.goc")
+	if err := os.WriteFile(mainPath, testMainSource(&scans), 0644); err != nil {
+		fmt.Fprintln(&os.Stderr(), "goc:", err.Error())
+		return 1
+	}
+	binPath := opts.out
+	if binPath == "" {
+		binPath = filepath.Join(tmpDir, "a.out")
+	}
+	// Run the binary by its path, never looked up on $PATH (`-o name`).
+	if ab, aerr := filepath.Abs(binPath); aerr == nil {
+		binPath = ab
+	}
+	built, argv := buildBinary(tmpDir, opts.stdRoot, opts.rtLib, binPath, opts.optLevel, opts.debug, opts.sanitize, dir)
+	if !built {
+		return 1
+	}
+
+	// testing.M repeats benchmarks itself (-test.count); tests and
+	// examples run once per execution, so -count N runs the binary N times.
+	runs := 1
+	if !opts.bench && opts.count > 1 {
+		runs = opts.count
+	}
+	if opts.isolate && !opts.bench {
+		return runIsolatedTests(&opts, argv[:], dir, tmpDir, runs)
+	}
+	events := filepath.Join(tmpDir, "test-events")
+	status := 0
+	for r := 0; r < runs; r++ {
+		os.Remove(events)
+		// The binary, or its runner and then the binary (33 4).
+		gargv := guestArgv(argv[:], tmpDir, []const string{"GOC_TEST_STATE", events, "GOC_TEST_PKG", opts.path})
+		cmd := exec.Command(gargv[0])
+		for ai := 1; ai < len(gargv); ai++ {
+			cmd.Arg(gargv[ai])
+		}
+		// In the package's directory, as go test does (testdata/...).
+		cmd.SetDir(dir)
+		if opts.verbose {
+			cmd.Arg("-test.v")
+		}
+		if opts.bench {
+			cmd.Arg("-test.run=^$")
+			cmd.Arg("-test.bench=" + opts.benchPat)
+			cmd.Arg("-test.benchtime=" + opts.benchTime)
+			if opts.benchmem {
+				cmd.Arg("-test.benchmem")
+			}
+			cmd.Arg("-test.count=" + strconv.Itoa(opts.count))
+		} else if opts.runPat != "" {
+			cmd.Arg("-test.run=" + opts.runPat)
+		}
+		cmd.SetEnv("GOC_TEST_PKG", opts.path)
+		cmd.SetEnv("GOC_TEST_STATE", events)
+		if opts.gocprof != "" {
+			cmd.SetEnv("GOCPROF", opts.gocprof)
+		}
+		rerr := runForeground(&cmd)
+		if rerr == nil {
+			continue
+		}
+		code := cmd.ExitCode()
+		if code == 2 && !opts.bench {
+			// A panic ended the binary: say which test, and which did not
+			// run (Spec34.4.8). A failed run's status, as with -isolate.
+			reportPanickedTest(argv[:], dir, events, opts.runPat, opts.path)
+			code = 1
+		}
+		if code < 0 {
+			// It did not start (or was killed): say why.
+			fmt.Fprintln(&os.Stderr(), "goc: running "+binPath+": "+rerr.Error())
+		}
+		if code <= 0 {
+			code = 1
+		}
+		status = code
+	}
+	return status
+}
+
+// testEvents reads the events testing.M wrote (start NAME / end NAME):
+// the names that ended, and the one started and never ended.
+func testEvents(path string) (map[string]bool, string) {
+	ended := map[string]bool{}
+	open := ""
+	data, err := os.ReadFileString(path)
+	if err != nil {
+		return ended, open
+	}
+	for _, line := range strings.Split(data, "\n") {
+		if strings.HasPrefix(line, "start ") {
+			open = line[6:]
+		} else if strings.HasPrefix(line, "end ") {
+			ended[line[4:]] = true
+			if line[4:] == open {
+				open = ""
+			}
+		}
+	}
+	return ended, open
+}
+
+// listTests asks the binary which tests and examples match pat.
+func listTests(argv []const string, dir string, pat string) Vec[string] {
+	if pat == "" {
+		pat = "."
+	}
+	cmd := exec.Command(argv[0])
+	for ai := 1; ai < len(argv); ai++ {
+		cmd.Arg(argv[ai])
+	}
+	cmd.SetDir(dir)
+	cmd.Arg("-test.list=" + pat)
+	names := Vec[string]{}
+	out, err := cmd.OutputString()
+	if err != nil {
+		return names
+	}
+	for _, l := range strings.Split(out, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			names.push(l)
+		}
+	}
+	return names
+}
+
+func reportPanickedTest(argv []const string, dir string, events string, pat string, pkg string) {
+	ended, open := testEvents(events)
+	if open != "" {
+		fmt.Printf("--- FAIL: %s (panicked)\n", open)
+	}
+	notRun := Vec[string]{}
+	for _, n := range listTests(argv, dir, pat) {
+		if n != open && !ended[n] {
+			notRun.push(n)
+		}
+	}
+	if len(notRun) > 0 {
+		fmt.Printf("not run (%d): %s\n", len(notRun), strings.Join(notRun[:], " "))
+		fmt.Println("run each test in a process of its own with goc test -isolate")
+	}
+	fmt.Printf("FAIL\t%s\n", pkg)
+}
+
+// guestArgv: a WASI test binary runs under wasmtime, which passes the
+// guest only the environment its command line names. The test runner's
+// settings go in as --env NAME=VALUE before the binary; GOC_TEST_STATE as
+// the path the guest sees (the package directory is its ".", 33 4).
+func guestArgv(argv []const string, tmpDir string, kv []const string) Vec[string] {
+	out := Vec[string]{}
+	wasi := len(argv) >= 2 && filepath.Base(argv[0]) == "wasmtime"
+	for i := 0; i < len(argv); i++ {
+		if wasi && i == len(argv)-1 {
+			for k := 0; k+1 < len(kv); k += 2 {
+				v := kv[k+1]
+				if kv[k] == "GOC_TEST_STATE" {
+					v = filepath.Join(filepath.Base(tmpDir), "test-events")
+				}
+				out = append(out, "--env")
+				out = append(out, kv[k]+"="+v)
+			}
+		}
+		out = append(out, argv[i])
+	}
+	return out
+}
+
+// runIsolatedTests: goc test -isolate runs each test and example in a
+// process of its own, so a panic ends only its own test (Spec34.4.8).
+func runIsolatedTests(opts *const TestOptions, argv []const string, dir string, tmpDir string, runs int) int {
+	names := listTests(argv, dir, opts.runPat)
+	events := filepath.Join(tmpDir, "test-events")
+	failed := Vec[string]{}
+	panicked := 0
+	for r := 0; r < runs; r++ {
+		for _, name := range names {
+			os.Remove(events)
+			gargv := guestArgv(argv, tmpDir, []const string{"GOC_TEST_STATE", events, "GOC_TEST_QUIET", "1", "GOC_TEST_PKG", opts.path})
+			cmd := exec.Command(gargv[0])
+			for ai := 1; ai < len(gargv); ai++ {
+				cmd.Arg(gargv[ai])
+			}
+			cmd.SetDir(dir)
+			if opts.verbose {
+				cmd.Arg("-test.v")
+			}
+			cmd.Arg("-test.run=^" + name + "$")
+			cmd.SetEnv("GOC_TEST_STATE", events)
+			cmd.SetEnv("GOC_TEST_QUIET", "1")
+			rerr := runForeground(&cmd)
+			if rerr == nil {
+				continue
+			}
+			code := cmd.ExitCode()
+			if code == 2 {
+				panicked++
+				fmt.Printf("--- FAIL: %s (panicked)\n", name)
+			}
+			failed.push(name)
+		}
+	}
+	if len(failed) > 0 {
+		fmt.Printf("FAIL\t%s\t%d of %d failed, %d panicked\n", opts.path, len(failed), len(names)*runs, panicked)
+		return 1
+	}
+	fmt.Printf("ok  \t%s\t%d tests, each in its own process\n", opts.path, len(names)*runs)
+	return 0
+}
+
+// runSymbolize: goc symbolize REPORT BINARY (Spec34.6.2). The binary that
+// wrote the GOCCRASH report reads its frames back against its own location
+// table: started with GOC_SYMBOLIZE set, it prints them and runs nothing.
+func runSymbolize(args []const string) int {
+	if len(args) != 2 {
+		fmt.Fprintln(&os.Stderr(), "usage: goc symbolize REPORT BINARY")
+		return 2
+	}
+	report, aerr := filepath.Abs(args[0])
+	if aerr != nil {
+		report = args[0]
+	}
+	bin, berr := filepath.Abs(args[1])
+	if berr != nil {
+		bin = args[1]
+	}
+	cmd := exec.Command(bin)
+	cmd.SetEnv("GOC_SYMBOLIZE", report)
+	if err := cmd.Run(); err != nil {
+		code := cmd.ExitCode()
+		if code < 0 {
+			fmt.Fprintln(&os.Stderr(), "goc symbolize: running "+bin+": "+err.Error())
+			return 1
+		}
+		return code
+	}
+	return 0
+}

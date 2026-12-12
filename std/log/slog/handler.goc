@@ -1,0 +1,954 @@
+package slog
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"mem"
+	"strconv"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+// A Handler handles log records produced by a Logger.
+//
+// A typical handler may print log records to standard error,
+// or write them to a file or database, or perhaps augment them
+// with additional attributes and pass them on to another handler.
+//
+// Any of the Handler's methods may be called concurrently with itself
+// or with other methods. It is the responsibility of the Handler to
+// manage this concurrency.
+type Handler interface {
+	// Enabled reports whether the handler handles records at the given level.
+	// The handler ignores records whose level is lower.
+	Enabled(ctx context.Context, level Level) bool
+
+	// Handle handles the Record.
+	// It will only be called when Enabled returns true.
+	Handle(ctx context.Context, r Record) error
+
+	// WithAttrs returns a new Handler whose attributes consist of
+	// both the receiver's attributes and the arguments.
+	WithAttrs(attrs []const Attr) Box[Handler]
+
+	// WithGroup returns a new Handler with the given group appended to
+	// the receiver's existing groups.
+	// If the name is empty, WithGroup returns the receiver (a copy).
+	WithGroup(name string) Box[Handler]
+}
+
+// defaultHandler writes "LEVEL msg attrs" through package log's standard
+// logger.
+type defaultHandler struct {
+	ch commonHandler
+}
+
+func newDefaultHandler() defaultHandler {
+	return defaultHandler{ch: commonHandler{json: false}}
+}
+
+func (h defaultHandler) Enabled(ctx context.Context, l Level) bool {
+	return l >= logLoggerLevel.Level()
+}
+
+// Collect the level, attributes and message in a string and
+// write it with the default log.Logger.
+// Let the log.Logger handle time and file/line.
+func (h defaultHandler) Handle(ctx context.Context, r Record) error {
+	var buf Vec[byte]
+	buf = append(buf, r.Level.String()...)
+	buf = append(buf, ' ')
+	buf = append(buf, r.Message...)
+	state := h.ch.newHandleState(move buf, " ")
+	state.appendNonBuiltIns(r)
+	return log.Output(4, string(state.buf))
+}
+
+func (h defaultHandler) WithAttrs(as []const Attr) Box[Handler] {
+	return new(defaultHandler{ch: h.ch.withAttrs(as)})
+}
+
+func (h defaultHandler) WithGroup(name string) Box[Handler] {
+	return new(defaultHandler{ch: h.ch.withGroup(name)})
+}
+
+// HandlerOptions are options for a [TextHandler] or [JSONHandler].
+// A zero HandlerOptions consists entirely of default values.
+type HandlerOptions struct {
+	// AddSource causes the handler to compute the source code position
+	// of the log statement and add a SourceKey attribute to the output
+	// (goc has no runtime.Callers: the source is empty and omitted).
+	AddSource bool
+
+	// Level reports the minimum record level that will be logged.
+	// The handler discards records with lower levels.
+	// If Level is nil, the handler assumes LevelInfo.
+	// The handler calls Level.Level for each record processed;
+	// to adjust the minimum level dynamically, use a LevelVar.
+	// (Go: a Leveler value; here a reference made by RefLeveler.)
+	Level ?LevelerRef
+
+	// ReplaceAttr is called to rewrite each non-group attribute before it is logged.
+	// The attribute's value has been resolved (see [Value.Resolve]).
+	// If ReplaceAttr returns a zero Attr, the attribute is discarded.
+	//
+	// The built-in attributes with keys "time", "level", "source", and "msg"
+	// are passed to this function, except that time is omitted
+	// if zero, and source is omitted if AddSource is false.
+	//
+	// The first argument is a list of currently open groups that contain the
+	// Attr. It must not be retained or modified. ReplaceAttr is never called
+	// for top-level groups, only for their contents. (goc: the function
+	// takes the Attr, so it can change and return it.)
+	ReplaceAttr ?Box[func(groups []const string, move a Attr) Attr & Owned & Sendable]
+}
+
+// repBox and outBox hold a handler's ReplaceAttr function and its writer.
+// Handlers are copied (WithAttrs, WithGroup) and a function value cannot be
+// (20 AB3), so the copies share them through sync.Mutex handles.
+type repBox struct {
+	f Box[func(groups []const string, move a Attr) Attr & Owned & Sendable]
+}
+
+type outBox struct {
+	f Box[func(p []const byte) error & Owned & Sendable & Shareable]
+}
+
+// Keys for "built-in" attributes.
+const (
+	// TimeKey is the key used by the built-in handlers for the time
+	// when the log method is called. The associated Value is a [time.Time].
+	TimeKey = "time"
+	// LevelKey is the key used by the built-in handlers for the level
+	// of the log call. The associated value is a [Level].
+	LevelKey = "level"
+	// MessageKey is the key used by the built-in handlers for the
+	// message of the log call. The associated value is a string.
+	MessageKey = "msg"
+	// SourceKey is the key used by the built-in handlers for the source file
+	// and line of the log call. The associated value is a *[Source].
+	SourceKey = "source"
+)
+
+type commonHandler struct {
+	json              bool // true => output JSON; false => output text
+	addSource         bool
+	level             ?LevelerRef
+	rep               ?sync.Mutex[repBox]
+	preformattedAttrs Vec[byte]
+	// groupPrefix is for the text handler only.
+	// It holds the prefix for groups that were already pre-formatted.
+	// A group will appear here when a call to WithGroup is followed by
+	// a call to WithAttrs.
+	groupPrefix string
+	groups      Vec[string] // all groups started from WithGroup
+	nOpenGroups int         // the number of groups opened in preformattedAttrs
+	// out is the shared writer; a whole line is written under its mutex.
+	out ?sync.Mutex[outBox]
+}
+
+// newCommon makes a handler's common part from its options and writer.
+func newCommon(json bool, move opts ?HandlerOptions, move out ?sync.Mutex[outBox]) commonHandler {
+	h := commonHandler{json: json, out: out}
+	if opts != nil {
+		var o HandlerOptions
+		o = move opts
+		h.addSource = o.AddSource
+		h.level = o.Level
+		var r ?Box[func(groups []const string, move a Attr) Attr & Owned & Sendable]
+		r, o.ReplaceAttr = o.ReplaceAttr, r
+		if r != nil {
+			h.rep = sync.NewMutex[repBox](repBox{f: move r})
+		}
+	}
+	return h
+}
+
+func (h commonHandler) clone() commonHandler {
+	var pfa Vec[byte]
+	pfa = append(pfa, h.preformattedAttrs[:]...)
+	var gs Vec[string]
+	gs = append(gs, h.groups[:]...)
+	return commonHandler{
+		json:              h.json,
+		addSource:         h.addSource,
+		level:             h.level,
+		rep:               h.rep,
+		preformattedAttrs: pfa,
+		groupPrefix:       h.groupPrefix,
+		groups:            gs,
+		nOpenGroups:       h.nOpenGroups,
+		out:               h.out,
+	}
+}
+
+// LevelerRef refers to a Leveler (a Level, a LevelVar) that the handlers
+// using it read on each record; make one with RefLeveler.
+//
+// (goc: a handler is held as a Box[Handler], which holds only Owned
+// values (02 C5), so it cannot hold a borrow of the Leveler; Go shares it
+// through the garbage collector. The reference keeps the Leveler's
+// address.)
+type LevelerRef struct {
+	bits [2]uint // a *const Leveler
+}
+
+// RefLeveler returns a reference to l for HandlerOptions.Level. SAFETY
+// (the caller's obligation): l outlives every handler that uses it.
+func RefLeveler(l *const Leveler) LevelerRef {
+	return LevelerRef{bits: unsafe(unsafe.Cast[[2]uint](unsafe.Of(&l)).Load())}
+}
+
+func (r LevelerRef) get() *const Leveler {
+	b := r.bits
+	return unsafe(unsafe.Cast[*const Leveler](unsafe.Of(&b)).Load())
+}
+
+// enabled reports whether l is greater than or equal to the
+// minimum level.
+func (h commonHandler) enabled(l Level) bool {
+	minLevel := LevelInfo
+	if r := h.level; r != nil {
+		minLevel = r.get().Level()
+	}
+	return l >= minLevel
+}
+
+func truncate(move b Vec[byte], n int) Vec[byte] {
+	if n >= len(b) {
+		return b
+	}
+	var out Vec[byte]
+	out = append(out, b[:n]...)
+	return out
+}
+
+func (h commonHandler) withAttrs(as []const Attr) commonHandler {
+	// We are going to ignore empty groups, so if the entire slice consists of
+	// them, there is nothing to do.
+	h2 := h.clone()
+	if countEmptyGroups(as) == len(as) {
+		return h2
+	}
+	var pfa Vec[byte]
+	pfa = append(pfa, h.preformattedAttrs[:]...)
+	// Pre-format the attributes as an optimization.
+	state := h.newHandleState(move pfa, "")
+	state.prefix = append(state.prefix, h.groupPrefix...)
+	if n := len(h.preformattedAttrs); n > 0 {
+		state.sep = h.attrSep()
+		if h.json && h.preformattedAttrs[n-1] == '{' {
+			state.sep = ""
+		}
+	}
+	// Remember the position in the buffer, in case all attrs are empty.
+	pos := len(state.buf)
+	state.openGroups()
+	if !state.appendAttrs(as) {
+		h2.preformattedAttrs = truncate(move state.buf, pos)
+	} else {
+		h2.preformattedAttrs = move state.buf
+		// Remember the new prefix for later keys.
+		h2.groupPrefix = string(state.prefix)
+		// Remember how many opened groups are in preformattedAttrs,
+		// so we don't open them again when we handle a Record.
+		h2.nOpenGroups = len(h2.groups)
+	}
+	return h2
+}
+
+func (h commonHandler) withGroup(name string) commonHandler {
+	h2 := h.clone()
+	h2.groups = append(h2.groups, name)
+	return h2
+}
+
+// handle is the internal implementation of Handler.Handle
+// used by TextHandler and JSONHandler.
+func (h commonHandler) handle(r Record) error {
+	state := h.newHandleState(Vec[byte]{}, "")
+	if h.json {
+		state.buf = append(state.buf, '{')
+	}
+	// Built-in attributes. They are not in a group.
+	stateHasGroups := state.hasGroups
+	state.hasGroups = false // So ReplaceAttrs sees no groups instead of the pre groups.
+	hasRep := h.rep != nil
+	// time
+	if !r.Time.IsZero() {
+		key := TimeKey
+		val := r.Time.Round(0) // strip monotonic to match Attr behavior
+		if !hasRep {
+			state.appendKey(key)
+			state.appendTime(val)
+		} else {
+			state.appendAttr(Time(key, val))
+		}
+	}
+	// level
+	if !hasRep {
+		state.appendKey(LevelKey)
+		state.appendString(r.Level.String())
+	} else {
+		state.appendAttr(Any(LevelKey, r.Level))
+	}
+	// source: goc has no program counters, so the source is always
+	// empty, and Go omits an empty source.
+	// message
+	if !hasRep {
+		state.appendKey(MessageKey)
+		state.appendString(r.Message)
+	} else {
+		state.appendAttr(String(MessageKey, r.Message))
+	}
+	state.hasGroups = stateHasGroups // Restore groups passed to ReplaceAttrs.
+	state.appendNonBuiltIns(r)
+	state.buf = append(state.buf, '\n')
+	if m := h.out; m != nil {
+		var err error
+		m.With(func(b *outBox) { err = b.f(state.buf[:]) })
+		return err
+	}
+	return nil
+}
+
+func (s *handleState) appendNonBuiltIns(r Record) {
+	// preformatted Attrs
+	if n := len(s.h.preformattedAttrs); n > 0 {
+		s.buf = append(s.buf, s.sep...)
+		s.buf = append(s.buf, s.h.preformattedAttrs[:]...)
+		s.sep = s.h.attrSep()
+		if s.h.json && s.h.preformattedAttrs[n-1] == '{' {
+			s.sep = ""
+		}
+	}
+	// Attrs in Record -- unlike the built-in ones, they are in groups started
+	// from WithGroup.
+	// If the record has no Attrs, don't output any groups.
+	nOpenGroups := s.h.nOpenGroups
+	if r.NumAttrs() > 0 {
+		s.prefix = append(s.prefix, s.h.groupPrefix...)
+		// The group may turn out to be empty even though it has attrs (for
+		// example, ReplaceAttr may delete all the attrs).
+		// So remember where we are in the buffer, to restore the position
+		// later if necessary.
+		pos := len(s.buf)
+		s.openGroups()
+		nOpenGroups = len(s.h.groups)
+		empty := true
+		for _, a := range r.attrs {
+			if s.appendAttr(a) {
+				empty = false
+			}
+		}
+		if empty {
+			s.buf = truncate(s.buf, pos)
+			nOpenGroups = s.h.nOpenGroups
+		}
+	}
+	if s.h.json {
+		// Close all open groups.
+		for i := 0; i < nOpenGroups; i++ {
+			s.buf = append(s.buf, '}')
+		}
+		// Close the top-level object.
+		s.buf = append(s.buf, '}')
+	}
+}
+
+// attrSep returns the separator between attributes.
+func (h commonHandler) attrSep() string {
+	if h.json {
+		return ","
+	}
+	return " "
+}
+
+// handleState holds state for a single call to commonHandler.handle.
+// The initial value of sep determines whether to emit a separator
+// before the next key, after which it stays true.
+type handleState struct {
+	h         *const commonHandler
+	buf       Vec[byte]
+	sep       string    // separator to write before next key
+	prefix    Vec[byte] // for text: key prefix
+	hasGroups bool      // groups is active (ReplaceAttr is set)
+	groups    Vec[string]
+}
+
+func (h *const commonHandler) newHandleState(move buf Vec[byte], sep string) handleState {
+	s := handleState{
+		h:   h,
+		buf: move buf,
+		sep: sep,
+	}
+	if h.rep != nil {
+		s.hasGroups = true
+		s.groups = append(s.groups, h.groups[:h.nOpenGroups]...)
+	}
+	return s
+}
+
+func (s *handleState) openGroups() {
+	for i := s.h.nOpenGroups; i < len(s.h.groups); i++ {
+		s.openGroup(s.h.groups[i])
+	}
+}
+
+// Separator for group names and keys.
+const keyComponentSep = '.'
+
+// openGroup starts a new group of attributes
+// with the given name.
+func (s *handleState) openGroup(name string) {
+	if s.h.json {
+		s.appendKey(name)
+		s.buf = append(s.buf, '{')
+		s.sep = ""
+	} else {
+		s.prefix = append(s.prefix, name...)
+		s.prefix = append(s.prefix, keyComponentSep)
+	}
+	// Collect group names for ReplaceAttr.
+	if s.hasGroups {
+		s.groups = append(s.groups, name)
+	}
+}
+
+// closeGroup ends the group with the given name.
+func (s *handleState) closeGroup(name string) {
+	if s.h.json {
+		s.buf = append(s.buf, '}')
+	} else {
+		n := len(s.prefix) - len(name) - 1 // for keyComponentSep
+		s.prefix = truncate(s.prefix, n)
+	}
+	s.sep = s.h.attrSep()
+	if s.hasGroups {
+		var gs Vec[string]
+		gs = append(gs, s.groups[:len(s.groups)-1]...)
+		s.groups = move gs
+	}
+}
+
+// appendAttrs appends the slice of Attrs.
+// It reports whether something was appended.
+func (s *handleState) appendAttrs(as []const Attr) bool {
+	nonEmpty := false
+	for _, a := range as {
+		if s.appendAttr(a) {
+			nonEmpty = true
+		}
+	}
+	return nonEmpty
+}
+
+// appendAttr appends the Attr's key and value.
+// It handles replacement and checking for an empty key.
+// It reports whether something was appended.
+func (s *handleState) appendAttr(a0 Attr) bool {
+	a := Attr{Key: a0.Key, Value: a0.Value.Resolve()}
+	if m := s.h.rep; m != nil && a.Value.Kind() != KindGroup {
+		var gs Vec[string]
+		if s.hasGroups {
+			gs = append(gs, s.groups[:]...)
+		}
+		// a.Value is resolved before calling ReplaceAttr, so the user doesn't have to.
+		var r Attr
+		m.With(func(b *repBox) { r = b.f(gs[:], mem.Take(&a)) })
+		// The ReplaceAttr function may return an unresolved Attr.
+		a = Attr{Key: r.Key, Value: r.Value.Resolve()}
+	}
+	// Elide empty Attrs.
+	if a.isEmpty() {
+		return false
+	}
+	if a.Value.Kind() == KindGroup {
+		attrs := a.Value.Group()
+		// Output only non-empty groups.
+		if len(attrs) > 0 {
+			// The group may turn out to be empty even though it has attrs (for
+			// example, ReplaceAttr may delete all the attrs).
+			// So remember where we are in the buffer, to restore the position
+			// later if necessary.
+			pos := len(s.buf)
+			// Inline a group with an empty key.
+			if a.Key != "" {
+				s.openGroup(a.Key)
+			}
+			if !s.appendAttrs(attrs) {
+				s.buf = truncate(s.buf, pos)
+				return false
+			}
+			if a.Key != "" {
+				s.closeGroup(a.Key)
+			}
+		}
+	} else {
+		s.appendKey(a.Key)
+		s.appendValue(a.Value)
+	}
+	return true
+}
+
+func (s *handleState) appendError(err error) {
+	s.appendString("!ERROR:" + err.Error())
+}
+
+func (s *handleState) appendKey(key string) {
+	s.buf = append(s.buf, s.sep...)
+	if len(s.prefix) > 0 {
+		s.appendTwoStrings(string(s.prefix), key)
+	} else {
+		s.appendString(key)
+	}
+	if s.h.json {
+		s.buf = append(s.buf, ':')
+	} else {
+		s.buf = append(s.buf, '=')
+	}
+	s.sep = s.h.attrSep()
+}
+
+// appendTwoStrings implements appendString(prefix + key), but faster.
+func (s *handleState) appendTwoStrings(x, y string) {
+	if s.h.json {
+		s.buf = append(s.buf, '"')
+		s.buf = appendEscapedJSONString(s.buf, x)
+		s.buf = appendEscapedJSONString(s.buf, y)
+		s.buf = append(s.buf, '"')
+	} else if !needsQuoting(x) && !needsQuoting(y) {
+		s.buf = append(s.buf, x...)
+		s.buf = append(s.buf, y...)
+	} else {
+		s.buf = strconv.AppendQuote(s.buf, x+y)
+	}
+}
+
+func (s *handleState) appendString(str string) {
+	if s.h.json {
+		s.buf = append(s.buf, '"')
+		s.buf = appendEscapedJSONString(s.buf, str)
+		s.buf = append(s.buf, '"')
+	} else {
+		// text
+		if needsQuoting(str) {
+			s.buf = strconv.AppendQuote(s.buf, str)
+		} else {
+			s.buf = append(s.buf, str...)
+		}
+	}
+}
+
+func (s *handleState) appendValue(v Value) {
+	var err error
+	if s.h.json {
+		err = appendJSONValue(s, v)
+	} else {
+		err = appendTextValue(s, v)
+	}
+	if err != nil {
+		s.appendError(err)
+	}
+}
+
+func (s *handleState) appendTime(t time.Time) {
+	if s.h.json {
+		appendJSONTime(s, t)
+	} else {
+		s.buf = appendRFC3339Millis(s.buf, t)
+	}
+}
+
+func appendRFC3339Millis(move b Vec[byte], t time.Time) Vec[byte] {
+	// Format according to time.RFC3339Nano since it is highly optimized,
+	// but truncate it to use millisecond resolution.
+	// Unfortunately, that format trims trailing 0s, so add 1/10 millisecond
+	// to guarantee that there are exactly 4 digits after the period.
+	prefixLen := len("2006-01-02T15:04:05.000")
+	n := len(b)
+	t = t.Truncate(time.Millisecond).Add(time.Millisecond / 10)
+	b = t.AppendFormat(b, time.RFC3339Nano)
+	var out Vec[byte]
+	out = append(out, b[:n+prefixLen]...)
+	out = append(out, b[n+prefixLen+1:]...) // drop the 4th digit
+	return out
+}
+
+// DiscardHandler discards all log output.
+// DiscardHandler.Enabled returns false for all Levels.
+var DiscardHandler = discardHandler{}
+
+type discardHandler struct{}
+
+func (dh discardHandler) Enabled(ctx context.Context, l Level) bool { return false }
+func (dh discardHandler) Handle(ctx context.Context, r Record) error { return nil }
+func (dh discardHandler) WithAttrs(attrs []const Attr) Box[Handler] {
+	return new(discardHandler{})
+}
+func (dh discardHandler) WithGroup(name string) Box[Handler] { return new(discardHandler{}) }
+
+// sharedWriter makes the line writer handlers derived from one another
+// share: the writer moves into a sync.Mutex (shared by copies, like Go's
+// shared *sync.Mutex and io.Writer).
+func sharedWriter[W io.Writer & Owned & Sendable](move w W) ?sync.Mutex[outBox] {
+	m := sync.NewMutex[W](move w)
+	return sync.NewMutex[outBox](outBox{f: new(move func(p []const byte) error {
+		var err error
+		m.With(func(x *W) {
+			_, err = x.Write(p)
+		})
+		return err
+	})})
+}
+
+//////////////// TextHandler
+
+// TextHandler is a [Handler] that writes Records to an [io.Writer] as a
+// sequence of key=value pairs separated by spaces and followed by a newline.
+type TextHandler struct {
+	ch commonHandler
+}
+
+// NewTextHandler creates a [TextHandler] that writes to w,
+// using the given options.
+// If opts is nil, the default options are used.
+// The handler takes w (Go shares it by pointer): pass os.Stdout(), or a
+// writer whose copies share their buffer.
+func NewTextHandler[W io.Writer & Owned & Sendable](move w W, move opts ?HandlerOptions) TextHandler {
+	return TextHandler{ch: newCommon(false, move opts, sharedWriter(move w))}
+}
+
+// Enabled reports whether the handler handles records at the given level.
+// The handler ignores records whose level is lower.
+func (h TextHandler) Enabled(ctx context.Context, level Level) bool {
+	return h.ch.enabled(level)
+}
+
+// WithAttrs returns a new [TextHandler] whose attributes consists
+// of h's attributes followed by attrs.
+func (h TextHandler) WithAttrs(attrs []const Attr) Box[Handler] {
+	return new(TextHandler{ch: h.ch.withAttrs(attrs)})
+}
+
+func (h TextHandler) WithGroup(name string) Box[Handler] {
+	if name == "" {
+		return new(TextHandler{ch: h.ch.clone()})
+	}
+	return new(TextHandler{ch: h.ch.withGroup(name)})
+}
+
+// Handle formats its argument [Record] as a single line of space-separated
+// key=value items.
+//
+// If the Record's time is zero, the time is omitted.
+// Otherwise, the key is "time"
+// and the value is output in RFC3339 format with millisecond precision.
+//
+// The level's key is "level" and its value is the result of calling [Level.String].
+//
+// The message's key is "msg".
+//
+// Keys and values are quoted with [strconv.Quote] if they contain Unicode
+// space characters, non-printing characters, '"' or '='.
+//
+// Keys inside groups consist of components (keys or group names) separated by
+// dots. No further escaping is performed.
+//
+// Each call to Handle results in a single serialized call to
+// io.Writer.Write.
+func (h TextHandler) Handle(ctx context.Context, r Record) error {
+	return h.ch.handle(r)
+}
+
+func appendTextValue(s *handleState, v Value) error {
+	switch v.Kind() {
+	case KindString:
+		s.appendString(v.s)
+	case KindTime:
+		s.appendTime(v.t)
+	case KindAny:
+		if v.isEmpty() {
+			s.appendString("<nil>")
+		} else if v.sp != "" {
+			s.appendString(v.sp)
+		} else {
+			s.appendString(v.s)
+		}
+	default:
+		s.buf = v.append(s.buf)
+	}
+	return nil
+}
+
+func isSafe(b byte) bool {
+	return b >= 0x20 && b != '"' && b != '\\'
+}
+
+func needsQuoting(s string) bool {
+	if len(s) == 0 {
+		return true
+	}
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			// Quote anything except a backslash that would need quoting in a
+			// JSON string, as well as space and '='
+			if b != '\\' && (b == ' ' || b == '=' || !isSafe(b)) {
+				return true
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError || unicode.IsSpace(r) || !unicode.IsPrint(r) {
+			return true
+		}
+		i += size
+	}
+	return false
+}
+
+//////////////// JSONHandler
+
+// JSONHandler is a [Handler] that writes Records to an [io.Writer] as
+// line-delimited JSON objects.
+type JSONHandler struct {
+	ch commonHandler
+}
+
+// NewJSONHandler creates a [JSONHandler] that writes to w,
+// using the given options.
+// If opts is nil, the default options are used.
+func NewJSONHandler[W io.Writer & Owned & Sendable](move w W, move opts ?HandlerOptions) JSONHandler {
+	return JSONHandler{ch: newCommon(true, move opts, sharedWriter(move w))}
+}
+
+// Enabled reports whether the handler handles records at the given level.
+// The handler ignores records whose level is lower.
+func (h JSONHandler) Enabled(ctx context.Context, level Level) bool {
+	return h.ch.enabled(level)
+}
+
+// WithAttrs returns a new [JSONHandler] whose attributes consists
+// of h's attributes followed by attrs.
+func (h JSONHandler) WithAttrs(attrs []const Attr) Box[Handler] {
+	return new(JSONHandler{ch: h.ch.withAttrs(attrs)})
+}
+
+func (h JSONHandler) WithGroup(name string) Box[Handler] {
+	if name == "" {
+		return new(JSONHandler{ch: h.ch.clone()})
+	}
+	return new(JSONHandler{ch: h.ch.withGroup(name)})
+}
+
+// Handle formats its argument [Record] as a JSON object on a single line.
+//
+// If the Record's time is zero, the time is omitted.
+// Otherwise, the key is "time"
+// and the value is output as with json.Marshal.
+//
+// The level's key is "level" and its value is the result of calling [Level.String].
+//
+// The message's key is "msg".
+//
+// Values are formatted as with an [encoding/json.Encoder] with SetEscapeHTML(false).
+//
+// Each call to Handle results in a single serialized call to io.Writer.Write.
+func (h JSONHandler) Handle(ctx context.Context, r Record) error {
+	return h.ch.handle(r)
+}
+
+func appendJSONTime(s *handleState, t time.Time) {
+	if y := t.Year(); y < 0 || y >= 10000 {
+		// RFC 3339 is clear that years are 4 digits exactly.
+		// See golang.org/issue/4556#c15 for more discussion.
+		s.appendError(errors.New("time.Time year outside of range [0,9999]"))
+		return
+	}
+	s.buf = append(s.buf, '"')
+	s.buf = t.AppendFormat(s.buf, time.RFC3339Nano)
+	s.buf = append(s.buf, '"')
+}
+
+func appendJSONValue(s *handleState, v Value) error {
+	switch v.Kind() {
+	case KindString:
+		s.appendString(v.s)
+	case KindInt64:
+		s.buf = strconv.AppendInt(s.buf, v.Int64(), 10)
+	case KindUint64:
+		s.buf = strconv.AppendUint(s.buf, v.Uint64(), 10)
+	case KindFloat64:
+		// json.Marshal is funny about floats; it doesn't
+		// always match strconv.AppendFloat. So just call it.
+		// That's expensive, but floats are rare.
+		f := v.Float64()
+		js, err := json.Marshal(&f)
+		if err != nil {
+			return err
+		}
+		s.buf = append(s.buf, js[:]...)
+	case KindBool:
+		s.buf = strconv.AppendBool(s.buf, v.Bool())
+	case KindDuration:
+		// Do what json.Marshal does.
+		s.buf = strconv.AppendInt(s.buf, int64(v.Duration()), 10)
+	case KindTime:
+		s.appendTime(v.Time())
+	case KindAny:
+		if v.isErr {
+			s.appendString(v.s)
+		} else if v.isEmpty() {
+			s.buf = append(s.buf, "null"...)
+		} else if v.jserr != nil {
+			return v.jserr
+		} else {
+			s.buf = append(s.buf, v.js...)
+		}
+	default:
+		panic("bad kind: " + v.Kind().String())
+	}
+	return nil
+}
+
+const hex = "0123456789abcdef"
+
+// Copied from encoding/json/tables.go.
+//
+// safeSet holds the value true if the ASCII character with the given array
+// position can be represented inside a JSON string without any further
+// escaping.
+//
+// All values are true except for the ASCII control characters (0-31), the
+// double quote ("), and the backslash character ("\").
+
+// appendEscapedJSONString escapes s for JSON and appends it to buf.
+// It does not surround the string in quotation marks.
+//
+// Modified from encoding/json/encode.go:encodeState.string,
+// with escapeHTML set to false.
+func appendEscapedJSONString(move buf Vec[byte], s string) Vec[byte] {
+	start := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if isSafe(b) {
+				i++
+				continue
+			}
+			if start < i {
+				buf = append(buf, s[start:i]...)
+			}
+			buf = append(buf, '\\')
+			switch b {
+			case '\\', '"':
+				buf = append(buf, b)
+			case '\n':
+				buf = append(buf, 'n')
+			case '\r':
+				buf = append(buf, 'r')
+			case '\t':
+				buf = append(buf, 't')
+			default:
+				// This encodes bytes < 0x20 except for \t, \n and \r.
+				buf = append(buf, "u00"...)
+				buf = append(buf, hex[b>>4], hex[b&0xF])
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				buf = append(buf, s[start:i]...)
+			}
+			buf = append(buf, "\ufffd"...) // Go 1.27 (JSONv2): the replacement character itself
+			i += size
+			start = i
+			continue
+		}
+		// U+2028 is LINE SEPARATOR.
+		// U+2029 is PARAGRAPH SEPARATOR.
+		// They are both technically valid characters in JSON strings,
+		// but don't work in JSONP, which has to be evaluated as JavaScript,
+		// and can lead to security holes there. It is valid JSON to
+		// escape them, so we do so unconditionally.
+		// See http://timelessrepo.com/json-isnt-a-javascript-subset for discussion.
+		if c == ' ' || c == ' ' {
+			if start < i {
+				buf = append(buf, s[start:i]...)
+			}
+			buf = append(buf, "\\u202"...)
+			buf = append(buf, hex[c&0xF])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		buf = append(buf, s[start:]...)
+	}
+	return buf
+}
+
+//////////////// MultiHandler
+
+// NewMultiHandler creates a [MultiHandler] with the given Handlers.
+func NewMultiHandler(move handlers Vec[Box[Handler]]) MultiHandler {
+	return MultiHandler{multi: handlers}
+}
+
+// MultiHandler is a [Handler] that invokes all the given Handlers.
+// Its Enable method reports whether any of the handlers' Enabled methods
+// return true.
+// Its Handle, WithAttr and WithGroup methods call the corresponding method
+// on each of the enabled handlers.
+type MultiHandler struct {
+	multi Vec[Box[Handler]]
+}
+
+func (h MultiHandler) Enabled(ctx context.Context, l Level) bool {
+	for i := 0; i < len(h.multi); i++ {
+		if h.multi[i].Enabled(ctx, l) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h MultiHandler) Handle(ctx context.Context, r Record) error {
+	var errs Vec[error]
+	for i := 0; i < len(h.multi); i++ {
+		if h.multi[i].Enabled(ctx, r.Level) {
+			if err := h.multi[i].Handle(ctx, r.Clone()); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs[:]...)
+}
+
+func (h MultiHandler) WithAttrs(attrs []const Attr) Box[Handler] {
+	var handlers Vec[Box[Handler]]
+	for i := 0; i < len(h.multi); i++ {
+		handlers = append(handlers, h.multi[i].WithAttrs(attrs))
+	}
+	return new(MultiHandler{multi: handlers})
+}
+
+func (h MultiHandler) WithGroup(name string) Box[Handler] {
+	var handlers Vec[Box[Handler]]
+	for i := 0; i < len(h.multi); i++ {
+		handlers = append(handlers, h.multi[i].WithGroup(name))
+	}
+	return new(MultiHandler{multi: handlers})
+}

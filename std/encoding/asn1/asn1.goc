@@ -1,0 +1,1093 @@
+// Package asn1 implements parsing of DER-encoded ASN.1 data structures,
+// as defined in ITU-T Rec X.690.
+//
+// Ported from Go's encoding/asn1 (BSD license). Struct fields are walked
+// with compile-time reflection (meta.Fields). goc differences:
+//   - Marshal takes a borrowed value; Unmarshal takes the destination
+//     pointer and returns a copy of the remaining bytes.
+//   - BitString.Bytes, RawValue.Bytes/FullBytes and RawContent own their
+//     bytes (Go's alias the input).
+//   - *big.Int and the "SET"-suffixed type-name rule are not supported
+//     (use the `set` parameter); interface{} fields are not supported.
+package asn1
+
+import (
+	"errors"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf16"
+	"unicode/utf8"
+)
+
+// ASN.1 tags represent the type of the following object.
+const (
+	TagBoolean         = 1
+	TagInteger         = 2
+	TagBitString       = 3
+	TagOctetString     = 4
+	TagNull            = 5
+	TagOID             = 6
+	TagEnum            = 10
+	TagUTF8String      = 12
+	TagSequence        = 16
+	TagSet             = 17
+	TagNumericString   = 18
+	TagPrintableString = 19
+	TagT61String       = 20
+	TagIA5String       = 22
+	TagUTCTime         = 23
+	TagGeneralizedTime = 24
+	TagGeneralString   = 27
+	TagBMPString       = 30
+)
+
+// ASN.1 class types represent the namespace of the tag.
+const (
+	ClassUniversal       = 0
+	ClassApplication     = 1
+	ClassContextSpecific = 2
+	ClassPrivate         = 3
+)
+
+// MetaKind values, matching the compiler's consteval table.
+const (
+	kindBool   = 1
+	kindInt    = 2
+	kindUint   = 3
+	kindString = 5
+	kindSlice  = 8
+	kindVec    = 9
+	kindArray  = 10
+	kindStruct = 13
+)
+
+type tagAndLength struct {
+	class      int
+	tag        int
+	length     int
+	isCompound bool
+}
+
+// fieldParameters is the parsed representation of tag string from a
+// structure field.
+type fieldParameters struct {
+	optional     bool  // true iff the field is OPTIONAL
+	explicit     bool  // true iff an EXPLICIT tag is in use.
+	application  bool  // true iff an APPLICATION tag is in use.
+	private      bool  // true iff a PRIVATE tag is in use.
+	defaultValue ?int64 // a default value for INTEGER typed fields (maybe nil).
+	tag          ?int   // the EXPLICIT or IMPLICIT tag (maybe nil).
+	stringType   int   // the string tag to use when marshaling.
+	timeType     int   // the time tag to use when marshaling.
+	set          bool  // true iff this should be encoded as a SET
+	omitEmpty    bool  // true iff this should be omitted if empty when marshaling.
+}
+
+// parseFieldParameters will parse it into a fieldParameters structure,
+// ignoring unknown parts of the string.
+func parseFieldParameters(str0 string) fieldParameters {
+	var ret fieldParameters
+	str := str0
+	for len(str) > 0 {
+		part, rest, _ := strings.Cut(str, ",")
+		str = rest
+		if part == "optional" {
+			ret.optional = true
+		} else if part == "explicit" {
+			ret.explicit = true
+			if ret.tag == nil {
+				ret.tag = 0
+			}
+		} else if part == "generalized" {
+			ret.timeType = TagGeneralizedTime
+		} else if part == "utc" {
+			ret.timeType = TagUTCTime
+		} else if part == "ia5" {
+			ret.stringType = TagIA5String
+		} else if part == "printable" {
+			ret.stringType = TagPrintableString
+		} else if part == "numeric" {
+			ret.stringType = TagNumericString
+		} else if part == "utf8" {
+			ret.stringType = TagUTF8String
+		} else if strings.HasPrefix(part, "default:") {
+			i, err := strconv.ParseInt(part[8:], 10, 64)
+			if err == nil {
+				ret.defaultValue = i
+			}
+		} else if strings.HasPrefix(part, "tag:") {
+			i, err := strconv.Atoi(part[4:])
+			if err == nil {
+				ret.tag = i
+			}
+		} else if part == "set" {
+			ret.set = true
+		} else if part == "application" {
+			ret.application = true
+			if ret.tag == nil {
+				ret.tag = 0
+			}
+		} else if part == "private" {
+			ret.private = true
+			if ret.tag == nil {
+				ret.tag = 0
+			}
+		} else if part == "omitempty" {
+			ret.omitEmpty = true
+		}
+	}
+	return ret
+}
+
+// A StructuralError suggests that the ASN.1 data is valid, but the Go type
+// which is receiving it doesn't match.
+type StructuralError struct {
+	Msg string
+}
+
+func (e StructuralError) Error() string { return "asn1: structure error: " + e.Msg }
+
+// A SyntaxError suggests that the ASN.1 data is invalid.
+type SyntaxError struct {
+	Msg string
+}
+
+func (e SyntaxError) Error() string { return "asn1: syntax error: " + e.Msg }
+
+// maxNestingDepth bounds how deeply parseField may recurse into nested
+// SEQUENCEs and explicit tags. goc coroutine stacks are a fixed 256 KB
+// (Go's grow to 1 GB, hence its limit of 10000), and one nesting level
+// costs a few KB of stack here, so the limit leaves room for the caller.
+const maxNestingDepth = 32
+
+func structErr(msg string) error { return new(StructuralError{Msg: msg}) }
+func syntaxErr(msg string) error { return new(SyntaxError{Msg: msg}) }
+
+// BitString is the structure to use when you want an ASN.1 BIT STRING
+// type. A bit string is padded up to the nearest byte in memory and the
+// number of valid bits is recorded. Padding bits will be zero.
+type BitString struct {
+	Bytes     Vec[byte] // bits packed into bytes.
+	BitLength int       // length in bits.
+}
+
+// At returns the bit at the given index. If the index is out of range it
+// returns 0.
+func (b BitString) At(i int) int {
+	if i < 0 || i >= b.BitLength {
+		return 0
+	}
+	x := i / 8
+	y := 7 - uint(i%8)
+	return int(b.Bytes[x]>>y) & 1
+}
+
+// RightAlign returns a slice where the padding bits are at the beginning.
+func (b BitString) RightAlign() Vec[byte] {
+	shift := uint(8 - (b.BitLength % 8))
+	a := Vec[byte]{}
+	if shift == 8 || len(b.Bytes) == 0 {
+		a = append(a, b.Bytes[:]...)
+		return a
+	}
+	a = make(Vec[byte], len(b.Bytes))
+	a[0] = b.Bytes[0] >> shift
+	for i := 1; i < len(b.Bytes); i++ {
+		a[i] = b.Bytes[i-1] << (8 - shift)
+		a[i] |= b.Bytes[i] >> shift
+	}
+	return a
+}
+
+// NullRawValue is a RawValue with its Tag set to the ASN.1 NULL type tag
+// (5).
+var NullRawValue = RawValue{Tag: TagNull}
+
+// NullBytes contains bytes representing the DER-encoded ASN.1 NULL type.
+var NullBytes = Vec[byte]{TagNull, 0}
+
+// An ObjectIdentifier represents an ASN.1 OBJECT IDENTIFIER.
+type ObjectIdentifier Vec[int]
+
+// Equal reports whether oi and other represent the same identifier.
+func (oi ObjectIdentifier) Equal(other ObjectIdentifier) bool {
+	if len(oi) != len(other) {
+		return false
+	}
+	for i := 0; i < len(oi); i++ {
+		if oi[i] != other[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// String returns the dotted-decimal form of oi.
+func (oi ObjectIdentifier) String() string {
+	b := Vec[byte]{}
+	for i := 0; i < len(oi); i++ {
+		if i > 0 {
+			b = append(b, '.')
+		}
+		b = strconv.AppendInt(b, int64(oi[i]), 10)
+	}
+	return string(b[:])
+}
+
+// An Enumerated is represented as a plain int.
+type Enumerated int
+
+// A Flag accepts any data and is set to true if present.
+type Flag bool
+
+// A RawValue represents an undecoded ASN.1 object.
+type RawValue struct {
+	Class      int
+	Tag        int
+	IsCompound bool
+	Bytes      Vec[byte]
+	FullBytes  Vec[byte] // includes the tag and length
+}
+
+// RawContent is used to signal that the undecoded, DER data needs to be
+// preserved for a struct. To use it, the first field of the struct must
+// have this type. It's an error for any of the other fields to have this
+// type.
+type RawContent Vec[byte]
+
+func toBytes(b []const byte) Vec[byte] {
+	out := Vec[byte]{}
+	out = append(out, b...)
+	return out
+}
+
+// ---- Parsing ---------------------------------------------------------------
+
+func parseBool(bytes []const byte) (bool, error) {
+	if len(bytes) != 1 {
+		return false, syntaxErr("invalid boolean")
+	}
+	if bytes[0] == 0 {
+		return false, nil
+	}
+	if bytes[0] == 0xff {
+		return true, nil
+	}
+	return false, syntaxErr("invalid boolean")
+}
+
+// checkInteger returns nil if the given bytes are a valid DER-encoded
+// INTEGER and an error otherwise.
+func checkInteger(bytes []const byte) error {
+	if len(bytes) == 0 {
+		return structErr("empty integer")
+	}
+	if len(bytes) == 1 {
+		return nil
+	}
+	if (bytes[0] == 0 && bytes[1]&0x80 == 0) || (bytes[0] == 0xff && bytes[1]&0x80 == 0x80) {
+		return structErr("integer not minimally-encoded")
+	}
+	return nil
+}
+
+// parseInt64 treats the given bytes as a big-endian, signed integer and
+// returns the result.
+func parseInt64(bytes []const byte) (int64, error) {
+	if err := checkInteger(bytes); err != nil {
+		return 0, err
+	}
+	if len(bytes) > 8 {
+		return 0, structErr("integer too large")
+	}
+	var ret int64
+	for i := 0; i < len(bytes); i++ {
+		ret <<= 8
+		ret |= int64(bytes[i])
+	}
+	// Shift up and down in order to sign extend the result.
+	ret <<= 64 - uint8(len(bytes))*8
+	ret >>= 64 - uint8(len(bytes))*8
+	return ret, nil
+}
+
+// parseInt32 treats the given bytes as a big-endian, signed integer and
+// returns the result.
+func parseInt32(bytes []const byte) (int32, error) {
+	if err := checkInteger(bytes); err != nil {
+		return 0, err
+	}
+	ret64, err := parseInt64(bytes)
+	if err != nil {
+		return 0, err
+	}
+	if ret64 != int64(int32(ret64)) {
+		return 0, structErr("integer too large")
+	}
+	return int32(ret64), nil
+}
+
+func parseBitString(bytes []const byte) (BitString, error) {
+	var ret BitString
+	if len(bytes) == 0 {
+		return ret, syntaxErr("zero length BIT STRING")
+	}
+	paddingBits := int(bytes[0])
+	if paddingBits > 7 || len(bytes) == 1 && paddingBits > 0 || bytes[len(bytes)-1]&((1<<bytes[0])-1) != 0 {
+		return ret, syntaxErr("invalid padding bits in BIT STRING")
+	}
+	ret.BitLength = (len(bytes)-1)*8 - paddingBits
+	ret.Bytes = toBytes(bytes[1:])
+	return ret, nil
+}
+
+// parseObjectIdentifier parses an OBJECT IDENTIFIER from the given bytes
+// and returns it. An object identifier is a sequence of variable length
+// integers that are assigned in a hierarchy.
+func parseObjectIdentifier(bytes []const byte) (ObjectIdentifier, error) {
+	var s ObjectIdentifier
+	if len(bytes) == 0 {
+		return s, syntaxErr("zero length OBJECT IDENTIFIER")
+	}
+	v, offset, err := parseBase128Int(bytes, 0)
+	if err != nil {
+		return s, err
+	}
+	// The first varint is 40*value1 + value2: According to this packing,
+	// value1 can take the values 0, 1 and 2 only.
+	if v < 80 {
+		s = append(s, v/40, v%40)
+	} else {
+		s = append(s, 2, v-80)
+	}
+	for offset < len(bytes) {
+		v2, off2, err2 := parseBase128Int(bytes, offset)
+		if err2 != nil {
+			return s, err2
+		}
+		offset = off2
+		s = append(s, v2)
+	}
+	return s, nil
+}
+
+// parseBase128Int parses a base-128 encoded int from the given offset in
+// the given byte slice. It returns the value and the new offset.
+func parseBase128Int(bytes []const byte, initOffset int) (int, int, error) {
+	offset := initOffset
+	var ret64 int64
+	for shifted := 0; offset < len(bytes); shifted++ {
+		// 5 * 7 bits per byte == 35 bits of data
+		// Thus the representation is either non-minimal or too large for
+		// an int32
+		if shifted == 5 {
+			return 0, offset, structErr("base 128 integer too large")
+		}
+		ret64 <<= 7
+		b := bytes[offset]
+		// integers should be minimally encoded, so the leading octet
+		// should never be 0x80
+		if shifted == 0 && b == 0x80 {
+			return 0, offset, syntaxErr("integer is not minimally encoded")
+		}
+		ret64 |= int64(b & 0x7f)
+		offset++
+		if b&0x80 == 0 {
+			if ret64 > math.MaxInt32 {
+				return int(ret64), offset, structErr("base 128 integer too large")
+			}
+			return int(ret64), offset, nil
+		}
+	}
+	return 0, offset, syntaxErr("truncated base 128 integer")
+}
+
+// parseUTCTime parses a UTCTime.
+func parseUTCTime(bytes []const byte) (time.Time, error) {
+	s := string(bytes)
+	formatStr := "0601021504Z0700"
+	ret, err := time.Parse(formatStr, s)
+	if err != nil {
+		formatStr = "060102150405Z0700"
+		ret, err = time.Parse(formatStr, s)
+	}
+	if err != nil {
+		return ret, err
+	}
+	if serialized := ret.Format(formatStr); serialized != s {
+		return ret, errors.New("asn1: time did not serialize back to the original value and may be invalid: given " + strconv.Quote(s) + ", but serialized as " + strconv.Quote(serialized))
+	}
+	if ret.Year() >= 2050 {
+		// UTCTime only encodes times prior to 2050.
+		ret = ret.AddDate(-100, 0, 0)
+	}
+	return ret, nil
+}
+
+// parseGeneralizedTime parses the GeneralizedTime from the given byte
+// slice and returns the resulting time.
+func parseGeneralizedTime(bytes []const byte) (time.Time, error) {
+	const formatStr = "20060102150405.999999999Z0700"
+	s := string(bytes)
+	ret, err := time.Parse(formatStr, s)
+	if err != nil {
+		return ret, err
+	}
+	if serialized := ret.Format(formatStr); serialized != s {
+		return ret, errors.New("asn1: time did not serialize back to the original value and may be invalid: given " + strconv.Quote(s) + ", but serialized as " + strconv.Quote(serialized))
+	}
+	return ret, nil
+}
+
+func parseNumericString(bytes []const byte) (string, error) {
+	for i := 0; i < len(bytes); i++ {
+		if !isNumeric(bytes[i]) {
+			return "", syntaxErr("NumericString contains invalid character")
+		}
+	}
+	return string(bytes), nil
+}
+
+// isNumeric reports whether the given b is in the ASN.1 NumericString set.
+func isNumeric(b byte) bool {
+	return '0' <= b && b <= '9' || b == ' '
+}
+
+func parsePrintableString(bytes []const byte) (string, error) {
+	for i := 0; i < len(bytes); i++ {
+		if !isPrintable(bytes[i], true, true) {
+			return "", syntaxErr("PrintableString contains invalid character")
+		}
+	}
+	return string(bytes), nil
+}
+
+// isPrintable reports whether the given b is in the ASN.1 PrintableString
+// set. If asterisk is allowAsterisk then '*' is also allowed, reflecting
+// existing practice. If ampersand is allowAmpersand then '&' is allowed as
+// well.
+func isPrintable(b byte, asterisk bool, ampersand bool) bool {
+	return 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z' || '0' <= b && b <= '9' || '\'' <= b && b <= ')' || '+' <= b && b <= '/' || b == ' ' || b == ':' || b == '=' || b == '?' || (asterisk && b == '*') || (ampersand && b == '&')
+}
+
+func parseIA5String(bytes []const byte) (string, error) {
+	for i := 0; i < len(bytes); i++ {
+		if bytes[i] >= utf8.RuneSelf {
+			return "", syntaxErr("IA5String contains invalid character")
+		}
+	}
+	return string(bytes), nil
+}
+
+func parseT61String(bytes []const byte) (string, error) {
+	buf := Vec[byte]{}
+	for i := 0; i < len(bytes); i++ {
+		buf = utf8.AppendRune(buf, rune(bytes[i]))
+	}
+	return string(buf[:]), nil
+}
+
+func parseUTF8String(bytes []const byte) (string, error) {
+	if !utf8.Valid(bytes) {
+		return "", errors.New("asn1: invalid UTF-8 string")
+	}
+	return string(bytes), nil
+}
+
+func parseBMPString(bmp0 []const byte) (string, error) {
+	bmp := bmp0
+	if len(bmp)%2 != 0 {
+		return "", errors.New("invalid BMPString")
+	}
+	// Strip terminator if present.
+	if l := len(bmp); l >= 2 && bmp[l-1] == 0 && bmp[l-2] == 0 {
+		bmp = bmp[:l-2]
+	}
+	s := Vec[uint16]{}
+	for len(bmp) > 0 {
+		point := uint16(bmp[0])<<8 + uint16(bmp[1])
+		if point == 0xfffe || point == 0xffff || (point >= 0xfdd0 && point <= 0xfdef) || (point >= 0xd800 && point <= 0xdfff) {
+			return "", errors.New("invalid BMPString")
+		}
+		s = append(s, point)
+		bmp = bmp[2:]
+	}
+	r := utf16.Decode(s[:])
+	out := Vec[byte]{}
+	for i := 0; i < len(r); i++ {
+		out = utf8.AppendRune(out, r[i])
+	}
+	return string(out[:]), nil
+}
+
+// parseTagAndLength parses an ASN.1 tag and length pair from the given
+// offset into a byte slice. It returns the parsed data and the new offset.
+// SET and SET OF (tag 17) are mapped to SEQUENCE and SEQUENCE OF (tag 16)
+// since we don't distinguish between ordered and unordered objects in this
+// code.
+func parseTagAndLength(bytes []const byte, initOffset int) (tagAndLength, int, error) {
+	var ret tagAndLength
+	offset := initOffset
+	if offset >= len(bytes) {
+		return ret, offset, errors.New("asn1: internal error in parseTagAndLength")
+	}
+	b := bytes[offset]
+	offset++
+	ret.class = int(b >> 6)
+	ret.isCompound = b&0x20 == 0x20
+	ret.tag = int(b & 0x1f)
+	// If the bottom five bits are set, then the tag number is actually
+	// base 128 encoded afterwards
+	if ret.tag == 0x1f {
+		t, off, err := parseBase128Int(bytes, offset)
+		if err != nil {
+			return ret, off, err
+		}
+		ret.tag = t
+		offset = off
+		// Tags should be encoded in minimal form.
+		if ret.tag < 0x1f {
+			return ret, offset, syntaxErr("non-minimal tag")
+		}
+	}
+	if offset >= len(bytes) {
+		return ret, offset, syntaxErr("truncated tag or length")
+	}
+	b = bytes[offset]
+	offset++
+	if b&0x80 == 0 {
+		// The length is encoded in the bottom 7 bits.
+		ret.length = int(b & 0x7f)
+	} else {
+		// Bottom 7 bits give the number of length bytes to follow.
+		numBytes := int(b & 0x7f)
+		if numBytes == 0 {
+			return ret, offset, syntaxErr("indefinite length found (not DER)")
+		}
+		ret.length = 0
+		for i := 0; i < numBytes; i++ {
+			if offset >= len(bytes) {
+				return ret, offset, syntaxErr("truncated tag or length")
+			}
+			b = bytes[offset]
+			offset++
+			if ret.length >= 1<<23 {
+				// We can't shift ret.length up without overflowing.
+				return ret, offset, structErr("length too large")
+			}
+			ret.length <<= 8
+			ret.length |= int(b)
+			if ret.length == 0 {
+				// DER requires that lengths be minimal.
+				return ret, offset, structErr("superfluous leading zeros in length")
+			}
+		}
+		// Short lengths must be encoded in short form.
+		if ret.length < 0x80 {
+			return ret, offset, structErr("non-minimal length")
+		}
+	}
+	return ret, offset, nil
+}
+
+func invalidLength(offset, length, sliceLength int) bool {
+	return offset+length < offset || offset+length > sliceLength
+}
+
+// universalType describes the default tag of a Go type.
+type universalType struct {
+	matchAny   bool
+	tag        int
+	isCompound bool
+	ok         bool
+}
+
+// getUniversalType returns the ASN.1 universal type of T.
+func getUniversalType[T any]() universalType {
+	const switch meta.TypeID[T]() {
+	case meta.TypeID[RawValue]():
+		return universalType{matchAny: true, tag: -1, ok: true}
+	case meta.TypeID[ObjectIdentifier]():
+		return universalType{tag: TagOID, ok: true}
+	case meta.TypeID[BitString]():
+		return universalType{tag: TagBitString, ok: true}
+	case meta.TypeID[time.Time]():
+		return universalType{tag: TagUTCTime, ok: true}
+	case meta.TypeID[Enumerated]():
+		return universalType{tag: TagEnum, ok: true}
+	case meta.TypeID[RawContent]():
+		return universalType{tag: TagOctetString, ok: true}
+	}
+	const switch meta.Kind[T]() {
+	case kindBool:
+		return universalType{tag: TagBoolean, ok: true}
+	case kindInt:
+		return universalType{tag: TagInteger, ok: true}
+	case kindStruct:
+		return universalType{tag: TagSequence, isCompound: true, ok: true}
+	case kindVec, kindSlice:
+		if isByteSeq[T]() {
+			return universalType{tag: TagOctetString, ok: true}
+		}
+		return universalType{tag: TagSequence, isCompound: true, ok: true}
+	case kindString:
+		return universalType{tag: TagPrintableString, ok: true}
+	default:
+		return universalType{}
+	}
+}
+
+func isByteSeq[T any]() bool {
+	const if meta.Kind[T]() == kindVec || meta.Kind[T]() == kindSlice {
+		var zero T
+		return isByteSeqOf(&zero)
+	} else {
+		return false
+	}
+}
+
+func isByteSeqOf[T any](p *const T) bool {
+	const if meta.TypeID[T]() == meta.TypeID[RawContent]() {
+		return true
+	} else if meta.TypeID[T]() == meta.TypeID[ObjectIdentifier]() {
+		return false
+	}
+	const if meta.TypeID[T]() == meta.TypeID[RawContent]() || meta.TypeID[T]() == meta.TypeID[ObjectIdentifier]() {
+		return false
+	} else {
+	const switch meta.Kind[T]() {
+	case kindVec:
+		return vecIsBytes(p)
+	case kindSlice:
+		return sliceIsBytes(p)
+	default:
+		return false
+	}
+	}
+}
+
+func vecIsBytes[E any](p *const Vec[E]) bool { return meta.TypeID[E]() == meta.TypeID[byte]() }
+func sliceIsBytes[E any](p *const []E) bool  { return meta.TypeID[E]() == meta.TypeID[byte]() }
+
+func typeName[T any]() string {
+	const switch meta.TypeID[T]() {
+	case meta.TypeID[int]():
+		return "int"
+	case meta.TypeID[int8]():
+		return "int8"
+	case meta.TypeID[int16]():
+		return "int16"
+	case meta.TypeID[int32]():
+		return "int32"
+	case meta.TypeID[int64]():
+		return "int64"
+	case meta.TypeID[uint]():
+		return "uint"
+	case meta.TypeID[uint8]():
+		return "uint8"
+	case meta.TypeID[uint32]():
+		return "uint32"
+	case meta.TypeID[uint64]():
+		return "uint64"
+	case meta.TypeID[float32]():
+		return "float32"
+	case meta.TypeID[float64]():
+		return "float64"
+	case meta.TypeID[string]():
+		return "string"
+	case meta.TypeID[bool]():
+		return "bool"
+	}
+	return "struct"
+}
+
+func is32[T any]() bool {
+	return meta.TypeID[T]() == meta.TypeID[int32]() || meta.TypeID[T]() == meta.TypeID[uint32]()
+}
+
+func canHaveDefaultValue[T any]() bool {
+	return meta.Kind[T]() == kindInt
+}
+
+// setDefaultValue is used to install a default value, from a tag string,
+// into a Value. It is successful if the field was optional, even if a
+// default value wasn't provided or it failed to install it into the Value.
+func setDefaultValue[T any](v *T, params *const fieldParameters) bool {
+	if !params.optional {
+		return false
+	}
+	if params.defaultValue == nil {
+		return true
+	}
+	const if meta.Kind[T]() == kindInt {
+		*v = T(params.defaultValue)
+	}
+	return true
+}
+
+// Unmarshal parses the DER-encoded ASN.1 data structure b and uses the
+// reflect package to fill in an arbitrary value pointed at by val. Because
+// Unmarshal uses the reflect package, the structs being written to must
+// use upper case field names. If val is nil or not a pointer, Unmarshal
+// returns an error.
+//
+// After parsing b, any bytes that were leftover and not used to fill val
+// will be returned in rest (a copy, in goc). When parsing a SEQUENCE
+// into a struct, any trailing elements of the SEQUENCE that do not have
+// matching fields in val will not be included in rest, as these are
+// considered valid elements of the SEQUENCE and not trailing data.
+func Unmarshal[T any](b []const byte, val *T) (Vec[byte], error) {
+	return UnmarshalWithParams(b, val, "")
+}
+
+// UnmarshalWithParams allows field parameters to be specified for the
+// top-level element. The form of the params is the same as the field tags.
+func UnmarshalWithParams[T any](b []const byte, val *T, params string) (Vec[byte], error) {
+	p := parseFieldParameters(params)
+	offset, err := parseField(val, b, 0, &p, 0)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	return toBytes(b[offset:]), nil
+}
+
+// parseField is the main parsing function. Given a byte slice and an
+// offset into the array, it will try to parse a suitable ASN.1 value out
+// and store it in the given Value.
+func parseField[T any](v *T, bytes []const byte, initOffset int, params *const fieldParameters, depth0 int) (int, error) {
+	depth := depth0 + 1
+	if depth > maxNestingDepth {
+		return initOffset, structErr("nesting depth exceeded")
+	}
+	offset := initOffset
+	// If we have run out of data, it may be that there are optional
+	// elements at the end.
+	if offset == len(bytes) {
+		if !setDefaultValue(v, params) {
+			return offset, syntaxErr("sequence truncated")
+		}
+		return offset, nil
+	}
+	t, off, err := parseTagAndLength(bytes, offset)
+	if err != nil {
+		return off, err
+	}
+	offset = off
+	if params.explicit {
+		expectedClass := ClassContextSpecific
+		if params.application {
+			expectedClass = ClassApplication
+		}
+		if offset == len(bytes) {
+			return offset, structErr("explicit tag has no child")
+		}
+		if t.class == expectedClass && t.tag == (params.tag ?? 0) && (t.length == 0 || t.isCompound) {
+			if meta.TypeID[T]() == meta.TypeID[RawValue]() {
+				// The inner element should not be parsed for RawValues.
+			} else if t.length > 0 {
+				t2, off2, err2 := parseTagAndLength(bytes, offset)
+				if err2 != nil {
+					return off2, err2
+				}
+				t = t2
+				offset = off2
+			} else {
+				const if meta.TypeID[T]() == meta.TypeID[Flag]() {
+					*v = true
+					return offset, nil
+				} else {
+					return offset, structErr("zero length explicit tag was not an asn1.Flag")
+				}
+			}
+		} else {
+			// The tags didn't match, it might be an optional element.
+			if setDefaultValue(v, params) {
+				return initOffset, nil
+			}
+			return offset, structErr("explicitly tagged member didn't match")
+		}
+	}
+	ut := getUniversalType[T]()
+	if !ut.ok {
+		return offset, structErr("unknown Go type: " + typeName[T]())
+	}
+	universalTag := ut.tag
+	// Special case for strings: all the ASN.1 string types map to the Go
+	// type string. getUniversalType returns the tag for PrintableString
+	// when it sees a string, so if we see a different string type on the
+	// wire, we change the universal type to match.
+	if universalTag == TagPrintableString {
+		if t.class == ClassUniversal {
+			switch t.tag {
+			case TagIA5String, TagGeneralString, TagT61String, TagUTF8String, TagNumericString, TagBMPString:
+				universalTag = t.tag
+			}
+		} else if params.stringType != 0 {
+			universalTag = params.stringType
+		}
+	}
+	// Special case for time: UTCTime and GeneralizedTime both map to the
+	// Go type time.Time.
+	if universalTag == TagUTCTime {
+		if t.class == ClassUniversal {
+			if t.tag == TagGeneralizedTime {
+				universalTag = t.tag
+			}
+		} else if params.timeType != 0 {
+			universalTag = params.timeType
+		}
+	}
+	if params.set {
+		universalTag = TagSet
+	}
+	matchAnyClassAndTag := ut.matchAny
+	expectedClass := ClassUniversal
+	expectedTag := universalTag
+	if !params.explicit && params.tag != nil {
+		expectedClass = ClassContextSpecific
+		expectedTag = params.tag
+		matchAnyClassAndTag = false
+	}
+	if !params.explicit && params.application && params.tag != nil {
+		expectedClass = ClassApplication
+		expectedTag = params.tag
+		matchAnyClassAndTag = false
+	}
+	if !params.explicit && params.private && params.tag != nil {
+		expectedClass = ClassPrivate
+		expectedTag = params.tag
+		matchAnyClassAndTag = false
+	}
+	// We have unwrapped any explicit tagging at this point.
+	if !matchAnyClassAndTag && (t.class != expectedClass || t.tag != expectedTag) || (!ut.matchAny && t.isCompound != ut.isCompound) {
+		// Tags don't match. Again, it could be an optional element.
+		if setDefaultValue(v, params) {
+			return initOffset, nil
+		}
+		return offset, tagMismatchErr(expectedTag, &t, params, typeName[T](), offset)
+	}
+	if invalidLength(offset, t.length, len(bytes)) {
+		return offset, syntaxErr("data truncated")
+	}
+	innerBytes := bytes[offset : offset+t.length]
+	offset += t.length
+	return offset, parseBody(v, bytes, initOffset, offset, innerBytes, &t, universalTag, depth)
+}
+
+// tagMismatchErr builds parseField's "tags don't match" error. It is a
+// function of its own so that the string temporaries are not part of
+// parseField's recursive stack frame.
+func tagMismatchErr(expectedTag int, t *const tagAndLength, params *const fieldParameters, tname string, offset int) error {
+	return structErr("tags don't match (" + strconv.Itoa(expectedTag) + " vs {class:" + strconv.Itoa(t.class) + " tag:" + strconv.Itoa(t.tag) + " length:" + strconv.Itoa(t.length) + " isCompound:" + strconv.FormatBool(t.isCompound) + "}) " + formatParams(params) + " " + tname + " @" + strconv.Itoa(offset))
+}
+
+// formatParams renders fieldParameters as fmt's %+v does.
+func formatParams(p *const fieldParameters) string {
+	def := "<nil>"
+	if p.defaultValue != nil {
+		def = "0x?"
+	}
+	tag := "<nil>"
+	if p.tag != nil {
+		tag = "0x?"
+	}
+	return "{optional:" + strconv.FormatBool(p.optional) + " explicit:" + strconv.FormatBool(p.explicit) + " application:" + strconv.FormatBool(p.application) + " private:" + strconv.FormatBool(p.private) + " defaultValue:" + def + " tag:" + tag + " stringType:" + strconv.Itoa(p.stringType) + " timeType:" + strconv.Itoa(p.timeType) + " set:" + strconv.FormatBool(p.set) + " omitEmpty:" + strconv.FormatBool(p.omitEmpty) + "}"
+}
+
+// parseBody decodes the contents of an element whose tag matched.
+func parseBody[T any](v *T, bytes []const byte, initOffset int, offset int, innerBytes []const byte, t *const tagAndLength, universalTag int, depth int) error {
+	const if meta.TypeID[T]() == meta.TypeID[RawValue]() {
+		*v = RawValue{Class: t.class, Tag: t.tag, IsCompound: t.isCompound, Bytes: toBytes(innerBytes), FullBytes: toBytes(bytes[initOffset:offset])}
+		return nil
+	} else if meta.TypeID[T]() == meta.TypeID[ObjectIdentifier]() {
+		oid, err := parseObjectIdentifier(innerBytes)
+		*v = move oid
+		return err
+	} else if meta.TypeID[T]() == meta.TypeID[BitString]() {
+		bs, err := parseBitString(innerBytes)
+		*v = move bs
+		return err
+	} else if meta.TypeID[T]() == meta.TypeID[time.Time]() {
+		if universalTag == TagUTCTime {
+			tm, err := parseUTCTime(innerBytes)
+			*v = tm
+			return err
+		}
+		tm, err := parseGeneralizedTime(innerBytes)
+		*v = tm
+		return err
+	} else if meta.TypeID[T]() == meta.TypeID[Enumerated]() {
+		parsedInt, err := parseInt32(innerBytes)
+		if err == nil {
+			*v = Enumerated(parsedInt)
+		}
+		return err
+	} else if meta.TypeID[T]() == meta.TypeID[Flag]() {
+		*v = true
+		return nil
+	} else if meta.TypeID[T]() == meta.TypeID[RawContent]() {
+		setRawContent(v, innerBytes)
+		return nil
+	} else if meta.Kind[T]() == kindBool {
+		b, err := parseBool(innerBytes)
+		if err == nil {
+			*v = T(b)
+		}
+		return err
+	} else if meta.Kind[T]() == kindInt {
+		if is32[T]() {
+			n, err := parseInt32(innerBytes)
+			if err == nil {
+				*v = T(n)
+			}
+			return err
+		}
+		n, err := parseInt64(innerBytes)
+		if err == nil {
+			*v = T(n)
+		}
+		return err
+	} else if meta.Kind[T]() == kindStruct {
+		innerOffset := 0
+		first := true
+		const for _, f := range meta.Fields[T]() {
+			if first && isRawContent(f.Of(v)) {
+				setRawContent(f.Of(v), bytes[initOffset:offset])
+			} else {
+				off, err := parseStructField(f.Of(v), innerBytes, innerOffset, f.Tag("asn1"), depth)
+				if err != nil {
+					return err
+				}
+				innerOffset = off
+			}
+			first = false
+		}
+		return nil
+	} else if meta.Kind[T]() == kindVec {
+		if isByteSeq[T]() {
+			return setBytes(v, innerBytes)
+		}
+		return parseSequenceOf(v, innerBytes, depth)
+	} else if meta.Kind[T]() == kindString {
+		var s string
+		var err error
+		switch universalTag {
+		case TagPrintableString:
+			s, err = parsePrintableString(innerBytes)
+		case TagNumericString:
+			s, err = parseNumericString(innerBytes)
+		case TagIA5String:
+			s, err = parseIA5String(innerBytes)
+		case TagT61String:
+			s, err = parseT61String(innerBytes)
+		case TagUTF8String:
+			s, err = parseUTF8String(innerBytes)
+		case TagGeneralString:
+			// GeneralString is specified in ISO-2022/ECMA-35, A brief
+			// review suggests that it includes structures that allow the
+			// encoding to change midstring and such. We give up and pass
+			// it as an 8-bit string.
+			s, err = parseT61String(innerBytes)
+		case TagBMPString:
+			s, err = parseBMPString(innerBytes)
+		default:
+			err = syntaxErr("internal error: unknown string type " + strconv.Itoa(universalTag))
+		}
+		if err == nil {
+			*v = T(s)
+		}
+		return err
+	} else {
+		return structErr("unsupported: " + typeName[T]())
+	}
+}
+
+// parseStructField parses one struct field. The field parameters live in
+// this frame rather than one copy per field in parseBody's, which keeps
+// the stack used per nesting level small.
+func parseStructField[F any](v *F, bytes []const byte, offset int, tag string, depth int) (int, error) {
+	p := parseFieldParameters(tag)
+	return parseField(v, bytes, offset, &p, depth)
+}
+
+func isRawContent[F any](p *const F) bool {
+	return meta.TypeID[F]() == meta.TypeID[RawContent]()
+}
+
+func setRawContent[F any](p *F, b []const byte) {
+	const if meta.TypeID[F]() == meta.TypeID[RawContent]() {
+		var rc RawContent
+		rc = append(rc, b...)
+		*p = move rc
+	}
+}
+
+func setBytes[T any](v *T, b []const byte) error {
+	const if meta.Kind[T]() == kindVec {
+		return setBytesVec(v, b)
+	} else {
+		return nil
+	}
+}
+
+func setBytesVec[E any](v *Vec[E], b []const byte) error {
+	const if meta.TypeID[E]() == meta.TypeID[byte]() {
+		*v = toBytes(b)
+	}
+	return nil
+}
+
+// parseSequenceOf is used for SEQUENCE OF and SET OF values. It tries to
+// parse a number of ASN.1 values from the given byte slice and returns
+// them as a slice of Go values of the given type.
+func parseSequenceOf[E Zero](v *Vec[E], bytes []const byte, depth int) error {
+	ut := getUniversalType[E]()
+	if !ut.ok {
+		return structErr("unknown Go type for slice")
+	}
+	// First we iterate over the input and count the number of elements,
+	// checking that the types are correct in each case.
+	numElements := 0
+	offset := 0
+	for offset < len(bytes) {
+		t, off, err := parseTagAndLength(bytes, offset)
+		if err != nil {
+			return err
+		}
+		offset = off
+		switch t.tag {
+		case TagIA5String, TagGeneralString, TagT61String, TagUTF8String, TagNumericString, TagBMPString:
+			// We pretend that various other string types are
+			// PRINTABLE STRINGs so that a sequence of them can be
+			// parsed into a []string.
+			t.tag = TagPrintableString
+		case TagGeneralizedTime, TagUTCTime:
+			// Likewise, both time types are treated the same.
+			t.tag = TagUTCTime
+		}
+		if !ut.matchAny && (t.class != ClassUniversal || t.isCompound != ut.isCompound || t.tag != ut.tag) {
+			return structErr("sequence tag mismatch")
+		}
+		if invalidLength(offset, t.length, len(bytes)) {
+			return syntaxErr("truncated sequence")
+		}
+		offset += t.length
+		numElements++
+	}
+	out := Vec[E]{}
+	var params fieldParameters
+	offset = 0
+	for i := 0; i < numElements; i++ {
+		var x E
+		off, err := parseField(&x, bytes, offset, &params, depth)
+		if err != nil {
+			return err
+		}
+		offset = off
+		out = append(out, move x)
+	}
+	*v = move out
+	return nil
+}

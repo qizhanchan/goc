@@ -1,0 +1,1286 @@
+// Ported from Go's net/http request.go (BSD license).
+package http
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"exec"
+	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/textproto"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+const defaultMaxMemory = 32 << 20 // 32 MB
+
+// tlsConnectionState stands for crypto/tls.ConnectionState, which goc
+// does not have: TLS fields are always nil.
+type tlsConnectionState struct {
+	unused int
+}
+
+// tlsConfig stands for crypto/tls.Config (TLS is not supported).
+type tlsConfig struct {
+	unused int
+}
+
+// Headers that Request.Write handles itself and should skip.
+func reqWriteExcludeHeader() map[string]bool {
+	return map[string]bool{
+		"Host":              true, // not in Header map anyway
+		"User-Agent":        true,
+		"Content-Length":    true,
+		"Transfer-Encoding": true,
+		"Trailer":           true,
+	}
+}
+
+// getBodyFunc is the type of Request.GetBody (an owned function, so a
+// Request does not borrow).
+type getBodyFunc func() (Box[io.ReadCloser], error) & Owned
+
+// A Request represents an HTTP request received by a server
+// or to be sent by a client.
+//
+// The field semantics differ slightly between client and server
+// usage. In addition to the notes on the fields below, see the
+// documentation for [Request.Write] and [RoundTripper].
+//
+// (goc: see the package doc for the differences in field types.)
+type Request struct {
+	// Method specifies the HTTP method (GET, POST, PUT, etc.).
+	// For client requests, an empty string means GET.
+	Method string
+
+	// URL specifies either the URI being requested (for server
+	// requests) or the URL to access (for client requests).
+	URL url.URL
+
+	// The protocol version for incoming server requests.
+	Proto      string // "HTTP/1.0"
+	ProtoMajor int    // 1
+	ProtoMinor int    // 0
+
+	// Header contains the request header fields either received
+	// by the server or to be sent by the client.
+	Header Header
+
+	// Body is the request's body.
+	Body ?Box[io.ReadCloser]
+
+	// GetBody defines an optional func to return a new copy of
+	// Body. It is used for client requests when a redirect requires
+	// reading the body more than once. Use of GetBody still
+	// requires setting Body.
+	GetBody ?Box[getBodyFunc]
+
+	// ContentLength records the length of the associated content.
+	// The value -1 indicates that the length is unknown.
+	// Values >= 0 indicate that the given number of bytes may
+	// be read from Body.
+	ContentLength int64
+
+	// TransferEncoding lists the transfer encodings from outermost to
+	// innermost.
+	TransferEncoding Vec[string]
+
+	// Close indicates whether to close the connection after
+	// replying to this request (for servers) or after sending this
+	// request and reading its response (for clients).
+	Close bool
+
+	// For server requests, Host specifies the host on which the
+	// URL is sought. For client requests, Host optionally overrides
+	// the Host header to send.
+	Host string
+
+	// Form contains the parsed form data, including both the URL
+	// field's query parameters and the PATCH, POST, or PUT form data.
+	// This field is only available after ParseForm is called.
+	Form url.Values
+
+	// PostForm contains the parsed form data from PATCH, POST
+	// or PUT body parameters.
+	PostForm url.Values
+
+	// MultipartForm is the parsed multipart form, including file uploads.
+	// This field is only available after ParseMultipartForm is called.
+	MultipartForm ?multipart.Form
+
+	// Trailer specifies additional headers that are sent after the request
+	// body.
+	Trailer Header
+
+	// RemoteAddr allows HTTP servers and other software to record
+	// the network address that sent the request, usually for
+	// logging.
+	RemoteAddr string
+
+	// RequestURI is the unmodified request-target of the
+	// Request-Line (RFC 7230, Section 3.1.1) as sent by the client
+	// to a server. Usually the URL field should be used instead.
+	// It is an error to set this field in an HTTP client request.
+	RequestURI string
+
+	// TLS is always nil: goc has no TLS.
+	TLS ?tlsConnectionState
+
+	// Cancel is an optional channel whose closure indicates that the client
+	// request should be regarded as canceled. (goc: not used.)
+	//
+	// Deprecated: Set the Request's context with NewRequestWithContext
+	// instead.
+	Cancel ?context.Context
+
+	// Response is the redirect response which caused this request
+	// to be created. This field is only populated during client
+	// redirects.
+	Response ?Box[Response]
+
+	// Pattern is the [ServeMux] pattern that matched the request.
+	// It is empty if the request was not matched against a pattern.
+	Pattern string
+
+	ctx context.Context
+	rt  ?exec.Rt // the executor: of the Server that read the request, or the Client sending it
+
+	patSegs     Vec[segment]      // the segments of the pattern that matched
+	hasPat      bool              // patSegs is set
+	matches     Vec[string]       // values for the matching wildcards in pat
+	otherValues map[string]string // for calls to SetPathValue that don't match a wildcard
+
+	formParsed        bool // Form is set (Go: Form != nil)
+	postFormParsed    bool // PostForm is set
+	multipartByReader bool // MultipartReader was called
+	noBody            bool // Body is Go's NoBody
+}
+
+// Context returns the request's context. To change the context, use
+// [Request.Clone] or [Request.WithContext].
+//
+// The returned context is always non-nil; it defaults to the
+// background context.
+func (r *const Request) Context() context.Context {
+	return r.ctx
+}
+
+// shallow returns a copy of r without its body.
+func (r *const Request) shallow() Request {
+	r2 := Request{
+		Method:        r.Method,
+		URL:           r.URL,
+		Proto:         r.Proto,
+		ProtoMajor:    r.ProtoMajor,
+		ProtoMinor:    r.ProtoMinor,
+		Header:        r.Header.Clone(),
+		ContentLength: r.ContentLength,
+		Close:         r.Close,
+		Host:          r.Host,
+		Form:          r.Form.Clone(),
+		PostForm:      r.PostForm.Clone(),
+		Trailer:       r.Trailer.Clone(),
+		RemoteAddr:    r.RemoteAddr,
+		RequestURI:    r.RequestURI,
+		Pattern:       r.Pattern,
+		ctx:           r.ctx,
+		rt:            r.rt,
+		hasPat:        r.hasPat,
+		formParsed:    r.formParsed,
+		postFormParsed: r.postFormParsed,
+		multipartByReader: r.multipartByReader,
+		noBody:        r.noBody,
+		GetBody:       nil, // goc: a function value cannot be copied (20 AB3)
+	}
+	if r.Response != nil {
+		r2.Response = new(r.Response.shallow())
+	}
+	r2.TransferEncoding = slices.Clone(r.TransferEncoding[:])
+	r2.patSegs = slices.Clone(r.patSegs[:])
+	r2.matches = slices.Clone(r.matches[:])
+	for k, v := range r.otherValues {
+		r2.otherValues[k] = v
+	}
+	if r.MultipartForm != nil {
+		r2.MultipartForm = cloneMultipartForm(r.MultipartForm)
+	}
+	return r2
+}
+
+// cloneMultipartForm copies a form (file contents are re-read from the
+// original's in-memory parts).
+func cloneMultipartForm(f multipart.Form) multipart.Form {
+	var f2 multipart.Form
+	for k, vv := range f.Value {
+		f2.Value[k] = slices.Clone(vv[:])
+	}
+	// File headers own their contents and cannot be copied; the clone
+	// keeps the values only.
+	return f2
+}
+
+// shareBody makes the body readable from both r and r2: as in Go, they
+// share one reader (it is not read here, so a streamed body stays
+// streamed).
+func (r *Request) shareBody(r2 *Request) {
+	b := take(&r.Body)
+	if b == nil {
+		return
+	}
+	m := sync.NewMutex[bodySlot](bodySlot{b: move b})
+	r2.Body = new(sharedBody{m: m})
+	r.Body = new(sharedBody{m: m})
+}
+
+// bodySlot holds a shared body. Its body is only reached under the
+// sharedBody's lock, one thread at a time.
+unsafe @assume(Sendable)
+type bodySlot struct {
+	b ?Box[io.ReadCloser]
+}
+
+// sharedBody is a body shared by a Request and its WithContext or Clone
+// copies.
+type sharedBody struct {
+	m sync.Mutex[bodySlot]
+}
+
+func (s *sharedBody) Read(p []byte) (int, error) {
+	n := 0
+	var err error = io.EOF
+	s.m.With(func(slot *bodySlot) {
+		if slot.b != nil {
+			n, err = slot.b.Read(p)
+		}
+	})
+	return n, err
+}
+
+func (s *sharedBody) Close() error {
+	var err error
+	s.m.With(func(slot *bodySlot) {
+		if slot.b != nil {
+			err = slot.b.Close()
+		}
+	})
+	return err
+}
+
+// WithContext returns a shallow copy of r with its context changed
+// to ctx.
+//
+// (goc: a value; Header and the forms are copied, and both requests
+// can read the rest of the body.)
+func (r *Request) WithContext(ctx context.Context) Request {
+	r2 := r.shallow()
+	r2.ctx = ctx
+	r.shareBody(&r2)
+	return r2
+}
+
+// Clone returns a deep copy of r with its context changed to ctx.
+//
+// Clone only makes a shallow copy of the Body field. (goc: both
+// requests can read the rest of the body.)
+func (r *Request) Clone(ctx context.Context) Request {
+	r2 := r.shallow()
+	r2.ctx = ctx
+	r.shareBody(&r2)
+	return r2
+}
+
+// ProtoAtLeast reports whether the HTTP protocol used
+// in the request is at least major.minor.
+func (r *const Request) ProtoAtLeast(major, minor int) bool {
+	return r.ProtoMajor > major ||
+		r.ProtoMajor == major && r.ProtoMinor >= minor
+}
+
+// UserAgent returns the client's User-Agent, if sent in the request.
+func (r *const Request) UserAgent() string {
+	return r.Header.Get("User-Agent")
+}
+
+// Cookies parses and returns the HTTP cookies sent with the request.
+func (r *const Request) Cookies() Vec[Cookie] {
+	return readCookies(r.Header, "")
+}
+
+// CookiesNamed parses and returns the named HTTP cookies sent with the request
+// or an empty slice if none matched.
+func (r *const Request) CookiesNamed(name string) Vec[Cookie] {
+	if name == "" {
+		return Vec[Cookie]{}
+	}
+	return readCookies(r.Header, name)
+}
+
+// Cookie returns the named cookie provided in the request or
+// [ErrNoCookie] if not found.
+// If multiple cookies match the given name, only one cookie will
+// be returned.
+func (r *const Request) Cookie(name string) (Cookie, error) {
+	if name == "" {
+		return Cookie{}, ErrNoCookie
+	}
+	var cs = readCookies(r.Header, name)
+	if len(cs) > 0 {
+		return cs[0].clone(), nil
+	}
+	return Cookie{}, ErrNoCookie
+}
+
+// AddCookie adds a cookie to the request. Per RFC 6265 section 5.4,
+// AddCookie does not attach more than one [Cookie] header field. That
+// means all cookies, if any, are written into the same line,
+// separated by semicolon.
+// AddCookie only sanitizes c's name and value, and does not sanitize
+// a Cookie header already present in the request.
+func (r *Request) AddCookie(c *const Cookie) {
+	s := sanitizeCookieName(c.Name) + "=" + sanitizeCookieValue(c.Value, c.Quoted)
+	if c := r.Header.Get("Cookie"); c != "" {
+		r.Header.Set("Cookie", c+"; "+s)
+	} else {
+		r.Header.Set("Cookie", s)
+	}
+}
+
+// Referer returns the referring URL, if sent in the request.
+func (r *const Request) Referer() string {
+	return r.Header.Get("Referer")
+}
+
+// MultipartReader returns a MIME multipart reader if this is a
+// multipart/form-data or a multipart/mixed POST request, else returns nil
+// and an error. Use this function instead of [Request.ParseMultipartForm] to
+// process the request body as a stream.
+//
+// (goc: the reader borrows the request's body.)
+func (r *Request) MultipartReader() (?multipart.Reader, error) {
+	if r.multipartByReader {
+		return nil, errors.New("http: MultipartReader called twice")
+	}
+	if r.MultipartForm != nil {
+		return nil, errors.New("http: multipart handled by ParseMultipartForm")
+	}
+	r.multipartByReader = true
+	return r.multipartReader(true)
+}
+
+func (r *Request) multipartReader(allowMixed bool) (?multipart.Reader, error) {
+	v := r.Header.Get("Content-Type")
+	if v == "" {
+		return nil, ErrNotMultipart
+	}
+	if r.Body == nil {
+		return nil, errors.New("missing form body")
+	}
+	d, params, err := mime.ParseMediaType(v)
+	if err != nil || !(d == "multipart/form-data" || allowMixed && d == "multipart/mixed") {
+		return nil, ErrNotMultipart
+	}
+	boundary, ok := params["boundary"]
+	if !ok {
+		return nil, ErrMissingBoundary
+	}
+	if r.Body != nil {
+		return multipart.NewReader(&r.Body, boundary), nil
+	}
+	return nil, errors.New("missing form body")
+}
+
+func valueOrDefault(value, def string) string {
+	if value != "" {
+		return value
+	}
+	return def
+}
+
+// NOTE: This is not intended to reflect the actual Go version being used.
+// It was changed at the time of Go 1.1 release because the former User-Agent
+// had ended up blocked by some intrusion detection systems.
+// See https://codereview.appspot.com/7532043.
+const defaultUserAgent = "Go-http-client/1.1"
+
+// Write writes an HTTP/1.1 request, which is the header and body, in wire format.
+// This method consults the following fields of the request:
+//
+//	Host
+//	URL
+//	Method (defaults to "GET")
+//	Header
+//	ContentLength
+//	TransferEncoding
+//	Body
+//
+// If Body is present, Content-Length is <= 0 and [Request.TransferEncoding]
+// hasn't been set to "identity", Write adds "Transfer-Encoding:
+// chunked" to the header. Body is closed after it is sent.
+func (r *Request) Write(w *io.Writer) error {
+	return r.write(w, false, Header{})
+}
+
+// WriteProxy is like [Request.Write] but writes the request in the form
+// expected by an HTTP proxy. In particular, [Request.WriteProxy] writes the
+// initial Request-URI line of the request with an absolute URI, per
+// section 5.3 of RFC 7230, including the scheme and host.
+// In either case, WriteProxy also writes a Host header, using
+// either r.Host or r.URL.Host.
+func (r *Request) WriteProxy(w *io.Writer) error {
+	return r.write(w, true, Header{})
+}
+
+// errMissingHost is returned by Write when there is no Host or URL present in
+// the Request.
+var errMissingHost = errors.New("http: Request.Write on Request with no Host or URL set")
+
+func (r *Request) write(w *io.Writer, usingProxy bool, extraHeaders Header) error {
+	var buf Vec[byte]
+	err := r.appendWire(&buf, usingProxy, extraHeaders)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(buf[:])
+	return err
+}
+
+// appendWire appends the request in wire format to buf, consuming the
+// body.
+func (r *Request) appendWire(buf *Vec[byte], usingProxy bool, extraHeaders Header) error {
+	// Read the body now; it is closed in every case, as in Go.
+	hadBody := r.Body != nil
+	data, berr := readAllBody(take(&r.Body))
+
+	// Find the target host. Prefer the Host: header, but if that
+	// is not given, use the host from the request URL.
+	//
+	// Clean the host, in case it arrives with unexpected stuff in it.
+	host := r.Host
+	if host == "" {
+		host = r.URL.Host
+	}
+	if !isASCII(host) {
+		return errors.New("http: non-ASCII host " + strconv.Quote(host) + " not supported")
+	}
+
+	// Validate that the Host header is a valid header in general,
+	// but don't validate the host itself. This is sufficient to avoid
+	// header or request smuggling via the Host field.
+	// The server can (and will, if it's a net/http server) reject
+	// the request if it doesn't consider the host valid.
+	if !validHostHeader(host) {
+		// Historically, we would truncate the Host header after '/' or ' '.
+		// Some users have relied on this truncation to convert a network
+		// address such as Unix domain socket path into a valid, ignored
+		// Host header (see https://go.dev/issue/61431).
+		//
+		// We don't preserve the truncation, because sending an altered
+		// header field opens a smuggling vector. Instead, zero out the
+		// Host header entirely if it isn't valid. (An empty Host is valid;
+		// see RFC 9112 Section 3.2.)
+		//
+		// Return an error if we're sending to a proxy, since the proxy
+		// probably can't do anything useful with an empty Host header.
+		if !usingProxy {
+			host = ""
+		} else {
+			return errors.New("http: invalid Host header")
+		}
+	}
+
+	// According to RFC 6874, an HTTP client, proxy, or other
+	// intermediary must remove any IPv6 zone identifier attached
+	// to an outgoing URI.
+	host = removeZone(host)
+
+	ruri := r.URL.RequestURI()
+	if usingProxy && r.URL.Scheme != "" && r.URL.Opaque == "" {
+		ruri = r.URL.Scheme + "://" + host + ruri
+	} else if r.Method == "CONNECT" && r.URL.Path == "" {
+		// CONNECT requests normally give just the host and port, not a full URL.
+		ruri = host
+		if r.URL.Opaque != "" {
+			ruri = r.URL.Opaque
+		}
+	}
+	if stringContainsCTLByte(ruri) {
+		return errors.New("net/http: can't write control character in Request.URL")
+	}
+
+	*buf = append(*buf, valueOrDefault(r.Method, "GET")...)
+	buf.push(' ')
+	*buf = append(*buf, ruri...)
+	*buf = append(*buf, " HTTP/1.1\r\nHost: "...)
+	*buf = append(*buf, host...)
+	*buf = append(*buf, "\r\n"...)
+
+	// Use the defaultUserAgent unless the Header contains one, which
+	// may be blank to not send the header.
+	userAgent := defaultUserAgent
+	if r.Header.has("User-Agent") {
+		userAgent = r.Header.Get("User-Agent")
+	}
+	if userAgent != "" {
+		userAgent = textproto.TrimString(headerNewlineToSpace(userAgent))
+		*buf = append(*buf, "User-Agent: "...)
+		*buf = append(*buf, userAgent...)
+		*buf = append(*buf, "\r\n"...)
+	}
+
+	// Process Body,ContentLength,Close,Trailer
+	var tw transferWriter
+	if r.ContentLength != 0 && !hadBody {
+		return fmt.Errorf("http: Request.ContentLength=%d with nil Body", r.ContentLength)
+	}
+	if berr != nil {
+		return berr
+	}
+	tw.method = valueOrDefault(r.Method, "GET")
+	tw.close = r.Close
+	tw.transferEncoding = slices.Clone(r.TransferEncoding[:])
+	tw.trailer = r.Trailer.Clone()
+	tw.hasTrailer = len(r.Trailer) > 0
+	tw.hasBody = hadBody && !r.noBody
+	tw.data = move data
+	// outgoingLength
+	if !tw.hasBody {
+		tw.contentLength = 0
+	} else if r.ContentLength != 0 {
+		tw.contentLength = r.ContentLength
+	} else {
+		tw.contentLength = -1
+	}
+	if tw.contentLength < 0 && len(tw.transferEncoding) == 0 {
+		// shouldSendChunkedRequestBody
+		if tw.method != "CONNECT" {
+			if requestMethodUsuallyLacksBody(tw.method) && len(tw.data) == 0 {
+				// The probe read found no body.
+				tw.hasBody = false
+				tw.contentLength = 0
+			} else {
+				tw.transferEncoding = Vec[string]{"chunked"}
+				tw.probeSplit = requestMethodUsuallyLacksBody(tw.method)
+			}
+		}
+	}
+	if err := tw.finish(true); err != nil {
+		return err
+	}
+	if err := tw.appendHeader(buf, r.Header); err != nil {
+		return err
+	}
+	r.Header.appendSubset(buf, reqWriteExcludeHeader())
+	extraHeaders.appendSubset(buf, map[string]bool{})
+	*buf = append(*buf, "\r\n"...)
+	return tw.appendBody(buf)
+}
+
+// removeZone removes IPv6 zone identifier from host.
+// E.g., "[fe80::1%en0]:8080" to "[fe80::1]:8080"
+func removeZone(host string) string {
+	if !strings.HasPrefix(host, "[") {
+		return host
+	}
+	i := strings.LastIndex(host, "]")
+	if i < 0 {
+		return host
+	}
+	j := strings.LastIndex(host[:i], "%")
+	if j < 0 {
+		return host
+	}
+	return host[:j] + host[i:]
+}
+
+// ParseHTTPVersion parses an HTTP version string according to RFC 7230, section 2.6.
+// "HTTP/1.0" returns (1, 0, true). Note that strings without
+// a minor version, such as "HTTP/2", are not valid.
+func ParseHTTPVersion(vers string) (int, int, bool) {
+	switch vers {
+	case "HTTP/1.1":
+		return 1, 1, true
+	case "HTTP/1.0":
+		return 1, 0, true
+	}
+	if !strings.HasPrefix(vers, "HTTP/") {
+		return 0, 0, false
+	}
+	if len(vers) != len("HTTP/X.Y") {
+		return 0, 0, false
+	}
+	if vers[6] != '.' {
+		return 0, 0, false
+	}
+	maj, err := strconv.ParseUint(vers[5:6], 10, 0)
+	if err != nil {
+		return 0, 0, false
+	}
+	min, err2 := strconv.ParseUint(vers[7:8], 10, 0)
+	if err2 != nil {
+		return 0, 0, false
+	}
+	return int(maj), int(min), true
+}
+
+func validMethod(method string) bool {
+	return len(method) > 0 && isToken(method)
+}
+
+// NewRequest wraps [NewRequestWithContext] using [context.Background].
+func NewRequest(method, url string, body ?*io.Reader) (Request, error) {
+	return NewRequestWithContext(context.Background(), method, url, body)
+}
+
+// NewRequestWithContext returns a new [Request] given a method, URL, and
+// optional body.
+//
+// (goc: body is read to the end here; ContentLength is its length and
+// GetBody replays it. An empty body gives ContentLength 0 and a body
+// equivalent to NoBody.)
+func NewRequestWithContext(ctx context.Context, method, u string, body ?*io.Reader) (Request, error) {
+	if method == "" {
+		// We document that "" means "GET" for Request.Method, and people have
+		// relied on that from NewRequest, so keep that working.
+		// We still enforce validMethod for non-empty methods.
+		method = "GET"
+	}
+	if !validMethod(method) {
+		return Request{}, fmt.Errorf("net/http: invalid method %q", method)
+	}
+	pu, err := url.Parse(u)
+	if err != nil {
+		return Request{}, err
+	}
+	// The host's colon:port should be normalized. See Issue 14836.
+	pu.Host = strings.TrimSuffix(pu.Host, ":")
+	req := Request{
+		ctx:        ctx,
+		Method:     method,
+		URL:        pu,
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Header:     Header{},
+		Host:       pu.Host,
+	}
+	if body != nil {
+		data, rerr := io.ReadAll(body)
+		if rerr != nil {
+			return Request{}, rerr
+		}
+		s := string(data)
+		req.ContentLength = int64(len(s))
+		if len(s) == 0 {
+			req.noBody = true
+			req.Body = emptyBody()
+			req.GetBody = new(move func() (Box[io.ReadCloser], error) { return emptyBody(), nil })
+		} else {
+			req.Body = stringBody(s)
+			req.GetBody = new(move func() (Box[io.ReadCloser], error) { return stringBody(s), nil })
+		}
+	}
+	return req, nil
+}
+
+// BasicAuth returns the username and password provided in the request's
+// Authorization header, if the request uses HTTP Basic Authentication.
+// See RFC 2617, Section 2.
+func (r *const Request) BasicAuth() (string, string, bool) {
+	auth := r.Header.Get("Authorization")
+	if auth == "" {
+		return "", "", false
+	}
+	return parseBasicAuth(auth)
+}
+
+// parseBasicAuth parses an HTTP Basic Authentication string.
+// "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==" returns ("Aladdin", "open sesame", true).
+func parseBasicAuth(auth string) (string, string, bool) {
+	const prefix = "Basic "
+	// Case insensitive prefix match. See Issue 22736.
+	if len(auth) < len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+		return "", "", false
+	}
+	c, err := base64.StdEncoding.DecodeString(auth[len(prefix):])
+	if err != nil {
+		return "", "", false
+	}
+	cs := string(c)
+	username, password, ok := strings.Cut(cs, ":")
+	if !ok {
+		return "", "", false
+	}
+	return username, password, true
+}
+
+// SetBasicAuth sets the request's Authorization header to use HTTP
+// Basic Authentication with the provided username and password.
+//
+// With HTTP Basic Authentication the provided username and password
+// are not encrypted. It should generally only be used in an HTTPS
+// request.
+func (r *Request) SetBasicAuth(username, password string) {
+	r.Header.Set("Authorization", "Basic "+basicAuth(username, password))
+}
+
+// See 2 (end of page 4) https://www.ietf.org/rfc/rfc2617.txt
+// "To receive authorization, the client sends the userid and password,
+// separated by a single colon (":") character, within a base64
+// encoded string in the credentials."
+// It is not meant to be urlencoded.
+func basicAuth(username, password string) string {
+	auth := username + ":" + password
+	return base64.StdEncoding.EncodeToString([]const byte(auth))
+}
+
+// parseRequestLine parses "GET /foo HTTP/1.1" into its three parts.
+func parseRequestLine(line string) (string, string, string, bool) {
+	method, rest, ok1 := strings.Cut(line, " ")
+	requestURI, proto, ok2 := strings.Cut(rest, " ")
+	if !ok1 || !ok2 {
+		return "", "", "", false
+	}
+	return method, requestURI, proto, true
+}
+
+// ReadRequest reads and parses an incoming request from b.
+//
+// ReadRequest is a low-level function and should only be used for
+// specialized applications; most code should use the [Server] to read
+// requests and handle them via the [Handler] interface. ReadRequest
+// only supports HTTP/1.x requests. For HTTP/2, use golang.org/x/net/http2.
+//
+// (goc: the body is read here too; see the package doc.)
+func ReadRequest(b *bufio.Reader) (Request, error) {
+	req, err := readRequest(b)
+	if err != nil {
+		return Request{}, err
+	}
+	delete(req.Header, "Host")
+	return req, nil
+}
+
+func readRequest(b *bufio.Reader) (Request, error) {
+	req, h, err := readRequestHead(b)
+	if err != nil {
+		return req, err
+	}
+	t := readTransferBody(&h, b, maxInt64)
+	req.Body = move t.body
+	req.ContentLength = t.contentLength
+	if t.chunked {
+		req.TransferEncoding = Vec[string]{"chunked"}
+	}
+	req.Close = t.close
+	req.Trailer = move t.trailer
+	return req, nil
+}
+
+// readRequestHead reads a request's line and header from b and works out
+// the framing of its body, which is left unread.
+func readRequestHead(b *bufio.Reader) (Request, transferHead, error) {
+	var req Request
+	tp := textproto.NewReader(b)
+	s, err := tp.ReadLine()
+	if err != nil {
+		return req, transferHead{}, err
+	}
+	req, err = parseRequestHead(s, &tp)
+	if err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return Request{}, transferHead{}, err
+	}
+	h, terr := readTransferHead(false, 200, req.Method, req.ProtoMajor, req.ProtoMinor, &req.Header, req.Close, maxInt64)
+	if terr != nil {
+		if terr == io.EOF {
+			terr = io.ErrUnexpectedEOF
+		}
+		return Request{}, h, terr
+	}
+	req.ContentLength = h.contentLength
+	if h.chunked {
+		req.TransferEncoding = Vec[string]{"chunked"}
+	}
+	req.Close = h.close
+	if h.hasTrailer {
+		req.Trailer = h.trailer.Clone()
+	}
+	return req, h, nil
+}
+
+func parseRequestHead(s string, tp *textproto.Reader) (Request, error) {
+	var req Request
+	ok := false
+	req.Method, req.RequestURI, req.Proto, ok = parseRequestLine(s)
+	if !ok {
+		return req, badStringError("malformed HTTP request", s)
+	}
+	if !validMethod(req.Method) {
+		return Request{}, badStringError("invalid method", req.Method)
+	}
+	rawurl := req.RequestURI
+	if req.ProtoMajor, req.ProtoMinor, ok = ParseHTTPVersion(req.Proto); !ok {
+		return Request{}, badStringError("malformed HTTP version", req.Proto)
+	}
+
+	// CONNECT requests are used two different ways, and neither uses a full URL:
+	// The standard use is to tunnel HTTPS through an HTTP proxy.
+	// It looks like "CONNECT www.google.com:443 HTTP/1.1", and the parameter is
+	// just the authority section of a URL. This information should go in req.URL.Host.
+	//
+	// The net/rpc package also uses CONNECT, but there the parameter is a path
+	// that starts with a slash. It can be parsed with the regular URL parser,
+	// and the path will end up in req.URL.Path, where it needs to be in order for
+	// RPC to work.
+	justAuthority := req.Method == "CONNECT" && !strings.HasPrefix(rawurl, "/")
+	if justAuthority {
+		rawurl = "http://" + rawurl
+	}
+	u, err := url.ParseRequestURI(rawurl)
+	if err != nil {
+		return req, err
+	}
+	req.URL = u
+	if justAuthority {
+		// Strip the bogus "http://" back off.
+		req.URL.Scheme = ""
+	}
+
+	// Subsequent lines: Key: value.
+	mimeHeader, herr := tp.ReadMIMEHeader()
+	if herr != nil {
+		if herr.Error() == "message too large" {
+			return req, errTooLarge
+		}
+		return req, herr
+	}
+	req.Header = Header(move mimeHeader)
+	if len(req.Header["Host"]) > 1 {
+		return req, errors.New("too many Host headers")
+	}
+
+	// RFC 7230, section 5.3: Must treat
+	//	GET /index.html HTTP/1.1
+	//	Host: www.google.com
+	// and
+	//	GET http://www.google.com/index.html HTTP/1.1
+	//	Host: doesntmatter
+	// the same. In the second case, any Host line is ignored.
+	req.Host = req.URL.Host
+	if req.Host == "" {
+		req.Host = req.Header.get("Host")
+	}
+
+	fixPragmaCacheControl(&req.Header)
+
+	req.Close = shouldClose(req.ProtoMajor, req.ProtoMinor, &req.Header, false)
+	return req, nil
+}
+
+// MaxBytesReader is similar to [io.LimitReader] but is intended for
+// limiting the size of incoming request bodies. In contrast to
+// io.LimitReader, MaxBytesReader's result is a ReadCloser, returns a
+// non-nil error of type [*MaxBytesError] for a Read beyond the limit,
+// and closes the underlying reader when its Close method is called.
+//
+// MaxBytesReader prevents clients from accidentally or maliciously
+// sending a large request and wasting server resources. If possible,
+// it tells the [ResponseWriter] to close the connection after the limit
+// has been reached.
+//
+// (goc: r is consumed; w is not told about the limit.)
+func MaxBytesReader(w *ResponseWriter, move r ?Box[io.ReadCloser], n int64) Box[io.ReadCloser] {
+	if n < 0 { // Treat negative limits as equivalent to 0.
+		n = 0
+	}
+	if r == nil {
+		return new(maxBytesReader{r: emptyBody(), i: n, n: n})
+	}
+	return new(maxBytesReader{r: r, i: n, n: n})
+}
+
+// MaxBytesError is returned by [MaxBytesReader] when its read limit is exceeded.
+type MaxBytesError struct {
+	Limit int64
+}
+
+func (e MaxBytesError) Error() string {
+	// Due to Hyrum's law, this text cannot be changed.
+	return "http: request body too large"
+}
+
+type maxBytesReader struct {
+	r   Box[io.ReadCloser] // underlying reader
+	i   int64              // max bytes initially, for MaxBytesError
+	n   int64              // max bytes remaining
+	err error              // sticky error
+}
+
+func (l *maxBytesReader) Read(p []byte) (int, error) {
+	if l.err != nil {
+		return 0, l.err
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	// If they asked for a 32KB byte read but only 5 bytes are
+	// remaining, no need to read 32KB. 6 bytes will answer the
+	// question of the whether we hit the limit or go past it.
+	// 0 < len(p) < 2^63
+	if int64(len(p))-1 > l.n {
+		p = p[:l.n+1]
+	}
+	n, err := l.r.Read(p)
+
+	// Processing in the order of ...
+	if int64(n) <= l.n {
+		l.n -= int64(n)
+		l.err = err
+		return n, err
+	}
+
+	n = int(l.n)
+	l.n = 0
+	l.err = new(MaxBytesError{l.i})
+	return n, l.err
+}
+
+func (l *maxBytesReader) Close() error {
+	return l.r.Close()
+}
+
+func copyValues(dst *url.Values, src url.Values) {
+	for k, vs := range src {
+		for _, v := range vs {
+			dst.Add(k, v)
+		}
+	}
+}
+
+func parsePostForm(r *Request) (url.Values, error) {
+	var vs url.Values
+	if r.Body == nil {
+		return vs, errors.New("missing form body")
+	}
+	ct := r.Header.Get("Content-Type")
+	// RFC 7231, section 3.1.1.5 - empty type
+	//   MAY be treated as application/octet-stream
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	ct2, _, err := mime.ParseMediaType(ct)
+	switch {
+	case ct2 == "application/x-www-form-urlencoded":
+		maxFormSize := int64(10 << 20) // 10 MB is a lot of text.
+		var b Vec[byte]
+		var e error
+		if r.Body != nil {
+			lr := io.LimitReader(&r.Body, maxFormSize+1)
+			b, e = io.ReadAll(&lr)
+		}
+		if e != nil {
+			if err == nil {
+				err = e
+			}
+			break
+		}
+		if int64(len(b)) > maxFormSize {
+			return vs, errors.New("http: POST too large")
+		}
+		vs2, e2 := url.ParseQuery(string(b))
+		vs = move vs2
+		if err == nil {
+			err = e2
+		}
+	case ct2 == "multipart/form-data":
+		// handled by ParseMultipartForm (which is calling us, or should be)
+		// TODO(bradfitz): there are too many possible
+		// orders to call too many functions here.
+		// Clean this up and write more tests.
+		// request_test.go contains the start of this,
+		// in TestParseMultipartFormOrder and others.
+	}
+	return vs, err
+}
+
+// ParseForm populates r.Form and r.PostForm.
+//
+// For all requests, ParseForm parses the raw query from the URL and updates
+// r.Form.
+//
+// For POST, PUT, and PATCH requests, it also reads the request body, parses it
+// as a form and puts the results into both r.PostForm and r.Form. Request body
+// parameters take precedence over URL query string values in r.Form.
+//
+// If the request Body's size has not already been limited by [MaxBytesReader],
+// the size is capped at 10MB.
+//
+// For other HTTP methods, or when the Content-Type is not
+// application/x-www-form-urlencoded, the request Body is not read, and
+// r.PostForm is initialized to a non-nil, empty value.
+//
+// [Request.ParseMultipartForm] calls ParseForm automatically.
+// ParseForm is idempotent.
+func (r *Request) ParseForm() error {
+	var err error
+	if !r.postFormParsed {
+		if r.Method == "POST" || r.Method == "PUT" || r.Method == "PATCH" {
+			r.PostForm, err = parsePostForm(r)
+		}
+		r.postFormParsed = true
+	}
+	if !r.formParsed {
+		r.Form = url.Values{}
+		if len(r.PostForm) > 0 {
+			copyValues(&r.Form, r.PostForm)
+		}
+		newValues, e := url.ParseQuery(r.URL.RawQuery)
+		if err == nil {
+			err = e
+		}
+		copyValues(&r.Form, newValues)
+		r.formParsed = true
+	}
+	return err
+}
+
+// ParseMultipartForm parses a request body as multipart/form-data.
+// The whole request body is parsed and up to a total of maxMemory bytes of
+// its file parts are stored in memory, with the remainder stored on
+// disk in temporary files.
+// ParseMultipartForm calls [Request.ParseForm] if necessary.
+// If ParseForm returns an error, ParseMultipartForm returns it but also
+// continues parsing the request body.
+// After one call to ParseMultipartForm, subsequent calls have no effect.
+func (r *Request) ParseMultipartForm(maxMemory int64) error {
+	if r.multipartByReader {
+		return errors.New("http: multipart handled by MultipartReader")
+	}
+	var parseFormErr error
+	if !r.formParsed {
+		// Let errors in ParseForm fall through, and just
+		// return it at the end.
+		parseFormErr = r.ParseForm()
+	}
+	if r.MultipartForm != nil {
+		return nil
+	}
+
+	var f multipart.Form
+	{
+		mr, err := r.multipartReader(false)
+		if err != nil {
+			return err
+		}
+		if mr != nil {
+			f2, ferr := mr.ReadForm(maxMemory)
+			if ferr != nil {
+				return ferr
+			}
+			f = move f2
+		}
+	}
+	r.postFormParsed = true
+	for k, v := range f.Value {
+		for _, s := range v {
+			r.Form.Add(k, s)
+			r.PostForm.Add(k, s)
+		}
+	}
+	r.MultipartForm = move f
+	return parseFormErr
+}
+
+// FormValue returns the first value for the named component of the query.
+// The precedence order:
+//  1. application/x-www-form-urlencoded form body (POST, PUT, PATCH only)
+//  2. query parameters (always)
+//  3. multipart/form-data form body (always)
+//
+// FormValue calls [Request.ParseMultipartForm] and [Request.ParseForm]
+// if necessary and ignores any errors returned by these functions.
+// If key is not present, FormValue returns the empty string.
+// To access multiple values of the same key, call ParseForm and
+// then inspect [Request.Form] directly.
+func (r *Request) FormValue(key string) string {
+	if !r.formParsed {
+		r.ParseMultipartForm(defaultMaxMemory)
+	}
+	return r.Form.Get(key)
+}
+
+// PostFormValue returns the first value for the named component of the POST,
+// PUT, or PATCH request body. URL query parameters are ignored.
+// PostFormValue calls [Request.ParseMultipartForm] and [Request.ParseForm] if necessary and ignores
+// any errors returned by these functions.
+// If key is not present, PostFormValue returns the empty string.
+func (r *Request) PostFormValue(key string) string {
+	if !r.postFormParsed {
+		r.ParseMultipartForm(defaultMaxMemory)
+	}
+	return r.PostForm.Get(key)
+}
+
+// memFile is a multipart.File holding a copy of a form file.
+// It owns its bytes and a position (no bytes.Reader viewing its own data:
+// a Box[I] holds only Owned values, 02 C5).
+type memFile struct {
+	data Vec[byte]
+	off  int64
+}
+
+func (f *memFile) Read(p []byte) (int, error) {
+	r := bytes.NewReader(f.data[:])
+	r.Seek(f.off, io.SeekStart)
+	n, err := r.Read(p)
+	f.off += int64(n)
+	return n, err
+}
+
+func (f memFile) ReadAt(p []byte, off int64) (int, error) { return bytes.NewReader(f.data[:]).ReadAt(p, off) }
+
+func (f *memFile) Seek(offset int64, whence int) (int64, error) {
+	r := bytes.NewReader(f.data[:])
+	r.Seek(f.off, io.SeekStart)
+	n, err := r.Seek(offset, whence)
+	f.off = n
+	return n, err
+}
+
+func (f *memFile) Close() error { return nil }
+
+// FormFile returns the first file for the provided form key.
+// FormFile calls [Request.ParseMultipartForm] and [Request.ParseForm] if necessary.
+//
+// (goc: the file is a copy; the header is borrowed from r.MultipartForm.)
+func (r *Request) FormFile(key string) (?Box[multipart.File], ?*const multipart.FileHeader, error) {
+	if r.multipartByReader {
+		return nil, nil, errors.New("http: multipart handled by MultipartReader")
+	}
+	if r.MultipartForm == nil {
+		err := r.ParseMultipartForm(defaultMaxMemory)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if r.MultipartForm != nil {
+		if p := &r.MultipartForm.File[key]; p != nil {
+			if len(*p) > 0 {
+				fh := &(*p)[0]
+				f, err := fh.Open()
+				data, _ := io.ReadAll(&f)
+				return memFileBox(data), fh, err
+			}
+		}
+	}
+	return nil, nil, ErrMissingFile
+}
+
+func memFileBox(move data Vec[byte]) Box[multipart.File] {
+	return new(memFile{data: move data})
+}
+
+// PathValue returns the value for the named path wildcard in the [ServeMux] pattern
+// that matched the request.
+// It returns the empty string if the request was not matched against a pattern
+// or there is no such wildcard in the pattern.
+func (r *const Request) PathValue(name string) string {
+	if i := r.patIndex(name); i >= 0 {
+		return r.matches[i]
+	}
+	return r.otherValues[name]
+}
+
+// SetPathValue sets name to value, so that subsequent calls to r.PathValue(name)
+// return value.
+func (r *Request) SetPathValue(name, value string) {
+	if i := r.patIndex(name); i >= 0 {
+		r.matches[i] = value
+	} else {
+		r.otherValues[name] = value
+	}
+}
+
+// patIndex returns the index of name in the list of named wildcards of the
+// request's pattern, or -1 if there is no such name.
+func (r *const Request) patIndex(name string) int {
+	// The linear search seems expensive compared to a map, but just creating the map
+	// takes a lot of time, and most patterns will just have a couple of wildcards.
+	if !r.hasPat {
+		return -1
+	}
+	i := 0
+	for _, seg := range r.patSegs {
+		if seg.wild && seg.s != "" {
+			if name == seg.s {
+				return i
+			}
+			i++
+		}
+	}
+	return -1
+}
+
+func (r *const Request) expectsContinue() bool {
+	return hasToken(r.Header.get("Expect"), "100-continue")
+}
+
+func (r *const Request) wantsHttp10KeepAlive() bool {
+	if r.ProtoMajor != 1 || r.ProtoMinor != 0 {
+		return false
+	}
+	return hasToken(r.Header.get("Connection"), "keep-alive")
+}
+
+func (r *const Request) wantsClose() bool {
+	if r.Close {
+		return true
+	}
+	return hasToken(r.Header.get("Connection"), "close")
+}
+
+func requestMethodUsuallyLacksBody(method string) bool {
+	switch method {
+	case "GET", "HEAD", "DELETE", "OPTIONS", "PROPFIND", "SEARCH":
+		return true
+	}
+	return false
+}
+
+func (r *const Request) isReplayable() bool {
+	if r.Body == nil || r.noBody || r.GetBody != nil {
+		switch valueOrDefault(r.Method, "GET") {
+		case "GET", "HEAD", "OPTIONS", "TRACE":
+			return true
+		}
+		// The Idempotency-Key, while non-standard, is widely used to
+		// mean a POST or other request is idempotent. See
+		// https://golang.org/issue/19943#issuecomment-421092421
+		if r.Header.has("Idempotency-Key") || r.Header.has("X-Idempotency-Key") {
+			return true
+		}
+	}
+	return false
+}
+
+func stash(dst *?Box[io.ReadCloser], move v ?Box[io.ReadCloser]) ?Box[io.ReadCloser] {
+	*dst = move v
+	return nil
+}
+
+// take moves a body out of its place, leaving nil.
+func take(p *?Box[io.ReadCloser]) ?Box[io.ReadCloser] {
+	var x ?Box[io.ReadCloser] = nil
+	*p = stash(&x, *p)
+	return x
+}

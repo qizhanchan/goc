@@ -1,0 +1,613 @@
+// Standard testing package in pure goc.
+//
+// `goc test` registers every TestX with an M and exits with its result;
+// `goc bench` does the same for BenchmarkX. The output follows `go test`
+// closely enough for benchstat to read the benchmark lines.
+package testing
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"queue"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"thread"
+	"time"
+)
+
+@runtime("goc_regex_match")
+func regexMatch(pattern string, text string) bool
+
+@runtime("goc_alloc_stats_reset")
+func resetAllocStats()
+
+@runtime("goc_alloc_stats_count")
+func allocCount() int64
+
+@runtime("goc_alloc_stats_bytes")
+func allocBytes() int64
+
+type testEntry struct {
+	name string
+	fn   Box[func(*T)]
+}
+
+type benchEntry struct {
+	name string
+	fn   Box[func(*B)]
+}
+
+// exampleEntry is an ExampleX function with its `// Output:` comment.
+type exampleEntry struct {
+	name      string
+	fn        Box[func()]
+	want      string
+	unordered bool
+}
+
+@runtime("goc_stdout_capture_begin")
+func captureBegin()
+
+@runtime("goc_stdout_capture_end")
+func captureEnd() string
+
+// T is the state of one test.
+type T struct {
+	name     string
+	failed   bool
+	logs     string
+	m        *M
+	skipped  bool
+	cleanups Vec[Box[func()]]
+	envs     Vec[string] // key, old value pairs to restore
+	tmpDirs  Vec[string]
+	tmpSeq   int
+	start    int64
+	verbose  bool
+	done     ?queue.Queue[bool] // set while the test function runs on its own thread
+	stopped  bool             // FailNow or SkipNow ended the test function
+	wasmIso  bool             // the test function runs under testIsolate (WebAssembly)
+	ctx      ?context.Context
+	cancel   ?Box[context.CancelFunc]
+}
+
+func (t *const T) Name() string { return t.name }
+
+func (t *T) Fail() { t.failed = true }
+
+func (t *const T) Failed() bool { return t.failed }
+
+func (t *T) addLog(line string) {
+	t.logs += "    " + line + "\n"
+}
+
+// Log formats its arguments as fmt.Println does (without the newline).
+func (t *T) Log(args ...any) {
+	s := fmt.Sprintln(args...)
+	t.addLog(s[:len(s)-1])
+}
+
+func (t *T) Logf(format string, args ...any) {
+	t.addLog(fmt.Sprintf(format, args...))
+}
+
+func (t *T) Error(args ...any) {
+	t.Log(args...)
+	t.failed = true
+}
+
+func (t *T) Errorf(format string, args ...any) {
+	t.Logf(format, args...)
+	t.failed = true
+}
+
+func (t *T) Fatal(args ...any) {
+	t.Error(args...)
+	t.FailNow()
+}
+
+func (t *T) Fatalf(format string, args ...any) {
+	t.Errorf(format, args...)
+	t.FailNow()
+}
+
+// FailNow marks the function as having failed and stops its execution;
+// the remaining tests (and the test's Cleanup functions) still run. It
+// must be called from the thread running the test function, not from
+// threads it starts.
+func (t *T) FailNow() {
+	t.failed = true
+	t.stopRunning()
+}
+
+unsafe @extern("pause")
+func cpause() int32
+
+// stopRunning ends the test function without returning to it. There is no
+// stack unwinding (Go's runtime.Goexit), so each test function runs on a
+// thread of its own (runIsolated): this hands control back to the runner
+// and parks that thread for good, as Goexit would end the goroutine.
+func (t *T) stopRunning() {
+	const if meta.Arch == "wasm" {
+		if t.wasmIso {
+			testStop()
+		}
+		os.Exit(1)
+	}
+	if d := t.done; d != nil {
+		t.stopped = true
+		d.Send(true)
+		for {
+			cpause()
+		}
+	}
+	// Not run by the test runner (an F's T): end the process.
+	os.Exit(1)
+}
+
+type isoFn struct {
+	f unsafe.Closure[func(*T)]
+}
+
+// wasmIso is what runIsolated hands to the runtime on WebAssembly.
+type wasmIso struct {
+	t int64 // the T's address (addrOf)
+	f unsafe.Closure[func(*T)]
+}
+
+func wasmIsoEntry(arg unsafe.Ptr[byte]) {
+	a := unsafe(unsafe.Cast[wasmIso](arg).Raw())
+	unsafe(a.f(ptrAt[T](a.t)))
+}
+
+// testEvent tells the runtime a test starts (0) or ends (1): a panic's
+// report names the test, and goc test reads the events (Spec34.4.8).
+@runtime("goc_test_event")
+func testEvent(kind int64, name string)
+
+// testIsolate calls f(arg) and reports whether testStop ended it.
+@runtime("goc_test_isolate")
+unsafe func testIsolate(f unsafe.Ptr[func(unsafe.Ptr[byte])], arg unsafe.Ptr[byte]) bool
+
+// testStop returns from the innermost testIsolate (longjmp).
+@runtime("goc_test_stop")
+func testStop()
+
+// addrOf returns the address p holds, as an integer.
+func addrOf[P any](p *P) int64 {
+	return unsafe(unsafe.Cast[int64](unsafe.Of(&p)).Load())
+}
+
+// ptrAt turns an address from addrOf back into a pointer.
+func ptrAt[P any](a int64) *P {
+	return unsafe(unsafe.Cast[*P](unsafe.Of(&a)).Load())
+}
+
+// runIsolated runs fn(t) on a new thread and waits until it returns or
+// calls FailNow/SkipNow. A thread stopped that way is never joined.
+//
+// Neither t nor fn (a closure borrowing the caller's locals) is Sendable;
+// the new thread gets their addresses. This is sound because the caller
+// waits, without touching them, until the thread is done with them.
+//
+// A WebAssembly module has one thread (docs/spec 33 2.5): there fn runs on
+// the calling thread, and FailNow/SkipNow return to here with longjmp
+// (wasm exception handling); the frames they leave are not finished, as a
+// parked thread's are not.
+func runIsolated(t *T, fn func(*T)) {
+	const if meta.Arch == "wasm" {
+		t.wasmIso = true
+		w := wasmIso{t: addrOf(t), f: unsafe.ClosureOf(fn)}
+		t.stopped = unsafe(testIsolate(unsafe.FuncOf(wasmIsoEntry), unsafe.Cast[byte](unsafe.Of(&w))))
+		t.wasmIso = false
+		return
+	}
+	done := queue.New[bool](2)
+	t.done = done
+	t.stopped = false
+	ta := addrOf(t)
+	// (&fn itself miscompiles: a pointer to a func value is a fat pointer.)
+	w := isoFn{f: unsafe.ClosureOf(fn)} // fn lives until this call returns
+	fa := addrOf(&w)
+	d := done
+	th := thread.Spawn(new(move func() {
+		unsafe(ptrAt[isoFn](fa).f(ptrAt[T](ta)))
+		d.Send(true)
+	}))
+	_ = done.Recv()
+	if t.stopped {
+		th.Detach() // parked for good in stopRunning
+	} else {
+		th.Join()
+	}
+	t.done = nil
+}
+
+// B is the state of one benchmark run. N is how many iterations to do.
+type B struct {
+	N int
+
+	start         int64
+	elapsed       int64
+	running       bool
+	bytesPerOp    int
+	reportAllocs  bool
+	allocStartCnt int64
+	allocStartByt int64
+	allocs        int64
+	bytes         int64
+	loopI         int
+
+	name         string
+	failed       bool
+	skipped      bool
+	hasSub       bool
+	benchtime    int64
+	fixedN       int64
+	extra        map[string]float64
+	cleanups     Vec[Box[func()]]
+	envs         Vec[string]
+	tmpDirs      Vec[string]
+}
+
+func (b *B) ResetTimer() {
+	if b.running {
+		b.start = time.NowUnixNano()
+		b.allocStartCnt = allocCount()
+		b.allocStartByt = allocBytes()
+	}
+	b.elapsed = 0
+	b.allocs = 0
+	b.bytes = 0
+}
+
+func (b *B) StartTimer() {
+	if !b.running {
+		b.running = true
+		b.start = time.NowUnixNano()
+		b.allocStartCnt = allocCount()
+		b.allocStartByt = allocBytes()
+	}
+}
+
+func (b *B) StopTimer() {
+	if b.running {
+		b.elapsed += time.NowUnixNano() - b.start
+		b.allocs += allocCount() - b.allocStartCnt
+		b.bytes += allocBytes() - b.allocStartByt
+		b.running = false
+	}
+}
+
+// ReportAllocs prints allocations per operation for this benchmark.
+func (b *B) ReportAllocs() { b.reportAllocs = true }
+
+// SetBytes reports a throughput: n bytes processed per iteration.
+func (b *B) SetBytes(n int) { b.bytesPerOp = n }
+
+// Loop is Go 1.24's `for b.Loop()`: the body runs N times with the timer
+// covering only the loop.
+func (b *B) Loop() bool {
+	if b.loopI == 0 {
+		b.ResetTimer()
+		b.StartTimer()
+	}
+	if b.loopI < b.N {
+		b.loopI++
+		return true
+	}
+	b.StopTimer()
+	return false
+}
+
+func (b *B) Logf(format string, args ...any) {
+	fmt.Fprintf(&os.Stderr(), "    "+format+"\n", args...)
+}
+
+func (b *B) Fatalf(format string, args ...any) {
+	b.Logf(format, args...)
+	fmt.Println("--- FAIL: benchmark")
+	b.finishCleanup()
+	os.Exit(1)
+}
+
+func (b *B) runN(n int, f func(*B)) {
+	b.N = n
+	b.loopI = 0
+	b.elapsed = 0
+	b.allocs = 0
+	b.bytes = 0
+	b.running = false
+	b.extra = map[string]float64{}
+	b.StartTimer()
+	f(b)
+	b.StopTimer()
+	b.finishCleanup()
+}
+
+// M runs the tests and benchmarks registered by the generated test main.
+// Flags follow `go test`'s `-test.*` set; the prefix may be omitted.
+type M struct {
+	tests    Vec[testEntry]
+	benches  Vec[benchEntry]
+	examples Vec[exampleEntry]
+
+	verbose   bool
+	benchmem  bool
+	runPat    string
+	benchPat  string
+	count     int
+	benchtime int64
+	fixedN    int64
+	start     int64
+	testStart int64
+	failed    bool
+	list      string // -test.list: print the matching names, run nothing
+}
+
+func NewM(args []const string) M {
+	testingFlag.Store(1)
+	for i := 1; i < len(args); i++ {
+		a := strings.TrimPrefix(strings.TrimPrefix(args[i], "-"), "-")
+		if a == "v" || a == "test.v" || a == "v=true" || a == "test.v=true" {
+			verboseFlag.Store(1)
+		}
+	}
+	m := M{runPat: ".", count: 1, benchtime: 1000000000, start: time.NowUnixNano()}
+	for i := 1; i < len(args); i++ {
+		arg := args[i]
+		name := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+		if strings.HasPrefix(name, "test.") {
+			name = name[5:len(name)]
+		}
+		eq := ""
+		hasEq := false
+		if k, v, ok := strings.Cut(name, "="); ok {
+			name = k
+			eq = v
+			hasEq = true
+		}
+		val := func() string {
+			if hasEq {
+				return eq
+			}
+			if i+1 < len(args) {
+				i++
+				return args[i]
+			}
+			return ""
+		}
+		if name == "v" || name == "benchmem" {
+			on := true
+			if hasEq {
+				on = eq == "true" || eq == "1"
+			}
+			if name == "v" {
+				m.verbose = on
+			} else {
+				m.benchmem = on
+			}
+		} else if name == "short" {
+			on := true
+			if hasEq {
+				on = eq == "true" || eq == "1"
+			}
+			if on {
+				shortFlag.Store(1)
+			}
+		} else if name == "run" {
+			m.runPat = val()
+		} else if name == "list" {
+			m.list = val()
+		} else if name == "bench" {
+			m.benchPat = val()
+		} else if name == "count" {
+			n, err := strconv.Atoi(val())
+			if err == nil && n > 0 {
+				m.count = n
+			}
+		} else if name == "benchtime" {
+			m.parseBenchtime(val())
+		} else {
+			fmt.Fprintf(&os.Stderr(), "flag provided but not defined: %s\n", arg)
+			os.Exit(2)
+		}
+	}
+	return m
+}
+
+func (m *M) parseBenchtime(v string) {
+	if strings.HasSuffix(v, "x") {
+		n, err := strconv.Atoi(strings.TrimSuffix(v, "x"))
+		if err == nil {
+			m.fixedN = int64(n)
+		}
+		return
+	}
+	scale := float64(1000000000)
+	raw := v
+	if strings.HasSuffix(v, "ms") {
+		scale = 1000000
+		raw = strings.TrimSuffix(v, "ms")
+	} else if strings.HasSuffix(v, "us") {
+		scale = 1000
+		raw = strings.TrimSuffix(v, "us")
+	} else if strings.HasSuffix(v, "ns") {
+		scale = 1
+		raw = strings.TrimSuffix(v, "ns")
+	} else if strings.HasSuffix(v, "s") {
+		raw = strings.TrimSuffix(v, "s")
+	}
+	x, err := strconv.ParseFloat(raw)
+	if err == nil {
+		m.benchtime = int64(x * scale)
+	}
+}
+
+func (m *M) Test(name string, move f Box[func(*T)]) {
+	m.tests.push(testEntry{name: name, fn: move f})
+}
+
+func (m *M) Bench(name string, move f Box[func(*B)]) {
+	m.benches.push(benchEntry{name: name, fn: move f})
+}
+
+// Example registers an example: it runs with standard output captured,
+// which must equal want once leading and trailing space is trimmed (with
+// unordered, as the same multiset of lines), as `go test` checks examples.
+func (m *M) Example(name string, move f Box[func()], want string, unordered bool) {
+	m.examples.push(exampleEntry{name: name, fn: move f, want: want, unordered: unordered})
+}
+
+func sortedLines(s string) string {
+	lines := strings.Split(s, "\n")
+	for i := 1; i < len(lines); i++ {
+		for j := i; j > 0 && lines[j] < lines[j-1]; j-- {
+			lines[j], lines[j-1] = lines[j-1], lines[j]
+		}
+	}
+	return strings.Join(lines[:], "\n")
+}
+
+func (m *M) runExample(e exampleEntry) {
+	if m.verbose {
+		fmt.Printf("=== RUN   %s\n", e.name)
+	}
+	start := time.NowUnixNano()
+	testEvent(0, e.name)
+	captureBegin()
+	e.fn()
+	out := captureEnd()
+	testEvent(1, e.name)
+	secs := float64(time.NowUnixNano()-start) / 1e9
+	got := strings.TrimSpace(out)
+	want := strings.TrimSpace(e.want)
+	ok := got == want
+	if !ok && e.unordered {
+		ok = sortedLines(got) == sortedLines(want)
+	}
+	if !ok {
+		m.failed = true
+		fmt.Printf("--- FAIL: %s (%.2fs)\ngot:\n%s\nwant:\n%s\n", e.name, secs, got, want)
+	} else if m.verbose {
+		fmt.Printf("--- PASS: %s (%.2fs)\n", e.name, secs)
+	}
+}
+
+func (m *M) Run() int {
+	// The lists are taken out while they run: running a test changes m,
+	// and a loop over m.tests cannot see m change under it (13 V4).
+	var tests Vec[testEntry]
+	var examples Vec[exampleEntry]
+	var benches Vec[benchEntry]
+	tests, m.tests = m.tests, tests
+	examples, m.examples = m.examples, examples
+	benches, m.benches = m.benches, benches
+	if m.list != "" {
+		// The tests and examples goc test may run, one per line.
+		for _, e := range tests {
+			if regexMatch(m.list, e.name) {
+				fmt.Println(e.name)
+			}
+		}
+		for _, e := range examples {
+			if regexMatch(m.list, e.name) {
+				fmt.Println(e.name)
+			}
+		}
+		return 0
+	}
+	for _, e := range tests {
+		if !regexMatch(m.runPat, e.name) {
+			continue
+		}
+		m.runTest(e)
+	}
+	for _, e := range examples {
+		if !regexMatch(m.runPat, e.name) {
+			continue
+		}
+		m.runExample(e)
+	}
+	if m.benchPat != "" {
+		m.printHeader()
+		for _, e := range benches {
+			if !regexMatch(m.benchPat, e.name) {
+				continue
+			}
+			for c := 0; c < m.count; c++ {
+				m.runBench(e)
+			}
+		}
+	}
+	m.tests, tests = tests, m.tests
+	m.examples, examples = examples, m.examples
+	m.benches, benches = benches, m.benches
+	return m.finish()
+}
+
+func (m *M) runTest(e testEntry) {
+	if m.verbose {
+		fmt.Printf("=== RUN   %s\n", e.name)
+	}
+	m.testStart = time.NowUnixNano()
+	testEvent(0, e.name)
+	t := T{name: e.name, m: m, verbose: m.verbose}
+	runIsolated(&t, func(t *T) { e.fn(t) })
+	t.finishCleanup()
+	testEvent(1, e.name)
+	m.endTest(&t)
+}
+
+func (m *M) endTest(t *T) {
+	secs := float64(time.NowUnixNano()-m.testStart) / 1e9
+	if t.failed {
+		m.failed = true
+		fmt.Printf("--- FAIL: %s (%.2fs)\n", t.name, secs)
+		fmt.Print(t.logs)
+	} else if t.skipped && m.verbose {
+		fmt.Printf("--- SKIP: %s (%.2fs)\n", t.name, secs)
+		fmt.Print(t.logs)
+	} else if m.verbose {
+		fmt.Printf("--- PASS: %s (%.2fs)\n", t.name, secs)
+		fmt.Print(t.logs)
+	}
+}
+
+func (m *M) printHeader() {
+	if pkg := os.Getenv("GOC_TEST_PKG"); pkg != "" {
+		fmt.Printf("pkg: %s\n", pkg)
+	}
+}
+
+func (m *M) runBench(e benchEntry) {
+	r := benchLoop(e.name, func(b *B) { e.fn(b) }, m.benchtime, m.fixedN, m.benchmem)
+	if r.ran {
+		printBench(e.name, r.res, m.benchmem)
+	}
+	if r.failed {
+		m.failed = true
+	}
+}
+
+func (m *M) finish() int {
+	secs := float64(time.NowUnixNano()-m.start) / 1e9
+	pkg := os.Getenv("GOC_TEST_PKG")
+	if m.failed {
+		fmt.Println("FAIL")
+		if pkg != "" {
+			fmt.Printf("FAIL\t%s\t%.3fs\n", pkg, secs)
+		}
+		return 1
+	}
+	if os.Getenv("GOC_TEST_QUIET") != "" {
+		return 0 // one test of goc test -isolate: goc test reports
+	}
+	fmt.Println("PASS")
+	if pkg != "" {
+		fmt.Printf("ok  \t%s\t%.3fs\n", pkg, secs)
+	}
+	return 0
+}

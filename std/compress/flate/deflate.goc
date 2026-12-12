@@ -1,0 +1,952 @@
+// Ported from Go's compress/flate (BSD license).
+
+package flate
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"slices"
+)
+
+const (
+	NoCompression      = 0
+	BestSpeed          = 1
+	BestCompression    = 9
+	DefaultCompression = -1
+
+	// HuffmanOnly disables Lempel-Ziv match searching and only performs Huffman
+	// entropy encoding. This mode is useful in compressing data that has
+	// already been compressed with an LZ style algorithm (e.g. Snappy or LZ4)
+	// that lacks an entropy encoder. Compression gains are achieved when
+	// certain bytes in the input stream occur more frequently than others.
+	//
+	// Note that HuffmanOnly produces a compressed output that is
+	// RFC 1951 compliant. That is, any valid DEFLATE decompressor will
+	// continue to be able to decompress this output.
+	HuffmanOnly = -2
+)
+
+const (
+	logWindowSize  = 15
+	windowSize     = 1 << logWindowSize
+	windowMask     = windowSize - 1
+	minMatchLength = 4   // The smallest match that the compressor looks for
+	maxMatchLength = 258 // The longest match for the compressor
+	minOffsetSize  = 1   // The shortest offset that makes any sense
+
+	// The maximum number of tokens we will encode at the time.
+	// Smaller sizes usually creates less optimal blocks.
+	// Bigger can make context switching slow.
+	// We use this for levels 7-9, so we make it big.
+	maxFlateBlockTokens = 1 << 15
+	maxStoreBlockSize   = 65535
+	hashBits            = 17 // After 17 performance degrades
+	hashSize            = 1 << hashBits
+	hashMask            = (1 << hashBits) - 1
+	maxHashOffset       = 1 << 28
+
+	skipNever = math.MaxInt32
+)
+
+// compressionLevel holds the parameters for levels 7-9.
+type compressionLevel struct {
+	good  int32 // "good enough" match length
+	lazy  int32 // don't try to find a later, better match above this length
+	nice  int32 // stop looking for a better match above this length
+	chain int32 // maximum number of hash chain entries to search
+	level int
+}
+
+func levelParams(level int) compressionLevel {
+	switch level {
+	case 7:
+		return compressionLevel{good: 8, lazy: 12, nice: 16, chain: 24, level: 7}
+	case 8:
+		return compressionLevel{good: 16, lazy: 30, nice: 40, chain: 64, level: 8}
+	case 9:
+		return compressionLevel{good: 32, lazy: 258, nice: 258, chain: 1024, level: 9}
+	}
+	// Level 1-6 uses specialized algorithm - values not used
+	return compressionLevel{level: level}
+}
+
+// advancedState contains state for levels 7-9, with bigger hash tables, etc.
+// (The tables are empty for other levels.)
+type advancedState struct {
+	// deflate state
+	length         int32
+	offset         int32
+	maxInsertIndex int32
+	chainHead      int32
+	hashOffset     int32
+
+	literalCounter uint16 // consecutive literal count; overflows to reset after 64KB.
+
+	// input window: unprocessed data is window[index:windowEnd]
+	index     int32
+	hashMatch Vec[uint32] // [maxMatchLength + minMatchLength]
+
+	// Input hash chains
+	// hashHead[hashValue] contains the largest inputIndex with the specified hash value
+	// If hashHead[hashValue] is within the current window, then
+	// hashPrev[hashHead[hashValue] & windowMask] contains the previous index
+	// with the same hash value.
+	hashHead Vec[int32] // [hashSize]
+	hashPrev Vec[int32] // [windowSize]
+}
+
+// Compression modes (Go stores the fill and step functions).
+const (
+	modeStore = iota
+	modeHuff
+	modeFast
+	modeLazy
+)
+
+type compressor struct {
+	good  int32 // "good enough" match length
+	lazy  int32 // don't try to find a later, better match above this length
+	nice  int32 // stop looking for a better match above this length
+	chain int32 // maximum number of hash chain entries to search
+	level int
+
+	h     huffmanEncoder // huffman encoder, with state (when hInit)
+	hInit bool
+	w     Box[huffmanBitWriter] // writer for blocks
+
+	mode int // compression algorithm
+
+	window     Vec[byte] // current window - size depends on encoder level
+	windowEnd  int32     // filled bytes in window
+	blockStart int32     // window index where current tokens start
+	err        error     // stateful error
+
+	// queued output tokens
+	tokens  Box[tokens]        // tokens store for each block
+	fast    Box[fastEnc]       // encoder to use for blocks (levels 1-6)
+	hasFast bool
+	state   Box[advancedState] // chained encoder for level 7-9
+
+	sync          bool // requesting flush
+	byteAvailable bool // if true, still need to process window[index-1].
+}
+
+// moveDown copies v[src:src+n] to v[dst:] (dst < src).
+func moveDown(v []byte, dst int, src int, n int) {
+	for i := 0; i < n; i++ {
+		v[dst+i] = v[src+i]
+	}
+}
+
+// fillDeflate will add b to the current window for levels 7-9.
+func (d *compressor) fillDeflate(b []const byte) int {
+	if d.state.index >= 2*windowSize-(minMatchLength+maxMatchLength) {
+		// shift the window by windowSize
+		moveDown(d.window[:], 0, windowSize, windowSize)
+		d.state.index -= windowSize
+		d.windowEnd -= windowSize
+		if d.blockStart >= windowSize {
+			d.blockStart -= windowSize
+		} else {
+			d.blockStart = math.MaxInt32
+		}
+		d.state.hashOffset += windowSize
+		if d.state.hashOffset > maxHashOffset {
+			delta := d.state.hashOffset - 1
+			d.state.hashOffset -= delta
+			d.state.chainHead -= delta
+			for i := 0; i < len(d.state.hashPrev); i++ {
+				d.state.hashPrev[i] = max(d.state.hashPrev[i]-delta, 0)
+			}
+			for i := 0; i < len(d.state.hashHead); i++ {
+				d.state.hashHead[i] = max(d.state.hashHead[i]-delta, 0)
+			}
+		}
+	}
+	n := copy(d.window[int(d.windowEnd):], b)
+	d.windowEnd += int32(n)
+	return n
+}
+
+// writeBlock will write tokens to output.
+// The provided index is where the block starts in d.window.
+func (d *compressor) writeBlock(index int32, eof bool) error {
+	if index > 0 || eof {
+		if d.blockStart <= index {
+			d.w.writeBlockDynamic(&*d.tokens, eof, d.window[d.blockStart:index], true, d.sync)
+		} else {
+			d.w.writeBlockDynamic(&*d.tokens, eof, d.window[0:0], false, d.sync)
+		}
+		d.blockStart = index
+		return d.w.out.err
+	}
+	return nil
+}
+
+// fillWindow will fill the current window with the supplied
+// dictionary and calculate all hashes.
+// This is much faster than doing a full encode.
+// Should only be used after a start/reset.
+func (d *compressor) fillWindow(move b []const byte) {
+	// Do not fill window if we are in store-only or huffman mode.
+	if d.level <= 0 {
+		return
+	}
+	if d.hasFast {
+		// encode the last data, but discard the result
+		if len(b) > maxMatchOffset {
+			b = b[len(b)-maxMatchOffset:]
+		}
+		d.fast.encode(&*d.tokens, b)
+		d.tokens.Reset()
+		return
+	}
+	// If we are given too much, cut it.
+	if len(b) > windowSize {
+		b = b[len(b)-windowSize:]
+	}
+	// Add all to window.
+	n := int32(copy(d.window[int(d.windowEnd):], b))
+
+	// Calculate 256 hashes at the time (more L1 cache hits)
+	loops := (n + 256 - minMatchLength) / 256
+	for j := int32(0); j < loops; j++ {
+		startindex := j * 256
+		end := min(startindex+256+minMatchLength-1, n)
+		tocheck := d.window[startindex:end]
+		dstSize := len(tocheck) - minMatchLength + 1
+
+		if dstSize <= 0 {
+			continue
+		}
+
+		bulkHash4(tocheck, d.state.hashMatch[:dstSize])
+		var newH uint32
+		for i := 0; i < dstSize; i++ {
+			val := d.state.hashMatch[i]
+			di := int32(i) + startindex
+			newH = val & hashMask
+			// Get previous value with the same hash.
+			// Our chain should point to the previous value.
+			d.state.hashPrev[di&windowMask] = d.state.hashHead[newH]
+			// Set the head of the hash chain to us.
+			d.state.hashHead[newH] = di + d.state.hashOffset
+		}
+	}
+	// Update window information.
+	d.windowEnd += n
+	d.state.index = n
+	d.blockStart = d.windowEnd
+}
+
+// findMatch finds the longest match starting at pos in the hash chain starting
+// at prevHead. It searches up to d.chain entries in the chain.
+func (d *compressor) findMatch(pos int32, prevHead int32, lookahead int32) (length int32, offset int32, ok bool) {
+	minMatchLook := min(lookahead, maxMatchLength)
+
+	win := d.window[0 : pos+minMatchLook]
+
+	// We quit when we get a match that's at least nice long
+	nice := min(d.nice, int32(len(win))-pos)
+
+	// If we've got a match that's good enough, only look in 1/4 the chain.
+	tries := d.chain
+	length = minMatchLength - 1
+
+	wEnd := win[pos+length]
+	wPos := win[pos:]
+	minIndex := max(pos-windowSize, 0)
+	offset = 0
+
+	// Minimum gain to accept a match.
+	cGain := 4
+
+	// Some like it higher (CSV), some like it lower (JSON)
+	const baseCost = 3
+	// Base is 4 bytes at with an additional cost.
+	// Matches must be better than this.
+
+	for i := prevHead; tries > 0; tries-- {
+		if wEnd == win[i+length] {
+			n := int32(matchLen(win[i:i+minMatchLook], wPos))
+			if n > length {
+				if d.chain >= 100 {
+					// Calculate gain. Estimates the gains of the new match compared to emitting as literals.
+					newGain := d.h.bitLengthRaw(wPos[:n]) - int(offsetExtraBits[offsetCode(uint32(pos-i))]) - baseCost - int(lengthExtraBits[lengthCodes[(n-3)&255]])
+					if newGain <= cGain {
+						goto next
+					}
+					cGain = newGain
+				}
+				length = n
+				offset = pos - i
+				ok = true
+				if n >= nice {
+					// The match is good enough that we don't try to find a better one.
+					break
+				}
+				wEnd = win[pos+n]
+			}
+		}
+	next:
+		if i <= minIndex {
+			// hashPrev[i & windowMask] has already been overwritten, so stop now.
+			break
+		}
+		i = d.state.hashPrev[i&windowMask] - d.state.hashOffset
+		if i < minIndex {
+			break
+		}
+	}
+	return
+}
+
+// tryBetterMatchAtEnd checks whether a better match exists at the end of the
+// previous match and, if so, emits the skipped literals and adjusts the match.
+// Returns the (possibly updated) prevLength and prevOffset.
+func (d *compressor) tryBetterMatchAtEnd(move prevLength int32, move prevOffset int32, lookahead int32) (int32, int32) {
+	// We start checking at checkOff from the current match position.
+	// This allows up to two additional literals, but that could be
+	// compensated by a higher quality match.
+	// If the match looks better, we extend backwards.
+	const checkOff = 2
+
+	if prevLength >= maxMatchLength-checkOff {
+		return prevLength, prevOffset
+	}
+	prevIndex := d.state.index - 1
+	if prevIndex+prevLength >= d.state.maxInsertIndex {
+		return prevLength, prevOffset
+	}
+
+	end := min(lookahead, maxMatchLength+checkOff) + prevIndex
+	minIndex := max(d.state.index-windowSize, 0)
+
+	h := hash4(d.window[prevIndex+prevLength:])
+	ch2 := d.state.hashHead[h] - d.state.hashOffset - prevLength
+	if prevIndex-ch2 == prevOffset || ch2 <= minIndex+checkOff {
+		return prevLength, prevOffset
+	}
+
+	length := int32(matchLen(d.window[prevIndex+checkOff:end], d.window[ch2+checkOff:]))
+	if length <= prevLength {
+		return prevLength, prevOffset
+	}
+
+	prevLength = length
+	prevOffset = prevIndex - ch2
+
+	for i := int32(checkOff - 1); i >= 0; i-- {
+		if prevLength >= maxMatchLength || d.window[prevIndex+i] != d.window[ch2+i] {
+			for j := int32(0); j < i+1; j++ {
+				d.tokens.AddLiteral(d.window[prevIndex+j])
+				if d.tokens.n == maxFlateBlockTokens {
+					if d.err = d.writeBlock(d.state.index, false); d.err != nil {
+						return prevLength, prevOffset
+					}
+					d.tokens.Reset()
+				}
+				d.state.index++
+				if d.state.index < d.state.maxInsertIndex {
+					h := hash4(d.window[d.state.index:])
+					ch := d.state.hashHead[h]
+					d.state.chainHead = ch
+					d.state.hashPrev[d.state.index&windowMask] = ch
+					d.state.hashHead[h] = d.state.index + d.state.hashOffset
+				}
+			}
+			break
+		}
+		prevLength++
+	}
+	return prevLength, prevOffset
+}
+
+// skipLiterals emits extra literal bytes during long runs of incompressible data,
+// skipping ahead to avoid futile match searches. Returns false on write error.
+func (d *compressor) skipLiterals() bool {
+	n := int32(d.state.literalCounter) - d.chain
+	if n <= 0 {
+		return true
+	}
+	n = 1 + n>>6
+	for k := int32(0); k < n; k++ {
+		if d.state.index >= d.windowEnd-1 {
+			break
+		}
+		d.tokens.AddLiteral(d.window[d.state.index-1])
+		if d.tokens.n == maxFlateBlockTokens {
+			if d.err = d.writeBlock(d.state.index, false); d.err != nil {
+				return false
+			}
+			d.tokens.Reset()
+		}
+		if d.state.index < d.state.maxInsertIndex {
+			h := hash4(d.window[d.state.index:])
+			ch := d.state.hashHead[h]
+			d.state.chainHead = ch
+			d.state.hashPrev[d.state.index&windowMask] = ch
+			d.state.hashHead[h] = d.state.index + d.state.hashOffset
+		}
+		d.state.index++
+	}
+	d.tokens.AddLiteral(d.window[d.state.index-1])
+	d.byteAvailable = false
+	if d.tokens.n == maxFlateBlockTokens {
+		if d.err = d.writeBlock(d.state.index, false); d.err != nil {
+			return false
+		}
+		d.tokens.Reset()
+	}
+	return true
+}
+
+// deflateLazy encodes the current window using lazy matching.
+// Lazy matching defers emitting a match to see if the next position yields a better one.
+// Unique to levels 7-9 is that more than 2 matches are potentially checked
+// until a good/nice one is found.
+func (d *compressor) deflateLazy() {
+
+	if d.windowEnd-d.state.index < minMatchLength+maxMatchLength && !d.sync {
+		return
+	}
+	if d.windowEnd != d.state.index && d.chain > 100 {
+		// Get literal huffman coder.
+		// This is used to estimate the cost of emitting a literal.
+		if !d.hInit {
+			d.h = newHuffmanEncoder(maxFlateBlockTokens)
+			d.hInit = true
+		}
+		var tmp [256]uint16
+		toIndex := d.window[d.state.index:d.windowEnd]
+		toIndex = toIndex[:min(len(toIndex), maxFlateBlockTokens)]
+		for _, v := range toIndex {
+			tmp[v]++
+		}
+		d.h.generate(tmp[:], 15)
+	}
+
+	d.state.maxInsertIndex = d.windowEnd - (minMatchLength - 1)
+
+	for {
+		lookahead := d.windowEnd - d.state.index
+		if lookahead < minMatchLength+maxMatchLength {
+			if !d.sync {
+				return
+			}
+			if lookahead == 0 {
+				// Flush current output block if any.
+				if d.byteAvailable {
+					// There is still one pending token that needs to be flushed
+					d.tokens.AddLiteral(d.window[d.state.index-1])
+					d.byteAvailable = false
+				}
+				if d.tokens.n > 0 {
+					if d.err = d.writeBlock(d.state.index, false); d.err != nil {
+						return
+					}
+					d.tokens.Reset()
+				}
+				return
+			}
+		}
+		if d.state.index < d.state.maxInsertIndex {
+			h := hash4(d.window[d.state.index:])
+			ch := d.state.hashHead[h]
+			d.state.chainHead = ch
+			d.state.hashPrev[d.state.index&windowMask] = ch
+			d.state.hashHead[h] = d.state.index + d.state.hashOffset
+		}
+		prevLength := d.state.length
+		prevOffset := d.state.offset
+		d.state.length = minMatchLength - 1
+		d.state.offset = 0
+		minIndex := max(d.state.index-windowSize, 0)
+
+		if d.state.chainHead-d.state.hashOffset >= minIndex && lookahead > prevLength && prevLength < d.lazy {
+			if newLength, newOffset, ok := d.findMatch(d.state.index, d.state.chainHead-d.state.hashOffset, lookahead); ok {
+				d.state.length = newLength
+				d.state.offset = newOffset
+			}
+		}
+
+		if prevLength >= minMatchLength && d.state.length <= prevLength {
+			prevLength, prevOffset = d.tryBetterMatchAtEnd(prevLength, prevOffset, lookahead)
+			if d.err != nil {
+				return
+			}
+
+			// There was a match at the previous step, and the current match is
+			// not better. Output the previous match.
+			d.tokens.AddMatch(uint32(prevLength-3), uint32(prevOffset-minOffsetSize))
+
+			// Insert in the hash table all strings up to the end of the match.
+			// index and index-1 are already inserted. If there is not enough
+			// lookahead, the last two strings are not inserted into the hash
+			// table.
+			newIndex := d.state.index + prevLength - 1
+			end := min(newIndex, d.state.maxInsertIndex)
+			end += minMatchLength - 1
+			startindex := min(d.state.index+1, d.state.maxInsertIndex)
+			tocheck := d.window[startindex:end]
+			dstSize := len(tocheck) - minMatchLength + 1
+			if dstSize > 0 {
+				bulkHash4(tocheck, d.state.hashMatch[:dstSize])
+				var newH uint32
+				for i := 0; i < dstSize; i++ {
+					val := d.state.hashMatch[i]
+					di := int32(i) + startindex
+					newH = val & hashMask
+					d.state.hashPrev[di&windowMask] = d.state.hashHead[newH]
+					d.state.hashHead[newH] = di + d.state.hashOffset
+				}
+			}
+
+			d.state.index = newIndex
+			d.byteAvailable = false
+			d.state.length = minMatchLength - 1
+			if d.tokens.n == maxFlateBlockTokens {
+				if d.err = d.writeBlock(d.state.index, false); d.err != nil {
+					return
+				}
+				d.tokens.Reset()
+			}
+			d.state.literalCounter = 0
+			continue
+		}
+		if d.state.length >= minMatchLength {
+			d.state.literalCounter = 0
+		}
+		if d.byteAvailable {
+			d.state.literalCounter++
+			d.tokens.AddLiteral(d.window[d.state.index-1])
+			if d.tokens.n == maxFlateBlockTokens {
+				if d.err = d.writeBlock(d.state.index, false); d.err != nil {
+					return
+				}
+				d.tokens.Reset()
+			}
+			d.state.index++
+			if !d.skipLiterals() {
+				return
+			}
+		} else {
+			d.state.index++
+			d.byteAvailable = true
+		}
+	}
+}
+
+// writeStoredBlock writes an uncompressed block to the stream.
+func (d *compressor) writeStoredBlock(lo int32, hi int32) error {
+	d.w.writeStoredHeader(int(hi-lo), false)
+	if d.w.out.err != nil {
+		return d.w.out.err
+	}
+	d.w.out.writeBytes(d.window[lo:hi])
+	return d.w.out.err
+}
+
+// hash4 returns a hash representation of the first 4 bytes
+// of the supplied slice.
+// The caller must ensure that len(b) >= 4.
+func hash4(b []const byte) uint32 {
+	return hash4u(loadLE32(b, 0), hashBits)
+}
+
+// hash4u returns the hash of u to fit in a hash table with h bits.
+// Preferably h should be a constant and should always be <32.
+func hash4u(u uint32, h uint8) uint32 {
+	return (u * prime4bytes) >> (32 - h)
+}
+
+// bulkHash4 sets dst[i] = hash4(b[i:i+4]) for all i <= len(b)-4.
+func bulkHash4(b []const byte, dst []uint32) {
+	if len(b) < 4 {
+		return
+	}
+	hb := loadLE32(b, 0)
+
+	dst[0] = hash4u(hb, hashBits)
+	end := len(b) - 4 + 1
+	for i := 1; i < end; i++ {
+		hb = (hb >> 8) | uint32(b[i+3])<<24
+		dst[i] = hash4u(hb, hashBits)
+	}
+}
+
+// initDeflate initializes d for levels 7-9.
+func (d *compressor) initDeflate() {
+	d.window = make(Vec[byte], 2*windowSize)
+	d.byteAvailable = false
+	d.err = nil
+	d.state.index = 0
+	d.state.hashOffset = 1
+	d.state.length = minMatchLength - 1
+	d.state.offset = 0
+	d.state.chainHead = -1
+}
+
+
+// store will store the current window if it has filled or if we are in sync.
+func (d *compressor) store() {
+	if d.windowEnd > 0 && (d.windowEnd == maxStoreBlockSize || d.sync) {
+		d.err = d.writeStoredBlock(0, d.windowEnd)
+		d.windowEnd = 0
+	}
+}
+
+// fillBlock appends b to d.window, returning the number of bytes copied.
+// If n < len(b), the window is filled.
+func (d *compressor) fillBlock(b []const byte) int {
+	n := copy(d.window[int(d.windowEnd):], b)
+	d.windowEnd += int32(n)
+	return n
+}
+
+// deflateHuff compresses and stores the current window
+// (if it has filled or if we are in sync or flush).
+// It uses Huffman-only encoding.
+func (d *compressor) deflateHuff() {
+	if int(d.windowEnd) < len(d.window) && !d.sync || d.windowEnd == 0 {
+		return
+	}
+	d.w.writeBlockHuff(false, d.window[:d.windowEnd], d.sync)
+	d.err = d.w.out.err
+	d.windowEnd = 0
+}
+
+// deflateFast encodes the current window
+// if it has filled or if we are doing sync/flush.
+// It uses the level 1-6 fast encoding.
+func (d *compressor) deflateFast() {
+	// We only compress if we have maxStoreBlockSize.
+	if int(d.windowEnd) < len(d.window) {
+		if !d.sync {
+			return
+		}
+		// Handle extremely small sizes.
+		if d.windowEnd < 128 {
+			if d.windowEnd == 0 {
+				return
+			}
+			if d.windowEnd <= 32 {
+				d.err = d.writeStoredBlock(0, d.windowEnd)
+			} else {
+				d.w.writeBlockHuff(false, d.window[:d.windowEnd], true)
+				d.err = d.w.out.err
+			}
+			d.tokens.Reset()
+			d.windowEnd = 0
+			d.fast.reset()
+			return
+		}
+	}
+
+	d.fast.encode(&*d.tokens, d.window[:d.windowEnd])
+	// If we made zero matches, store the block as is.
+	if d.tokens.n == 0 {
+		d.err = d.writeStoredBlock(0, d.windowEnd)
+		// If we removed less than 1/16th, huffman compress the block.
+	} else if int32(d.tokens.n) > d.windowEnd-(d.windowEnd>>4) {
+		d.w.writeBlockHuff(false, d.window[:d.windowEnd], d.sync)
+		d.err = d.w.out.err
+	} else {
+		d.w.writeBlockDynamic(&*d.tokens, false, d.window[:d.windowEnd], true, d.sync)
+		d.err = d.w.out.err
+	}
+	d.tokens.Reset()
+	d.windowEnd = 0
+}
+
+// step processes the window (Go: d.step).
+func (d *compressor) step() {
+	switch d.mode {
+	case modeStore:
+		d.store()
+	case modeHuff:
+		d.deflateHuff()
+	case modeFast:
+		d.deflateFast()
+	default:
+		d.deflateLazy()
+	}
+}
+
+// fill copies data to the window (Go: d.fill).
+func (d *compressor) fill(b []const byte) int {
+	if d.mode == modeLazy {
+		return d.fillDeflate(b)
+	}
+	return d.fillBlock(b)
+}
+
+// write adds b to the compressor.
+// It can only return a short length if an error occurs.
+func (d *compressor) write(b0 []const byte) (int, error) {
+	b := b0 // rebound below; not kept (15 2.2)
+	if d.err != nil {
+		return 0, d.err
+	}
+	n := len(b)
+	for len(b) > 0 {
+		if int(d.windowEnd) == len(d.window) || d.sync {
+			d.step()
+		}
+		b = b[d.fill(b):]
+		if d.err != nil {
+			return 0, d.err
+		}
+	}
+	return n, d.err
+}
+
+// syncFlush will flush the compressor by writing
+// any remaining window and writing a stored block
+// to byte-align the output.
+func (d *compressor) syncFlush() error {
+	if d.err != nil {
+		return d.err
+	}
+	d.sync = true
+	d.step()
+	if d.err == nil {
+		d.w.writeStoredHeader(0, false)
+		d.w.flush()
+		d.err = d.w.out.err
+	}
+	d.sync = false
+	return d.err
+}
+
+// newCompressor makes a new compressor writing to w with the given
+// compression level (Go: compressor.init).
+func newCompressor(w ?*io.Writer, move level int) (compressor, error) {
+	d := compressor{
+		w:      newHuffmanBitWriter(w),
+		tokens: newTokens(),
+		fast:   new(fastEnc{}),
+		state:  new(advancedState{}),
+	}
+	switch {
+	case level == NoCompression:
+		d.window = make(Vec[byte], maxStoreBlockSize)
+		d.mode = modeStore
+	case level == HuffmanOnly:
+		d.w.logNewTablePenalty = 10
+		d.window = make(Vec[byte], 32<<10)
+		d.mode = modeHuff
+	case level == DefaultCompression || (1 <= level && level <= 6):
+		if level == DefaultCompression {
+			level = 6
+		}
+		d.w.logNewTablePenalty = 7
+		d.fast = newFastEnc(level)
+		d.hasFast = true
+		d.window = make(Vec[byte], maxStoreBlockSize)
+		d.mode = modeFast
+	case 7 <= level && level <= 9:
+		d.w.logNewTablePenalty = 8
+		d.state.hashMatch = make(Vec[uint32], maxMatchLength+minMatchLength)
+		d.state.hashHead = make(Vec[int32], hashSize)
+		d.state.hashPrev = make(Vec[int32], windowSize)
+		cl := levelParams(level)
+		d.good = cl.good
+		d.lazy = cl.lazy
+		d.nice = cl.nice
+		d.chain = cl.chain
+		d.initDeflate()
+		d.mode = modeLazy
+	default:
+		err := fmt.Errorf("flate: invalid compression level %d: want value in range [-2, 9]", level)
+		d.window = make(Vec[byte], maxStoreBlockSize)
+		d.err = err
+		return d, err
+	}
+	d.level = level
+	return d, nil
+}
+
+// reset resets the compressor with a new output writer.
+func (d *compressor) reset(move w ?*io.Writer) {
+	d.w.reset(w)
+	d.resetState()
+}
+
+// resetState resets everything but the output.
+func (d *compressor) resetState() {
+	d.sync = false
+	d.err = nil
+	d.windowEnd = 0
+	// We only need to reset a few things for fast encoders.
+	if d.hasFast {
+		d.fast.reset()
+		d.tokens.Reset()
+		return
+	}
+	if d.chain == 0 {
+		return
+	}
+	d.state.chainHead = -1
+	for i := 0; i < len(d.state.hashHead); i++ {
+		d.state.hashHead[i] = 0
+	}
+	for i := 0; i < len(d.state.hashPrev); i++ {
+		d.state.hashPrev[i] = 0
+	}
+	d.state.hashOffset = 1
+	d.state.index = 0
+	d.blockStart = 0
+	d.byteAvailable = false
+	d.tokens.Reset()
+	d.state.length = minMatchLength - 1
+	d.state.offset = 0
+	d.state.literalCounter = 0
+	d.state.maxInsertIndex = 0
+}
+
+var errWriterClosed = errors.New("flate: closed writer")
+
+// close flushes any uncompressed data and writes an EOF block.
+func (d *compressor) close() error {
+	if d.err == errWriterClosed {
+		return nil
+	}
+	if d.err != nil {
+		return d.err
+	}
+	d.sync = true
+	d.step()
+	if d.err != nil {
+		return d.err
+	}
+	d.w.writeStoredHeader(0, true)
+	if d.w.out.err != nil {
+		return d.w.out.err
+	}
+	d.w.flush()
+	if d.w.out.err != nil {
+		return d.w.out.err
+	}
+	d.err = errWriterClosed
+	// Go drops the writer here (d.w.reset(nil)); it is kept so that
+	// RawWrite can append trailers after Close.
+	d.w.prevHeader = 0
+	return nil
+}
+
+// NewWriter returns a new [Writer] compressing data at the given level.
+// Following zlib, levels range from 1 ([BestSpeed]) to 9 ([BestCompression]);
+// higher levels typically run slower but compress more. Level 0
+// ([NoCompression]) does not attempt any compression; it only adds the
+// necessary DEFLATE framing.
+// Level -1 ([DefaultCompression]) uses the default compression level.
+// Level -2 ([HuffmanOnly]) will use Huffman compression only, giving
+// a very fast compression for all types of input, but sacrificing considerable
+// compression efficiency.
+//
+// If level is in the range [-2, 9] then the error returned will be nil.
+// Otherwise the error returned will be non-nil.
+//
+// goc: the Writer borrows w and is returned by value; with an invalid
+// level there is no Writer (Go returns a nil *Writer): return _, err (17 Z10).
+func NewWriter(w *io.Writer, level int) (Writer, error) {
+	d, err := newCompressor(w, level)
+	if err != nil {
+		return _, err
+	}
+	return Writer{d: d}, nil
+}
+
+// NewWriterDict is like [NewWriter] but initializes the new
+// [Writer] with a preset dictionary. The returned [Writer] behaves
+// as if the dictionary had been written to it without producing
+// any compressed output. The compressed data written to w
+// can only be decompressed by a reader initialized with the
+// same dictionary (see [NewReaderDict]).
+func NewWriterDict(w *io.Writer, level int, dict []const byte) (Writer, error) from w, dict {
+	zw, err := NewWriter(w, level)
+	if err != nil {
+		return _, err
+	}
+	zw.d.fillWindow(dict)
+	// Clone dict so we can Reset without changing the provided slice.
+	zw.dict = slices.Clone(dict)
+	return zw, err
+}
+
+// A Writer takes data written to it and writes the compressed
+// form of that data to an underlying writer (see [NewWriter]).
+type Writer struct {
+	d    compressor
+	dict Vec[byte]
+}
+
+// Write writes data to w, which will eventually write the
+// compressed form of data to its underlying writer.
+func (w *Writer) Write(data []const byte) (int, error) {
+	return w.d.write(data)
+}
+
+// Flush flushes any pending data to the underlying writer.
+// It is useful mainly in compressed network protocols, to ensure that
+// a remote reader has enough data to reconstruct a packet.
+// Flush does not return until the data has been written.
+// Calling Flush when there is no pending data still causes the [Writer]
+// to emit a sync marker of at least 4 bytes.
+// If the underlying writer returns an error, Flush returns that error.
+//
+// In the terminology of the zlib library, Flush is equivalent to Z_SYNC_FLUSH.
+func (w *Writer) Flush() error {
+	// For more about flushing:
+	// https://www.bolet.org/~pornin/deflate-flush.html
+	return w.d.syncFlush()
+}
+
+// Close flushes and closes the writer.
+func (w *Writer) Close() error {
+	return w.d.close()
+}
+
+// Reset discards the writer's state and makes it equivalent to
+// the result of NewWriter or NewWriterDict called with dst
+// and w's level and dictionary.
+func (w *Writer) Reset(move dst *io.Writer) {
+	w.d.reset(dst)
+	w.d.fillWindow(w.dict)
+}
+
+// RawWrite writes p unchanged to the underlying writer. It is not part of
+// Go's API: a goc Writer borrows its destination exclusively, so wrapping
+// formats (compress/zlib, compress/gzip) write their headers and trailers
+// through it. It must only be called before the first Write or after Flush
+// or Close, when no compressed bits are pending.
+func (w *Writer) RawWrite(p []const byte) error {
+	if w.d.w.out.err != nil {
+		return w.d.w.out.err
+	}
+	w.d.w.out.write(p)
+	return w.d.w.out.err
+}
+
+// Written returns the number of bytes written to the underlying writer
+// so far, RawWrite included. Not part of Go's API (archive/zip uses it).
+func (w *Writer) Written() int64 {
+	return w.d.w.out.count
+}
+
+// Restart discards the writer's state and starts a new DEFLATE stream to
+// the same underlying writer (Reset with the destination it already
+// borrows). Not part of Go's API (archive/zip uses it).
+func (w *Writer) Restart() {
+	w.d.w.prevHeader = 0
+	w.d.w.wroteHuffman = false
+	w.d.w.out.bits = 0
+	w.d.w.out.nbits = 0
+	w.d.w.out.nbytes = 0
+	w.d.w.out.err = nil
+	w.d.resetState()
+	w.d.fillWindow(w.dict)
+}
