@@ -370,8 +370,9 @@ if "$GOC" build -o "$out/threads/thr" tests/goc/threads >"$out/threads/build" 2>
     grep -q '^possible deadlock: thread [23] waits at tests/goc/threads/main\.goc:19 for the Mutex made at tests/goc/threads/main\.goc:6[01]:[0-9]*, held by thread [23];$' "$out/threads/dl.out" || th_ok=0
   (cd "$out/threads" && GOCTRACEBACK=all && export GOCTRACEBACK && guarded ./thr panic >all.out 2>&1)
   grep -q '^the other threads:$' "$out/threads/all.out" && grep -q '^possible deadlock: ' "$out/threads/all.out" || th_ok=0
-  # SIGQUIT from a foreground parent (a background job ignores it).
-  (cd "$out/threads" && perl -e 'my $p = fork(); if (!$p) { alarm 10; exec @ARGV } select(undef, undef, undef, 0.8); kill "QUIT", $p; waitpid($p, 0); exit($? >> 8)' ./thr hang >quit.out 2>&1)
+  # SIGQUIT from a foreground parent (a background job ignores it, and
+  # passes that on: selfhost.sh runs this script as one, so reset it).
+  (cd "$out/threads" && perl -e 'my $p = fork(); if (!$p) { $SIG{QUIT} = "DEFAULT"; alarm 10; exec @ARGV } select(undef, undef, undef, 0.8); kill "QUIT", $p; waitpid($p, 0); exit($? >> 8)' ./thr hang >quit.out 2>&1)
   grep -q '^SIGQUIT: the threads at this moment' "$out/threads/quit.out" &&
     grep -q '^still running after the snapshot$' "$out/threads/quit.out" || th_ok=0
   (cd "$out/threads" && guarded ./thr profiles >prof.out 2>&1)

@@ -57,6 +57,11 @@
 	GOC_SYM(f):
 #define GOC_END(f) end_function
 #else
+/* ELF: the stack is not executable (without this note, ld warns and makes
+ * it so). Assembled once, where the .S file includes this header. */
+#if defined(__ELF__)
+	.section .note.GNU-stack,"",%progbits
+#endif
 #define GOC_SYM(f) GOC_ASM_NAME(f)
 #define GOC_FUNC(f) \
 	.text; \

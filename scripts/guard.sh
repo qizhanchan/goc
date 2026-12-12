@@ -21,16 +21,18 @@ guarded() {
   # (setsid(1) is Linux-only; job control in sh is not reliable here).
   perl -e 'setpgrp(0, 0); exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n"' "$@" &
   gpid=$!
+  # `kill -9 -PGID`, not `kill -9 -- -PGID`: dash's kill (Linux's /bin/sh)
+  # rejects `--` and would then kill nothing.
   ticks=0
   while kill -0 $gpid 2>/dev/null; do
     rss=$(guard_rss $gpid)
     if [ -n "$rss" ] && [ "$rss" -gt $((GUARD_MB * 1024)) ]; then
       echo "guard: killed $1 at ${rss}KB" >&2
-      kill -9 -- -$gpid 2>/dev/null; kill -9 $gpid 2>/dev/null; wait $gpid 2>/dev/null; return 137
+      kill -9 -$gpid 2>/dev/null; kill -9 $gpid 2>/dev/null; wait $gpid 2>/dev/null; return 137
     fi
     if [ $ticks -ge $((GUARD_SECS * 10)) ]; then
       echo "guard: $1 ran past ${GUARD_SECS}s" >&2
-      kill -9 -- -$gpid 2>/dev/null; kill -9 $gpid 2>/dev/null; wait $gpid 2>/dev/null; return 124
+      kill -9 -$gpid 2>/dev/null; kill -9 $gpid 2>/dev/null; wait $gpid 2>/dev/null; return 124
     fi
     sleep 0.1
     ticks=$((ticks + 1))
@@ -40,7 +42,7 @@ guarded() {
   grc=0
   wait $gpid || grc=$?
   # Whatever CMD left behind in its group (a detached child) goes too.
-  kill -9 -- -$gpid 2>/dev/null || true
+  kill -9 -$gpid 2>/dev/null || true
   return $grc
 }
 

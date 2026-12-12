@@ -68,17 +68,17 @@ guarded() {
   while kill -0 $pid 2>/dev/null; do
     rss=$(guard_rss $pid)
     if [ -n "$rss" ] && [ "$rss" -gt $((GUARD_MB * 1024)) ]; then
-      kill -9 -- -$pid 2>/dev/null; echo "guard: killed at ${rss}KB" >>"$log.guard"; break
+      kill -9 -$pid 2>/dev/null; echo "guard: killed at ${rss}KB" >>"$log.guard"; break
     fi
     if [ $ticks -ge $((GUARD_SECS * 10)) ]; then
-      kill -9 -- -$pid 2>/dev/null; echo "guard: ran past ${GUARD_SECS}s" >>"$log.guard"; break
+      kill -9 -$pid 2>/dev/null; echo "guard: ran past ${GUARD_SECS}s" >>"$log.guard"; break
     fi
     sleep 0.1
     ticks=$((ticks + 1))
   done
   wait $pid
   local rc=$?
-  kill -9 -- -$pid 2>/dev/null
+  kill -9 -$pid 2>/dev/null
   return $rc
 }
 
