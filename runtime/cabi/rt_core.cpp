@@ -1008,6 +1008,57 @@ void goc_str_from_rune(int64_t r, GocString* out) {
   goc_str_from_bytes(b, n, out);
 }
 
+// string(rs) for a []const rune view: each rune encoded as UTF-8 (U+FFFD
+// for one that is not a valid code point), as Go.
+void goc_str_from_runes(const int32_t* rs, goc_int n, GocString* out) {
+  goc_int total = 0;
+  for (goc_int i = 0; i < n; i++) {
+    int64_t r = rs[i];
+    if (r < 0 || r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF)) r = 0xFFFD;
+    total += r < 0x80 ? 1 : r < 0x800 ? 2 : r < 0x10000 ? 3 : 4;
+  }
+  uint8_t* buf = static_cast<uint8_t*>(std::malloc(total > 0 ? static_cast<size_t>(total) : 1));
+  if (!buf) goc_panic(reinterpret_cast<const uint8_t*>("out of memory"), 13);
+  goc_int k = 0;
+  for (goc_int i = 0; i < n; i++) {
+    int64_t r = rs[i];
+    if (r < 0 || r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF)) r = 0xFFFD;
+    if (r < 0x80) {
+      buf[k++] = static_cast<uint8_t>(r);
+    } else if (r < 0x800) {
+      buf[k++] = static_cast<uint8_t>(0xC0 | (r >> 6));
+      buf[k++] = static_cast<uint8_t>(0x80 | (r & 0x3F));
+    } else if (r < 0x10000) {
+      buf[k++] = static_cast<uint8_t>(0xE0 | (r >> 12));
+      buf[k++] = static_cast<uint8_t>(0x80 | ((r >> 6) & 0x3F));
+      buf[k++] = static_cast<uint8_t>(0x80 | (r & 0x3F));
+    } else {
+      buf[k++] = static_cast<uint8_t>(0xF0 | (r >> 18));
+      buf[k++] = static_cast<uint8_t>(0x80 | ((r >> 12) & 0x3F));
+      buf[k++] = static_cast<uint8_t>(0x80 | ((r >> 6) & 0x3F));
+      buf[k++] = static_cast<uint8_t>(0x80 | (r & 0x3F));
+    }
+  }
+  goc_str_from_bytes(buf, total, out);
+  std::free(buf);
+}
+
+// Vec[rune](s): s decoded as UTF-8, an invalid byte as U+FFFD (Go).
+void goc_runes_from_str(const uint8_t* s, goc_int n, GocVec* out) {
+  goc_int count = 0;
+  goc_int w = 0;
+  for (goc_int i = 0; i < n; i += w) {
+    goc_utf8_decode(s, n, i, &w);
+    count++;
+  }
+  goc_vec_make(out, 4, 4, count, count);
+  int32_t* rs = static_cast<int32_t*>(out->data);
+  goc_int j = 0;
+  for (goc_int i = 0; i < n; i += w) {
+    rs[j++] = goc_utf8_decode(s, n, i, &w);
+  }
+}
+
 bool goc_str_eq(const GocString* a, const GocString* b) {
   if (a->len != b->len) return false;
   if (a->len == 0 || a->data == b->data) return true;

@@ -141,6 +141,8 @@ __attribute__((noreturn)) void goc_nil_unwrap_fail(void);
 // ABI is identical across arm64, x86-64, and 32-bit targets.
 
 void goc_str_from_bytes(const uint8_t* data, goc_int len, GocString* out);
+void goc_str_from_runes(const int32_t* rs, goc_int n, GocString* out);
+void goc_runes_from_str(const uint8_t* s, goc_int n, GocVec* out);
 void goc_str_retain(const GocString* s);
 void goc_str_release(const GocString* s);
 void goc_str_concat(const GocString* a, const GocString* b, GocString* out);

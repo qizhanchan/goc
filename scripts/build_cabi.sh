@@ -26,7 +26,8 @@ rm -f bridge/llvm/llvm_bridge.o bridge/llvm/pcln.o
 echo "building bin/goc-clang ..."
 "$CXX" -std=c++17 -O2 -isystem "$LLVM_DIR/include" \
   bridge/clang/goc_clang.cpp -L"$LLVM_DIR/lib" -lclang \
-  -Wl,-rpath,"$LLVM_DIR/lib" -o bin/goc-clang
+  -Wl,-rpath,"$LLVM_DIR/lib" -o bin/goc-clang.new
+mv -f bin/goc-clang.new bin/goc-clang
 
 # goc links LLVM through `//goc:pkg-config goc-llvm` (compiler/llvm.goc);
 # this .pc file points it at $GOC_LLVM_DIR.
@@ -94,9 +95,11 @@ build_rt() {
       -c "runtime/cabi/$f.cpp" -o "$obj"
     objs="$objs $obj"
   done
-  rm -f "$out_lib"
+  # Replace atomically: builds running meanwhile link the old one.
+  rm -f "$out_lib.new"
   # shellcheck disable=SC2086
-  "$AR" rcs "$out_lib" $objs
+  "$AR" rcs "$out_lib.new" $objs
+  mv -f "$out_lib.new" "$out_lib"
   # shellcheck disable=SC2086
   rm -f $objs
 }

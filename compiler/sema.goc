@@ -384,6 +384,7 @@ type Checker struct {
 	CppConsts       map[string]CppConst
 	CppContracts    map[string]int
 	CppStructHasPtr map[string]bool
+	CppTypedefs     map[string]string // typedef name -> record it names (manifest A lines)
 	CppTrust        map[string]bool // "<pkg>|F:name", "<pkg>|C:class": seen through an `unsafe @trust` import of package pkg
 	CppSystem       map[string]bool // C functions declared in system headers (32 2.4)
 	CppLifetime     map[string]string // "LB|name|params" or "CB|name|params" -> the manifest's list (32 2.2)
@@ -1109,6 +1110,7 @@ func (c *const Checker) getResIn(fid int, eid int) ExprResolution {
 }
 
 func CheckProgram(prog *Program) Checker {
+	hoistLocalTypes(prog) // `type T …` inside a function body (localtypes.goc)
 	// The target's pointer width (LLVM's `ptr` there): every type holding
 	// one is laid out for it (04 #12, docs/spec 33 1.1).
 	ptrSize := targetPtrSize(prog.Target)
@@ -1212,6 +1214,12 @@ func CheckProgram(prog *Program) Checker {
 	c.initDeps = map[int]Vec[int]{}
 	c.initDepSeen = map[int]bool{}
 	c.curGlobal = -1
+	for pid := 0; pid < nPkgs; pid++ {
+		c.registerPackageConsts(pid)
+	}
+	for pid := 0; pid < nPkgs; pid++ {
+		c.checkImportNameClashes(pid)
+	}
 	for pid := 0; pid < nPkgs; pid++ {
 		c.resolvePackageTypesAndConsts(pid)
 	}
@@ -1756,23 +1764,9 @@ func (c *Checker) resolvePackageTypesAndConsts(pid int) {
 		}
 	}
 	c.curPkg = pid
-	// Second pass: resolve package consts (needed for array lengths [N]T).
-	// A constant may use one declared later, in any file: those are
+	// Second pass: package consts (needed for array lengths [N]T) are
+	// registered for every package up front (registerPackageConsts), and
 	// evaluated when first referenced (evalPendingConst).
-	for fi := 0; fi < nFiles; fi++ {
-		fid := c.Prog.Packages[pid].FileIDs[fi]
-		nDecls := len(c.Prog.Tree.Files[fid].Decls)
-		for di := 0; di < nDecls; di++ {
-			did := c.Prog.Tree.Files[fid].Decls[di]
-			if c.Prog.Tree.Decls[did].Kind == DcConst {
-				c.constDeclFile[did] = fid
-				nn := len(c.Prog.Tree.Decls[did].Names)
-				for ni := 0; ni < nn; ni++ {
-					c.constDeclOf[strconv.Itoa(pid)+":"+c.Prog.Tree.Decls[did].Names[ni]] = did
-				}
-			}
-		}
-	}
 	// Third pass: populate struct fields, enum variants, interface methods, defined types
 	for fi := 0; fi < nFiles; fi++ {
 		fid := c.Prog.Packages[pid].FileIDs[fi]
@@ -2613,130 +2607,8 @@ func (c *Checker) evalConstExpr(eid int, iotaVal int64) (ConstVal, int) {
 			}
 		}
 	case ExBinary:
-		lv, lt := c.evalConstExpr(c.Prog.Tree.Exprs[eid].X, iotaVal)
-		rv, rt := c.evalConstExpr(c.Prog.Tree.Exprs[eid].Y, iotaVal)
-		op := c.Prog.Tree.Exprs[eid].Op
-		if (lv.Kind == CKTypeDep && rv.Kind != CKNone) || (rv.Kind == CKTypeDep && lv.Kind != CKNone) {
-			if op == TokEqEq || op == TokNotEq || op == TokLt || op == TokLtEq || op == TokGt || op == TokGtEq || op == TokAndAnd || op == TokOrOr {
-				return ConstVal{Kind: CKTypeDep}, TUntypedBool
-			}
-			return ConstVal{Kind: CKTypeDep}, lt
-		}
-		if lv.Kind == CKInt && rv.Kind == CKInt && (constIsBig(lv) || constIsBig(rv)) {
-			return c.constBigBinary(eid, op, lv, lt, rv, rt)
-		}
-		if lv.Kind == CKInt && rv.Kind == CKInt {
-			// Exact arithmetic (constint.goc): a result outside its type (or,
-			// untyped, outside [-2^63, 2^64)) is an error, never wrapped.
-			rtOut := lt
-			if rtOut == TUntypedInt {
-				rtOut = rt
-			}
-			if op == TokShl || op == TokShr {
-				rtOut = lt
-			}
-			a := c.constTo128(lv, lt)
-			b := c.constTo128(rv, rt)
-			switch op {
-			case TokEqEq:
-				return ConstVal{Kind: CKBool, BoolVal: ci128Cmp(a, b) == 0}, TUntypedBool
-			case TokNotEq:
-				return ConstVal{Kind: CKBool, BoolVal: ci128Cmp(a, b) != 0}, TUntypedBool
-			case TokLt:
-				return ConstVal{Kind: CKBool, BoolVal: ci128Cmp(a, b) < 0}, TUntypedBool
-			case TokLtEq:
-				return ConstVal{Kind: CKBool, BoolVal: ci128Cmp(a, b) <= 0}, TUntypedBool
-			case TokGt:
-				return ConstVal{Kind: CKBool, BoolVal: ci128Cmp(a, b) > 0}, TUntypedBool
-			case TokGtEq:
-				return ConstVal{Kind: CKBool, BoolVal: ci128Cmp(a, b) >= 0}, TUntypedBool
-			}
-			if (op == TokSlash || op == TokPercent) && b.hi == 0 && b.lo == 0 {
-				c.constErrorAt(eid, "division by zero")
-				return ConstVal{Kind: CKInt}, rtOut
-			}
-			if (op == TokShl || op == TokShr) && ci128Neg(b) {
-				c.constErrorAt(eid, "negative constant shift count")
-				return ConstVal{Kind: CKInt}, rtOut
-			}
-			r, ok := ci128Op(op, a, b)
-			if (!ok || !c.ci128Fits(r, rtOut)) && rtOut == TUntypedInt {
-				// Past 64 bits: exact (11 S7).
-				return c.constBigBinary(eid, op, lv, lt, rv, rt)
-			}
-			if !ok {
-				c.constErrorAt(eid, "constant overflow: the result does not fit in "+c.TP.TypeName(rtOut))
-				return ConstVal{Kind: CKInt}, rtOut
-			}
-			if !c.ci128Fits(r, rtOut) {
-				name := c.TP.TypeName(rtOut)
-				if rtOut == TUntypedInt {
-					name = "64 bits"
-				}
-				c.constErrorAt(eid, "constant "+ci128String(r)+" overflows "+name)
-				return ConstVal{Kind: CKInt, IntVal: c.wrapConstInt(int64(r.lo), rtOut)}, rtOut
-			}
-			return c.ci128Val(r, rtOut), rtOut
-		}
-		if (lv.Kind == CKFloat || rv.Kind == CKFloat) && (lv.Kind == CKInt || lv.Kind == CKFloat) && (rv.Kind == CKInt || rv.Kind == CKFloat) {
-			// Floating-point constant arithmetic, exact (11 S7); an int
-			// operand converts. A typed result is rounded to its type.
-			ft := lt
-			if c.TP.IsUntyped(ft) {
-				ft = rt
-			}
-			if ft == TUntypedInt || !c.TP.IsFloat(ft) && c.TP.IsUntyped(ft) {
-				ft = TUntypedFloat
-			}
-			switch op {
-			case TokEqEq, TokNotEq, TokLt, TokLtEq, TokGt, TokGtEq:
-				return ConstVal{Kind: CKBool, BoolVal: cmpHolds(op, c.constBigCmp(lv, lt, rv, rt))}, TUntypedBool
-			case TokPlus, TokMinus, TokStar, TokSlash:
-				if op == TokSlash && c.constRatIsZero(rv, rt) {
-					c.constErrorAt(eid, "division by zero")
-					return ConstVal{Kind: CKFloat}, ft
-				}
-				r, ok := c.constFloatOp(op, lv, lt, rv, rt)
-				if !ok {
-					c.constErrorAt(eid, "constant is too large or too precise")
-					return ConstVal{Kind: CKFloat}, ft
-				}
-				if !c.TP.IsUntyped(ft) {
-					rr, rok := c.constRoundFloat(r, TUntypedFloat, ft)
-					if !rok {
-						constText := c.constText(r, TUntypedFloat)
-						c.constErrorAt(eid, "constant "+constText+" overflows "+c.TP.TypeName(ft))
-					}
-					return rr, ft
-				}
-				return r, ft
-			}
-		}
-		if lv.Kind == CKString && rv.Kind == CKString {
-			if op == TokPlus {
-				return ConstVal{Kind: CKString, StrVal: lv.StrVal + rv.StrVal}, TUntypedString
-			}
-			if op == TokEqEq {
-				return ConstVal{Kind: CKBool, BoolVal: lv.StrVal == rv.StrVal}, TUntypedBool
-			}
-			if op == TokNotEq {
-				return ConstVal{Kind: CKBool, BoolVal: lv.StrVal != rv.StrVal}, TUntypedBool
-			}
-		}
-		if lv.Kind == CKBool && rv.Kind == CKBool {
-			if op == TokAndAnd {
-				return ConstVal{Kind: CKBool, BoolVal: lv.BoolVal && rv.BoolVal}, TUntypedBool
-			}
-			if op == TokOrOr {
-				return ConstVal{Kind: CKBool, BoolVal: lv.BoolVal || rv.BoolVal}, TUntypedBool
-			}
-			if op == TokEqEq {
-				return ConstVal{Kind: CKBool, BoolVal: lv.BoolVal == rv.BoolVal}, TUntypedBool
-			}
-			if op == TokNotEq {
-				return ConstVal{Kind: CKBool, BoolVal: lv.BoolVal != rv.BoolVal}, TUntypedBool
-			}
-		}
+		lv, lt := c.evalConstLeft(c.Prog.Tree.Exprs[eid].X, iotaVal)
+		return c.evalConstBinaryWith(eid, lv, lt, iotaVal)
 	}
 	return ConstVal{}, TInvalid
 }
@@ -2993,6 +2865,12 @@ func (c *Checker) resolveTypeNodeInner(tnID int) int {
 		valueTypeNode2 := c.resolveValueTypeNode(c.Prog.Tree.Types[tnID].Elem)
 		return c.TP.Slice(valueTypeNode2, true)
 	case TyOpt:
+		if en := c.Prog.Tree.Types[tnID].Elem; en != NoNode && c.Prog.Tree.Types[en].Kind == TyFunc {
+			// `?func(A) R`: an optional callback parameter (19 2.1); where a
+			// value is held, the position rejects it (resolveValueTypeNode).
+			ft := c.resolveTypeNode(en)
+			return c.TP.OptOf(ft)
+		}
 		valueTypeNode := c.resolveValueTypeNode(c.Prog.Tree.Types[tnID].Elem)
 		return c.TP.OptOf(valueTypeNode)
 	case TyMap:
@@ -8140,6 +8018,16 @@ func (c *Checker) checkBinaryExpr(eid int, expected int) int {
 	// type the context expects, else its default (`(1 << n) + i`, Go).
 	if op == TokShl || op == TokShr {
 		rt := c.checkExpr(rx, TInvalid)
+		if c.getRes(rx).Kind == ResConst && c.isConstExpr(lx) && expected > TInvalid && c.TP.IsFloat(c.TP.Underlying(expected)) {
+			// In a float context a constant shift of an untyped constant is
+			// still an untyped integer constant (`f * (1 << 64)` with f a
+			// float64, as Go), not a shifted float: the context converts it.
+			if lt0 := c.checkExpr(lx, TUntypedInt); lt0 == TUntypedInt || lt0 == TUntypedFloat {
+				c.checkBinaryOperands(eid, op, lt0, rt)
+				c.setRes(eid, ExprResolution{Kind: ResNone, Type: TUntypedInt})
+				return TUntypedInt
+			}
+		}
 		lt := c.checkExpr(lx, expected)
 		if c.TP.IsUntyped(lt) && c.getRes(rx).Kind != ResConst {
 			want := expected
@@ -8379,17 +8267,19 @@ func (c *Checker) checkSliceExpr(eid int) int {
 		}
 	}
 	c.checkPackUse(baseID, "slicing it")
+	// Slice bounds are indexes: any integer type, an untyped constant in
+	// them following the other operand (`e[2:2+n]` with n a byte, as Go).
 	if c.Prog.Tree.Exprs[eid].Y != NoNode {
-		c.checkExpr(c.Prog.Tree.Exprs[eid].Y, TInt)
+		c.checkIndexOperand(c.Prog.Tree.Exprs[eid].Y)
 	}
 	if c.Prog.Tree.Exprs[eid].Z != NoNode {
-		c.checkExpr(c.Prog.Tree.Exprs[eid].Z, TInt)
+		c.checkIndexOperand(c.Prog.Tree.Exprs[eid].Z)
 	}
 	// `a[lo:hi:max]`: a slice holds no capacity past its length here, so
 	// max only bounds hi (hi <= max <= len(a)).
 	threeIndex := len(c.Prog.Tree.Exprs[eid].Args) == 1
 	if threeIndex {
-		c.checkExpr(c.Prog.Tree.Exprs[eid].Args[0], TInt)
+		c.checkIndexOperand(c.Prog.Tree.Exprs[eid].Args[0])
 	}
 	if bt == TUntypedString {
 		bt = TString
@@ -13581,4 +13471,240 @@ func (c *const Checker) stmtLeavesLoop(x int, label string, inner int, depth int
 		return c.stmtLeavesLoop(st.Body, label, inner, depth+1)
 	}
 	return false
+}
+
+// exprHasNoCalls reports whether evaluating ex calls nothing: no calls,
+// awaits, conversions to interfaces or function literals anywhere in it
+// (Go: len of an array is constant when its operand has no calls).
+func (c *const Checker) exprHasNoCalls(ex int) bool {
+	if ex == NoNode || ex < 0 {
+		return true
+	}
+	var e *const ExprNode = &c.Prog.Tree.Exprs[ex]
+	switch e.Kind {
+	case ExIdent, ExIntLit, ExFloatLit, ExRuneLit, ExStringLit, ExTypeExpr:
+		return true
+	case ExSelector, ExParen, ExIndex, ExUnary, ExBinary:
+		for _, a := range e.Args {
+			if !c.exprHasNoCalls(a) {
+				return false
+			}
+		}
+		return c.exprHasNoCalls(e.X) && c.exprHasNoCalls(e.Y) && c.exprHasNoCalls(e.Z)
+	}
+	return false
+}
+
+
+// evalConstBinaryWith evaluates the binary constant expression eid whose
+// left operand is already evaluated (lv, lt).
+func (c *Checker) evalConstBinaryWith(eid int, lv ConstVal, lt int, iotaVal int64) (ConstVal, int) {
+	rv, rt := c.evalConstExpr(c.Prog.Tree.Exprs[eid].Y, iotaVal)
+	op := c.Prog.Tree.Exprs[eid].Op
+	if (lv.Kind == CKTypeDep && rv.Kind != CKNone) || (rv.Kind == CKTypeDep && lv.Kind != CKNone) {
+		if op == TokEqEq || op == TokNotEq || op == TokLt || op == TokLtEq || op == TokGt || op == TokGtEq || op == TokAndAnd || op == TokOrOr {
+			return ConstVal{Kind: CKTypeDep}, TUntypedBool
+		}
+		return ConstVal{Kind: CKTypeDep}, lt
+	}
+	if lv.Kind == CKInt && rv.Kind == CKInt && (constIsBig(lv) || constIsBig(rv)) {
+		return c.constBigBinary(eid, op, lv, lt, rv, rt)
+	}
+	if lv.Kind == CKInt && rv.Kind == CKInt {
+		// Exact arithmetic (constint.goc): a result outside its type (or,
+		// untyped, outside [-2^63, 2^64)) is an error, never wrapped.
+		rtOut := lt
+		if rtOut == TUntypedInt {
+			rtOut = rt
+		}
+		if op == TokShl || op == TokShr {
+			rtOut = lt
+		}
+		a := c.constTo128(lv, lt)
+		b := c.constTo128(rv, rt)
+		switch op {
+		case TokEqEq:
+			return ConstVal{Kind: CKBool, BoolVal: ci128Cmp(a, b) == 0}, TUntypedBool
+		case TokNotEq:
+			return ConstVal{Kind: CKBool, BoolVal: ci128Cmp(a, b) != 0}, TUntypedBool
+		case TokLt:
+			return ConstVal{Kind: CKBool, BoolVal: ci128Cmp(a, b) < 0}, TUntypedBool
+		case TokLtEq:
+			return ConstVal{Kind: CKBool, BoolVal: ci128Cmp(a, b) <= 0}, TUntypedBool
+		case TokGt:
+			return ConstVal{Kind: CKBool, BoolVal: ci128Cmp(a, b) > 0}, TUntypedBool
+		case TokGtEq:
+			return ConstVal{Kind: CKBool, BoolVal: ci128Cmp(a, b) >= 0}, TUntypedBool
+		}
+		if (op == TokSlash || op == TokPercent) && b.hi == 0 && b.lo == 0 {
+			c.constErrorAt(eid, "division by zero")
+			return ConstVal{Kind: CKInt}, rtOut
+		}
+		if (op == TokShl || op == TokShr) && ci128Neg(b) {
+			c.constErrorAt(eid, "negative constant shift count")
+			return ConstVal{Kind: CKInt}, rtOut
+		}
+		r, ok := ci128Op(op, a, b)
+		if (!ok || !c.ci128Fits(r, rtOut)) && rtOut == TUntypedInt {
+			// Past 64 bits: exact (11 S7).
+			return c.constBigBinary(eid, op, lv, lt, rv, rt)
+		}
+		if !ok {
+			c.constErrorAt(eid, "constant overflow: the result does not fit in "+c.TP.TypeName(rtOut))
+			return ConstVal{Kind: CKInt}, rtOut
+		}
+		if !c.ci128Fits(r, rtOut) {
+			name := c.TP.TypeName(rtOut)
+			if rtOut == TUntypedInt {
+				name = "64 bits"
+			}
+			c.constErrorAt(eid, "constant "+ci128String(r)+" overflows "+name)
+			return ConstVal{Kind: CKInt, IntVal: c.wrapConstInt(int64(r.lo), rtOut)}, rtOut
+		}
+		return c.ci128Val(r, rtOut), rtOut
+	}
+	if (lv.Kind == CKFloat || rv.Kind == CKFloat) && (lv.Kind == CKInt || lv.Kind == CKFloat) && (rv.Kind == CKInt || rv.Kind == CKFloat) {
+		// Floating-point constant arithmetic, exact (11 S7); an int
+		// operand converts. A typed result is rounded to its type.
+		ft := lt
+		if c.TP.IsUntyped(ft) {
+			ft = rt
+		}
+		if ft == TUntypedInt || !c.TP.IsFloat(ft) && c.TP.IsUntyped(ft) {
+			ft = TUntypedFloat
+		}
+		switch op {
+		case TokEqEq, TokNotEq, TokLt, TokLtEq, TokGt, TokGtEq:
+			return ConstVal{Kind: CKBool, BoolVal: cmpHolds(op, c.constBigCmp(lv, lt, rv, rt))}, TUntypedBool
+		case TokPlus, TokMinus, TokStar, TokSlash:
+			if op == TokSlash && c.constRatIsZero(rv, rt) {
+				c.constErrorAt(eid, "division by zero")
+				return ConstVal{Kind: CKFloat}, ft
+			}
+			r, ok := c.constFloatOp(op, lv, lt, rv, rt)
+			if !ok {
+				c.constErrorAt(eid, "constant is too large or too precise")
+				return ConstVal{Kind: CKFloat}, ft
+			}
+			if !c.TP.IsUntyped(ft) {
+				rr, rok := c.constRoundFloat(r, TUntypedFloat, ft)
+				if !rok {
+					constText := c.constText(r, TUntypedFloat)
+					c.constErrorAt(eid, "constant "+constText+" overflows "+c.TP.TypeName(ft))
+				}
+				return rr, ft
+			}
+			return r, ft
+		}
+	}
+	if lv.Kind == CKString && rv.Kind == CKString {
+		if op == TokPlus {
+			return ConstVal{Kind: CKString, StrVal: lv.StrVal + rv.StrVal}, TUntypedString
+		}
+		if op == TokEqEq {
+			return ConstVal{Kind: CKBool, BoolVal: lv.StrVal == rv.StrVal}, TUntypedBool
+		}
+		if op == TokNotEq {
+			return ConstVal{Kind: CKBool, BoolVal: lv.StrVal != rv.StrVal}, TUntypedBool
+		}
+	}
+	if lv.Kind == CKBool && rv.Kind == CKBool {
+		if op == TokAndAnd {
+			return ConstVal{Kind: CKBool, BoolVal: lv.BoolVal && rv.BoolVal}, TUntypedBool
+		}
+		if op == TokOrOr {
+			return ConstVal{Kind: CKBool, BoolVal: lv.BoolVal || rv.BoolVal}, TUntypedBool
+		}
+		if op == TokEqEq {
+			return ConstVal{Kind: CKBool, BoolVal: lv.BoolVal == rv.BoolVal}, TUntypedBool
+		}
+		if op == TokNotEq {
+			return ConstVal{Kind: CKBool, BoolVal: lv.BoolVal != rv.BoolVal}, TUntypedBool
+		}
+	}
+	return ConstVal{}, TInvalid
+}
+
+// evalConstLeft evaluates the left operand of a binary constant expression.
+// A long left-nested chain (`"a" + "b" + … `, thousands of terms in a
+// generated table) is evaluated bottom up in a loop: recursing down its left
+// spine overflowed the compiler's stack.
+func (c *Checker) evalConstLeft(x int, iotaVal int64) (ConstVal, int) {
+	spine := Vec[int]{}
+	for x != NoNode && c.Prog.Tree.Exprs[x].Kind == ExBinary && len(spine) < 1<<20 {
+		if r := c.getRes(x); r.Kind == ResConst {
+			break
+		}
+		spine = append(spine, x)
+		x = c.Prog.Tree.Exprs[x].X
+	}
+	if len(spine) < 32 {
+		if len(spine) == 0 {
+			return c.evalConstExpr(x, iotaVal)
+		}
+		return c.evalConstExpr(spine[0], iotaVal)
+	}
+	v, t := c.evalConstExpr(x, iotaVal)
+	for i := len(spine) - 1; i >= 0; i-- {
+		v, t = c.evalConstBinaryWith(spine[i], v, t, iotaVal)
+	}
+	return v, t
+}
+// registerPackageConsts records where package pid's constants are declared,
+// so a constant can be evaluated when first used: from another package too,
+// whose types may be resolved before pid's (`[utf8.UTFMax]byte` in a struct
+// field).
+func (c *Checker) registerPackageConsts(pid int) {
+	nFiles := len(c.Prog.Packages[pid].FileIDs)
+	for fi := 0; fi < nFiles; fi++ {
+		fid := c.Prog.Packages[pid].FileIDs[fi]
+		nDecls := len(c.Prog.Tree.Files[fid].Decls)
+		for di := 0; di < nDecls; di++ {
+			did := c.Prog.Tree.Files[fid].Decls[di]
+			if c.Prog.Tree.Decls[did].Kind == DcConst {
+				c.constDeclFile[did] = fid
+				nn := len(c.Prog.Tree.Decls[did].Names)
+				for ni := 0; ni < nn; ni++ {
+					c.constDeclOf[strconv.Itoa(pid)+":"+c.Prog.Tree.Decls[did].Names[ni]] = did
+				}
+			}
+		}
+	}
+}
+
+// checkImportNameClashes reports a package-level name that is also the
+// name a file of the package imports a package as (Go: "fnv already
+// declared through import"): otherwise uses of the import in that file fail
+// far from the cause.
+func (c *Checker) checkImportNameClashes(pid int) {
+	spans := Vec[Span]{}
+	names := Vec[string]{}
+	for _, fid := range c.Prog.Packages[pid].FileIDs {
+		for alias, _ := range c.FileImps[fid] {
+			if alias == "_" || alias == "." {
+				continue
+			}
+			for _, ofid := range c.Prog.Packages[pid].FileIDs {
+				for _, did := range c.Prog.Tree.Files[ofid].Decls {
+					var d *const DeclNode = &c.Prog.Tree.Decls[did]
+					if d.Kind == DcImport || d.RecvName != "" || d.RecvType != NoNode {
+						continue
+					}
+					clash := d.Name == alias
+					for _, n := range d.Names {
+						if n == alias {
+							clash = true
+						}
+					}
+					if clash {
+						spans = append(spans, d.Span)
+						names = append(names, alias)
+					}
+				}
+			}
+		}
+	}
+	for i := 0; i < len(spans); i++ {
+		c.errorAt(spans[i], names[i]+" redeclared in this package: a file of it imports a package as "+names[i])
+	}
 }

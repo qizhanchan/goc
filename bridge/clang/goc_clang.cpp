@@ -43,7 +43,46 @@ static bool is_const_char(CXType t) {
   return clang_isConstQualifiedType(t);
 }
 
+// sized_typedef: "usz" / "isz" for the pointer-width C typedefs Spec30 maps
+// to uint / int (size_t, uintptr_t; ssize_t, ptrdiff_t, intptr_t), found by
+// walking the type's sugar; "" for anything else. Only on 64-bit targets,
+// where they are as wide as goc's int (wasm32 keeps the u32 they are).
+static std::string sized_typedef(CXType t) {
+  for (int guard = 0; guard < 32; guard++) {
+    if (t.kind == CXType_Elaborated) {
+      t = clang_Type_getNamedType(t);
+      continue;
+    }
+    if (t.kind != CXType_Typedef) return "";
+    CXString s = clang_getTypedefName(t);
+    std::string n = clang_getCString(s) ? clang_getCString(s) : "";
+    clang_disposeString(s);
+    if (clang_Type_getSizeOf(t) == 8) {
+      if (n == "size_t" || n == "uintptr_t" || n == "__darwin_size_t") return "usz";
+      if (n == "ssize_t" || n == "ptrdiff_t" || n == "intptr_t" || n == "__darwin_ssize_t") return "isz";
+    }
+    t = clang_getTypedefDeclUnderlyingType(clang_getTypeDeclaration(t));
+  }
+  return "";
+}
+
 static std::string type_str(CXType t) {
+  std::string sized = sized_typedef(t);
+  if (!sized.empty()) return sized;
+  // A pointer's pointee keeps its sugar (size_t*), so look at it before
+  // the pointer type is canonicalized.
+  {
+    CXType d = t;
+    for (int guard = 0; guard < 32 && (d.kind == CXType_Elaborated || d.kind == CXType_Typedef); guard++)
+      d = d.kind == CXType_Elaborated ? clang_Type_getNamedType(d)
+                                      : clang_getTypedefDeclUnderlyingType(clang_getTypeDeclaration(d));
+    if (d.kind == CXType_Pointer) {
+      CXType p = clang_getPointeeType(d);
+      std::string ps = sized_typedef(p);
+      if (!ps.empty())
+        return (clang_isConstQualifiedType(p) ? "cptr:" : "ptr:") + ps;
+    }
+  }
   t = clang_getCanonicalType(t);
   switch (t.kind) {
     case CXType_Void: return "void";
@@ -483,6 +522,17 @@ static CXChildVisitResult visit(CXCursor c, CXCursor parent, CXClientData data) 
       ctx->seen_structs.insert(name);
       ctx->out += "S|" + name + "|" + fields + "\n";
       emit_c_record(ctx, c, name, k == CXCursor_UnionDecl);
+    }
+    return CXChildVisit_Continue;
+  }
+  if (k == CXCursor_TypedefDecl) {
+    // `typedef struct thing_s thing;`: Cpp.thing names Cpp.thing_s.
+    std::string name = cursor_name(c);
+    CXType ut = clang_getCanonicalType(clang_getTypedefDeclUnderlyingType(c));
+    if (!name.empty() && ut.kind == CXType_Record) {
+      std::string rs = type_str(ut);
+      if (rs.rfind("name:", 0) == 0 && rs.substr(5) != name)
+        ctx->out += "A|" + name + "|" + rs.substr(5) + "\n";
     }
     return CXChildVisit_Continue;
   }

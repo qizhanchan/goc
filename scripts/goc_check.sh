@@ -1010,6 +1010,29 @@ if diff -q "$out/gvet/bad.out" tests/vet/bad.golden >/dev/null; then
 else
   echo "goc vet: FAILED"; diff "$out/gvet/bad.out" tests/vet/bad.golden | head -10; status=1
 fi
+# goc vet on a package type- and borrow-checks it; goc build on a library
+# package only checks it (and -S gives its assembly); goc test runs every
+# path given and dir/..., failing if any package fails.
+mkdir -p "$out/gtool/m/lib" "$out/gtool/m/a" "$out/gtool/m/b"
+printf 'module example.com/m\n' > "$out/gtool/m/goc.mod"
+printf 'package lib\n\nfunc F() int {\n\tvar x string = 3\n\treturn x\n}\n' > "$out/gtool/m/lib/l.goc"
+printf 'package a\n\nimport "testing"\n\nfunc TestA(t *testing.T) {}\n' > "$out/gtool/m/a/a_test.goc"
+printf 'package b\n\nimport "testing"\n\nfunc TestB(t *testing.T) { t.Fatal("b ran") }\n' > "$out/gtool/m/b/b_test.goc"
+tool_ok=1
+(cd "$out/gtool/m" && guarded "$GOC" vet ./lib >/dev/null 2>&1) && tool_ok=0
+printf 'package lib\n\nfunc F() int { return 1 }\n' > "$out/gtool/m/lib/l.goc"
+(cd "$out/gtool/m" && guarded "$GOC" vet ./... && guarded "$GOC" build ./lib && guarded "$GOC" build -S -o "$out/gtool/lib.s" ./lib) >/dev/null 2>&1 || tool_ok=0
+grep -q '__F:' "$out/gtool/lib.s" 2>/dev/null || tool_ok=0
+(cd "$out/gtool/m" && guarded "$GOC" build -o x ./lib) >/dev/null 2>&1 && tool_ok=0
+(cd "$out/gtool/m" && guarded "$GOC" test ./a ./b) >"$out/gtool/multi.out" 2>&1 && tool_ok=0
+grep -q 'b ran' "$out/gtool/multi.out" || tool_ok=0
+(cd "$out/gtool/m" && guarded "$GOC" test ./...) >"$out/gtool/dots.out" 2>&1 && tool_ok=0
+grep -q 'ok.*\./a' "$out/gtool/dots.out" && grep -q 'FAIL.*\./b' "$out/gtool/dots.out" || tool_ok=0
+if [ $tool_ok = 1 ]; then
+  echo "goc vet/build/test on packages: ok"
+else
+  echo "goc vet/build/test on packages: FAILED"; head -5 "$out/gtool/multi.out" "$out/gtool/dots.out"; status=1
+fi
 
 # The scripts' own regression tests: guard.sh kills the
 # whole process group, example_output.py keeps `Unordered output`.
