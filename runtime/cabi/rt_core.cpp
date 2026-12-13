@@ -172,10 +172,20 @@ struct GocHeapError {
   int64_t type_id;
   GocString msg;
   GocError wrapped;
+  // also: the errors this one wraps besides `wrapped` (fmt.Errorf with
+  // several %w, Go's Unwrap() []error), as a list of holder errors: each
+  // holder (type_id kErrAlsoHolder) wraps one of them and its own `also`
+  // is the next holder. Is and As search them; the message and the
+  // locations follow `wrapped` alone.
+  GocError also;
   void* payload;
   void (*drop_fn)(void*);
   const goc_caller_loc* loc;  // where it was made, or null (Spec34.7.4)
 };
+
+// kErrAlsoHolder is the type id of a holder in an `also` list; no goc
+// type has it, so As never stops at one.
+static const int64_t kErrAlsoHolder = -1;
 
 static int g_argc = 0;
 static char** g_argv = nullptr;
@@ -1111,6 +1121,7 @@ GocError goc_err_new_wrapped(const GocString* msg, GocError wrapped) {
   }
   goc_err_retain(wrapped);
   e->wrapped = wrapped;
+  e->also = 0;
   e->payload = nullptr;
   e->drop_fn = nullptr;
   e->loc = nullptr;
@@ -1140,6 +1151,29 @@ void goc_err_set_wrapped(GocError e, GocError w) {
   auto* h = reinterpret_cast<GocHeapError*>(e);
   goc_err_release(h->wrapped);
   h->wrapped = w;
+}
+
+// goc_err_add_also: e (just made, not yet shared) also wraps w, after the
+// errors it already does (fmt.Errorf's second and later %w). e takes a
+// reference of w.
+void goc_err_add_also(GocError e, GocError w) {
+  if (w == 0) return;
+  if (e == 0 || (e & 1) != 0) return;
+  auto* h = reinterpret_cast<GocHeapError*>(e);
+  GocError holder = goc_err_new_wrapped(nullptr, w);
+  reinterpret_cast<GocHeapError*>(holder)->type_id = kErrAlsoHolder;
+  GocError* tail = &h->also;
+  while (*tail != 0) tail = &reinterpret_cast<GocHeapError*>(*tail)->also;
+  *tail = holder;
+}
+
+// goc_err_also: the first holder of e's `also` list (it wraps the error;
+// its own also is the next holder), or 0; a new reference.
+GocError goc_err_also(GocError e) {
+  if (e == 0 || (e & 1) != 0) return 0;
+  auto* h = reinterpret_cast<GocHeapError*>(e);
+  goc_err_retain(h->also);
+  return h->also;
 }
 
 void goc_err_set_loc(GocError e, const goc_caller_loc* loc) {
@@ -1226,6 +1260,7 @@ GocError goc_err_new_custom_aligned(int64_t type_id, const GocString* msg, void*
     e->msg = GocString{nullptr, reinterpret_cast<const uint8_t*>(""), 0};
   }
   e->wrapped = 0;
+  e->also = 0;
   if (payload && payload_size > 0) {
     e->payload = goc_alloc(payload_size, payload_align > 16 ? payload_align : 16);
     std::memcpy(e->payload, payload, static_cast<size_t>(payload_size));
@@ -1251,6 +1286,8 @@ void goc_err_release(GocError e) {
     if (h->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     goc_str_release(&h->msg);
     GocError next = h->wrapped;
+    // An also list is short (one holder per extra %w): recursion is fine.
+    goc_err_release(h->also);
     if (h->payload) {
       if (h->drop_fn) h->drop_fn(h->payload);
       goc_free(h->payload);
@@ -1284,12 +1321,15 @@ GocError goc_err_unwrap(GocError e) {
   return h->wrapped;
 }
 
+// Is and As search the tree depth first, as Go: each error, then (in
+// order) the errors it wraps -- `wrapped`, then its also list.
 bool goc_err_is(GocError e, GocError target) {
   if (target == 0) return e == 0;
   while (e != 0) {
     if (e == target) return true;
     if ((e & 1) != 0) break;
     auto* h = reinterpret_cast<GocHeapError*>(e);
+    if (h->also != 0 && goc_err_is(h->also, target)) return true;
     e = h->wrapped;
   }
   return false;
@@ -1302,6 +1342,12 @@ const void* goc_err_as(GocError e, int64_t type_id) {
     if (h->type_id == type_id) {
       // A zero-size error type has no payload; any non-null pointer will do.
       return h->payload != nullptr ? h->payload : static_cast<const void*>(h);
+    }
+    if (h->also != 0) {
+      // Searched before `wrapped`: Go visits the first %w, then the
+      // next; `wrapped` is the first %w here, so look there first.
+      if (const void* p = goc_err_as(h->wrapped, type_id)) return p;
+      return goc_err_as(h->also, type_id);
     }
     e = h->wrapped;
   }

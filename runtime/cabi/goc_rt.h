@@ -181,6 +181,8 @@ void goc_err_message(GocError e, GocString* out);
 GocError goc_err_unwrap(GocError e);
 bool goc_err_is(GocError e, GocError target);
 const void* goc_err_as(GocError e, int64_t type_id);
+void goc_err_add_also(GocError e, GocError w);
+GocError goc_err_also(GocError e);
 
 // ---- Generic Map -------------------------------------------------------
 
