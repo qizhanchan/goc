@@ -866,6 +866,127 @@ func (g *Codegen) keepForFrame(v string, t int) {
 	g.emit("store " + g.llvmType(t) + " " + v + ", ptr " + slot)
 }
 
+// isFrozenPlace reports whether the place eid reads cannot change while a
+// call made here runs, so a `readonly` reference to it can be passed where
+// a copy was made: a const-ref parameter of this function (its storage is
+// the argument of this call, frozen until it returns, whichever way it was
+// passed), a value behind a `*const` pointer or in a `[]const` view
+// (read-only borrows freeze what they point at, Spec12), or a field or
+// array element of one of those. A copy of a value holding strings or
+// other reference-counted parts costs an atomic increment and decrement
+// per call: comparing two rows' values that way was a sort's main cost. A
+// type with interior mutability (Cell, atomics, Mutex) can change through
+// any reference, so it is copied as before.
+//
+// A parameter-rooted place is frozen outright. One under a view or a
+// `*const` is frozen only for what the borrow checker sees: `f(w[0], &v)`
+// may end w's borrow at the read, so with another argument that could
+// reach the same storage (a pointer, a slice, a function value) or a
+// callee that writes through its receiver, it is copied as before.
+func (g *const Codegen) isFrozenPlace(call int, argEx int, recvWrites bool) bool {
+	t := g.resOf(argEx).Type
+	if t <= TInvalid || t >= len(g.chk.TP.Types) || g.chk.TP.Types[t].HasIntMut {
+		return false
+	}
+	if g.paramRooted(argEx) {
+		return true
+	}
+	return !recvWrites && g.frozenPath(argEx) && !g.otherArgsMayAlias(call, argEx)
+}
+
+// paramRooted reports whether eid is a const-ref parameter of this
+// function, or a field or array element of one.
+func (g *const Codegen) paramRooted(eid int) bool {
+	var e *const ExprNode = &g.chk.Prog.Tree.Exprs[eid]
+	switch e.Kind {
+	case ExParen:
+		return g.paramRooted(e.X)
+	case ExIdent:
+		return g.frozenPath(eid)
+	case ExSelector:
+		r := g.resOf(eid)
+		return r.Kind == ResField && !r.AutoDeref && g.paramRooted(e.X)
+	case ExIndex:
+		r := g.resOf(eid)
+		bt := g.chk.TP.Underlying(g.resOf(e.X).Type)
+		return !r.AutoDeref && bt > TInvalid && bt < len(g.chk.TP.Types) && g.chk.TP.Types[bt].Kind == TKArray && g.paramRooted(e.X)
+	}
+	return false
+}
+
+// otherArgsMayAlias reports whether an argument of call other than argEx
+// could reach storage argEx reads: a pointer, a slice or a function value.
+func (g *const Codegen) otherArgsMayAlias(call int, argEx int) bool {
+	for _, a := range g.chk.Prog.Tree.Exprs[call].Args {
+		if a == argEx {
+			continue
+		}
+		at := g.chk.TP.Underlying(g.resOf(a).Type)
+		if at <= TInvalid || at >= len(g.chk.TP.Types) {
+			continue
+		}
+		k := g.chk.TP.Types[at].Kind
+		if k == TKPtr || k == TKSlice || k == TKFunc || k == TKUnsafePtr {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *const Codegen) frozenPath(eid int) bool {
+	var e *const ExprNode = &g.chk.Prog.Tree.Exprs[eid]
+	switch e.Kind {
+	case ExParen:
+		return g.frozenPath(e.X)
+	case ExIdent:
+		r := g.resOf(eid)
+		if r.Kind != ResLocal || g.curClosure >= 0 || g.chk.Funcs[g.curFunc].IsAsync {
+			return false
+		}
+		var sum *const MirFuncSummary = &g.mir.Funcs[g.curFunc]
+		lid := r.TargetID
+		return lid >= 0 && lid < len(sum.Locals) && sum.Locals[lid].IsParam && sum.Locals[lid].IsConstRef
+	case ExSelector:
+		r := g.resOf(eid)
+		if r.Kind != ResField {
+			return false
+		}
+		if r.AutoDeref {
+			return g.isConstPtrExpr(e.X)
+		}
+		return g.frozenPath(e.X)
+	case ExIndex:
+		bt := g.chk.TP.Underlying(g.resOf(e.X).Type)
+		if bt <= TInvalid || bt >= len(g.chk.TP.Types) {
+			return false
+		}
+		var bi *const TypeInfo = &g.chk.TP.Types[bt]
+		switch bi.Kind {
+		case TKSlice:
+			return bi.IsConst
+		case TKArray, TKVec:
+			return g.frozenPath(e.X)
+		case TKPtr:
+			return bi.IsConst
+		}
+		return false
+	case ExUnary:
+		if e.Op == TokStar {
+			return g.isConstPtrExpr(e.X)
+		}
+	}
+	return false
+}
+
+// isConstPtrExpr reports whether eid is a `*const` pointer.
+func (g *const Codegen) isConstPtrExpr(eid int) bool {
+	t := g.chk.TP.Underlying(g.resOf(eid).Type)
+	if t <= TInvalid || t >= len(g.chk.TP.Types) {
+		return false
+	}
+	return g.chk.TP.Types[t].Kind == TKPtr && g.chk.TP.Types[t].IsConst
+}
+
 // constRefMayAlias reports whether a plain value passed by `readonly`
 // reference (IsConstRef) to the call eid could change while the callee
 // reads it, so a copy must be passed (Go passes a value): a global or a
@@ -1603,6 +1724,28 @@ func (g *Codegen) emitLValue(eid int) string {
 	slot := g.newAllocaForType(vt)
 	g.emit("store " + g.llvmType(vt) + " " + v + ", ptr " + slot)
 	return slot
+}
+
+// emitVecReserve makes room for nlen elements in the Vec at vp: the
+// capacity is compared inline and goc_vec_grow called only on a cold path
+// (!prof !0) when it is short. Calling it on every append cost a call per
+// element and, because the call takes the Vec's address, kept the Vec in
+// memory across a loop; a column builder appending ints spent a fifth of
+// its time in goc_vec_grow's early return.
+func (g *Codegen) emitVecReserve(vp string, nlen string, eSz int, eAl int) {
+	cp := g.nextTmp()
+	g.emit(cp + " = getelementptr %GocVec, ptr " + vp + ", i32 0, i32 2")
+	capV := g.nextTmp()
+	g.emit(capV + " = load " + g.iw() + ", ptr " + cp)
+	short := g.nextTmp()
+	g.emit(short + " = icmp sgt " + g.iw() + " " + nlen + ", " + capV)
+	growBB := g.nextLbl("vgrow")
+	okBB := g.nextLbl("vroom")
+	g.emit("br i1 " + short + ", label %" + growBB + ", label %" + okBB + ", !prof !0")
+	g.blockClosed = true
+	g.emitLabel(growBB)
+	g.emit("call void @goc_vec_grow(ptr " + vp + ", " + g.iw() + " " + strconv.Itoa(eSz) + ", " + g.iw() + " " + strconv.Itoa(eAl) + ", " + g.iw() + " " + nlen + ")")
+	g.emitLabel(okBB)
 }
 
 // Unsigned bounds check with cold failure block (!prof !0) so LLVM IRCE
@@ -3421,6 +3564,18 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 					rv = g.emitLValue(recvEx)
 				}
 				callArgs = append(callArgs, "ptr "+rv)
+			} else if recvConstRef && g.chk.TP.Types[g.chk.Funcs[fnID].RecvType].NeedsCopy && !g.hasDeferSnap(recvEx) &&
+				!g.chk.TP.Types[g.chk.Funcs[fnID].RecvType].HasIntMut &&
+				((fres.AutoDeref && g.isConstPtrExpr(recvEx) && !g.otherArgsMayAlias(eid, recvEx)) || (!fres.AutoDeref && g.resOf(recvEx).Type == g.chk.Funcs[fnID].RecvType && g.isFrozenPlace(eid, recvEx, false))) {
+				// A receiver nothing can change during the call (see
+				// isFrozenPlace): its address, not a copy.
+				if fres.AutoDeref {
+					cpT := g.chk.TP.Ptr(g.chk.Funcs[fnID].RecvType, true)
+					rv = g.emitExpr(recvEx, cpT)
+				} else {
+					rv = g.emitLValue(recvEx)
+				}
+				callArgs = append(callArgs, "ptr "+rv)
 			} else if recvConstRef && g.chk.TP.Types[g.chk.Funcs[fnID].RecvType].NeedsCopy {
 				if snap, ok := g.deferSnap[recvEx]; ok {
 					callArgs = append(callArgs, "ptr "+snap)
@@ -3548,7 +3703,11 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 			if !isVar {
 				g.boxCallScoped++
 			}
-			if isConstRef && g.chk.TP.Types[pt].NeedsCopy {
+			if isConstRef && g.chk.TP.Types[pt].NeedsCopy && !g.hasDeferSnap(argEx) && g.resOf(argEx).Type == pt && g.isFrozenPlace(eid, argEx, g.chk.Funcs[fnID].RecvIsPtr) {
+				// A place nothing can change during the call: its address,
+				// not a copy (no reference-count traffic).
+				callArgs = append(callArgs, "ptr "+g.emitLValue(argEx))
+			} else if isConstRef && g.chk.TP.Types[pt].NeedsCopy {
 				// Copyable aggregate passed to a `noalias readonly` const-ref
 				// param must be materialized into a fresh stack copy so
 				// mutations via other mutable params/receivers (e.g. Vec
@@ -4252,7 +4411,7 @@ func (g *Codegen) emitBuiltinCallValue(eid int, name string, extra int, targetTy
 			g.emit(clen + " = extractvalue %GocVec " + cur + ", 1")
 			nlen := g.nextTmp()
 			g.emit(nlen + " = add " + g.iw() + " " + clen + ", 1")
-			g.emit("call void @goc_vec_grow(ptr " + vslot + ", " + g.iw() + " " + strconv.Itoa(eSz) + ", " + g.iw() + " " + strconv.Itoa(eAl) + ", " + g.iw() + " " + nlen + ")")
+			g.emitVecReserve(vslot, nlen, eSz, eAl)
 			gv := g.nextTmp()
 			g.emit(gv + " = load %GocVec, ptr " + vslot)
 			dp := g.nextTmp()
@@ -4622,7 +4781,7 @@ func (g *Codegen) emitBuiltinCallValue(eid int, name string, extra int, targetTy
 		g.emit(clen + " = extractvalue %GocVec " + vv + ", 1")
 		nlen := g.nextTmp()
 		g.emit(nlen + " = add " + g.iw() + " " + clen + ", 1")
-		g.emit("call void @goc_vec_grow(ptr " + vp + ", " + g.iw() + " " + strconv.Itoa(eSz) + ", " + g.iw() + " " + strconv.Itoa(eAl) + ", " + g.iw() + " " + nlen + ")")
+		g.emitVecReserve(vp, nlen, eSz, eAl)
 		vv2 := g.nextTmp()
 		g.emit(vv2 + " = load %GocVec, ptr " + vp)
 		dp := g.nextTmp()

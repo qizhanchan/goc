@@ -429,6 +429,32 @@ void* goc_zalloc(goc_int size, goc_int align) {
 
 void* goc_realloc(void* ptr, int64_t old_size, int64_t new_size, int64_t align) {
   if (!ptr) return goc_alloc(new_size, align);
+  // The allocator's own realloc where nothing else needs the block to
+  // move: it can grow a block in place, or remap a large one's pages,
+  // rather than copy every byte into fresh memory that then faults in page
+  // by page. A Vec doubling to millions of elements (an aggregate's group
+  // keys) spent more time in that copy and those faults than in the
+  // aggregation. It is counted as goc_alloc and goc_free would count it;
+  // a block the heap profiler may have sampled, an over-aligned one, or one
+  // whose countdown ends here takes the copying path below, so sampling
+  // and the profiler's address checks see what they always did.
+  {
+    goc_rt::AllocTls& t = goc_rt::tls_alloc;
+    uintptr_t a = reinterpret_cast<uintptr_t>(ptr);
+    bool maybe_sampled = a - goc_rt::g_samp.lo.load(std::memory_order_relaxed) <
+                             goc_rt::g_samp.len.load(std::memory_order_relaxed) ||
+                         goc_rt::g_samp.outside.load(std::memory_order_relaxed) != 0;
+    int64_t left = t.left.load(std::memory_order_relaxed) - new_size;
+    if (new_size > 0 && align <= static_cast<int64_t>(sizeof(void*)) && left > 0 &&
+        t.state == goc_rt::kAllocListed && !maybe_sampled) {
+      if (void* rp = std::realloc(ptr, static_cast<size_t>(new_size))) {
+        t.allocs.store(t.allocs.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        t.frees.store(t.frees.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        t.left.store(left, std::memory_order_relaxed);
+        return rp;
+      }
+    }
+  }
   void* np = goc_alloc(new_size, align);
   int64_t cp = old_size < new_size ? old_size : new_size;
   if (cp > 0) {
