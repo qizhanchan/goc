@@ -288,6 +288,14 @@ uintptr_t goc_os_thread_spawn(void (*start)(void* arg), void* arg,
 // Blocks the calling thread until the thread has returned from start.
 void goc_os_thread_join(uintptr_t h);
 void goc_os_thread_detach(uintptr_t h);
+// Runs start(arg) on a thread of its own: an idle one the runtime kept, or
+// a new one with the default stack. The handle goes to goc_os_pool_join,
+// which blocks until start has returned. goc_os_pool_go is the same with
+// nobody to join (the _at form remembers the caller, as thread.Go's).
+uintptr_t goc_os_pool_run(void (*start)(void* arg), void* arg);
+void goc_os_pool_join(uintptr_t h);
+void goc_os_pool_go(void (*start)(void* arg), void* arg);
+void goc_os_pool_go_at(void (*start)(void* arg), void* arg, const goc_caller_loc* site);
 // Processors available to this process (at least 1).
 int64_t goc_os_num_cpu(void);
 

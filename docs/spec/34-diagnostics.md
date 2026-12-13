@@ -143,7 +143,7 @@ thread 1 "main" panicked:
 
 - The header is `thread N "name"`. The `main` thread is 1; threads started by the runtime are numbered sequentially from 2; the name is the thread name, omitted when identical to the process name.
 - Threads not started by the runtime (started by C libraries) print the OS thread ID: `thread (os 12345)`.
-- For threads started by `thread.Spawn` or `thread.SpawnStack`, a creation line follows the stack trace: `created by main.main at main.goc:45:5` (they are `@track_caller`, 7.1).
+- For threads started by `thread.Spawn` or `thread.SpawnStack`, and a kept thread while it runs a `thread.Go` function, a creation line follows the stack trace: `created by main.main at main.goc:45:5` (they are `@track_caller`, 7.1).
 
 ### 4.4 Folding and Truncation
 
@@ -342,7 +342,7 @@ load config: open config.json: no such file or directory
 
 ### 7.5 Standard Library
 
-- The following functions are `@track_caller`: `errors.New`, `fmt.Errorf`, `thread.Spawn`, `thread.SpawnStack`.
+- The following functions are `@track_caller`: `errors.New`, `fmt.Errorf`, `thread.Spawn`, `thread.SpawnStack`, `thread.Go`.
 - When compiler-builtin methods (`Vec.Remove`, `Vec.Insert`, `Vec.Truncate`, `cell.RefCell` methods, etc.) fail, the top frame of the call stack is already the call site, so they do not need this attribute.
 
 ## 8. Threads, Tasks, and Locks

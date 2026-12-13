@@ -8,6 +8,10 @@
 //   sleep   goc_time_sleep sleeps at least as long as asked.
 //   net     goc_net_read/write on a non-blocking socket pair wait for the
 //           peer (poll), across threads, without losing bytes.
+//   pool    goc_os_pool_run/join/go (the kept idle threads of
+//           thread.Parallel, Both, Go): every job runs once, joins wait for
+//           their job, jobs that wait for each other all get a thread, and
+//           detached jobs run.
 #include "goc_rt.h"
 
 #include <atomic>
@@ -153,6 +157,70 @@ bool test_net() {
 
 }  // namespace
 
+struct PoolArg {
+  std::atomic<int>* ran;
+  std::atomic<int>* gate;  // jobs wait until it reaches want
+  int want;
+};
+
+void pool_job(void* p) {
+  auto* a = static_cast<PoolArg*>(p);
+  a->ran->fetch_add(1);
+  if (a->gate) {
+    a->gate->fetch_add(1);
+    while (a->gate->load() < a->want) {
+    }
+  }
+}
+
+bool test_pool() {
+  // Fork-join rounds from several threads at once.
+  std::atomic<int> ran{0};
+  int rounds = iters(1000) / 4 + 10;
+  struct Driver {
+    std::atomic<int>* ran;
+    int rounds;
+  };
+  auto drive = [](void* p) {
+    auto* d = static_cast<Driver*>(p);
+    for (int r = 0; r < d->rounds; r++) {
+      PoolArg a{d->ran, nullptr, 0};
+      uintptr_t hs[7];
+      for (int k = 0; k < 7; k++) hs[k] = goc_os_pool_run(&pool_job, &a);
+      for (int k = 0; k < 7; k++) goc_os_pool_join(hs[k]);
+    }
+  };
+  Driver d{&ran, rounds};
+  std::vector<uintptr_t> ts;
+  for (int i = 0; i < 4; i++) ts.push_back(goc_os_thread_spawn(drive, &d, 0));
+  for (uintptr_t t : ts) goc_os_thread_join(t);
+  if (ran.load() != 4 * 7 * rounds) {
+    std::fprintf(stderr, "pool: %d jobs ran, want %d\n", ran.load(), 4 * 7 * rounds);
+    return false;
+  }
+  // 100 jobs that each wait for all 100 to have started: only a thread per
+  // job (no bound on the pool) lets them finish.
+  std::atomic<int> ran2{0}, gate{0};
+  PoolArg g{&ran2, &gate, 100};
+  std::vector<uintptr_t> hs;
+  for (int k = 0; k < 100; k++) hs.push_back(goc_os_pool_run(&pool_job, &g));
+  for (uintptr_t h : hs) goc_os_pool_join(h);
+  if (ran2.load() != 100) {
+    std::fprintf(stderr, "pool: %d of 100 waiting jobs ran\n", ran2.load());
+    return false;
+  }
+  // Detached jobs: nobody joins, they still run.
+  std::atomic<int> ran3{0};
+  PoolArg a3{&ran3, nullptr, 0};
+  for (int k = 0; k < 50; k++) goc_os_pool_go(&pool_job, &a3);
+  for (int i = 0; i < 2000 && ran3.load() < 50; i++) goc_time_sleep(1000000);
+  if (ran3.load() != 50) {
+    std::fprintf(stderr, "pool: %d of 50 detached jobs ran\n", ran3.load());
+    return false;
+  }
+  return true;
+}
+
 int main(int argc, char** argv) {
   const char* only = argc > 1 ? argv[1] : nullptr;
   struct {
@@ -163,6 +231,7 @@ int main(int argc, char** argv) {
       {"futex", &test_futex},
       {"sleep", &test_sleep},
       {"net", &test_net},
+      {"pool", &test_pool},
   };
   int failed = 0;
   for (auto& t : tests) {

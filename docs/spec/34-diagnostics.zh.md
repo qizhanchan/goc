@@ -143,7 +143,7 @@ thread 1 "main" panicked:
 
 - 标题是 `thread N "名字"`。`main` 线程是 1；运行时启动的线程按启动顺序从 2 起编号；名字是线程名，与进程名相同时省略。
 - 不是运行时启动的线程（C 库启动的）写操作系统的线程号：`thread (os 12345)`。
-- 由 `thread.Spawn`、`thread.SpawnStack` 启动的线程，调用栈之后加一行创建点：`created by main.main at main.goc:45:5`（它们是 `@track_caller`，7.1）。
+- 由 `thread.Spawn`、`thread.SpawnStack` 启动的线程，以及正在执行 `thread.Go` 函数的保留线程，调用栈之后加一行创建点：`created by main.main at main.goc:45:5`（它们是 `@track_caller`，7.1）。
 
 ### 4.4 折叠与省略
 
@@ -344,7 +344,7 @@ load config: open config.json: no such file or directory
 
 ### 7.5 标准库
 
-- 下列函数是 `@track_caller`：`errors.New`、`fmt.Errorf`、`thread.Spawn`、`thread.SpawnStack`。
+- 下列函数是 `@track_caller`：`errors.New`、`fmt.Errorf`、`thread.Spawn`、`thread.SpawnStack`、`thread.Go`。
 - 编译器内建的方法（`Vec.Remove`、`Vec.Insert`、`Vec.Truncate`、`cell.RefCell` 的方法等）失败时，调用栈最上面的帧就是调用它的那一处，不需要这个属性。
 
 ## 8. 线程、任务与锁

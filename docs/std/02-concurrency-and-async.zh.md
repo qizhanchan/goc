@@ -11,8 +11,9 @@
 | 接口 | 签名要点 | 语义与工程考量 |
 |---|---|---|
 | `Spawn` / `SpawnStack` | `move f Box[func() & Owned & Sendable]`，返回 `Handle` | 内部将闭包封装后经 `unsafe.Leak` 与 `unsafe.FuncOf` 交给 OS 线程，新线程经 `unsafe.Adopt` 取回执行并销毁。`SpawnStack` 允许显式指定栈大小以应对深递归或 C 栈开销。`Handle` 内部持 `atomic.Uintptr`（只能移动），`Join`/`Detach` 经 `Swap(0)` 保证幂等。 |
-| `Parallel` | `Parallel(n int, body func(i int) & Shareable)` | fork-join 入口：精确启动 `n-1` 个辅助线程（不按 CPU 核数封顶，方便按角色分工），调用线程执行第 0 份，并在返回前等待全部线程结束。因为回调不会活过本次调用，允许安全借用调用者局部变量。 |
-| `Both` | `Both(side func() & Sendable, body func())` | 两路 fork-join：`side` 放新线程、`body` 留本线程，返回前汇合。两条回调对同一变量的冲突修改由借用检查器按同次调用别名规则（`Spec12.2.6`）拒绝。 |
+| `Parallel` | `Parallel(n int, body func(i int) & Shareable)` | fork-join 入口：第 1..n-1 份各在一个其他线程上执行，恰好 `n-1` 个（不按 CPU 核数封顶，方便按角色分工），调用线程执行第 0 份，并在返回前等待全部结束。其他线程取自运行时保留的空闲线程（`goc_os_pool_run`），没有空闲的就新建：不设上限，所以互相等待的回调不会因线程池死锁；把活交给空闲线程只要几微秒，新建要几十微秒（M 系列 Mac 上 `Parallel(8)` 57 → 33 µs）。保留的线程空闲 10 秒后结束，最多 64 个在等。因为回调不会活过本次调用，允许安全借用调用者局部变量。 |
+| `Both` | `Both(side func() & Sendable, body func())` | 两路 fork-join：`side` 放另一个线程（和 `Parallel` 一样取保留的空闲线程）、`body` 留本线程，返回前汇合。两条回调对同一变量的冲突修改由借用检查器按同次调用别名规则（`Spec12.2.6`）拒绝。 |
+| `Go` | `Go(move f Box[func() & Owned & Sendable])` | 相当于 `Spawn` + `Detach`，但用保留的空闲线程（没有空闲的就新建），`f` 返回后线程回去等下一件活：用于频繁启动的短任务，比如 `exec.Offload` 的阻塞调用。长期运行的线程仍用 `Spawn`。 |
 | `Scope` | `Scope(body func(g *const Group))`，`g.Spawn(move f Box[func() & Owned & Sendable])` | 面向 accept 循环等动态派发场景：无需逐个保存 `Handle`，`Scope` 在 `body` 返回且组内全部线程结束后才返回（计数放在 `Scope` 栈帧上）。**与 Rust `std::thread::scope` 的关键区别**：组内线程不借用外部局部变量，要求 `Owned`；需借用局部变量时请使用 `Parallel` 或 `Both`。 |
 | `OnStack` | `OnStack(stackBytes int, f func() & Sendable)` | 在指定栈大小的新线程上同步执行 `f` 并等待返回，用于深递归隔离或小栈深度上限测试。在 ASan（4 倍）和 `-O0`（2 倍）构建下，运行时会按倍率自动放大请求的栈空间，防止插桩或未优化帧导致误判溢出。 |
 | `NumCPU` | `NumCPU() int` | 返回宿主机逻辑核数。 |
@@ -75,7 +76,7 @@
 - **执行器上下文与跨线程协作**：
   - `await exec.Current()`：经 `future.Context` 传递的执行器句柄取得当前任务所属的 `Rt`，使零值初始化的上层组件（如零值 `http.Client`）无需显式传入 `Rt`。
   - `exec.Signal`：允许任意 OS 线程调用 `Fire()`，在目标执行器内经 `await sig.Wait()` 唤醒任务。
-  - `exec.Offload[R](rt, f)`：基于 `exec.Signal` 构建的通用阻塞卸载设施，将无法异步化的阻塞系统调用（如 `getaddrinfo` 域名解析）放到辅助线程执行，避免卡住当前事件循环上的其他任务（配合 `Spec27.3.11` 的 `@blocking` 检查）。
+  - `exec.Offload[R](rt, f)`：基于 `exec.Signal` 构建的通用阻塞卸载设施，将无法异步化的阻塞系统调用（如 `getaddrinfo` 域名解析）放到辅助线程（`thread.Go`：保留的空闲线程）执行，避免卡住当前事件循环上的其他任务（配合 `Spec27.3.11` 的 `@blocking` 检查）。
 - **叶子的严格就绪与 `drop` 取消**：`exec.Listener`、`exec.Conn` 与定时器叶子均实现 `drop`（`Spec27.3.9`），任务被取消或完成时自动撤回事件循环中已登记的唤醒者，杜绝悬垂唤醒。所有 I/O 叶子在 `Poll` 时显式校验自身的唤醒者是否已被事件循环消费，避免在 `future.Join`/`future.Race` 中因另一分支唤醒导致提前误判就绪（例如 `Dial` 尚未建连即返回）。
 
 ## 4. 异步 `net/http` 架构设计

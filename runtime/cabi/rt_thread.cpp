@@ -309,6 +309,160 @@ void goc_os_thread_detach(uintptr_t h) {
   delete th;
 }
 
+// ---- Idle threads kept for reuse (thread.Parallel, thread.Both, thread.Go) --
+//
+// Fork-join code starts threads for work of a few milliseconds; creating
+// and joining an OS thread costs tens of microseconds each (thread.Parallel
+// of 8: ~57us on an M-series Mac). A finished pooled thread waits up to
+// kPoolIdleNs for the next job instead of exiting. A job still gets a
+// thread of its own: an idle one, else a new one -- there is no bound, so
+// jobs that wait for each other cannot deadlock on the pool.
+
+}  // extern "C"
+
+namespace {
+
+struct PoolJob {
+  void (*start)(void*);
+  void* arg;
+  const goc_caller_loc* site;
+  int32_t done;   // 1 once start has returned (joined jobs)
+  bool detached;  // nobody joins: the worker frees it
+};
+
+struct PoolWorker {
+  pthread_cond_t cv;
+  PoolJob* job;  // under Pool::mu
+};
+
+struct Pool {
+  pthread_mutex_t mu;
+  std::vector<PoolWorker*> idle;
+};
+
+Pool& pool() {
+  static Pool* p = [] {
+    auto* q = new Pool();  // never freed: workers outlive main
+    ::pthread_mutex_init(&q->mu, nullptr);
+    return q;
+  }();
+  return *p;
+}
+
+constexpr size_t kPoolMaxIdle = 64;
+constexpr int64_t kPoolIdleNs = int64_t{10} * 1000000000;
+
+void pool_run_job(PoolJob* j) {
+  // As a new thread would: its spawn site, no profiler labels.
+  goc_rt::trace_set_spawn_site(j->site);
+  goc_prof_labels_swap(nullptr);
+  j->start(j->arg);
+  goc_prof_labels_swap(nullptr);
+  if (j->detached) {
+    delete j;
+    return;
+  }
+  __atomic_store_n(&j->done, 1, __ATOMIC_RELEASE);
+  goc_futex_wake(&j->done);  // only hashes the address: j may be gone
+}
+
+void pool_worker_main(void* p) {
+  auto* w = static_cast<PoolWorker*>(p);
+  Pool& pl = pool();
+  PoolJob* j = w->job;  // the first job, set before the thread started
+  w->job = nullptr;
+  for (;;) {
+    pool_run_job(j);
+    ::pthread_mutex_lock(&pl.mu);
+    if (pl.idle.size() >= kPoolMaxIdle) {
+      ::pthread_mutex_unlock(&pl.mu);
+      break;
+    }
+    pl.idle.push_back(w);
+    struct timespec ts;
+#if defined(__APPLE__)
+    ::clock_gettime(CLOCK_REALTIME, &ts);
+#else
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+    ts.tv_sec += static_cast<time_t>(kPoolIdleNs / 1000000000);
+    while (w->job == nullptr) {
+      if (::pthread_cond_timedwait(&w->cv, &pl.mu, &ts) == ETIMEDOUT && w->job == nullptr) break;
+    }
+    j = w->job;
+    w->job = nullptr;
+    if (j == nullptr) {  // timed out: leave the idle list and end
+      for (size_t i = 0; i < pl.idle.size(); i++) {
+        if (pl.idle[i] == w) {
+          pl.idle[i] = pl.idle.back();
+          pl.idle.pop_back();
+          break;
+        }
+      }
+      ::pthread_mutex_unlock(&pl.mu);
+      break;
+    }
+    ::pthread_mutex_unlock(&pl.mu);
+  }
+  ::pthread_cond_destroy(&w->cv);
+  delete w;
+}
+
+void pool_submit(PoolJob* j) {
+  Pool& pl = pool();
+  ::pthread_mutex_lock(&pl.mu);
+  if (!pl.idle.empty()) {
+    PoolWorker* w = pl.idle.back();
+    pl.idle.pop_back();
+    w->job = j;
+    ::pthread_cond_signal(&w->cv);
+    ::pthread_mutex_unlock(&pl.mu);
+    return;
+  }
+  ::pthread_mutex_unlock(&pl.mu);
+  auto* w = new PoolWorker();
+#if defined(__APPLE__)
+  ::pthread_cond_init(&w->cv, nullptr);
+#else
+  pthread_condattr_t a;
+  ::pthread_condattr_init(&a);
+  ::pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+  ::pthread_cond_init(&w->cv, &a);
+  ::pthread_condattr_destroy(&a);
+#endif
+  w->job = j;
+  goc_os_thread_detach(goc_os_thread_spawn(&pool_worker_main, w, 0));
+}
+
+}  // namespace
+
+extern "C" {
+
+uintptr_t goc_os_pool_run(void (*start)(void* arg), void* arg) {
+  auto* j = new PoolJob{start, arg, t_next_spawn_site, 0, false};
+  pool_submit(j);
+  return reinterpret_cast<uintptr_t>(j);
+}
+
+void goc_os_pool_go(void (*start)(void* arg), void* arg) {
+  pool_submit(new PoolJob{start, arg, t_next_spawn_site, 0, true});
+}
+
+void goc_os_pool_go_at(void (*start)(void* arg), void* arg, const goc_caller_loc* site) {
+  t_next_spawn_site = site;
+  goc_os_pool_go(start, arg);
+  t_next_spawn_site = nullptr;
+}
+
+void goc_os_pool_join(uintptr_t h) {
+  if (h == 0) return;
+  auto* j = reinterpret_cast<PoolJob*>(h);
+  while (__atomic_load_n(&j->done, __ATOMIC_ACQUIRE) == 0) {
+    goc_futex_wait(&j->done, 0, -1);
+  }
+  delete j;
+}
+
 int64_t goc_os_num_cpu(void) {
   long n = ::sysconf(_SC_NPROCESSORS_ONLN);
   return n < 1 ? 1 : static_cast<int64_t>(n);
