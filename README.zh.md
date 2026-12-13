@@ -24,6 +24,7 @@ goc 最初是在 [Carbon Language](https://github.com/carbon-language/carbon-lan
 | [docs/arch/](docs/arch/README.md) | 架构文档（英文）：设计哲学、LLVM 入门与从 Carbon 工具链到自举的历程、编译器、运行时、C/C++ 互操作、验证体系 |
 | [docs/spec/00-overview.md](docs/spec/00-overview.zh.md) | 语言规范总览、核心设计原则与规范目录（`Spec0`–`Spec34`） |
 | [docs/std/00-overview.md](docs/std/00-overview.zh.md) | 标准库工程设计、所有权/并发/异步实践与给规范的反馈 |
+| [docs/migration/from-go.md](docs/migration/from-go.zh.md) | 从 Go 迁移：移植时常见的改写，附编译器的报错原文和改法 |
 | [docs/STDCOV.md](docs/STDCOV.md) | 标准库对 Go 标准库的 API 覆盖率统计 |
 | [compiler/](compiler/) | 编译器 `goc`，用 goc 写：build、run、test、bench、fmt、vet、debug、lsp |
 | [std/](std/) | 标准库，大部分移植自 Go 标准库 |

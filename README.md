@@ -24,6 +24,7 @@ We are grateful to the Carbon project; goc could not have started without its to
 | [docs/arch/](docs/arch/README.md) | Architecture documentation: design philosophy, LLVM primer and the journey from the Carbon toolchain to self-hosting, compiler, runtime, C/C++ interop, and verification |
 | [docs/spec/00-overview.md](docs/spec/00-overview.md) | Language specification overview, core design principles, and specification index (`Spec0`–`Spec34`) |
 | [docs/std/00-overview.md](docs/std/00-overview.md) | Standard library engineering design, ownership/concurrency/async practices, and feedback to the language spec |
+| [docs/migration/from-go.md](docs/migration/from-go.md) | Migrating from Go: the rewrites a port runs into, with the diagnostics you will see and what to write instead |
 | [docs/STDCOV.md](docs/STDCOV.md) | Standard library API coverage statistics against the Go standard library |
 | [compiler/](compiler/) | The `goc` compiler, written in goc: `build`, `run`, `test`, `bench`, `fmt`, `vet`, `debug`, `lsp` |
 | [std/](std/) | Standard library, largely ported from the Go standard library |
