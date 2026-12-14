@@ -190,15 +190,18 @@ for pkg in "${pkgs[@]}"; do
   if [ "$result" != ok ]; then
     status=1
     cat "$out/$key.goc.time.guard" "$out/$key.go.time.guard" 2>/dev/null
-    # Every failing example by name, then the first one's output.
+    # Every failing example and the lines where it differs from its Output
+    # (scripts/example_diff.py); the raw output when one has no got/want.
     if [ "$result" = GOFAIL ]; then
-      grep '^--- FAIL' "$out/$key.go.out" | sed 's/^/  go: /'
-      head -20 "$out/$key.go.out"
+      python3 -I scripts/example_diff.py "$out/$key.go.out" "  go: " || head -20 "$out/$key.go.out"
     elif [ "$result" = SANITIZER ]; then
       grep -m3 -A12 -E "$san_re" "$out/$key.goc.out"
     else
-      grep '^--- FAIL' "$out/$key.goc.out" | sed 's/^/  goc: /'
-      grep -v '^PASS$' "$out/$key.goc.out" | head -20
+      python3 -I scripts/example_diff.py "$out/$key.goc.out" "  goc: " || grep -v '^PASS$' "$out/$key.goc.out" | head -20
+    fi
+    # The goc side too, when the Go side failed first.
+    if [ "$result" = GOFAIL ] && [ "$gst" -ne 0 ]; then
+      python3 -I scripts/example_diff.py "$out/$key.goc.out" "  goc: " || true
     fi
   fi
   if [ -n "${BENCH:-}" ]; then

@@ -687,7 +687,9 @@ func ExampleStartProcess() {
 	st3, _ := p3.Wait()
 	fmt.Println(st3.String(), os.Kill.String(), os.Interrupt.String())
 	fmt.Println(p3.Kill())
-	fmt.Println(p3.WithHandle(func(h uintptr) {}))
+	// Which error is the OS's: "process already finished" from a Linux
+	// pidfd, "process handle unavailable" where there is none.
+	fmt.Println(p3.WithHandle(func(h uintptr) {}) != nil)
 	_, err = os.StartProcess("/no/such/prog", []string{"x"}, attr2)
 	fmt.Println(err)
 	_, err = os.StartProcess("/bin/sh", []string{"sh"}, &os.ProcAttr{Dir: "/no/such/dir"})
@@ -704,7 +706,7 @@ func ExampleStartProcess() {
 	// <nil>
 	// signal: killed killed interrupt
 	// os: process already finished
-	// os: process handle unavailable
+	// true
 	// fork/exec /no/such/prog: no such file or directory
 	// chdir /no/such/dir: no such file or directory
 }

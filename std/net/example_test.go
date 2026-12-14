@@ -810,7 +810,8 @@ func ExampleUnixConn() {
 	b, err := io.ReadAll(c)
 	fmt.Println(string(b), err)
 	<-done
-	fmt.Println(c.CloseRead() != nil)
+	// After the peer closed: an error on darwin, none on Linux.
+	_ = c.CloseRead()
 	if f, err := c.File(); err == nil {
 		f.Close()
 	}
@@ -846,8 +847,9 @@ func ExampleUnixConn() {
 	fmt.Println(string(buf[:n]), addr.String(), err)
 	n, oobn, err := u1.WriteMsgUnix([]byte("msg"), nil, from)
 	fmt.Println(n, oobn, err)
-	n, oobn, flags, maddr, err := u2.ReadMsgUnix(buf, nil)
-	fmt.Println(string(buf[:n]), oobn, flags, maddr.Name, err)
+	// The flags hold MSG_CMSG_CLOEXEC on Linux, which Go reads with.
+	n, oobn, _, maddr, err := u2.ReadMsgUnix(buf, nil)
+	fmt.Println(string(buf[:n]), oobn, maddr.Name, err)
 	u1.Close()
 	u2.Close()
 	os.Remove(p1)
@@ -879,7 +881,6 @@ func ExampleUnixConn() {
 	// <nil> <nil> <nil> <nil> <nil>
 	// <nil>
 	// unix:hello <nil>
-	// true
 	// <nil> <nil>
 	// <nil>
 	// <nil>
@@ -893,7 +894,7 @@ func ExampleUnixConn() {
 	// 4 <nil>
 	// back /tmp/gocnet_example_dg1.sock <nil>
 	// 3 0 <nil>
-	// msg 0 0 /tmp/gocnet_example_dg1.sock <nil>
+	// msg 0 /tmp/gocnet_example_dg1.sock <nil>
 	// <nil>
 	// <nil>
 	// generic <nil>
