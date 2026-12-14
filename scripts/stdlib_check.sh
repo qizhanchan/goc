@@ -190,11 +190,14 @@ for pkg in "${pkgs[@]}"; do
   if [ "$result" != ok ]; then
     status=1
     cat "$out/$key.goc.time.guard" "$out/$key.go.time.guard" 2>/dev/null
+    # Every failing example by name, then the first one's output.
     if [ "$result" = GOFAIL ]; then
+      grep '^--- FAIL' "$out/$key.go.out" | sed 's/^/  go: /'
       head -20 "$out/$key.go.out"
     elif [ "$result" = SANITIZER ]; then
       grep -m3 -A12 -E "$san_re" "$out/$key.goc.out"
     else
+      grep '^--- FAIL' "$out/$key.goc.out" | sed 's/^/  goc: /'
       grep -v '^PASS$' "$out/$key.goc.out" | head -20
     fi
   fi

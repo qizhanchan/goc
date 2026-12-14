@@ -78,7 +78,8 @@ func ExampleCommand_environment() {
 }
 
 func ExampleCmd_Output() {
-	out, err := exec.Command("date", "-u", "-r", "0", "+%Y").Output()
+	// Not date -r: a time on BSD, a file on GNU.
+	out, err := exec.Command("echo", "1970").Output()
 	if err != nil {
 		fmt.Println(err)
 	}
@@ -257,7 +258,8 @@ func ExampleCmd_String() {
 	fmt.Println(strings.HasSuffix(cmd.String(), "/sh -c echo hi"), cmd.Err)
 	c2 := exec.Command("no-such-program-xyz", "a")
 	fmt.Println(c2.String(), c2.Err)
-	c3 := exec.Command("sh", "-c", "cat; ls notes.txt >&3 2>&1")
+	// cat, not ls: a missing file is status 1 for both GNU and BSD cat.
+	c3 := exec.Command("sh", "-c", "cat; cat notes.txt >&3 2>&1")
 	c3.Stdin = strings.NewReader("in\n")
 	var b bytes.Buffer
 	var b2 bytes.Buffer

@@ -40,7 +40,8 @@ func ExampleCurrent() {
 
 func ExampleLookup() {
 	root, err := user.Lookup("root")
-	fmt.Println(root.Uid, root.Gid, root.Username, root.Name, err)
+	// Its full name is the OS's ("System Administrator" on darwin).
+	fmt.Println(root.Uid, root.Gid, root.Username, root.Name != "", err)
 	r2, err := user.LookupId("0")
 	fmt.Println(r2.Username, err)
 	_, err = user.Lookup("no-such-user-xyz")
@@ -50,7 +51,7 @@ func ExampleLookup() {
 	_, err = user.LookupId("98765")
 	fmt.Println(err)
 	// Output:
-	// 0 0 root System Administrator <nil>
+	// 0 0 root true <nil>
 	// root <nil>
 	// user: unknown user no-such-user-xyz
 	// true

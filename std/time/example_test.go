@@ -559,7 +559,8 @@ func ExampleTime_MarshalJSON() {
 	b, err = t.MarshalText()
 	fmt.Println(string(b), err)
 	err = u.UnmarshalText([]byte("2001-02-03T04:05:06.007+08:00"))
-	fmt.Println(u.String(), err)
+	// The zone's name is the local zone's when its offset is +08:00.
+	fmt.Println(u.Format("2006-01-02 15:04:05.000 -0700"), err)
 	b, err = t.AppendText([]byte("at "))
 	fmt.Println(string(b), err)
 	_, err = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC).MarshalJSON()
@@ -572,7 +573,7 @@ func ExampleTime_MarshalJSON() {
 	// 2009-11-10 23:04:05.000006 -0330 -0330 <nil> true
 	// <nil> Time.UnmarshalJSON: input is not a JSON string
 	// 2009-11-10T23:04:05.000006-03:30 <nil>
-	// 2001-02-03 04:05:06.007 +0800 +08 <nil>
+	// 2001-02-03 04:05:06.007 +0800 <nil>
 	// at 2009-11-10T23:04:05.000006-03:30 <nil>
 	// Time.MarshalJSON: year outside of range [0,9999]
 	// Time.MarshalText: timezone hour outside of range [0,23]

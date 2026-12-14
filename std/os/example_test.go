@@ -224,7 +224,13 @@ func ExampleFileMode() {
 				continue
 			}
 			mode := fi.Mode()
-			fmt.Printf("%s permissions: %s %v\n", name, mode.Perm().String(), mode.String())
+			if mode&os.ModeSymlink != 0 {
+				// A link's own permissions are the OS's (0777 on Linux, the
+				// umask's on darwin): its type only.
+				fmt.Printf("%s type: %v\n", name, mode.Type().String())
+			} else {
+				fmt.Printf("%s permissions: %s %v\n", name, mode.Perm().String(), mode.String())
+			}
 			switch {
 			case mode.IsRegular():
 				fmt.Println("regular file")
@@ -249,7 +255,7 @@ func ExampleFileMode() {
 	// regular file
 	// dir permissions: -rwxr-xr-x drwxr-xr-x
 	// directory
-	// link permissions: -rwxr-xr-x Lrwxr-xr-x
+	// link type: L---------
 	// symbolic link
 	// /dev/null permissions: -rw-rw-rw- Dcrw-rw-rw-
 	// char device true
