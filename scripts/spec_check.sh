@@ -12,6 +12,10 @@ case "$GOC" in /*) ;; */*) GOC="$PWD/$GOC" ;; esac
 export GOC_ROOT=${GOC_ROOT:-$PWD}
 GUARD_SECS=${GUARD_SECS:-60}
 GUARD_MB=${GUARD_MB:-2048}
+# As in scripts/goc_check.sh, which runs these tests too: expected outputs
+# hold a panic's message line (docs/spec 22 1.2), not the traceback after
+# it (Spec34.4.1: its format is not fixed).
+export GOCTRACEBACK=none
 . scripts/guard.sh
 filter=${1:-}
 out=$(mktemp -d "${TMPDIR:-/tmp}/spec_check.XXXXXX")

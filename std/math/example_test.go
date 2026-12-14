@@ -21,6 +21,8 @@ func show2(name string, f func(float64, float64) float64, xs []float64) {
 	fmt.Println()
 }
 
+// The Output below is Go's on arm64, which goc reproduces on every machine;
+// Go on amd64 prints other last bits (scripts/stdlib_check.sh, GO_ARM64_ONLY).
 func Example() {
 	fmt.Println(math.Pi, math.E, math.Phi, math.Sqrt2, math.SqrtE, math.SqrtPi, math.SqrtPhi)
 	fmt.Println(math.Ln2, math.Log2E, math.Ln10, math.Log10E)

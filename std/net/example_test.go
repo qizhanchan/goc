@@ -385,7 +385,10 @@ func ExampleDial_errors() {
 	_, err = net.DialTCP("tcp", nil, nil)
 	fmt.Println(err)
 	_, err = net.ListenMulticastUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1)})
-	fmt.Println(err)
+	// The errno's text is the OS's ("can't assign requested address" on
+	// darwin, "cannot assign ..." on Linux): not printed.
+	msg := err.Error()
+	fmt.Println(msg[:strings.LastIndex(msg, ": ")])
 	// Raw IP sockets need privileges.
 	ic, err := net.ListenIP("ip4:icmp", &net.IPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	fmt.Println(err)
@@ -427,7 +430,7 @@ func ExampleDial_errors() {
 	// dial unix /nonexistent/sock: connect: no such file or directory
 	// dial udp :0: unknown network udp
 	// dial tcp: missing address
-	// listen udp4 10.0.0.1:0: bind: can't assign requested address
+	// listen udp4 10.0.0.1:0: bind
 	// listen ip4:icmp 127.0.0.1: socket: operation not permitted
 	// true
 }
