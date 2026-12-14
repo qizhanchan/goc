@@ -7,14 +7,15 @@
 #   3. bin/goc, compiled from compiler/ by the seed.
 # scripts/selfhost.sh then checks that the compiler reproduces itself.
 #
-# GOC_OUT names the output (default bin/goc).
+# GOC_OUT names the output (default bin/goc). GOC_SKIP_CABI=1: step 1 has
+# run already.
 set -e
 cd "$(dirname "$0")/.."
 root=$PWD
 dest=${GOC_OUT:-bin/goc}
 mkdir -p bin
 
-scripts/build_cabi.sh
+[ "${GOC_SKIP_CABI:-0}" = 1 ] || scripts/build_cabi.sh
 seed=${GOC_SEED:-}
 if [ -z "$seed" ] && [ -x bin/goc ]; then
   seed="$root/bin/goc"

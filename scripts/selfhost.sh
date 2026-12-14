@@ -10,7 +10,8 @@
 # so must their LLVM IR and a -debug build of the same program. A main
 # package's files are named relative to the working directory (Spec34.3.2),
 # so both stages see compiler/ as ./compiler; only the absolute paths differ,
-# and none of them may reach the binary.  Stage 3 then passes scripts/goc_check.sh and, with
+# and none of them may reach the binary.  Stage 3 then passes scripts/goc_check.sh
+# (SELFHOST_GOC_CHECK=1, the default) and, with
 # SELFHOST_SANITIZE=1 (the default), scripts/sanitize.sh; then
 # scripts/stdlib_check.sh (SELFHOST_STDLIB=1, the default), also with
 # SANITIZE=address when ASan is among the sanitizers.
@@ -34,7 +35,9 @@ GUARD_MB=${GUARD_MB:-4096}
 # GOC_SEED names a ready seed compiler (scripts/linux/selfhost.sh builds one
 # from the IR that bin/goc emits; scripts/build_seed.sh from bootstrap/).
 seed=${GOC_SEED:-}
-scripts/build_cabi.sh
+# GOC_SKIP_CABI=1: the runtime and bridges are built already (CI builds
+# them, and the seed, in the step before).
+[ "${GOC_SKIP_CABI:-0}" = 1 ] || scripts/build_cabi.sh
 if [ -z "$seed" ]; then
   scripts/build_goc.sh
   seed="$root/bin/goc"
@@ -93,8 +96,12 @@ fi
 phase() {
   name=$1
   shift
+  t0=$(date +%s)
   if "$@" >"$out/$name.txt" 2>&1; then echo 0 >"$out/$name.rc"; else echo 1 >"$out/$name.rc"; fi
+  echo "$(($(date +%s) - t0))s" >"$out/$name.secs"
 }
+gocc=0
+[ "${SELFHOST_GOC_CHECK:-1}" = 1 ] && gocc=1
 san=0
 [ "${SELFHOST_SANITIZE:-1}" = 1 ] && san=1
 std=0
@@ -108,39 +115,44 @@ start_phase() {
     phase "$@" &
   fi
 }
-start_phase goc_check env GOC="$stage3" scripts/goc_check.sh
+# SELFHOST_GOC_CHECK=0 skips scripts/goc_check.sh (CI runs it, and the
+# others, as jobs of their own on the stage 2 they build: equal to stage 3).
+[ $gocc = 1 ] && start_phase goc_check env GOC="$stage3" scripts/goc_check.sh
 [ $san = 1 ] && start_phase sanitize env GOC="$stage3" SANITIZER_COMPILER=goc scripts/sanitize.sh
 # The standard library's examples against Go's (and, with
-# SELFHOST_SANITIZE, under ASan). SELFHOST_STDLIB=0 skips them.
+# SELFHOST_SANITIZE, under ASan: the goc side only, as the Go side is the
+# same as in the first run). SELFHOST_STDLIB=0 skips them.
 [ $std = 1 ] && start_phase stdlib env GOC="$stage3" scripts/stdlib_check.sh
-[ $stdasan = 1 ] && start_phase stdlib_asan env GOC="$stage3" SANITIZE=address scripts/stdlib_check.sh
+[ $stdasan = 1 ] && start_phase stdlib_asan env GOC="$stage3" SANITIZE=address STDLIB_GO=0 scripts/stdlib_check.sh
 wait
 
 failed=0
-if [ "$(cat "$out/goc_check.rc")" = 0 ]; then
-  echo "selfhost: stage3 passes scripts/goc_check.sh"
-else
-  echo "selfhost: stage3 fails scripts/goc_check.sh"; grep -vE ": ok$|same as Go|skipped|errors on lines [0-9]" "$out/goc_check.txt" | head -60; failed=1
+if [ $gocc = 1 ]; then
+  if [ "$(cat "$out/goc_check.rc")" = 0 ]; then
+    echo "selfhost: stage3 passes scripts/goc_check.sh [$(cat "$out/goc_check.secs")]"
+  else
+    echo "selfhost: stage3 fails scripts/goc_check.sh [$(cat "$out/goc_check.secs")]"; grep -vE ": ok$|same as Go|skipped|errors on lines [0-9]" "$out/goc_check.txt" | head -60; failed=1
+  fi
 fi
 if [ $san = 1 ]; then
   if [ "$(cat "$out/sanitize.rc")" = 0 ]; then
-    echo "selfhost: stage3 passes scripts/sanitize.sh (${SANITIZERS:-address undefined}; UBSan covers the C/C++ runtime only)"
+    echo "selfhost: stage3 passes scripts/sanitize.sh (${SANITIZERS:-address undefined}; UBSan covers the C/C++ runtime only) [$(cat "$out/sanitize.secs")]"
   else
-    echo "selfhost: stage3 fails scripts/sanitize.sh"; grep -v clean "$out/sanitize.txt" | head -20; failed=1
+    echo "selfhost: stage3 fails scripts/sanitize.sh [$(cat "$out/sanitize.secs")]"; grep -v clean "$out/sanitize.txt" | head -20; failed=1
   fi
 fi
 if [ $std = 1 ]; then
   if [ "$(cat "$out/stdlib.rc")" = 0 ]; then
-    echo "selfhost: stage3 passes scripts/stdlib_check.sh"
+    echo "selfhost: stage3 passes scripts/stdlib_check.sh [$(cat "$out/stdlib.secs")]"
   else
-    echo "selfhost: stage3 fails scripts/stdlib_check.sh"; grep -vE " ok +[0-9]" "$out/stdlib.txt" | head -40; failed=1
+    echo "selfhost: stage3 fails scripts/stdlib_check.sh [$(cat "$out/stdlib.secs")]"; grep -vE " ok +[0-9]" "$out/stdlib.txt" | head -40; failed=1
   fi
 fi
 if [ $stdasan = 1 ]; then
   if [ "$(cat "$out/stdlib_asan.rc")" = 0 ]; then
-    echo "selfhost: stage3 passes SANITIZE=address scripts/stdlib_check.sh"
+    echo "selfhost: stage3 passes SANITIZE=address scripts/stdlib_check.sh [$(cat "$out/stdlib_asan.secs")]"
   else
-    echo "selfhost: stage3 fails SANITIZE=address scripts/stdlib_check.sh"; grep -vE " ok +[0-9]" "$out/stdlib_asan.txt" | head -40; failed=1
+    echo "selfhost: stage3 fails SANITIZE=address scripts/stdlib_check.sh [$(cat "$out/stdlib_asan.secs")]"; grep -vE " ok +[0-9]" "$out/stdlib_asan.txt" | head -40; failed=1
   fi
 fi
 [ $failed = 0 ] || exit 1
