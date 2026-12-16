@@ -96,7 +96,7 @@
 
 ### 4.3 有上限预读缓冲的请求体与响应体
 
-- **服务端请求体**：连接任务在调用处理器前先读完请求头（受 `MaxHeaderBytes` 限制）并按分帧（`Content-Length` 或 chunked 扫描解包及 trailer）读完请求体。若超过 `Server.MaxBodyBytes`（默认 `DefaultMaxBodyBytes` 为 10 MiB），直接回复 `413` 并关闭连接，不调用处理器；带 `Expect: 100-continue` 的请求在读体前先回 `100 Continue`。这样 `r.Body` 保持同步 `io.Reader`，`io.ReadAll`、`json.NewDecoder(r.Body)` 等生态代码可原样工作。
+- **服务端请求体**：连接任务在调用处理器前先读完请求头（受 `MaxHeaderBytes` 限制）并按分帧（`Content-Length` 或 chunked 扫描解包及 trailer）读完请求体。若超过 `Server.MaxBodyBytes`（默认 `DefaultMaxBodyBytes` 为 10 MiB），直接回复 `413` 并关闭连接，不调用处理器；带 `Expect: 100-continue` 的请求在读体前先回 `100 Continue`。设了 `Server.BeforeBody` 时，它在读完请求头、还没读请求体时运行：写出响应就是拒绝（例如缺少令牌），陌生人的请求体因此不占内存。这样 `r.Body` 保持同步 `io.Reader`，`io.ReadAll`、`json.NewDecoder(r.Body)` 等生态代码可原样工作。
 - **客户端响应体**：`Transport.RoundTrip` 在返回前读完响应体（上限 `Transport.MaxResponseBodyBytes`，默认 64 MiB）并立刻将空闲连接放回本核无锁连接池（`cell.RefCell`），从根源消除了 Go 中"忘记 `Close` 响应体导致连接池耗尽"的常见缺陷。
 - 真正的流式 `async` 请求体/响应体留作向前兼容扩展（见 [03-spec-feedback.md](03-spec-feedback.zh.md) 第 6.2 节）。
 

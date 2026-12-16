@@ -5,7 +5,8 @@
 // (exec.Rt.Block); ServePerCore runs one per core.
 //
 // A connection's task reads a whole request (head and body, up to
-// MaxHeaderBytes and MaxBodyBytes) into memory, runs the handler, and
+// MaxHeaderBytes and MaxBodyBytes) into memory, with Server.BeforeBody
+// free to refuse it in between, runs the handler, and
 // writes the response: the ResponseWriter buffers, sending what the socket
 // takes without waiting, and the task writes the rest when the handler has
 // returned (or when it awaits ResponseController.Flush).
@@ -835,6 +836,55 @@ async func reply(cs *connCtx, msg string) {
 	_ = await cs.c.WriteAll([]const byte(msg))
 }
 
+// lingerTimeout is how long linger reads on (Go's rstAvoidanceDelay).
+const lingerTimeout = 500 * time.Millisecond
+
+// linger reads and throws away what the client still sends after an answer
+// that did not wait for the request's body, until the client stops or
+// lingerTimeout has passed. Closing a connection with unread bytes resets
+// it, and the client could lose the answer.
+async func linger(cs *connCtx) {
+	var c *const exec.Conn = cs.c
+	rt := cs.rt
+	cs.buf = Vec[byte]{}
+	cs.off = 0
+	_ = c.CloseWrite()
+	_ = await future.Race[bool](async func() bool {
+		buf := make(Vec[byte], 16<<10)
+		for {
+			n, err := await c.Read(buf[:])
+			if err != nil || n == 0 {
+				return true
+			}
+		}
+	}, async func() bool {
+		await rt.Sleep(lingerTimeout)
+		return false
+	})
+}
+
+// replyTooLarge answers a request whose body is over the limit.
+async func replyTooLarge(cs *connCtx) {
+	const publicErr = "413 Request Entity Too Large"
+	await reply(cs, "HTTP/1.1 "+publicErr+"\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n"+publicErr)
+	await linger(cs)
+}
+
+// newResponse is the response to req on cs's connection.
+func (s *const Server) newResponse(c *const exec.Conn, req *const Request) response from s, c {
+	return response{
+		c:                c,
+		srv:              s,
+		method:           req.Method,
+		protoMajor:       req.ProtoMajor,
+		protoMinor:       req.ProtoMinor,
+		handlerHeader:    Header{},
+		contentLength:    -1,
+		wants10KeepAlive: req.wantsHttp10KeepAlive(),
+		wantsClose:       req.wantsClose(),
+	}
+}
+
 // serveOne reads one request, runs the handler and writes the response.
 // It reports whether the connection stays open for another one.
 async func (s *const Server) serveOne(cs *connCtx, first bool) bool {
@@ -909,6 +959,37 @@ async func (s *const Server) serveOne(cs *connCtx, first bool) bool {
 		return false
 	}
 	bodyStart := headStart + end
+	req.ctx = cs.ctx
+	req.RemoteAddr = cs.remoteAddr
+	req.rt = cs.rt
+
+	if s.BeforeBody != nil {
+		hasBody := th.chunked || th.realLength > 0
+		req.Body = emptyBody()
+		refused, reuse := false, false
+		{
+			w := s.newResponse(cs.c, &req)
+			if hasBody {
+				w.wantsClose = true // what follows the head is not read as a request
+			}
+			await s.BeforeBody(&w, &req)
+			if w.wroteHeader {
+				refused = true
+				s.setConn(cs.fd, false, s.WriteTimeout)
+				w.finishRequest()
+				await w.drain()
+				reuse = !hasBody && w.shouldReuseConnection()
+			}
+		}
+		if refused {
+			if hasBody {
+				await linger(cs)
+				return false
+			}
+			cs.off = bodyStart
+			return reuse && s.doKeepAlives()
+		}
+	}
 
 	// The body, all of it, before the handler runs.
 	maxBody := s.maxBodyBytes()
@@ -937,7 +1018,7 @@ async func (s *const Server) serveOne(cs *connCtx, first bool) bool {
 				break
 			}
 			if int64(len(cs.buf)-bodyStart) > maxBody+64<<10 {
-				await reply(cs, "HTTP/1.1 413 Request Entity Too Large"+errorHeaders+"413 Request Entity Too Large")
+				await replyTooLarge(cs)
 				return false
 			}
 			if !continued && req.expectsContinue() && req.ProtoAtLeast(1, 1) {
@@ -951,13 +1032,13 @@ async func (s *const Server) serveOne(cs *connCtx, first bool) bool {
 			}
 		}
 		if int64(len(data)) > maxBody {
-			await reply(cs, "HTTP/1.1 413 Request Entity Too Large"+errorHeaders+"413 Request Entity Too Large")
+			await replyTooLarge(cs)
 			return false
 		}
 		req.Body = newBody(move data, nil)
 	} else if th.realLength > 0 {
 		if th.realLength > maxBody {
-			await reply(cs, "HTTP/1.1 413 Request Entity Too Large"+errorHeaders+"413 Request Entity Too Large")
+			await replyTooLarge(cs)
 			return false
 		}
 		n := int(th.realLength)
@@ -988,23 +1069,11 @@ async func (s *const Server) serveOne(cs *connCtx, first bool) bool {
 	}
 	s.setConn(cs.fd, false, s.WriteTimeout)
 
-	reqCtx, cancel := context.WithCancel(cs.ctx)
+	reqCtx, cancel := context.WithCancel(req.ctx)
 	req.ctx = reqCtx
-	req.RemoteAddr = cs.remoteAddr
-	req.rt = cs.rt
 	reuse := false
 	{
-		w := response{
-			c:                cs.c,
-			srv:              s,
-			method:           req.Method,
-			protoMajor:       req.ProtoMajor,
-			protoMinor:       req.ProtoMinor,
-			handlerHeader:    Header{},
-			contentLength:    -1,
-			wants10KeepAlive: req.wantsHttp10KeepAlive(),
-			wantsClose:       req.wantsClose(),
-		}
+		w := s.newResponse(cs.c, &req)
 		await s.serveRequest(&w, &req)
 		w.finishRequest()
 		await w.drain()
