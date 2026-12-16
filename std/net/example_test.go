@@ -385,7 +385,10 @@ func ExampleDial_errors() {
 	_, err = net.DialTCP("tcp", nil, nil)
 	fmt.Println(err)
 	_, err = net.ListenMulticastUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1)})
-	fmt.Println(err)
+	// The errno's text is the OS's ("can't assign requested address" on
+	// darwin, "cannot assign ..." on Linux): not printed.
+	msg := err.Error()
+	fmt.Println(msg[:strings.LastIndex(msg, ": ")])
 	// Raw IP sockets need privileges.
 	ic, err := net.ListenIP("ip4:icmp", &net.IPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	fmt.Println(err)
@@ -427,7 +430,7 @@ func ExampleDial_errors() {
 	// dial unix /nonexistent/sock: connect: no such file or directory
 	// dial udp :0: unknown network udp
 	// dial tcp: missing address
-	// listen udp4 10.0.0.1:0: bind: can't assign requested address
+	// listen udp4 10.0.0.1:0: bind
 	// listen ip4:icmp 127.0.0.1: socket: operation not permitted
 	// true
 }
@@ -453,11 +456,13 @@ func ExampleLookupHost() {
 	_, err = net.LookupHost("bad..name")
 	fmt.Println(err)
 	cname, err := net.LookupCNAME("localhost")
-	fmt.Println(cname, err)
+	// The resolver's: "localhost." from darwin's, "localhost" from Go's own.
+	fmt.Println(strings.TrimSuffix(cname, "."), err)
 	names, err := net.LookupAddr("127.0.0.1")
 	fmt.Println(names, err)
 	_, err = net.LookupAddr("not-an-ip")
-	fmt.Println(err)
+	// The text is the resolver's ("invalid address", "unrecognized address").
+	fmt.Println(err != nil)
 	mx, err := net.LookupMX("bad..name")
 	fmt.Println(len(mx), err)
 	ns, err := net.LookupNS("bad..name")
@@ -480,9 +485,9 @@ func ExampleLookupHost() {
 	// [192.0.2.1] <nil>
 	// lookup : no such host
 	// lookup bad..name: no such host
-	// localhost. <nil>
+	// localhost <nil>
 	// [localhost] <nil>
-	// lookup not-an-ip: invalid address
+	// true
 	// 0 lookup bad..name: no such host
 	// 0 lookup bad..name: no such host
 	// 0 lookup bad..name: no such host
@@ -492,8 +497,9 @@ func ExampleLookupHost() {
 }
 
 func ExampleLookupPort() {
+	// Only services every /etc/services has (darwin's lists http for udp too).
 	for _, c := range [][2]string{{"tcp", "http"}, {"tcp", "HTTPS"}, {"udp", "domain"}, {"tcp4", "ssh"}, {"", "smtp"},
-		{"tcp", "80"}, {"tcp", "nosuchsvc"}, {"udp", "http"}, {"sctp", "http"}, {"tcp", "70000"}, {"tcp", "-1"}} {
+		{"tcp", "80"}, {"tcp", "nosuchsvc"}, {"sctp", "http"}, {"tcp", "70000"}, {"tcp", "-1"}} {
 		p, err := net.LookupPort(c[0], c[1])
 		fmt.Println(c[0], c[1], p, err)
 	}
@@ -505,7 +511,6 @@ func ExampleLookupPort() {
 	//  smtp 25 <nil>
 	// tcp 80 80 <nil>
 	// tcp nosuchsvc 0 lookup tcp/nosuchsvc: unknown port
-	// udp http 80 <nil>
 	// sctp http 0 address sctp: unknown network
 	// tcp 70000 0 address 70000: invalid port
 	// tcp -1 0 address -1: invalid port
@@ -805,7 +810,8 @@ func ExampleUnixConn() {
 	b, err := io.ReadAll(c)
 	fmt.Println(string(b), err)
 	<-done
-	fmt.Println(c.CloseRead() != nil)
+	// After the peer closed: an error on darwin, none on Linux.
+	_ = c.CloseRead()
 	if f, err := c.File(); err == nil {
 		f.Close()
 	}
@@ -841,8 +847,9 @@ func ExampleUnixConn() {
 	fmt.Println(string(buf[:n]), addr.String(), err)
 	n, oobn, err := u1.WriteMsgUnix([]byte("msg"), nil, from)
 	fmt.Println(n, oobn, err)
-	n, oobn, flags, maddr, err := u2.ReadMsgUnix(buf, nil)
-	fmt.Println(string(buf[:n]), oobn, flags, maddr.Name, err)
+	// The flags hold MSG_CMSG_CLOEXEC on Linux, which Go reads with.
+	n, oobn, _, maddr, err := u2.ReadMsgUnix(buf, nil)
+	fmt.Println(string(buf[:n]), oobn, maddr.Name, err)
 	u1.Close()
 	u2.Close()
 	os.Remove(p1)
@@ -874,7 +881,6 @@ func ExampleUnixConn() {
 	// <nil> <nil> <nil> <nil> <nil>
 	// <nil>
 	// unix:hello <nil>
-	// true
 	// <nil> <nil>
 	// <nil>
 	// <nil>
@@ -888,7 +894,7 @@ func ExampleUnixConn() {
 	// 4 <nil>
 	// back /tmp/gocnet_example_dg1.sock <nil>
 	// 3 0 <nil>
-	// msg 0 0 /tmp/gocnet_example_dg1.sock <nil>
+	// msg 0 /tmp/gocnet_example_dg1.sock <nil>
 	// <nil>
 	// <nil>
 	// generic <nil>

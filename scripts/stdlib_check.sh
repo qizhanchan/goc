@@ -38,6 +38,15 @@ SANITIZE=${SANITIZE:-}
 # to compile; then the cpu column is not comparable with Go's.
 if [ -n "${BENCH:-}" ]; then GOC_O=${STDLIB_O:-2}; else GOC_O=${STDLIB_O:-${CHECK_O:-0}}; fi
 STDLIB_GO=${STDLIB_GO:-1}
+# Packages whose `// Output:` is what Go prints on arm64 only. goc's
+# std/math follows Go's arm64 code (the FMAs its compiler fuses there, and
+# exp_arm64.s: std/math/arch.goc), goc never fuses on its own (Spec4.1.5)
+# and saturates out-of-range float-to-int conversions as arm64 does
+# (Spec4.1.6), so goc prints that output on every machine; Go on amd64
+# differs in the last bits and in such conversions. Off arm64, only the goc
+# side of these runs.
+GO_ARM64_ONLY=" math "
+case "$(uname -m)" in arm64 | aarch64) GO_ARM64_ONLY=" " ;; esac
 [ -n "$SANITIZE" ] && GUARD_SECS=$((GUARD_SECS * 4)) && GUARD_MB=$((GUARD_MB * 2))
 filter=${1:-}
 out=$(mktemp -d "${TMPDIR:-/tmp}/stdlib_check.XXXXXX")
@@ -94,9 +103,15 @@ usage() {
        END {printf "%d %d", (u+s)*1000, r}' "$1"
 }
 
+# go_side PKG: whether the Go side of PKG runs here.
+go_side() {
+  [ "$STDLIB_GO" = 1 ] || return 1
+  case "$GO_ARM64_ONLY" in *" $1 "*) return 1 ;; esac
+}
+
 build_one() {
   local pkg=$1 key=${1//\//_}
-  if [ "$STDLIB_GO" = 1 ]; then
+  if go_side "$pkg"; then
     (cd std && go test -c -o "$out/$key.go.test" "./$pkg") >"$out/$key.go.build" 2>&1 ||
       echo fail >"$out/$key.go.buildfail"
   fi
@@ -105,7 +120,7 @@ build_one() {
   "$GOC" test -O "$GOC_O" "${san[@]}" -o "$out/$key.goc.test" -run '^$' "std/$pkg" >"$out/$key.goc.build" 2>&1 ||
     echo fail >"$out/$key.goc.buildfail"
 }
-export -f build_one
+export -f build_one go_side
 
 # run_one PKG: runs the package's two test binaries (built), their status
 # in $out/KEY.goc.rc and $out/KEY.go.rc. The binaries run $JOBS at a time;
@@ -115,7 +130,7 @@ run_one() {
   [ -e "$out/$key.go.buildfail" ] || [ -e "$out/$key.goc.buildfail" ] && return 0
   (cd "std/$pkg" && guarded "$out/$key.goc.time" "$out/$key.goc.test" -test.count=1 >"$out/$key.goc.out" 2>&1 </dev/null)
   echo $? >"$out/$key.goc.rc"
-  if [ "$STDLIB_GO" = 1 ]; then
+  if go_side "$pkg"; then
     (cd "std/$pkg" && guarded "$out/$key.go.time" "$out/$key.go.test" -test.count=1 >"$out/$key.go.out" 2>&1 </dev/null)
     echo $? >"$out/$key.go.rc"
   else
@@ -123,7 +138,7 @@ run_one() {
   fi
 }
 export -f run_one guarded guard_rss
-export out GOC SANITIZE STDLIB_GO TIMEFLAG GUARD_SECS GUARD_MB GOC_O
+export out GOC SANITIZE STDLIB_GO GO_ARM64_ONLY TIMEFLAG GUARD_SECS GUARD_MB GOC_O
 
 pkgs=()
 while IFS= read -r f; do
@@ -169,15 +184,24 @@ for pkg in "${pkgs[@]}"; do
     result=ok
   fi
   printf '%-22s %-6s %9s %9s %7s %7s\n' "$pkg" "$result" "$gcpu" "$ocpu" "$grss" "$orss"
+  if [ "$STDLIB_GO" = 1 ] && ! go_side "$pkg"; then
+    echo "  (goc side only: its Output is Go's on arm64, see GO_ARM64_ONLY)"
+  fi
   if [ "$result" != ok ]; then
     status=1
     cat "$out/$key.goc.time.guard" "$out/$key.go.time.guard" 2>/dev/null
+    # Every failing example and the lines where it differs from its Output
+    # (scripts/example_diff.py); the raw output when one has no got/want.
     if [ "$result" = GOFAIL ]; then
-      head -20 "$out/$key.go.out"
+      python3 -I scripts/example_diff.py "$out/$key.go.out" "  go: " || head -20 "$out/$key.go.out"
     elif [ "$result" = SANITIZER ]; then
       grep -m3 -A12 -E "$san_re" "$out/$key.goc.out"
     else
-      grep -v '^PASS$' "$out/$key.goc.out" | head -20
+      python3 -I scripts/example_diff.py "$out/$key.goc.out" "  goc: " || grep -v '^PASS$' "$out/$key.goc.out" | head -20
+    fi
+    # The goc side too, when the Go side failed first.
+    if [ "$result" = GOFAIL ] && [ "$gst" -ne 0 ]; then
+      python3 -I scripts/example_diff.py "$out/$key.goc.out" "  goc: " || true
     fi
   fi
   if [ -n "${BENCH:-}" ]; then
@@ -185,7 +209,7 @@ for pkg in "${pkgs[@]}"; do
     echo "  goc:"
     (set -o pipefail; cd "std/$pkg" && "$out/$key.goc.test" -test.run='^$' -test.bench="$BENCH" | sed -n 's/^Benchmark/    Benchmark/p') ||
       { echo "    goc benchmarks FAILED"; status=1; }
-    if [ "$STDLIB_GO" = 1 ]; then
+    if go_side "$pkg"; then
       echo "  go:"
       (set -o pipefail; cd "std/$pkg" && "$out/$key.go.test" -test.run='^$' -test.bench="$BENCH" | sed -n 's/^Benchmark/    Benchmark/p') ||
         { echo "    go benchmarks FAILED"; status=1; }

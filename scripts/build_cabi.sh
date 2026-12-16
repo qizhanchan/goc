@@ -3,6 +3,7 @@
 # bridge (bridge/llvm/libgoc_llvm_bridge.a) for the 0.5 self-hosted compiler.
 set -e
 cd "$(dirname "$0")/.."
+mkdir -p bin
 
 LLVM_DIR="${GOC_LLVM_DIR:-/opt/homebrew/opt/llvm@22}"
 CXX="$LLVM_DIR/bin/clang++"

@@ -70,7 +70,10 @@ void futex_odd(void* p) {
   auto* a = static_cast<FutexArg*>(p);
   for (int i = 0; i < a->n; i++) {
     int32_t want = 2 * i;
-    while (__atomic_load_n(&a->word, __ATOMIC_SEQ_CST) != want) goc_futex_wait(&a->word, __atomic_load_n(&a->word, __ATOMIC_SEQ_CST), -1);
+    // Wait on the value just compared, not a second load: that one may
+    // already be `want`, stored and woken for in between, and would sleep
+    // with nobody left to wake it.
+    for (int32_t cur; (cur = __atomic_load_n(&a->word, __ATOMIC_SEQ_CST)) != want;) goc_futex_wait(&a->word, cur, -1);
     __atomic_store_n(&a->word, want + 1, __ATOMIC_SEQ_CST);
     goc_futex_wake(&a->word);
   }
@@ -81,7 +84,7 @@ bool test_futex() {
   uintptr_t t = goc_os_thread_spawn(&futex_odd, &a, 0);
   for (int i = 0; i < a.n; i++) {
     int32_t want = 2 * i + 1;
-    while (__atomic_load_n(&a.word, __ATOMIC_SEQ_CST) != want) goc_futex_wait(&a.word, __atomic_load_n(&a.word, __ATOMIC_SEQ_CST), -1);
+    for (int32_t cur; (cur = __atomic_load_n(&a.word, __ATOMIC_SEQ_CST)) != want;) goc_futex_wait(&a.word, cur, -1);
     __atomic_store_n(&a.word, want + 1, __ATOMIC_SEQ_CST);
     goc_futex_wake(&a.word);
   }
