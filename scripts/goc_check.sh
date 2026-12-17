@@ -541,6 +541,16 @@ else
   echo "goc attributes: FAILED"; head -10 "$out/attrs.err"; grep -E "packed|goc_data|goc_text" "$out/attrs.ir" | head; status=1
 fi
 
+# Every stack slot is in its function's entry block: LLVM takes one elsewhere
+# for a dynamic alloca and no longer inlines the function.
+if "$GOC" -emit-ir tests/goc/check_values >"$out/slots.ir" 2>"$out/slots.err" &&
+   grep -q '%goc.checkv = alloca' "$out/slots.ir" &&
+   awk '/^define /{entry=1; labels=0} /^[A-Za-z0-9_.$-]+:/{if (++labels > 1) entry=0} / = alloca /{if (!entry) {print; bad=1}} END{exit bad}' "$out/slots.ir" >"$out/slots.bad"; then
+  echo "goc stack slots in the entry block: ok"
+else
+  echo "goc stack slots in the entry block: FAILED"; head -5 "$out/slots.err" "$out/slots.bad"; status=1
+fi
+
 # RocksDB and ONNX Runtime through their C++ APIs behind narrow C ABIs
 # The shims are built by scripts/build_cabi.sh when the
 # libraries are installed.

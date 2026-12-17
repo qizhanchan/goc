@@ -21,6 +21,9 @@ type Codegen struct {
 	typeBuf        strings.Builder
 	constBuf       strings.Builder
 	entryBuf       strings.Builder
+	// Entries the current function's slot for failing checks needs
+	// (checkValArgs); 0: no check of it has values to report.
+	checkSlotN int
 	fnBuf          strings.Builder
 	thunkBuf       strings.Builder
 	tmpCounter     int
@@ -253,6 +256,40 @@ func (g *Codegen) pinInsertedPtr(line string) {
 		v = v[:j]
 	}
 	g.fnBuf.WriteString("  call void asm \"\", \"r\"(ptr " + v + ") nounwind willreturn memory(none)\n")
+}
+
+// writeInlineHelpers defines the small operations whose common case must not
+// cost a call into the runtime. They are functions and not emitted blocks so
+// that a caller needs no labels; LLVM always inlines them.
+func (g *Codegen) writeInlineHelpers() {
+	w := g.iw()
+	size, sizeV := "", "%al" // memcmp takes a size_t: narrower than int on wasm32
+	if g.pw() != w {
+		size, sizeV = "  %size = trunc " + w + " %al to " + g.pw() + "\n", "%size"
+	}
+	// Equal strings. With a constant operand its length reaches memcmp,
+	// which LLVM turns into a few loads: `switch s { case "abc": }`.
+	g.buf.WriteString("define internal i1 @goc.str.eq(%GocString %a, %GocString %b) alwaysinline {\nentry:\n" +
+		"  %al = extractvalue %GocString %a, 2\n  %bl = extractvalue %GocString %b, 2\n" +
+		"  %same = icmp eq " + w + " %al, %bl\n  br i1 %same, label %cmp, label %no\n" +
+		"cmp:\n  %ad = extractvalue %GocString %a, 1\n  %bd = extractvalue %GocString %b, 1\n" + size +
+		"  %c = call i32 @memcmp(ptr %ad, ptr %bd, " + g.pw() + " " + sizeV + ")\n  %r = icmp eq i32 %c, 0\n  ret i1 %r\n" +
+		"no:\n  ret i1 false\n}\n\n")
+	// v.Truncate(n) of elements without a destructor.
+	g.buf.WriteString("define internal void @goc.vec.truncate(ptr %v, " + w + " %n) alwaysinline {\nentry:\n" +
+		"  %lp = getelementptr %GocVec, ptr %v, i32 0, i32 1\n  %len = load " + w + ", ptr %lp\n" +
+		"  %bad = icmp ugt " + w + " %n, %len\n  br i1 %bad, label %fail, label %ok, !prof !0\n" +
+		"fail:\n  call void @goc_vec_truncate(ptr %v, " + w + " 1, " + w + " %n, ptr null)\n  ret void\n" +
+		"ok:\n  store " + w + " %n, ptr %lp\n  ret void\n}\n\n")
+	// append(v, s...) into room v has already; elements are not empty.
+	g.buf.WriteString("define internal void @goc.vec.append_n(ptr %v, " + w + " %esz, " + w + " %eal, ptr %src, " + w + " %n) alwaysinline {\nentry:\n" +
+		"  %lp = getelementptr %GocVec, ptr %v, i32 0, i32 1\n  %len = load " + w + ", ptr %lp\n" +
+		"  %cp = getelementptr %GocVec, ptr %v, i32 0, i32 2\n  %cap = load " + w + ", ptr %cp\n" +
+		"  %room = sub " + w + " %cap, %len\n  %grow = icmp ugt " + w + " %n, %room\n  br i1 %grow, label %slow, label %fast, !prof !0\n" +
+		"slow:\n  call void @goc_vec_append_n(ptr %v, " + w + " %esz, " + w + " %eal, ptr %src, " + w + " %n)\n  ret void\n" +
+		"fast:\n  %data = load ptr, ptr %v\n  %off = mul " + w + " %len, %esz\n  %dst = getelementptr i8, ptr %data, " + w + " %off\n" +
+		"  %bytes = mul " + w + " %n, %esz\n  call void @llvm.memmove.p0.p0." + w + "(ptr %dst, ptr %src, " + w + " %bytes, i1 false)\n" +
+		"  %nl = add " + w + " %len, %n\n  store " + w + " %nl, ptr %lp\n  ret void\n}\n\n")
 }
 
 func (g *Codegen) emitLabel(lbl string) {
@@ -997,7 +1034,8 @@ func (g *Codegen) emitRuntimeDecls() {
 	g.buf.WriteString("declare void @goc_map_drop(ptr, ptr)\n")
 	g.buf.WriteString("declare i1 @goc_map_iter_next(ptr, ptr, ptr, ptr)\n")
 	g.buf.WriteString("declare i64 @goc_hash_bytes(ptr, " + g.iw() + ")\n")
-	g.buf.WriteString("declare i32 @memcmp(ptr, ptr, " + g.iw() + ")\n")
+	g.buf.WriteString("declare i32 @memcmp(ptr, ptr, " + g.pw() + ")\n")
+	g.writeInlineHelpers()
 	g.buf.WriteString("declare i64 @goc_hash_i8(ptr)\n")
 	g.buf.WriteString("declare i1 @goc_eq_i8(ptr, ptr)\n")
 	g.buf.WriteString("declare i64 @goc_hash_i16(ptr)\n")
@@ -1519,6 +1557,7 @@ func (g *Codegen) emitFunc(fid int, clID int) {
 	g.lblCounter = 0
 	g.blockClosed = false
 	g.entryBuf = newBuilder()
+	g.checkSlotN = 0
 	g.fnBuf = newBuilder()
 	g.curBody = &g.mir.Bodies[fid]
 	g.registeredLocals = map[int]bool{}
@@ -1781,6 +1820,7 @@ func (g *Codegen) emitFunc(fid int, clID int) {
 	}
 
 	g.buf.WriteString(hdr.String())
+	g.writeCheckSlot()
 	g.buf.WriteString(g.entryBuf.String())
 	g.buf.WriteString(g.fnBuf.String())
 	g.buf.WriteString("}\n\n")
@@ -2125,6 +2165,7 @@ func (g *Codegen) emitGlobalInitAndMain() {
 	g.lblCounter = 0
 	g.blockClosed = false
 	g.entryBuf = newBuilder()
+	g.checkSlotN = 0
 	g.fnBuf = newBuilder()
 	// Packages initialize in dependency order (imports first), as in Go:
 	// a package's variables each after those it uses (sema's
@@ -2158,6 +2199,7 @@ func (g *Codegen) emitGlobalInitAndMain() {
 			g.emit("call void @" + fn.LinkName + "()")
 		}
 	}
+	g.writeCheckSlot()
 	g.buf.WriteString(g.entryBuf.String())
 	g.buf.WriteString(g.fnBuf.String())
 	g.buf.WriteString("  ret void\n}\n\n")
@@ -2228,10 +2270,10 @@ func (g *Codegen) emitDropHelper(tid int) {
 		if g.chk.TP.Types[elemT].NeedsDrop {
 			elemDrop := g.ensureDropHelper(elemT)
 			iw := g.iw()
-			g.buf.WriteString("  %ip = alloca " + iw + "\n  store " + iw + " 0, ptr %ip\n  br label %loop\n")
-			g.buf.WriteString("loop:\n  %i = load " + iw + ", ptr %ip\n  %c = icmp slt " + iw + " %i, %n\n  br i1 %c, label %body, label %dofree\n")
+			g.buf.WriteString("  br label %loop\n")
+			g.buf.WriteString("loop:\n  %i = phi " + iw + " [ 0, %freeb ], [ %ni, %body ]\n  %c = icmp slt " + iw + " %i, %n\n  br i1 %c, label %body, label %dofree\n")
 			g.buf.WriteString("body:\n  %ep = getelementptr " + elemLL + ", ptr %dp, " + iw + " %i\n  call void " + elemDrop + "(ptr %ep)\n")
-			g.buf.WriteString("  %ni = add " + iw + " %i, 1\n  store " + iw + " %ni, ptr %ip\n  br label %loop\n")
+			g.buf.WriteString("  %ni = add " + iw + " %i, 1\n  br label %loop\n")
 			g.buf.WriteString("dofree:\n")
 		}
 		g.buf.WriteString("  call void @goc_free(ptr %dp)\n  br label %done\ndone:\n  ret void\n}\n\n")
@@ -2623,7 +2665,7 @@ func (g *Codegen) emitQueuedMapDescs() {
 				g.emittedKeyHash[sz] = true
 				szS := strconv.Itoa(sz)
 				g.buf.WriteString("define internal i64 @goc_hash_sz_" + szS + "(ptr %p) {\nentry:\n  %h = call i64 @goc_hash_bytes(ptr %p, " + g.iw() + " " + szS + ")\n  ret i64 %h\n}\n\n")
-				g.buf.WriteString("define internal i1 @goc_eq_sz_" + szS + "(ptr %a, ptr %b) {\nentry:\n  %c = call i32 @memcmp(ptr %a, ptr %b, " + g.iw() + " " + szS + ")\n  %ok = icmp eq i32 %c, 0\n  ret i1 %ok\n}\n\n")
+				g.buf.WriteString("define internal i1 @goc_eq_sz_" + szS + "(ptr %a, ptr %b) {\nentry:\n  %c = call i32 @memcmp(ptr %a, ptr %b, " + g.pw() + " " + szS + ")\n  %ok = icmp eq i32 %c, 0\n  ret i1 %ok\n}\n\n")
 			}
 		}
 		dropValFn := "null"
