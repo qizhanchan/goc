@@ -37,6 +37,17 @@ goc 最初是在 [Carbon Language](https://github.com/carbon-language/carbon-lan
 | [scripts/](scripts/) | 构建、自举、回归和对比脚本 |
 | [tools/](tools/) | 统计 C/C++ 头文件按 Spec32.2.2 能安全导入多少的分类器，以及 `stdcov` 覆盖率工具 |
 
+## 安装
+
+macOS 15 以上、Apple 芯片，用 [Homebrew](https://brew.sh/zh-cn/) 安装：
+
+```bash
+brew install qizhanchan/tap/goc
+goc version
+```
+
+[发布页](https://github.com/qizhanchan/goc/releases)的压缩包还支持 Linux x86-64，需要自行安装 LLVM 22。
+
 ## 构建
 
 需要 macOS 或 Linux（arm64 或 x86-64）、LLVM 22（macOS 上是 Homebrew 的 `llvm@22`，其他位置用 `GOC_LLVM_DIR` 指定）、`pkg-config` 和 `xz`。

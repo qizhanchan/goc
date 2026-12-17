@@ -37,6 +37,17 @@ We are grateful to the Carbon project; goc could not have started without its to
 | [scripts/](scripts/) | Build, self-hosting, regression, and comparison scripts |
 | [tools/](tools/) | Classifier for how much of a C/C++ header can be safely imported under Spec32.2.2, plus the `stdcov` coverage tool |
 
+## Installing
+
+macOS 15 or newer on Apple silicon, with [Homebrew](https://brew.sh):
+
+```bash
+brew install qizhanchan/tap/goc
+goc version
+```
+
+The archives on the [releases page](https://github.com/qizhanchan/goc/releases) also cover Linux x86-64; they need LLVM 22.
+
 ## Building
 
 Requires macOS or Linux (arm64 or x86-64), LLVM 22 (Homebrew `llvm@22` on macOS, or specify via `GOC_LLVM_DIR` elsewhere), `pkg-config`, and `xz`.
