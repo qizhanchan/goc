@@ -311,6 +311,17 @@ else
   echo "goc test panic attribution: FAILED"; cat "$out/tp.out" "$out/tp.iso" | head -30; status=1
 fi
 
+# Fuzz tests' seed corpora run as go test runs them without -fuzz: every
+# seed of FuzzGood passes, FuzzBad's empty seed fails the run.
+(cd tests/goc/testfuzz && guarded "$GOC" test -v . >"$out/tf.out" 2>&1)
+if [ $? = 1 ] && grep -q '^=== RUN   FuzzGood$' "$out/tf.out" &&
+   grep -q '^--- PASS: FuzzGood' "$out/tf.out" &&
+   grep -q '^--- FAIL: FuzzBad' "$out/tf.out"; then
+  echo "goc test fuzz seeds: ok"
+else
+  echo "goc test fuzz seeds: FAILED"; head -30 "$out/tf.out"; status=1
+fi
+
 # GOCCRASH writes the JSON report; goc symbolize reads its frames back
 # against the binary's own table (Spec34.6.2).
 gc_ok=1

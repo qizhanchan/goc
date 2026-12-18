@@ -2476,7 +2476,9 @@ func (c *Checker) evalTopConstDecl(pid int, did int) {
 		val := ConstVal{}
 		ty := declType
 		if i < len(c.Prog.Tree.Decls[did].Values) {
+			nErr := len(c.Errors)
 			v, vt := c.evalConstExpr(c.Prog.Tree.Decls[did].Values[i], iotaVal)
+			c.requireConst(c.Prog.Tree.Decls[did].Values[i], v, nErr)
 			val = v
 			if ty != TInvalid {
 				val = c.checkTypedConst(c.Prog.Tree.Decls[did].Values[i], v, vt, ty)
@@ -2495,6 +2497,47 @@ func (c *Checker) evalTopConstDecl(pid int, did int) {
 	}
 }
 
+// panicConstText is what Go prints for panic(x), x an integer or bool
+// constant of type t: the value, wrapped as T(v) for a named type. ok
+// false for anything else.
+func (c *Checker) panicConstText(eid int, t int) (string, bool) {
+	cv, ok := c.constValueOfExpr(eid)
+	if !ok {
+		cv, _ = c.evalConstExpr(eid, 0)
+	}
+	u := c.TP.Underlying(t)
+	txt := ""
+	if cv.Kind == CKInt && !constIsBig(cv) && (c.TP.IsInt(u) || t == TUntypedInt) {
+		if cv.IsU64 {
+			txt = strconv.FormatUint(uint64(cv.IntVal), 10)
+		} else {
+			txt = strconv.FormatInt(cv.IntVal, 10)
+		}
+	} else if cv.Kind == CKBool && (u == TBool || t == TUntypedBool) {
+		txt = "false"
+		if cv.BoolVal {
+			txt = "true"
+		}
+	} else {
+		return "", false
+	}
+	if !c.TP.IsUntyped(t) && t != u {
+		txt = c.metaTypeName(t) + "(" + txt + ")"
+	}
+	return txt, true
+}
+
+// requireConst reports a const declaration's value that is not a constant
+// (`const n = f()`), unless evaluating it already reported an error (nErr
+// is the error count before). Left unreported it reached code generation
+// as a value-less constant and broke the LLVM IR.
+func (c *Checker) requireConst(eid int, v ConstVal, nErr int) {
+	if v.Kind != CKNone || len(c.Errors) != nErr {
+		return
+	}
+	c.constErrorAt(eid, "value is not constant: a const declaration needs a constant expression (not a call, a variable, or len of anything but an array or a constant string)")
+}
+
 // constValueOfExpr: the constant value of an already checked expression.
 func (c *const Checker) constValueOfExpr(eid int) (ConstVal, bool) {
 	eid = c.unparenExpr(eid)
@@ -2505,6 +2548,221 @@ func (c *const Checker) constValueOfExpr(eid int) (ConstVal, bool) {
 		return r.ConstV, true
 	}
 	return ConstVal{}, false
+}
+
+// constLenCap evaluates len(x) and cap(x) where Go makes them constants:
+// len of a constant string, and len or cap of an array (or a pointer to
+// one) when x makes no function calls (`const n = len(names)` for
+// `var names = [...]string{…}`). ok false otherwise.
+func (c *Checker) constLenCap(eid int, iotaVal int64) (ConstVal, int, bool) {
+	if len(c.Prog.Tree.Exprs[eid].Args) != 1 || c.Prog.Tree.Exprs[c.Prog.Tree.Exprs[eid].X].Kind != ExIdent {
+		return ConstVal{}, TInvalid, false
+	}
+	name := c.Prog.Tree.Exprs[c.Prog.Tree.Exprs[eid].X].Text
+	if name != "len" && name != "cap" || c.lookupLocal(name) >= 0 {
+		return ConstVal{}, TInvalid, false
+	}
+	if c.curPkg >= 0 && c.curPkg < len(c.PkgFuncs) {
+		if _, ok := c.PkgFuncs[c.curPkg][name]; ok {
+			return ConstVal{}, TInvalid, false
+		}
+		if _, ok := c.PkgVars[c.curPkg][name]; ok {
+			return ConstVal{}, TInvalid, false
+		}
+	}
+	arg := c.Prog.Tree.Exprs[eid].Args[0]
+	if name == "len" {
+		if sv, st := c.evalConstExpr(arg, iotaVal); sv.Kind == CKString && (st == TUntypedString || c.TP.Underlying(st) == TString) {
+			return ConstVal{Kind: CKInt, IntVal: int64(len(sv.StrVal))}, TInt, true
+		}
+	}
+	if !c.callFreeOperand(arg) {
+		return ConstVal{}, TInvalid, false
+	}
+	at := c.constOperandType(arg, 0)
+	if at <= TInvalid {
+		return ConstVal{}, TInvalid, false
+	}
+	u := c.TP.Underlying(at)
+	if c.TP.Types[u].Kind == TKPtr {
+		u = c.TP.Underlying(c.TP.Types[u].Elem)
+	}
+	if c.TP.Types[u].Kind != TKArray {
+		return ConstVal{}, TInvalid, false
+	}
+	return ConstVal{Kind: CKInt, IntVal: int64(c.TP.Types[u].ArrayLen)}, TInt, true
+}
+
+// constOperandType is the type of len's operand in a constant: from the
+// declarations alone, since a package's constants are evaluated before
+// its variables are checked. A local is checked as usual; a package
+// variable has its declared type or its composite literal's (`[...]T{…}`
+// counts its elements); selectors, indexing and `*` follow the types.
+// TInvalid when not known this way.
+func (c *Checker) constOperandType(eid int, depth int) int {
+	if depth > 16 {
+		return TInvalid
+	}
+	kind := c.Prog.Tree.Exprs[eid].Kind
+	x := c.Prog.Tree.Exprs[eid].X
+	op := c.Prog.Tree.Exprs[eid].Op
+	text := c.Prog.Tree.Exprs[eid].Text
+	switch kind {
+	case ExParen:
+		return c.constOperandType(x, depth+1)
+	case ExIdent:
+		if c.curFunc >= 0 && c.lookupLocal(text) >= 0 {
+			return c.checkExpr(eid, TInvalid)
+		}
+		return c.pkgVarDeclType(text)
+	case ExCompLit:
+		return c.compLitDeclType(eid)
+	case ExSelector:
+		bt := c.constOperandType(x, depth+1)
+		if bt <= TInvalid {
+			return TInvalid
+		}
+		u := c.TP.Underlying(bt)
+		if c.TP.Types[u].Kind == TKPtr {
+			u = c.TP.Underlying(c.TP.Types[u].Elem)
+		}
+		if c.TP.Types[u].Kind != TKStruct {
+			return TInvalid
+		}
+		fi := c.findStructField(u, text)
+		if fi < 0 {
+			return TInvalid
+		}
+		return c.TP.Types[u].Fields[fi].Type
+	case ExIndex:
+		bt := c.constOperandType(x, depth+1)
+		if bt <= TInvalid {
+			return TInvalid
+		}
+		u := c.TP.Underlying(bt)
+		if c.TP.Types[u].Kind == TKPtr {
+			u = c.TP.Underlying(c.TP.Types[u].Elem)
+		}
+		if k := c.TP.Types[u].Kind; k == TKArray || k == TKSlice || k == TKVec {
+			return c.TP.Types[u].Elem
+		}
+		return TInvalid
+	case ExUnary:
+		if op != TokStar {
+			if op == TokAmp {
+				if bt := c.constOperandType(x, depth+1); bt > TInvalid {
+					return c.TP.Ptr(bt, false)
+				}
+			}
+			return TInvalid
+		}
+		bt := c.constOperandType(x, depth+1)
+		if bt <= TInvalid || c.TP.Types[c.TP.Underlying(bt)].Kind != TKPtr {
+			return TInvalid
+		}
+		return c.TP.Types[c.TP.Underlying(bt)].Elem
+	}
+	return TInvalid
+}
+
+// pkgVarDeclType is the type of package variable name in the current
+// package as its declaration states it: the declared type, else the type
+// of a composite literal initializer. TInvalid otherwise.
+func (c *Checker) pkgVarDeclType(name string) int {
+	if c.curPkg < 0 || c.curPkg >= len(c.Prog.Packages) {
+		return TInvalid
+	}
+	nFiles := len(c.Prog.Packages[c.curPkg].FileIDs)
+	for fi := 0; fi < nFiles; fi++ {
+		fid := c.Prog.Packages[c.curPkg].FileIDs[fi]
+		nDecls := len(c.Prog.Tree.Files[fid].Decls)
+		for di := 0; di < nDecls; di++ {
+			did := c.Prog.Tree.Files[fid].Decls[di]
+			var d *const DeclNode = &c.Prog.Tree.Decls[did]
+			if d.Kind != DcVar {
+				continue
+			}
+			for i := 0; i < len(d.Names); i++ {
+				if d.Names[i] != name {
+					continue
+				}
+				if d.TypeID != NoNode {
+					return c.resolveValueTypeNode(d.TypeID)
+				}
+				if i < len(d.Values) {
+					return c.compLitDeclType(c.unparenExpr(d.Values[i]))
+				}
+				return TInvalid
+			}
+		}
+	}
+	return TInvalid
+}
+
+// compLitDeclType is the type a composite literal names, with the length
+// of `[...]T{…}` counted from its elements (the largest index + 1).
+func (c *Checker) compLitDeclType(eid int) int {
+	if c.Prog.Tree.Exprs[eid].Kind != ExCompLit || c.Prog.Tree.Exprs[eid].TypeID == NoNode {
+		return TInvalid
+	}
+	tn := c.Prog.Tree.Exprs[eid].TypeID
+	nArgs := len(c.Prog.Tree.Exprs[eid].Args)
+	if c.Prog.Tree.Types[tn].Kind == TyArray && c.Prog.Tree.Types[tn].LenExpr == NoNode {
+		et := c.resolveValueTypeNode(c.Prog.Tree.Types[tn].Elem)
+		if et <= TInvalid {
+			return TInvalid
+		}
+		next, n := 0, 0
+		for i := 0; i < nArgs; i++ {
+			ex := c.Prog.Tree.Exprs[eid].Args[i]
+			if c.Prog.Tree.Exprs[ex].Kind == ExKeyValue {
+				kv, _ := c.evalConstExpr(c.Prog.Tree.Exprs[ex].X, 0)
+				if kv.Kind != CKInt || kv.IntVal < 0 {
+					return TInvalid
+				}
+				next = int(kv.IntVal)
+			}
+			next++
+			if next > n {
+				n = next
+			}
+		}
+		return c.TP.ArrayOf(et, n)
+	}
+	return c.resolveValueTypeNode(tn)
+}
+
+// callFreeOperand reports whether eid is a place or literal built without
+// function calls or receives: identifiers, selectors, indexing with such
+// indexes, dereference, parentheses and composite literals of those.
+func (c *const Checker) callFreeOperand(eid int) bool {
+	var e *const ExprNode = &c.Prog.Tree.Exprs[eid]
+	switch e.Kind {
+	case ExIdent, ExIntLit, ExFloatLit, ExRuneLit, ExStringLit:
+		return true
+	case ExParen:
+		return c.callFreeOperand(e.X)
+	case ExSelector:
+		return c.callFreeOperand(e.X)
+	case ExIndex:
+		return c.callFreeOperand(e.X) && c.callFreeOperand(e.Y)
+	case ExUnary:
+		return e.Op != TokArrow && c.callFreeOperand(e.X)
+	case ExBinary:
+		return c.callFreeOperand(e.X) && c.callFreeOperand(e.Y)
+	case ExCompLit:
+		for i := 0; i < len(e.Args); i++ {
+			a := e.Args[i]
+			if c.Prog.Tree.Exprs[a].Kind == ExKeyValue {
+				a = c.Prog.Tree.Exprs[a].Y
+			}
+			if !c.callFreeOperand(a) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func (c *Checker) evalConstExpr(eid int, iotaVal int64) (ConstVal, int) {
@@ -2628,6 +2886,9 @@ func (c *Checker) evalConstExpr(eid int, iotaVal int64) (ConstVal, int) {
 			return ConstVal{Kind: CKInt, IntVal: nv, IsU64: nv < 0 && c.isUint64Type(xt)}, xt
 		}
 	case ExCall:
+		if v, t, ok := c.constLenCap(eid, iotaVal); ok {
+			return v, t
+		}
 		if len(c.Prog.Tree.Exprs[eid].Args) == 1 && c.curFunc >= 0 && c.Funcs[c.curFunc].PackName != "" {
 			// len(args) of a pack instance's pack is a constant (01 B6),
 			// also where it is not rewritten, as in `[len(args)]T`.
@@ -4923,7 +5184,9 @@ func (c *Checker) checkLocalDecl(did int) {
 			val := ConstVal{}
 			ty := declType
 			if i < len(c.Prog.Tree.Decls[did].Values) {
+				nErr := len(c.Errors)
 				v, vt := c.evalConstExpr(c.Prog.Tree.Decls[did].Values[i], int64(c.Prog.Tree.Decls[did].IotaVal))
+				c.requireConst(c.Prog.Tree.Decls[did].Values[i], v, nErr)
 				val = v
 				if ty != TInvalid {
 					val = c.checkTypedConst(c.Prog.Tree.Decls[did].Values[i], v, vt, ty)
@@ -7426,6 +7689,14 @@ func (c *Checker) checkSelectorExpr0(eid int, expected int) int {
 		if sel == "StrongCount" {
 			ft := c.TP.FuncOf([]int{}, []int{}, []int{TInt}, false)
 			c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ft, Name: "Rc.StrongCount", ExtraID: elem})
+			return ft
+		}
+		if sel == "ID" {
+			// The shared value's identity: equal for handles to the same
+			// value while one of them lives (a map key; == is not defined
+			// on Rc, Spec11).
+			ft := c.TP.FuncOf([]int{}, []int{}, []int{TUintptr}, false)
+			c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ft, Name: "Rc.ID", ExtraID: elem})
 			return ft
 		}
 		if sel == "Same" {
@@ -10298,10 +10569,24 @@ func (c *Checker) checkBuiltinCall(eid int, name string, extra int, expected int
 			// prints either the same way).
 			a := c.Prog.Tree.Exprs[eid].Args[0]
 			at := c.checkExpr(a, TInvalid)
-			if at != TError && c.TP.Underlying(at) != TString {
+			if at == TUntypedString {
 				c.checkExpr(a, TString)
-			} else if at == TUntypedString {
-				c.checkExpr(a, TString)
+			} else if at > TInvalid && at != TError && c.TP.Underlying(at) != TString {
+				// Go prints an integer or bool constant (panic(42) is
+				// "panic: 42", a named type's as main.T(42)): the text is
+				// made here. Other values need formatting first.
+				txt, ok := c.panicConstText(a, at)
+				resT := TVoid
+				if expected != TInvalid {
+					resT = expected
+				}
+				if !ok {
+					c.errorAt(c.Prog.Tree.Exprs[a].Span, "panic takes a string or an error, not "+c.TP.TypeName(at)+": write panic(fmt.Sprint(x))")
+					c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: resT, Name: "panic"})
+					return resT
+				}
+				c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: resT, Name: "panic", ConstV: ConstVal{Kind: CKString, StrVal: txt}})
+				return resT
 			}
 		}
 		resT := TVoid
@@ -10467,6 +10752,9 @@ func (c *Checker) checkBuiltinCall(eid int, name string, extra int, expected int
 	case "Rc.StrongCount":
 		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TInt, Name: "Rc.StrongCount", ExtraID: extra})
 		return TInt
+	case "Rc.ID":
+		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TUintptr, Name: "Rc.ID", ExtraID: extra})
+		return TUintptr
 	case "Rc.Same":
 		if nArgs == 1 {
 			genUnaryT2 := c.TP.GenUnary(TKRc, "rc.Rc", extra)
@@ -12566,6 +12854,8 @@ func (c *Checker) handleMethod(ct int, name string) int {
 			shim = "rcStrongCount"
 		case "Same":
 			shim = "rcSame"
+		case "ID":
+			shim = "rcID"
 		case "Downgrade":
 			shim = "rcDowngrade"
 		}
