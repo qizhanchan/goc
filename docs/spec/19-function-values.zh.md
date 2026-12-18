@@ -181,7 +181,7 @@ limit := cfg.Limit
 srv.routes["/list"] = new(move func(r Req) Resp { return list(r, limit) })
 
 func counter() Box[func() int] {
-	n := cell.New(0)                               // 可变的状态放在 Cell 里
+	n := cell.NewCell[int](0)                      // 可变的状态放在 Cell 里
 	return new(move func() int { n.Set(n.Get() + 1); return n.Get() })
 }
 

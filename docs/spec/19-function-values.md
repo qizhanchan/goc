@@ -181,7 +181,7 @@ limit := cfg.Limit
 srv.routes["/list"] = new(move func(r Req) Resp { return list(r, limit) })
 
 func counter() Box[func() int] {
-	n := cell.New(0)                               // mutable state placed in Cell
+	n := cell.NewCell[int](0)                      // mutable state placed in Cell
 	return new(move func() int { n.Set(n.Get() + 1); return n.Get() })
 }
 
