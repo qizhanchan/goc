@@ -500,9 +500,11 @@ fi
 # `unsafe @contract func Cpp.f(p []const T)` lowers the slice to the C
 # pointer and length pair; the declared result must match the Clang manifest.
 mkdir -p "$out/contract_pkg"
-cp tests/goc/contract/sum.c tests/goc/contract/sum.h "$out/contract_pkg/"
+# sum.c stays out of the package directory: a .c file there would be
+# compiled into the package (docs/spec 33 3.2a); this test links libsum.a.
+cp tests/goc/contract/sum.h "$out/contract_pkg/"
 sed "s|-Ltests/goc/contract|-L$out/contract_pkg|" tests/goc/contract/main.goc >"$out/contract_pkg/main.goc"
-if cc -c "$out/contract_pkg/sum.c" -o "$out/sum.o" 2>"$out/sum.cc" &&
+if cc -c tests/goc/contract/sum.c -o "$out/sum.o" 2>"$out/sum.cc" &&
    ar rcs "$out/contract_pkg/libsum.a" "$out/sum.o" &&
    "$GOC" build -O "$O" -o "$out/contract" "$out/contract_pkg" >"$out/contract.build" 2>&1 &&
    guarded "$out/contract" >"$out/contract.out" 2>&1 &&
@@ -517,7 +519,9 @@ fi
 # //goc:ldflags libx.a is the archive beside the source, not a planted one
 # of the same name in the working directory.
 mkdir -p "$out/lp" "$out/lpcwd"
-cp tests/goc/linkpath/* "$out/lp/"
+# Only the goc source: a .c file in the package directory would be compiled
+# into the package (docs/spec 33 3.2a) and clash with the archive.
+cp tests/goc/linkpath/main.goc "$out/lp/"
 if cc -c tests/goc/linkpath/answer.c -o "$out/lp/answer.o" 2>"$out/lp.cc" &&
    ar rcs "$out/lp/libgulinkpath.a" "$out/lp/answer.o" &&
    cc -c tests/goc/linkpath/planted.c -o "$out/lpcwd/planted.o" 2>>"$out/lp.cc" &&
