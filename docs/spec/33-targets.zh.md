@@ -181,6 +181,13 @@
   - 两种都不核对汇编例程的签名，由声明的担保负责。
   - 例程不必另外打包成 C 库再用 `//goc:libpath` 链接。
 
+### 3.2a 包内的 C 与 Objective-C 文件
+
+- 包目录中扩展名为 `.c`（C）或 `.m`（Objective-C）的文件是该包的 C 源文件。按文件名选择，规则与汇编文件相同（3.2）：`view_darwin.m` 只在 darwin 上使用。单文件包没有这类文件。
+- **如何编译**：由 Clang 按目标三元组编译（`-x c`；`.m` 为 `-x objective-c -fobjc-arc`），优化级别与本次构建相同，调试构建加 `-g`；带 `-I <包目录>`、本包自己的 `//goc:cflags`（带 OS 的行如 `//goc:cflags darwin -DX` 只在该 OS 上生效）和 `//goc:pkg-config` 的参数。目标文件与程序一起链接；它们需要的框架和库由 `//goc:ldflags` 给出。
+- **从 goc 调用**：经包内的头文件 `import Cpp library "x.h"`（`Spec32`）：头文件声明函数，`.c` / `.m` 文件定义它们。C 回调 goc 用 `unsafe @export`（`Spec31`）。
+- 这些代码是 C：goc 的安全保证止于头文件的签名，与任何 C 库相同（`Spec32.2.15`）。
+
 ### 3.3 汇编函数：`@asm`
 
 #### 3.3.1 语法和位置

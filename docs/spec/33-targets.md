@@ -181,6 +181,13 @@ The three layers of the standard library ([`docs/std/00-overview.md`](../std/00-
   - Neither verifies the assembly routine's signature; that responsibility lies with the declaration's guarantee.
   - Routines do not need to be packaged into a separate C library and linked via `//goc:libpath`.
 
+### 3.2a C and Objective-C Files in Packages
+
+- Files in a package directory with extension `.c` (C) or `.m` (Objective-C) are C source files of that package. They are selected by file name exactly as assembly files are (3.2): `view_darwin.m` is used only on darwin. A single-file package has none.
+- **How they are compiled**: by Clang for the target triple (`-x c`, or `-x objective-c -fobjc-arc` for `.m`), at the build's optimization level and with `-g` in debug builds, with `-I <package-dir>`, the package's own `//goc:cflags` (an OS-qualified line, `//goc:cflags darwin -DX`, only on that OS) and its `//goc:pkg-config` flags. The objects are linked with the program; frameworks and libraries they need come from `//goc:ldflags`.
+- **Calling from goc**: through a header the package also contains, with `import Cpp library "x.h"` (`Spec32`): the header declares the functions, the `.c` / `.m` files define them. Calls from C back into goc use `unsafe @export` (`Spec31`).
+- Their code is C: goc's safety guarantees end at the header's signatures, as for any C library (`Spec32.2.15`).
+
 ### 3.3 Assembly Functions: `@asm`
 
 #### 3.3.1 Syntax and Placement
