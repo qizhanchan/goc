@@ -1,0 +1,1 @@
+module xpkg_variant_lit
