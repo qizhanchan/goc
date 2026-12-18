@@ -137,7 +137,7 @@ Literals may be `async` (`async func(…) {…}`, `move async func(…) {…}`, 
   can therefore be written: the literal read-only borrows `s.weights`, while the argument writably borrows `s.items`.
 - Capturing in `move func` still operates on whole variables: even if the body only uses `x.f`, the whole `x` is copied or moved in.
 - A value parameter of a move-only type is a read-only borrow and cannot be moved into `move func`: compile error.
-- Package-level variables and functions are not captures and are accessed directly. Captured variables lose their narrowing inside the body (`Spec6.2.4`).
+- Package-level variables and functions are not captures and are accessed directly. Captured variables lose their narrowing inside the body, unless the variable never changes after its declaration or the capture is a copy (`Spec6.2.4` item 5).
 - A literal cannot refer to itself inside its own body: closures cannot be recursive.
 
 ### 2.5 Why This Is Safe

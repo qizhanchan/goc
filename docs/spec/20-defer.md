@@ -105,7 +105,7 @@ A deferred call is checked in two halves.
   1. **Borrow conflicts**: any borrow still alive at that point that conflicts with it is an error, including borrows carried by the `return` results (see 2.6).
   2. **Moves**: deferred places and captured variables must not have been moved out by that point (`Spec14.1.1`).
   3. **Definite assignment**: variables and named results read or borrowed by the deferred call must already be assigned there. Named results left unassigned by `return _, err` or a bare `return` (`Spec7.1.10`) cannot be touched by the deferred call.
-  4. **Narrowing**: the call must be valid there with the same types as at the `defer` site and resolve to the same method (`Spec6.2.4`). As usual, the body of a function literal does not inherit outer narrowing.
+  4. **Narrowing**: the call must be valid there with the same types as at the `defer` site and resolve to the same method (`Spec6.2.4`). As usual, the body of a function literal does not inherit outer narrowing (except as `Spec6.2.4` item 5 allows).
   5. **Conditional results**: unconfirmed conditional result variables (`Spec7.1.10`) cannot be used there.
 - Deferred calls and local variable destruction are ordered together as specified in 2.6 and checked in that order.
 

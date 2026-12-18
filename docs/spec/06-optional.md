@@ -70,7 +70,7 @@ At a program point, a place `π` is **narrowed** if and only if on every control
 2. Mutably borrowing any **prefix** of `π` (writing `&x`, `x[:]`, calling a method with `*T` receiver, passing as an argument to a `*T` parameter), or borrowing `π` itself as `*?T` (`2.5`). Borrowing the inner value (`*T`) of `π` does not count.
 3. Moving `π` or any prefix of `π` (appearing in a `move` expression, `Spec14.1.1`).
 4. Reassigning a pointer variable dereferenced along the path.
-5. Entering a function literal: the body of a function literal does not inherit outer narrowing.
+5. Entering a function literal: the body of a function literal does not inherit outer narrowing, except for a local variable `x` narrowed where the literal is and captured as a copy (`move func`), or captured by reference when the enclosing function never changes `x` after its declaration (no assignment, `++`/`--`, `&x`, `x[:]` or `move x` anywhere in its body, function literals included; a later variable of the same name counts as a change): the literal then sees `x` narrowed.
 
 Assigning to a sub-place of `π` (`π.f`) does not invalidate `π`, only `π.f` and its sub-places. Read-only borrowing, reading, and calling read-only methods never invalidate narrowing.
 
