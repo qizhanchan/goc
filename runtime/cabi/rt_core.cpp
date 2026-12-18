@@ -15,6 +15,9 @@
 #include <regex.h>
 #include <string>
 #include <sys/stat.h>
+#if !defined(__wasi__)
+#include <sys/mman.h>
+#endif
 #include <unistd.h>
 #include <sys/random.h>
 
@@ -171,8 +174,18 @@ namespace {
 
 struct GocStrOwner {
   std::atomic<int64_t> refs;
-  int64_t len;
+  int64_t len;  // kStrMapped: a GocStrMapped (os.MapFileString)
   uint8_t bytes[1];
+};
+
+// A string whose bytes are a read-only file mapping: the owner is a
+// GocStrOwner prefix (refs, len == kStrMapped) and the last release unmaps.
+constexpr int64_t kStrMapped = -1;
+struct GocStrMapped {
+  std::atomic<int64_t> refs;
+  int64_t len;
+  void* addr;
+  size_t size;
 };
 
 struct GocHeapError {
@@ -1035,6 +1048,12 @@ void goc_str_release(const GocString* s) {
   if (!s || !s->owner) return;
   auto* o = static_cast<GocStrOwner*>(s->owner);
   if (o->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+#if !defined(__wasi__)
+    if (o->len == kStrMapped) {
+      auto* m = reinterpret_cast<GocStrMapped*>(o);
+      ::munmap(m->addr, m->size);
+    }
+#endif
     goc_free(o);
   }
 }
@@ -2108,6 +2127,69 @@ void goc_os_read_file(const GocString* path, GocString* out, GocError* out_err) 
   }
   ::close(fd);
   goc_str_from_bytes(buf.data(), static_cast<int64_t>(buf.size()), out);
+}
+
+// goc_os_map_file is os.MapFileString: the file's bytes as a string backed by
+// a private read-only mapping (unmapped with the last reference); an empty
+// file is "", and WASI (no mmap) reads the file instead.
+void goc_os_map_file(const GocString* path, GocString* out, GocError* out_err) {
+#if defined(__wasi__)
+  goc_os_read_file(path, out, out_err);
+#else
+  GOC_TRACE_SYSCALL("mmap (whole file)");
+  if (out_err) *out_err = 0;
+  if (out) *out = GocString{nullptr, reinterpret_cast<const uint8_t*>(""), 0};
+  std::string p = to_cstr(path);
+  int fd = open_cloexec(p.c_str(), O_RDONLY);
+  if (fd < 0) {
+    if (out_err) *out_err = make_errno_error("open", errno);
+    return;
+  }
+  struct stat st;
+  if (::fstat(fd, &st) != 0) {
+    int e = errno;
+    ::close(fd);
+    if (out_err) *out_err = make_errno_error("fstat", e);
+    return;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    // Not a regular file (a pipe, a device): read it.
+    ::close(fd);
+    goc_os_read_file(path, out, out_err);
+    return;
+  }
+  if (st.st_size <= 0) {
+    ::close(fd);
+    return;
+  }
+  // Strings end in a NUL byte that is not theirs (goc_cstr_from_str reads
+  // data[len]): reserve the file's pages plus at least one zero byte
+  // after them, then map the file over the start of the reservation.
+  size_t size = static_cast<size_t>(st.st_size);
+  size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+  size_t total = (size + 1 + page - 1) / page * page;
+  void* addr = ::mmap(nullptr, total, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (addr == MAP_FAILED) {
+    int e = errno;
+    ::close(fd);
+    if (out_err) *out_err = make_errno_error("mmap", e);
+    return;
+  }
+  void* fm = ::mmap(addr, size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0);
+  int e = errno;
+  ::close(fd);
+  if (fm == MAP_FAILED) {
+    ::munmap(addr, total);
+    if (out_err) *out_err = make_errno_error("mmap", e);
+    return;
+  }
+  auto* m = static_cast<GocStrMapped*>(goc_alloc(sizeof(GocStrMapped), alignof(GocStrMapped)));
+  m->refs.store(1, std::memory_order_relaxed);
+  m->len = kStrMapped;
+  m->addr = addr;
+  m->size = total;
+  if (out) *out = GocString{m, static_cast<const uint8_t*>(addr), static_cast<goc_int>(size)};
+#endif
 }
 
 GocError goc_os_write_file(const GocString* path, const uint8_t* data, goc_int len,

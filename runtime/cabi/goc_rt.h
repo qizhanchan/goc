@@ -382,6 +382,7 @@ void goc_os_argv(int64_t index, GocString* out);
 void goc_os_getenv(const GocString* key, GocString* out);
 void goc_os_exit(goc_int code);
 void goc_os_read_file(const GocString* path, GocString* out, GocError* out_err);
+void goc_os_map_file(const GocString* path, GocString* out, GocError* out_err);
 GocError goc_os_write_file(const GocString* path, const uint8_t* data, goc_int len,
                          int64_t perm);
 int64_t goc_os_create(const GocString* path, GocError* out_err);
