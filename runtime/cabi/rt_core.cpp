@@ -25,6 +25,8 @@
 #include <mach-o/dyld.h>
 #endif
 
+#include "rt_alloc.inc"
+
 namespace goc_rt {
 std::mutex& environ_mutex() {
   static auto* mu = new std::mutex();  // never destroyed: threads may outlive main
@@ -93,9 +95,14 @@ void alloc_thread_exit() {
   }
   fold_locked(r, t);
   // Allocations and frees from here on (later thread_local destructors)
-  // take the slow paths, which add them to the totals.
+  // take the slow paths, which add them to the totals, and malloc: the
+  // heap waits for the next thread (its objects' frees from here on are
+  // remote ones).
   t.state = kAllocGone;
   t.sampling = false;
+  small::Heap* h = t.heap;
+  t.heap = nullptr;
+  small::heap_release(h);
 }
 
 namespace {
@@ -125,6 +132,7 @@ void alloc_list_thread(AllocTls& t) {
   t.next = r.head;
   r.head = &t;
   t.state = kAllocListed;
+  t.heap = small::heap_acquire();
 }
 
 void alloc_set_countdown(AllocTls& t, int64_t next) {
@@ -403,6 +411,25 @@ void* goc_alloc(goc_int size, goc_int align) {
   void* p = nullptr;
   if (__builtin_expect(left <= 0, 0)) {
     p = goc_rt::alloc_slow(sz, static_cast<size_t>(align), __builtin_frame_address(0));
+  } else if (goc_rt::small::Heap* h = t.heap; h != nullptr && sz <= goc_rt::small::kSmallMax && align <= 16) {
+    // Small objects (rt_alloc.inc): the current page's free list, else
+    // its unused rest, else the slow path.
+    namespace sm = goc_rt::small;
+    int c = sm::size_class(sz);
+    sm::Page* pg = h->cur[c];
+    if (void* b = pg->free) {
+      pg->free = *static_cast<void**>(b);
+      pg->used++;
+      return b;
+    }
+    if (pg->bump != pg->end) {
+      p = pg->bump;
+      pg->bump += pg->size;
+      pg->used++;
+      return p;
+    }
+    p = sm::alloc_slow(h, c);
+    if (!p) p = std::malloc(sz);  // the range is full
   } else if (align > static_cast<int64_t>(sizeof(void*))) {
     size_t a = static_cast<size_t>(align);
     if (posix_memalign(&p, a, sz) != 0) p = nullptr;
@@ -445,7 +472,14 @@ void* goc_realloc(void* ptr, int64_t old_size, int64_t new_size, int64_t align) 
                              goc_rt::g_samp.len.load(std::memory_order_relaxed) ||
                          goc_rt::g_samp.outside.load(std::memory_order_relaxed) != 0;
     int64_t left = t.left.load(std::memory_order_relaxed) - new_size;
-    if (new_size > 0 && align <= static_cast<int64_t>(sizeof(void*)) && left > 0 &&
+    if (goc_rt::small::contains(ptr)) {
+      // Room in its slot already: the block stays where it is.
+      if (new_size > 0 && align <= 16 && static_cast<uint64_t>(new_size) <= goc_rt::small::page_of(ptr)->size) {
+        t.allocs.store(t.allocs.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        t.frees.store(t.frees.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        return ptr;
+      }
+    } else if (new_size > 0 && align <= static_cast<int64_t>(sizeof(void*)) && left > 0 &&
         t.state == goc_rt::kAllocListed && !maybe_sampled) {
       if (void* rp = std::realloc(ptr, static_cast<size_t>(new_size))) {
         t.allocs.store(t.allocs.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -469,6 +503,22 @@ void goc_free(void* ptr) {
   goc_rt::AllocTls& t = goc_rt::tls_alloc;
   t.frees.store(t.frees.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
   if (__builtin_expect(t.state != goc_rt::kAllocListed, 0)) goc_rt::alloc_count_slow(t);
+  if (goc_rt::small::contains(ptr)) {
+    // A small object (rt_alloc.inc): back on its page's free list if this
+    // thread owns the page, else on the page's list for remote frees.
+    namespace sm = goc_rt::small;
+    sm::Page* pg = sm::page_of(ptr);
+    sm::Heap* h = t.heap;
+    if (h != nullptr && pg->heap.load(std::memory_order_relaxed) == h) {
+      *static_cast<void**>(ptr) = pg->free;
+      pg->free = ptr;
+      pg->used--;
+      if (__builtin_expect(pg->state != sm::kPageCur, 0)) sm::free_slow(h, pg);
+    } else {
+      sm::free_remote(pg, ptr);
+    }
+    return;
+  }
   // A sampled object is known by its address (rt_internal.h, SampRange).
   uintptr_t a = reinterpret_cast<uintptr_t>(ptr);
   if (__builtin_expect(a - goc_rt::g_samp.lo.load(std::memory_order_relaxed) <

@@ -42,7 +42,11 @@ std::string getenv_copy(const char* key, bool* found = nullptr);
 // thread's variables a malloc'd block (16-byte aligned), so an over-aligned
 // type would be bound at an address its alignment forbids (UBSan reports
 // it). Each thread's block is its own allocation, apart from the others'.
+namespace small {
+struct Heap;
+}
 struct AllocTls {
+  small::Heap* heap;            // this thread's small-object heap (rt_alloc.inc), or null
   std::atomic<int64_t> allocs;  // goc_alloc calls; this thread writes
   std::atomic<int64_t> frees;   // goc_free calls; this thread writes
   std::atomic<int64_t> left;    // bytes until alloc_slow

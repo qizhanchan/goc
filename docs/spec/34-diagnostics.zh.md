@@ -537,6 +537,7 @@ async func (a *const App) Serve(req *web.Request, w *web.Response) {
   - `rc.Weak` 和 `rc.Rc` 存的是同一个地址，按字分不出强弱：指向还有 `rc.Weak` 引用的值的字不算引用（否则会把弱引用的父指针报成环，违反 1.1）。遇到过这样的字时，报告末尾写一行说明经它们的环不报。
   - 只在设置时记录，不设置没有开销；设置时每次分配都记一个样本，分配密集的程序明显变慢。
 - `GOCDEBUG=peakheap=<文件>`（不写文件名时是 `heap-peak.pb`）：按 9.4 的采样估计在用的字节数，每超过上一个峰值的 1/16 就记下各分配点此刻的在用值；进程正常结束时把最后一次记下的写成 heap profile（`inuse_objects`、`inuse_space`），并在标准错误上写一行峰值大小、时刻和文件名。峰值是采样估计，最多低估 1/16。
+- `GOC_SMALLALLOC=0`（启动时读一次）：堆块改由 C 库 `malloc` 分配，不用运行时的小对象分配器（4 KiB 以内、对齐不超过 16 的块：每线程按尺寸档分页，其他线程的释放交还所属线程，空闲页超过 32 MiB 的部分还给系统）。用于两者对比，以及观察 `malloc` 的工具（`malloc_size`、堆检查器）。AddressSanitizer 构建（`-sanitize=address`）总是用 `malloc`。
 
 ### 9.10 开销预算
 

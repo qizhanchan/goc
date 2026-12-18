@@ -1,0 +1,371 @@
+// The small-object allocator behind goc_alloc and goc_free (included by
+// rt_core.cpp, so its fast paths inline into them).
+//
+// libc malloc and free cost 15-20 ns a pair on macOS; a goc program frees
+// every object it allocates (no GC), so a string built from bytes paid
+// that on every conversion. Objects up to kSmallMax bytes with alignment up
+// to 16 come from here instead:
+//
+//   - One reserved address range (PROT_NONE until used), split into pages
+//     of kPage bytes. A page holds objects of one size class; its header
+//     (Page) sits at its start, so goc_free finds it by masking the address,
+//     and tells a small object from any other by the range alone.
+//   - Each thread allocates from its own Heap: per class a current page and
+//     a list of pages with room. Allocating and freeing on the owning
+//     thread touch only that thread's data: no locks, no atomics.
+//   - A free from another thread pushes the object onto its page's atomic
+//     list (thread_free). The push that makes that list non-empty also
+//     pushes the page onto its heap's atomic list (remote_pages), and the
+//     owner takes those objects back when it runs out of room. A page is
+//     on that list at most once: it gets there only by that first push,
+//     and its owner reads its link before emptying thread_free.
+//   - A page's used count includes objects freed remotely and not yet
+//     taken back, so a page with used == 0 has no frees on their way: it
+//     goes back to the global pool, which keeps kRetain bytes resident and
+//     gives the rest of the pages back to the system.
+//   - A heap outlives its thread: at exit it goes to a pool with its pages
+//     (frees from other threads keep arriving on its lists) and the next
+//     new thread takes it over.
+//
+// AddressSanitizer builds check the objects malloc returns, so they keep
+// malloc (ThreadSanitizer builds use this allocator: it checks its atomics
+// and owner-only data); so do 32-bit and WebAssembly targets, and runs with GOC_SMALLALLOC=0 in
+// the environment (for comparisons).
+
+#if defined(__wasi__) || UINTPTR_MAX <= 0xffffffffu
+#define GOC_NO_SMALL_ALLOC 1
+#elif defined(__SANITIZE_ADDRESS__)
+#define GOC_NO_SMALL_ALLOC 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer)
+#define GOC_NO_SMALL_ALLOC 1
+#endif
+#endif
+
+#if !defined(GOC_NO_SMALL_ALLOC)
+#include <sys/mman.h>
+#endif
+
+namespace goc_rt {
+namespace small {
+
+constexpr uintptr_t kPage = 64 * 1024;
+constexpr size_t kHeader = 128;  // Page fits; a multiple of 16 keeps objects 16-aligned
+constexpr size_t kSmallMax = 4096;
+// 16-byte steps up to 256, then 8 classes per doubling up to kSmallMax.
+constexpr int kClasses = 16 + 8 * 4;
+constexpr size_t kRetain = 32u << 20;  // free pages kept resident
+
+inline int size_class(size_t n) {
+  if (n <= 16) return 0;
+  if (n <= 256) return static_cast<int>((n + 15) >> 4) - 1;
+  size_t m = n - 1;
+  int e = 63 - __builtin_clzll(static_cast<unsigned long long>(m));
+  return 16 + (e - 8) * 8 + static_cast<int>((m - (size_t{1} << e)) >> (e - 3));
+}
+inline size_t class_size(int c) {
+  if (c < 16) return static_cast<size_t>(c + 1) * 16;
+  int e = 8 + (c - 16) / 8;
+  int k = (c - 16) % 8;
+  return (size_t{1} << e) + static_cast<size_t>(k + 1) * (size_t{1} << (e - 3));
+}
+
+struct Heap;
+
+enum : uint8_t { kPageCur = 0, kPageAvail = 1, kPageFull = 2, kPageFree = 3 };
+
+struct Page {
+  void* free;                       // owner: objects to hand out
+  char* bump;                       // owner: not yet handed out, up to end
+  char* end;
+  uint32_t used;                    // owner: handed out, not taken back
+  uint32_t size;                    // object size
+  std::atomic<Heap*> heap;          // owner; set when the page is assigned
+  std::atomic<void*> thread_free;   // frees from other threads
+  std::atomic<Page*> remote_next;   // on the heap's remote_pages list
+  Page* prev;                       // owner: the class's avail list
+  Page* next;                       // owner: avail list, or the global pool
+  uint8_t cls;
+  uint8_t state;
+};
+static_assert(sizeof(Page) <= kHeader, "page header");
+
+struct Heap {
+  Page* cur[kClasses];
+  Page* avail[kClasses];
+  std::atomic<Page*> remote_pages;
+  Heap* pool_next;
+};
+
+// A page with no room: the fast paths fall through to the slow ones.
+// Never written (bump == end, free null).
+alignas(64) inline Page g_empty_page{nullptr, nullptr, nullptr, 0, 0, {nullptr}, {nullptr},
+                                     {nullptr}, nullptr, nullptr, 0, kPageFull};
+
+struct Global {
+  std::mutex mu;
+  uintptr_t lo = 0, hi = 0;   // the reserved range
+  uintptr_t bump = 0;         // [lo, bump) handed out as pages
+  uintptr_t committed = 0;    // [lo, committed) readable and writable
+  std::vector<uintptr_t> resident;  // free pages still resident (at most kRetain bytes)
+  std::vector<uintptr_t> released;  // free pages given back to the system
+  Heap* heaps = nullptr;      // heaps of exited threads
+  bool tried = false;
+  bool off = false;
+};
+inline Global& global() {
+  static auto* g = new Global();
+  return *g;
+}
+// goc_free's range check reads these without the lock; they are set once.
+alignas(64) inline std::atomic<uintptr_t> g_lo{0};
+inline std::atomic<uintptr_t> g_len{0};
+
+inline bool contains(const void* p) {
+  return reinterpret_cast<uintptr_t>(p) - g_lo.load(std::memory_order_relaxed) <
+         g_len.load(std::memory_order_relaxed);
+}
+inline Page* page_of(const void* p) {
+  return reinterpret_cast<Page*>(reinterpret_cast<uintptr_t>(p) & ~(kPage - 1));
+}
+
+#if defined(GOC_NO_SMALL_ALLOC)
+
+inline Heap* heap_acquire() { return nullptr; }
+inline void heap_release(Heap*) {}
+inline void* alloc_slow(Heap*, int) { return nullptr; }
+inline void free_slow(Heap*, Page*) {}
+inline void free_remote(Page*, void*) {}
+
+#else
+
+// Under g.mu.
+inline bool reserve(Global& g) {
+  g.tried = true;
+  if (getenv_copy("GOC_SMALLALLOC") == "0") {
+    g.off = true;
+    return false;
+  }
+  for (size_t want = size_t{64} << 30; want >= (size_t{256} << 20); want /= 4) {
+    void* p = ::mmap(nullptr, want + kPage, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) continue;
+    uintptr_t a = (reinterpret_cast<uintptr_t>(p) + kPage - 1) & ~(kPage - 1);
+    g.lo = g.bump = g.committed = a;
+    g.hi = a + want;
+    g_lo.store(a, std::memory_order_release);
+    g_len.store(want, std::memory_order_release);
+    return true;
+  }
+  g.off = true;
+  return false;
+}
+
+// Gives a free page's memory back to the system; it comes back zeroed and
+// still readable and writable.
+inline void release_pages(uintptr_t a, size_t len) {
+#if defined(__APPLE__)
+  ::mmap(reinterpret_cast<void*>(a), len, PROT_READ | PROT_WRITE,
+         MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+#else
+  ::madvise(reinterpret_cast<void*>(a), len, MADV_DONTNEED);
+#endif
+}
+
+// A page for class c owned by h: from the pool, else new address space.
+// nullptr when the range is full (the caller uses malloc).
+inline Page* page_new(Heap* h, int c) {
+  Global& g = global();
+  Page* pg = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (!g.resident.empty()) {
+      pg = reinterpret_cast<Page*>(g.resident.back());
+      g.resident.pop_back();
+    } else if (!g.released.empty()) {
+      pg = reinterpret_cast<Page*>(g.released.back());
+      g.released.pop_back();
+    } else {
+      if (g.hi - g.bump < kPage) return nullptr;
+      if (g.bump + kPage > g.committed) {
+        uintptr_t c2 = g.committed + (uintptr_t{4} << 20);
+        if (c2 > g.hi) c2 = g.hi;
+        if (::mprotect(reinterpret_cast<void*>(g.committed), c2 - g.committed, PROT_READ | PROT_WRITE) != 0) {
+          return nullptr;
+        }
+        g.committed = c2;
+      }
+      pg = reinterpret_cast<Page*>(g.bump);
+      g.bump += kPage;
+    }
+  }
+  size_t sz = class_size(c);
+  char* base = reinterpret_cast<char*>(pg) + kHeader;
+  pg->free = nullptr;
+  pg->bump = base;
+  pg->end = base + ((kPage - kHeader) / sz) * sz;
+  pg->used = 0;
+  pg->size = static_cast<uint32_t>(sz);
+  pg->thread_free.store(nullptr, std::memory_order_relaxed);
+  pg->remote_next.store(nullptr, std::memory_order_relaxed);
+  pg->prev = pg->next = nullptr;
+  pg->cls = static_cast<uint8_t>(c);
+  pg->state = kPageCur;
+  pg->heap.store(h, std::memory_order_release);
+  return pg;
+}
+
+// Returns an empty page (used == 0, on no list) to the pool.
+inline void page_retire(Page* pg) {
+  Global& g = global();
+  pg->state = kPageFree;
+  pg->heap.store(nullptr, std::memory_order_relaxed);
+  uintptr_t a = reinterpret_cast<uintptr_t>(pg);
+  std::lock_guard<std::mutex> lk(g.mu);
+  if ((g.resident.size() + 1) * kPage <= kRetain) {
+    g.resident.push_back(a);
+    return;
+  }
+  // The header is rewritten when the page is used again.
+  release_pages(a, kPage);
+  g.released.push_back(a);
+}
+
+inline void avail_push(Heap* h, Page* pg) {
+  pg->state = kPageAvail;
+  pg->prev = nullptr;
+  pg->next = h->avail[pg->cls];
+  if (pg->next) pg->next->prev = pg;
+  h->avail[pg->cls] = pg;
+}
+inline void avail_unlink(Heap* h, Page* pg) {
+  if (pg->prev) {
+    pg->prev->next = pg->next;
+  } else {
+    h->avail[pg->cls] = pg->next;
+  }
+  if (pg->next) pg->next->prev = pg->prev;
+  pg->prev = pg->next = nullptr;
+}
+
+// After objects came back to pg (its free list is not empty): a full page
+// has room again, an empty one that is not current goes to the pool.
+inline void page_returned(Heap* h, Page* pg) {
+  if (pg->state == kPageFull) {
+    avail_push(h, pg);
+  }
+  if (pg->used == 0 && pg->state == kPageAvail) {
+    avail_unlink(h, pg);
+    page_retire(pg);
+  }
+}
+
+// Takes back the objects other threads freed into h's pages.
+inline void drain_remote(Heap* h) {
+  Page* pg = h->remote_pages.exchange(nullptr, std::memory_order_acquire);
+  while (pg) {
+    // The link first: once thread_free is emptied, the page can be pushed
+    // onto the list again.
+    Page* next = pg->remote_next.load(std::memory_order_relaxed);
+    void* list = pg->thread_free.exchange(nullptr, std::memory_order_acquire);
+    uint32_t n = 0;
+    void* last = nullptr;
+    for (void* b = list; b; b = *static_cast<void**>(b)) {
+      last = b;
+      n++;
+    }
+    if (last) {
+      *static_cast<void**>(last) = pg->free;
+      pg->free = list;
+      pg->used -= n;
+      page_returned(h, pg);
+    }
+    pg = next;
+  }
+}
+
+// h's current page for class c has no room.
+inline void* alloc_slow(Heap* h, int c) {
+  drain_remote(h);
+  Page* pg = h->cur[c];
+  if (pg->free == nullptr && pg->bump == pg->end) {
+    if (pg != &g_empty_page) pg->state = kPageFull;
+    Page* next = h->avail[c];
+    if (next) {
+      avail_unlink(h, next);
+    } else {
+      next = page_new(h, c);
+      if (next == nullptr) {
+        h->cur[c] = &g_empty_page;
+        return nullptr;
+      }
+    }
+    next->state = kPageCur;
+    h->cur[c] = next;
+    pg = next;
+  }
+  void* b = pg->free;
+  if (b) {
+    pg->free = *static_cast<void**>(b);
+  } else {
+    b = pg->bump;
+    pg->bump += pg->size;
+  }
+  pg->used++;
+  return b;
+}
+
+// After a local free made pg's free list non-empty.
+inline void free_slow(Heap* h, Page* pg) { page_returned(h, pg); }
+
+// A free from a thread that does not own pg.
+inline void free_remote(Page* pg, void* b) {
+  void* head = pg->thread_free.load(std::memory_order_relaxed);
+  do {
+    *static_cast<void**>(b) = head;
+  } while (!pg->thread_free.compare_exchange_weak(head, b, std::memory_order_release,
+                                                  std::memory_order_relaxed));
+  if (head != nullptr) return;
+  // The first: the owner learns of the page through its heap's list. The
+  // heap outlives every thread (pooled), so it is safe to push to.
+  Heap* h = pg->heap.load(std::memory_order_acquire);
+  Page* top = h->remote_pages.load(std::memory_order_relaxed);
+  do {
+    pg->remote_next.store(top, std::memory_order_relaxed);
+  } while (!h->remote_pages.compare_exchange_weak(top, pg, std::memory_order_release,
+                                                  std::memory_order_relaxed));
+}
+
+// A heap for a new thread: an exited thread's, else a new one. nullptr when
+// the allocator is off.
+inline Heap* heap_acquire() {
+  Global& g = global();
+  std::lock_guard<std::mutex> lk(g.mu);
+  if (!g.tried) reserve(g);
+  if (g.off) return nullptr;
+  if (g.heaps) {
+    Heap* h = g.heaps;
+    g.heaps = h->pool_next;
+    return h;
+  }
+  auto* h = static_cast<Heap*>(std::calloc(1, sizeof(Heap)));
+  if (!h) return nullptr;
+  for (int c = 0; c < kClasses; c++) {
+    h->cur[c] = &g_empty_page;
+    h->avail[c] = nullptr;
+  }
+  return h;
+}
+
+// The thread is exiting: its heap (and its pages) wait for the next thread.
+inline void heap_release(Heap* h) {
+  if (!h) return;
+  Global& g = global();
+  std::lock_guard<std::mutex> lk(g.mu);
+  h->pool_next = g.heaps;
+  g.heaps = h;
+}
+
+#endif
+
+}  // namespace small
+}  // namespace goc_rt

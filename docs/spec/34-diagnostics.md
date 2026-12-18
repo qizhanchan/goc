@@ -535,6 +535,7 @@ async func (a *const App) Serve(req *web.Request, w *web.Response) {
   - `rc.Weak` and `rc.Rc` store the same address, so word scanning cannot distinguish strong from weak: words pointing to a value that still has `rc.Weak` references are not treated as references (otherwise parent weak pointers would be reported as cycles, violating 1.1). When such words are encountered, a note at the end of the report states that cycles through them are not reported.
   - Recorded only when set, zero overhead otherwise; when set, every allocation records a sample, noticeably slowing allocation-heavy programs.
 - `GOCDEBUG=peakheap=<file>` (defaults to `heap-peak.pb` when no filename is given): estimates bytes in use via 9.4 sampling, and whenever usage exceeds the previous peak by 1/16, snapshots the current in-use values per allocation site; on normal process exit, writes the last snapshot as a heap profile (`inuse_objects`, `inuse_space`) and prints peak size, time, and filename to stderr. Because peak is sampled, it may underestimate by up to 1/16.
+- `GOC_SMALLALLOC=0` (read once at startup): heap blocks come from the C library's `malloc` instead of the runtime's small-object allocator (blocks up to 4 KiB with alignment up to 16: per-thread size-class pages, frees from other threads handed back to the owning thread, empty pages beyond 32 MiB returned to the system). For comparing the two, and for tools that observe `malloc` (`malloc_size`, heap checkers). AddressSanitizer builds (`-sanitize=address`) always use `malloc`.
 
 ### 9.10 Overhead Budget
 
