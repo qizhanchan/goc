@@ -2867,6 +2867,67 @@ void goc_rc_release(GocRcBlock* b) {
   }
 }
 
+// ---- Deep drops (Spec16.2.3) -----------------------------------------------
+// The drop helper of a type whose value can hold another of itself (and of a
+// Box of an interface) calls goc_drop_enter first. Its depth on this thread is
+// counted; once the stack is nearly used up, the value's bytes move to a queue
+// (the value is moved out: whatever held it frees its own memory as usual)
+// and the outermost drop of the thread drops the queue's values after its
+// own, last in first out. A list or tree of any depth is dropped in bounded
+// stack; shallower values are dropped exactly as before.
+namespace {
+struct DeferredDrop {
+  DeferredDrop* next;
+  void (*fn)(void*);
+  // the value's bytes follow, 16-aligned
+};
+constexpr int kDropCheckDepth = 64;            // below this, no stack check
+constexpr int kDropMaxDepthUnbounded = 1000;   // stack bounds unknown
+// Whatever the stack: ThreadSanitizer's shadow call stack holds 64K frames,
+// and a level of a deep drop is a few of them.
+constexpr int kDropMaxDepth = 4096;
+constexpr uintptr_t kDropStackReserve = 256 << 10;
+thread_local int g_drop_depth = 0;
+thread_local DeferredDrop* g_drop_queue = nullptr;
+
+bool drop_stack_low() {
+#if defined(__wasm__)
+  return g_drop_depth >= kDropMaxDepthUnbounded;
+#else
+  const char* lo = nullptr;
+  const char* hi = nullptr;
+  if (!goc_rt::thread_stack_bounds(&lo, &hi)) return g_drop_depth >= kDropMaxDepthUnbounded;
+  const char* sp = static_cast<const char*>(__builtin_frame_address(0));
+  if (sp < lo || sp > hi) return g_drop_depth >= kDropMaxDepthUnbounded;
+  return static_cast<uintptr_t>(sp - lo) < kDropStackReserve;
+#endif
+}
+}  // namespace
+
+extern "C" bool goc_drop_enter(void* p, int64_t size, void (*fn)(void*)) {
+  if (g_drop_depth < kDropCheckDepth || (g_drop_depth < kDropMaxDepth && !drop_stack_low())) {
+    g_drop_depth++;
+    return false;
+  }
+  auto* d = static_cast<DeferredDrop*>(goc_alloc(static_cast<goc_int>(sizeof(DeferredDrop) + 16 + size), 16));
+  d->fn = fn;
+  std::memcpy(reinterpret_cast<char*>(d) + ((sizeof(DeferredDrop) + 15) & ~size_t{15}), p, static_cast<size_t>(size));
+  d->next = g_drop_queue;
+  g_drop_queue = d;
+  return true;
+}
+
+extern "C" void goc_drop_leave() {
+  if (--g_drop_depth != 0) return;
+  while (DeferredDrop* d = g_drop_queue) {
+    g_drop_queue = d->next;
+    g_drop_depth = 1;
+    d->fn(reinterpret_cast<char*>(d) + ((sizeof(DeferredDrop) + 15) & ~size_t{15}));
+    g_drop_depth = 0;
+    goc_free(d);
+  }
+}
+
 void* goc_rc_data(GocRcBlock* b) { return b ? b->payload : nullptr; }
 
 goc_int goc_rc_strong_count(GocRcBlock* b) { return b ? b->strong : 0; }

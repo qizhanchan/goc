@@ -31,6 +31,7 @@ type Codegen struct {
 	strConsts      map[string]string // text -> "@.str.N"
 	strCount       int
 	emittedDrops   map[int]bool
+	dropDeepMemo   map[int]bool
 	dropQueue      Vec[int]
 	emittedRetains map[int]bool
 	retainQueue    Vec[int]
@@ -147,6 +148,7 @@ func GenerateLLVMIR(chk *Checker, mir *const MirProgram, debug bool, lines bool)
 		keyFnsDone:     map[int]bool{},
 		srcCache:       map[int]string{},
 		emittedDrops:   map[int]bool{},
+		dropDeepMemo:   map[int]bool{},
 		emittedRetains: map[int]bool{},
 		emittedMaps:    map[int]bool{},
 		emittedKeyHash: map[int]bool{},
@@ -1149,6 +1151,7 @@ func (g *Codegen) emitRuntimeDecls() {
 	g.buf.WriteString("declare ptr @goc_rc_new(ptr, " + g.iw() + ", ptr)\n")
 	g.buf.WriteString("declare void @goc_rc_retain(ptr)\n")
 	g.buf.WriteString("declare void @goc_rc_release(ptr)\n")
+	g.buf.WriteString("declare i1 @goc_drop_enter(ptr, i64, ptr)\ndeclare void @goc_drop_leave()\n")
 	g.buf.WriteString("declare ptr @goc_rc_data(ptr)\n")
 	g.buf.WriteString("declare " + g.iw() + " @goc_rc_strong_count(ptr)\n")
 	g.buf.WriteString("declare ptr @goc_rc_downgrade(ptr)\n")
@@ -2268,10 +2271,94 @@ func (g *Codegen) emitQueuedDrops() {
 	g.dropQueue = Vec[int]{}
 }
 
+// dropEdges: the types whose drop helpers tid's helper calls directly.
+// A Box of an interface or a func drops through a vtable or a closure: no
+// edge known here (the Box's own helper is a check point, dropDeep).
+func (g *Codegen) dropEdges(tid int) Vec[int] {
+	var out Vec[int]
+	u := g.chk.TP.Underlying(tid)
+	k := g.chk.TP.Types[u].Kind
+	if k == TKVec || k == TKList || k == TKCell || k == TKRefCell || k == TKOpt || k == TKArray || k == TKRc {
+		g.addDropEdge(&out, g.chk.TP.Types[u].Elem)
+	} else if k == TKMap {
+		g.addDropEdge(&out, g.chk.TP.Types[u].Key)
+		g.addDropEdge(&out, g.chk.TP.Types[u].Elem)
+	} else if k == TKBox {
+		ek := g.chk.TP.Types[g.chk.TP.Underlying(g.chk.TP.Types[u].Elem)].Kind
+		if ek != TKIface && ek != TKFunc {
+			g.addDropEdge(&out, g.chk.TP.Types[u].Elem)
+		}
+	} else if k == TKStruct {
+		for i := 0; i < len(g.chk.TP.Types[u].Fields); i++ {
+			g.addDropEdge(&out, g.chk.TP.Types[u].Fields[i].Type)
+		}
+	} else if k == TKEnum {
+		for i := 0; i < len(g.chk.TP.Types[u].Variants); i++ {
+			g.addDropEdge(&out, g.chk.TP.Types[u].Variants[i].Payload)
+		}
+	}
+	return out
+}
+
+func (g *Codegen) addDropEdge(out *Vec[int], t int) {
+	if t != TInvalid && t != TVoid && g.chk.TP.Types[t].NeedsDrop {
+		*out = append(*out, t)
+	}
+}
+
+// dropDeep: tid's drop helper counts its depth (goc_drop_enter): a struct
+// or enum whose value can hold another of itself (its helper reaches its
+// own), and a Box of an interface (it can hold anything). Dropping a value
+// nested deeper than the stack holds then goes on from a queue instead of
+// recursing (Spec16.2.3).
+func (g *Codegen) dropDeep(tid int) bool {
+	u := g.chk.TP.Underlying(tid)
+	k := g.chk.TP.Types[u].Kind
+	if k == TKBox {
+		ek := g.chk.TP.Types[g.chk.TP.Underlying(g.chk.TP.Types[u].Elem)].Kind
+		return ek == TKIface
+	}
+	if k != TKStruct && k != TKEnum {
+		return false
+	}
+	if v, ok := g.dropDeepMemo[tid]; ok {
+		return v
+	}
+	seen := map[int]bool{}
+	var work Vec[int] = g.dropEdges(tid)
+	deep := false
+	for len(work) > 0 && !deep {
+		t := work[len(work)-1]
+		work.Truncate(len(work) - 1)
+		if t == tid {
+			deep = true
+		} else if !seen[t] {
+			seen[t] = true
+			e := g.dropEdges(t)
+			for i := 0; i < len(e); i++ {
+				work = append(work, e[i])
+			}
+		}
+	}
+	g.dropDeepMemo[tid] = deep
+	return deep
+}
+
 func (g *Codegen) emitDropHelper(tid int) {
 	u := g.chk.TP.Underlying(tid)
 	llT := g.llvmType(tid)
-	g.buf.WriteString("define internal void @goc_drop_" + strconv.Itoa(tid) + "(ptr %p) {\nentry:\n")
+	name := "@goc_drop_" + strconv.Itoa(tid)
+	if g.dropDeep(tid) {
+		// The helper proper is name.b; name counts the depth around it and,
+		// past what the stack holds, leaves the value (its bytes) to the
+		// outermost drop of the thread (rt_core.cpp goc_drop_enter).
+		g.chk.TP.ComputeLayout(tid)
+		g.buf.WriteString("define internal void " + name + "(ptr %p) {\nentry:\n")
+		g.buf.WriteString("  %q = call i1 @goc_drop_enter(ptr %p, i64 " + strconv.Itoa(g.chk.TP.Types[tid].Size) + ", ptr " + name + ".b)\n")
+		g.buf.WriteString("  br i1 %q, label %done, label %run\nrun:\n  call void " + name + ".b(ptr %p)\n  call void @goc_drop_leave()\n  br label %done\ndone:\n  ret void\n}\n\n")
+		name = name + ".b"
+	}
+	g.buf.WriteString("define internal void " + name + "(ptr %p) {\nentry:\n")
 	if u == TString {
 		g.buf.WriteString("  call void @goc_str_release_i(ptr %p)\n  ret void\n}\n\n")
 		return

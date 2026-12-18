@@ -88,6 +88,8 @@ Libraries retaining closures past the end of a call (`move` callback parameters 
 Among imported C++ types, some cannot be moved bitwise (self-referential `std::string`, `std::mutex`). They are not exceptions, but are kept out:
 non-relocatable types cannot be `move`d, cannot be container elements or type arguments, and can only be constructed in place in local variables or `Box` (`Spec11.1.6`, `Spec32.2.9`).
 
+Destroying a value nested deeper than the thread's stack can recurse (a list or tree of a type that holds `Vec`s, `Box`es or `rc.Rc`s of itself, a `Box` of an interface) relies on it too: once the stack is nearly used up, the implementation relocates the value to a queue instead of destroying it there, and the outermost destruction on that thread destroys the queued values after its own, the last queued first. Destroying a value of any depth thus takes bounded stack; shallower values are destroyed in the order of 2.2, and only those past that depth later than it says.
+
 ### 2.4 `drop` Declarations
 
 `drop (x *T) { … }` declares code that runs first when a value of type `T` is destroyed.
