@@ -1,0 +1,944 @@
+// Big aggregates live in memory, not in SSA values.
+//
+// Codegen gives every value an LLVM SSA name, aggregates included: a struct
+// is copied with `load %T` + `store %T`, returned with `ret %T`, passed as a
+// `%T` argument. For a big aggregate (a decoder with a few KB of arrays)
+// SROA and EarlyCSE split that value into one scalar per element and the
+// optimizer's time grows faster than linearly: a 64 KB struct returned by
+// value took 20 s to optimize (goc-ui media/internal/aac never finished).
+// Clang and rustc never make such values: they copy with memcpy and pass
+// big results and arguments by address.
+//
+// lowerBigAggregates rewrites the finished module the same way, for types of
+// at least bigAggBytes:
+//   - %x = load T, ptr %p        -> memcpy into a private entry slot; %x
+//                                   now names that slot
+//   - store T %x, ptr %q         -> memcpy(%q, slot of %x)
+//   - extractvalue / insertvalue -> getelementptr + load/store (or memcpy)
+//   - an internal function whose result or a parameter is big, and that is
+//     only ever called directly, takes the result's address as a first
+//     parameter (ret void) and big parameters by address; its direct
+//     calls follow.
+// Every slot is a private copy that nothing writes after it is filled, so
+// it stands for the immutable SSA value it replaces. Indirect calls follow
+// the same convention (thunks of function values, method tables), except
+// those codegen marks `ccc`: calls of C function pointers and coroutine
+// ramps. Functions C calls (unsafe.FuncOf, @export: not internal) and
+// coroutines keep their signatures; a big value they need is loaded back
+// from its slot (slow to optimize, but rare).
+package main
+
+import (
+	"os"
+	"strconv"
+	"strings"
+)
+
+// bigAggBytes: the size from which an aggregate is kept in memory.
+// GOC_BIGAGG_BYTES overrides it (tests run the whole suite with 16).
+func bigAggBytes() int {
+	if s := os.Getenv("GOC_BIGAGG_BYTES"); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 256
+}
+
+type baLayout struct {
+	size  int
+	align int
+	ok    bool // false: a type the layout code does not know
+}
+
+type bigAgg struct {
+	threshold int
+	ptrSize   int
+	named     map[string]string // %Name -> type body
+	layouts   map[string]baLayout
+	lowered   map[string]bool // functions whose signature changes
+	slotN     int
+	needMemmove bool
+	// The function being rewritten.
+	addr    map[string]string // SSA value -> its slot (or parameter pointer)
+	typ     map[string]string // SSA value -> its big type
+	uses    map[string]int
+	allocas strings.Builder
+	body    strings.Builder
+}
+
+// lowerBigAggregates: see the file comment. target is the module's target
+// (pointer size).
+func lowerBigAggregates(ir string, target string, cEntries *const map[string]bool) string {
+	if os.Getenv("GOC_BIGAGG") == "0" {
+		return ir
+	}
+	b := bigAgg{
+		threshold: bigAggBytes(),
+		ptrSize:   8,
+		named:     map[string]string{},
+		layouts:   map[string]baLayout{},
+		lowered:   map[string]bool{},
+		addr:      map[string]string{},
+		typ:       map[string]string{},
+		uses:      map[string]int{},
+	}
+	if strings.HasPrefix(target, "wasm32") {
+		b.ptrSize = 4
+	}
+	lines := strings.Split(ir, "\n")
+	for i := 0; i < len(lines); i++ {
+		ln := lines[i]
+		if len(ln) > 0 && ln[0] == '%' {
+			if eq := strings.Index(ln, " = type "); eq > 0 {
+				b.named[ln[:eq]] = strings.TrimSpace(ln[eq+len(" = type "):])
+			}
+		}
+	}
+	// Which functions change signature: internal ones with a big result or
+	// parameter, but not those C calls (unsafe.FuncOf) nor coroutines (a
+	// suspended ramp must not hold its caller's slot).
+	changedAny := false
+	for i := 0; i < len(lines); i++ {
+		if !strings.HasPrefix(lines[i], "define internal ") {
+			continue
+		}
+		h, ok := b.parseDefine(lines[i])
+		if !ok || (*cEntries)[h.name] {
+			continue
+		}
+		big := b.isBig(h.ret)
+		for j := 0; j < len(h.params); j++ {
+			pt, _ := baSplitTypeValue(h.params[j])
+			big = big || b.isBig(pt)
+		}
+		if !big {
+			continue
+		}
+		coro := false
+		for k := i + 1; k < len(lines) && lines[k] != "}"; k++ {
+			if strings.Contains(lines[k], "@llvm.coro.id") {
+				coro = true
+				break
+			}
+		}
+		if !coro {
+			b.lowered[h.name] = true
+		}
+	}
+	var out strings.Builder
+	i := 0
+	for i < len(lines) {
+		ln := lines[i]
+		if !strings.HasPrefix(ln, "define ") || !strings.HasSuffix(ln, "{") {
+			out.WriteString(ln)
+			i++
+			if i < len(lines) {
+				out.WriteString("\n")
+			}
+			continue
+		}
+		start := i
+		i++
+		for i < len(lines) && lines[i] != "}" {
+			i++
+		}
+		body := lines[start+1 : i]
+		if fn, changed := b.lowerFunc(ln, body); changed {
+			out.WriteString(fn)
+			changedAny = true
+		} else {
+			for k := start; k < i; k++ {
+				out.WriteString(lines[k])
+				out.WriteString("\n")
+			}
+		}
+		if i < len(lines) {
+			out.WriteString(lines[i]) // "}"
+			i++
+			if i < len(lines) {
+				out.WriteString("\n")
+			}
+		}
+	}
+	if !changedAny {
+		return ir
+	}
+	if b.needMemmove && !strings.Contains(ir, "declare void @llvm.memmove.p0.p0.i64(") {
+		out.WriteString("\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n")
+	}
+	return out.String()
+}
+
+func baNameByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '$'
+}
+
+// ---- types ----
+
+// baTypeEnd: the end of the LLVM type that starts at s[i] (after spaces).
+func baTypeEnd(s string, i int) int {
+	for i < len(s) && s[i] == ' ' {
+		i++
+	}
+	if i >= len(s) {
+		return i
+	}
+	c := s[i]
+	if c == '{' || c == '[' || c == '<' {
+		d := 0
+		for j := i; j < len(s); j++ {
+			switch s[j] {
+			case '{', '[', '<', '(':
+				d++
+			case '}', ']', '>', ')':
+				d--
+				if d == 0 {
+					return j + 1
+				}
+			}
+		}
+		return len(s)
+	}
+	j := i
+	if c == '%' {
+		j++
+		for j < len(s) && baNameByte(s[j]) {
+			j++
+		}
+		return j
+	}
+	for j < len(s) && (s[j] >= 'a' && s[j] <= 'z' || s[j] >= '0' && s[j] <= '9') {
+		j++
+	}
+	return j
+}
+
+// baSplitTop splits s at commas outside brackets.
+func baSplitTop(s string) Vec[string] {
+	out := Vec[string]{}
+	d := 0
+	st := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '{', '[', '<', '(':
+			d++
+		case '}', ']', '>', ')':
+			d--
+		case ',':
+			if d == 0 {
+				out = append(out, strings.TrimSpace(s[st:i]))
+				st = i + 1
+			}
+		}
+	}
+	if t := strings.TrimSpace(s[st:]); t != "" {
+		out = append(out, t)
+	}
+	return move out
+}
+
+// baSplitTypeValue: "T v" -> T, v (T may hold spaces and brackets).
+func baSplitTypeValue(s string) (string, string) {
+	e := baTypeEnd(s, 0)
+	return strings.TrimSpace(s[:e]), strings.TrimSpace(s[e:])
+}
+
+func (b *bigAgg) layout(t string) baLayout {
+	if l, ok := b.layouts[t]; ok {
+		return l
+	}
+	l := b.computeLayout(t)
+	b.layouts[t] = l
+	return l
+}
+
+func (b *bigAgg) computeLayout(t string) baLayout {
+	if t == "" {
+		return baLayout{size: 0, align: 1, ok: false}
+	}
+	if t[0] == '%' {
+		body, ok := b.named[t]
+		if !ok || body == "opaque" {
+			return baLayout{size: 0, align: 1, ok: false}
+		}
+		return b.layout(body)
+	}
+	if strings.HasPrefix(t, "<{") {
+		size := 0
+		ok := true
+		fs := baSplitTop(t[2 : len(t)-2])
+		for i := 0; i < len(fs); i++ {
+			f := b.layout(fs[i])
+			size += f.size
+			ok = ok && f.ok
+		}
+		return baLayout{size: size, align: 1, ok: ok}
+	}
+	if t[0] == '{' {
+		size, al := 0, 1
+		ok := true
+		fs := baSplitTop(t[1 : len(t)-1])
+		for i := 0; i < len(fs); i++ {
+			f := b.layout(fs[i])
+			size = (size+f.align-1)/f.align*f.align + f.size
+			if f.align > al {
+				al = f.align
+			}
+			ok = ok && f.ok
+		}
+		return baLayout{size: (size + al - 1) / al * al, align: al, ok: ok}
+	}
+	if t[0] == '[' || t[0] == '<' {
+		x := strings.Index(t, " x ")
+		if x < 0 {
+			return baLayout{size: 0, align: 1, ok: false}
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(t[1:x]))
+		if err != nil {
+			return baLayout{size: 0, align: 1, ok: false}
+		}
+		e := b.layout(strings.TrimSpace(t[x+3 : len(t)-1]))
+		if t[0] == '[' {
+			return baLayout{size: n * e.size, align: e.align, ok: e.ok}
+		}
+		// A vector is aligned to its size rounded up to a power of two.
+		sz := n * e.size
+		p := 1
+		for p < sz {
+			p *= 2
+		}
+		return baLayout{size: sz, align: p, ok: e.ok}
+	}
+	switch t {
+	case "ptr":
+		return baLayout{size: b.ptrSize, align: b.ptrSize, ok: true}
+	case "float":
+		return baLayout{size: 4, align: 4, ok: true}
+	case "double":
+		return baLayout{size: 8, align: 8, ok: true}
+	case "half", "bfloat":
+		return baLayout{size: 2, align: 2, ok: true}
+	case "fp128":
+		return baLayout{size: 16, align: 16, ok: true}
+	}
+	if t[0] == 'i' {
+		bits, err := strconv.Atoi(t[1:])
+		if err == nil {
+			switch {
+			case bits <= 8:
+				return baLayout{size: 1, align: 1, ok: true}
+			case bits <= 16:
+				return baLayout{size: 2, align: 2, ok: true}
+			case bits <= 32:
+				return baLayout{size: 4, align: 4, ok: true}
+			case bits <= 64:
+				return baLayout{size: 8, align: 8, ok: true}
+			}
+			return baLayout{size: (bits + 63) / 64 * 8, align: 16, ok: true}
+		}
+	}
+	return baLayout{size: 0, align: 1, ok: false}
+}
+
+func (b *bigAgg) isBig(t string) bool {
+	if t == "" || !(t[0] == '{' || t[0] == '[' || t[0] == '%' || strings.HasPrefix(t, "<{")) {
+		return false
+	}
+	l := b.layout(t)
+	return l.ok && l.size >= b.threshold
+}
+
+// fieldType: the type of field idx of aggregate t, and its GEP index.
+func (b *bigAgg) fieldType(t string, idx int) (string, string) {
+	for len(t) > 0 && t[0] == '%' {
+		t = b.named[t]
+	}
+	if strings.HasPrefix(t, "<{") {
+		return baSplitTop(t[2 : len(t)-2])[idx], "i32 " + strconv.Itoa(idx)
+	}
+	if t[0] == '{' {
+		return baSplitTop(t[1 : len(t)-1])[idx], "i32 " + strconv.Itoa(idx)
+	}
+	x := strings.Index(t, " x ")
+	return strings.TrimSpace(t[x+3 : len(t)-1]), "i64 " + strconv.Itoa(idx)
+}
+
+// ---- functions ----
+
+type baHeader struct {
+	prefix string // "define internal " plus attributes before the result type
+	ret    string
+	name   string
+	params Vec[string]
+	suffix string // after ")", up to and including "{"
+}
+
+func (b *bigAgg) parseDefine(ln string) (baHeader, bool) {
+	at := strings.Index(ln, " @")
+	if at < 0 {
+		return baHeader{}, false
+	}
+	open := strings.Index(ln[at:], "(")
+	if open < 0 {
+		return baHeader{}, false
+	}
+	open += at
+	closeIdx := matchingParen(ln, open)
+	if closeIdx < 0 {
+		return baHeader{}, false
+	}
+	pre := ln[:at]
+	// The result type is the last type in pre: after "define internal"
+	// and any linkage/attribute words.
+	words := "define internal "
+	if !strings.HasPrefix(pre, words) {
+		words = "define "
+	}
+	rest := pre[len(words):]
+	attrs := ""
+	for {
+		sp := strings.Index(rest, " ")
+		if sp < 0 {
+			break
+		}
+		w := rest[:sp]
+		if w == "fastcc" || w == "noundef" || w == "dso_local" || w == "hidden" || w == "zeroext" || w == "signext" {
+			attrs += w + " "
+			rest = rest[sp+1:]
+			continue
+		}
+		break
+	}
+	h := baHeader{
+		prefix: words + attrs,
+		ret:    strings.TrimSpace(rest),
+		name:   ln[at+2 : open],
+		suffix: ln[closeIdx+1:],
+	}
+	if p := strings.TrimSpace(ln[open+1 : closeIdx]); p != "" {
+		h.params = baSplitTop(p)
+	}
+	return move h, true
+}
+
+func (b *bigAgg) slot(t string) string {
+	b.slotN++
+	s := "%ba.s" + strconv.Itoa(b.slotN)
+	al := b.layout(t).align
+	if al < 8 {
+		al = 8
+	}
+	b.allocas.WriteString("  " + s + " = alloca " + t + ", align " + strconv.Itoa(al) + "\n")
+	return s
+}
+
+func (b *bigAgg) tmp() string {
+	b.slotN++
+	return "%ba.t" + strconv.Itoa(b.slotN)
+}
+
+func (b *bigAgg) line(s string) {
+	b.body.WriteString(s)
+	b.body.WriteString("\n")
+}
+
+func (b *bigAgg) memcpy(dst string, src string, n int) {
+	b.line("  call void @llvm.memcpy.p0.p0.i64(ptr " + dst + ", ptr " + src + ", i64 " + strconv.Itoa(n) + ", i1 false)")
+}
+
+func (b *bigAgg) memset0(dst string, n int) {
+	b.line("  call void @llvm.memset.p0.i64(ptr " + dst + ", i8 0, i64 " + strconv.Itoa(n) + ", i1 false)")
+}
+
+// addrOf: where value v of big type t is (a constant gets a slot).
+func (b *bigAgg) addrOf(t string, v string) string {
+	if a, ok := b.addr[v]; ok {
+		return a
+	}
+	s := b.slot(t)
+	if v == "zeroinitializer" || v == "undef" || v == "poison" {
+		h1 := b.layout(t).size
+		b.memset0(s, h1)
+	} else {
+		b.line("  store " + t + " " + v + ", ptr " + s)
+	}
+	return s
+}
+
+// materialize replaces every SSA operand of s that now lives in a slot by
+// a fresh load of it.
+func (b *bigAgg) materialize(s string) string {
+	var out strings.Builder
+	i := 0
+	for i < len(s) {
+		if s[i] != '%' {
+			out.WriteByte(s[i])
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(s) && baNameByte(s[j]) {
+			j++
+		}
+		name := s[i:j]
+		if a, ok := b.addr[name]; ok {
+			t := b.typ[name]
+			v := b.tmp()
+			b.line("  " + v + " = load " + t + ", ptr " + a)
+			out.WriteString(v)
+		} else {
+			out.WriteString(name)
+		}
+		i = j
+	}
+	return out.String()
+}
+
+func (b *bigAgg) usesSlot(s string) bool {
+	if len(b.addr) == 0 {
+		return false
+	}
+	i := 0
+	for i < len(s) {
+		if s[i] != '%' {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(s) && baNameByte(s[j]) {
+			j++
+		}
+		if _, ok := b.addr[s[i:j]]; ok {
+			return true
+		}
+		i = j
+	}
+	return false
+}
+
+func (b *bigAgg) gepTo(t string, base string, idxs []const string) (string, string) {
+	gi := ""
+	ct := t
+	for k := 0; k < len(idxs); k++ {
+		ix, _ := strconv.Atoi(strings.TrimSpace(idxs[k]))
+		nt, g := b.fieldType(ct, ix)
+		ct = strings.TrimSpace(nt)
+		gi += ", " + g
+	}
+	p := b.tmp()
+	b.line("  " + p + " = getelementptr inbounds " + t + ", ptr " + base + ", i32 0" + gi)
+	return p, ct
+}
+
+// lowerFunc rewrites one function; changed is false when nothing in it
+// needs to change.
+func (b *bigAgg) lowerFunc(hdrLine string, body []const string) (string, bool) {
+	h, ok := b.parseDefine(hdrLine)
+	if !ok {
+		return "", false
+	}
+	lowered := b.lowered[h.name]
+	retBig := lowered && b.isBig(h.ret)
+	// Quick check: anything to do?
+	if !lowered && !b.bodyNeedsLowering(body) {
+		return "", false
+	}
+	b.addr = map[string]string{}
+	b.typ = map[string]string{}
+	b.uses = map[string]int{}
+	b.allocas = strings.Builder{}
+	b.body = strings.Builder{}
+	for i := 0; i < len(body); i++ {
+		baCountUses(body[i], &b.uses)
+	}
+	hdr := hdrLine
+	if lowered {
+		ps := Vec[string]{}
+		if retBig {
+			ps = append(ps, "ptr noalias %ba.ret")
+		}
+		for i := 0; i < len(h.params); i++ {
+			pt, pv := baSplitTypeValue(h.params[i])
+			if b.isBig(pt) {
+				// Parameter attributes come between the type and the name.
+				nm := pv
+				if sp := strings.LastIndex(pv, " "); sp >= 0 {
+					nm = pv[sp+1:]
+				}
+				ps = append(ps, "ptr noalias readonly "+nm)
+				b.addr[nm] = nm
+				b.typ[nm] = pt
+			} else {
+				ps = append(ps, h.params[i])
+			}
+		}
+		ret := h.ret
+		if retBig {
+			ret = "void"
+		}
+		hdr = h.prefix + ret + " @" + h.name + "(" + strings.Join(ps[:], ", ") + ")" + h.suffix
+	}
+	for i := 0; i < len(body); i++ {
+		// A big load whose only use is the store right after it is one
+		// copy, with no slot between.
+		if i+1 < len(body) && b.fuseLoadStore(body[i], body[i+1]) {
+			i++
+			continue
+		}
+		b.lowerLine(body[i], retBig)
+	}
+	// Slots go to the top of the entry block.
+	var res strings.Builder
+	res.WriteString(hdr)
+	res.WriteString("\n")
+	text := b.body.String()
+	if nl := strings.Index(text, "\n"); nl >= 0 && strings.HasSuffix(strings.TrimSpace(text[:nl]), ":") && !strings.HasPrefix(text, " ") {
+		res.WriteString(text[:nl+1])
+		res.WriteString(b.allocas.String())
+		res.WriteString(text[nl+1:])
+	} else {
+		res.WriteString(b.allocas.String())
+		res.WriteString(text)
+	}
+	return res.String(), true
+}
+
+// bodyNeedsLowering: a big load/store/aggregate op, or a direct call of a
+// lowered function.
+func (b *bigAgg) bodyNeedsLowering(body []const string) bool {
+	for i := 0; i < len(body); i++ {
+		ln := body[i]
+		if k := strings.Index(ln, " = load "); k >= 0 {
+			t, _ := baSplitTypeValue(ln[k+len(" = load "):])
+			if b.isBig(t) {
+				return true
+			}
+		}
+		if k := strings.Index(ln, "store "); k >= 0 && strings.TrimSpace(ln[:k]) == "" {
+			t, _ := baSplitTypeValue(ln[k+len("store "):])
+			if b.isBig(t) {
+				return true
+			}
+		}
+		for _, op := range []const string{" = extractvalue ", " = insertvalue "} {
+			if k := strings.Index(ln, op); k >= 0 {
+				t, _ := baSplitTypeValue(ln[k+len(op):])
+				if b.isBig(t) {
+					return true
+				}
+			}
+		}
+		if strings.Contains(ln, "call ") {
+			rhs := ln
+			if eq := strings.Index(ln, " = "); eq >= 0 {
+				rhs = ln[eq+3:]
+			}
+			if c, ok := baParseCall(strings.TrimSpace(rhs)); ok && b.callLowered(&c) {
+				return true
+			}
+		}
+
+	}
+	return false
+}
+
+func baCountUses(s string, uses *map[string]int) {
+	i := 0
+	for i < len(s) {
+		if s[i] != '%' {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(s) && baNameByte(s[j]) {
+			j++
+		}
+		(*uses)[s[i:j]] = (*uses)[s[i:j]] + 1
+		i = j
+	}
+}
+
+// fuseLoadStore: `%x = load T, ptr %p` then `store T %x, ptr %q`, %x used
+// nowhere else, T big -> one memmove (the two places may be the same).
+func (b *bigAgg) fuseLoadStore(l1 string, l2 string) bool {
+	k := strings.Index(l1, " = load ")
+	if k < 0 || strings.Contains(l1, "load volatile") || strings.Contains(l1, "load atomic") {
+		return false
+	}
+	x := strings.TrimSpace(l1[:k])
+	if !strings.HasPrefix(x, "%") || b.uses[x] != 2 {
+		return false
+	}
+	t, rest := baSplitTypeValue(l1[k+len(" = load "):])
+	if !b.isBig(t) {
+		return false
+	}
+	st := strings.TrimSpace(l2)
+	if k2 := strings.LastIndex(st, ", !dbg !"); k2 >= 0 {
+		st = st[:k2]
+	}
+	want := "store " + t + " " + x + ", ptr "
+	if !strings.HasPrefix(st, want) {
+		return false
+	}
+	q := strings.TrimSpace(st[len(want):])
+	if c := strings.Index(q, ","); c >= 0 {
+		q = q[:c]
+	}
+	ps := baSplitTop(strings.TrimPrefix(rest, ","))
+	_, p := baSplitTypeValue(ps[0])
+	if c := strings.Index(p, ","); c >= 0 {
+		p = p[:c]
+	}
+	n := b.layout(t).size
+	b.line("  call void @llvm.memmove.p0.p0.i64(ptr " + q + ", ptr " + p + ", i64 " + strconv.Itoa(n) + ", i1 false)")
+	b.needMemmove = true
+	return true
+}
+
+func (b *bigAgg) lowerLine(raw string, retBig bool) {
+	s := raw
+	dbg := ""
+	if k := strings.LastIndex(s, ", !dbg !"); k >= 0 {
+		dbg = s[k:]
+		s = s[:k]
+	}
+	st := strings.TrimSpace(s)
+	lhs := ""
+	rhs := st
+	if strings.HasPrefix(st, "%") {
+		if eq := strings.Index(st, " = "); eq > 0 {
+			lhs = st[:eq]
+			rhs = st[eq+3:]
+		}
+	}
+	switch {
+	case lhs != "" && strings.HasPrefix(rhs, "load ") && !strings.HasPrefix(rhs, "load volatile") && !strings.HasPrefix(rhs, "load atomic"):
+		t, rest := baSplitTypeValue(rhs[len("load "):])
+		if b.isBig(t) {
+			ps := baSplitTop(strings.TrimPrefix(rest, ","))
+			_, p := baSplitTypeValue(ps[0])
+			sl := b.slot(t)
+			h2 := b.layout(t).size
+			b.memcpy(sl, p, h2)
+			b.addr[lhs] = sl
+			b.typ[lhs] = t
+			return
+		}
+	case lhs == "" && strings.HasPrefix(rhs, "store ") && !strings.HasPrefix(rhs, "store volatile") && !strings.HasPrefix(rhs, "store atomic"):
+		t, rest := baSplitTypeValue(rhs[len("store "):])
+		if b.isBig(t) {
+			ps := baSplitTop(rest)
+			v := ps[0]
+			_, p := baSplitTypeValue(ps[1])
+			if v == "zeroinitializer" {
+				h3 := b.layout(t).size
+				b.memset0(p, h3)
+			} else if v != "undef" && v != "poison" {
+				h4 := b.addrOf(t, v)
+				h5 := b.layout(t).size
+				b.memcpy(p, h4, h5)
+			}
+			return
+		}
+	case lhs != "" && strings.HasPrefix(rhs, "extractvalue "):
+		t, rest := baSplitTypeValue(rhs[len("extractvalue "):])
+		ps := baSplitTop(rest)
+		v := ps[0]
+		_, inSlot := b.addr[v]
+		if b.isBig(t) || inSlot {
+			if !b.isBig(t) {
+				t = b.typ[v]
+			}
+			h6 := b.addrOf(t, v)
+			p, et := b.gepTo(t, h6, ps[1:])
+			if b.isBig(et) {
+				b.addr[lhs] = p
+				b.typ[lhs] = et
+			} else {
+				b.line("  " + lhs + " = load " + et + ", ptr " + p + dbg)
+			}
+			return
+		}
+	case lhs != "" && strings.HasPrefix(rhs, "insertvalue "):
+		t, rest := baSplitTypeValue(rhs[len("insertvalue "):])
+		if b.isBig(t) {
+			ps := baSplitTop(rest)
+			v := ps[0]
+			et, ev := baSplitTypeValue(ps[1])
+			var sl string
+			if a, ok := b.addr[v]; ok && b.uses[v] == 2 && strings.HasPrefix(a, "%ba.s") {
+				sl = a // its only use: build in place
+			} else {
+				sl = b.slot(t)
+				if v == "zeroinitializer" {
+					h7 := b.layout(t).size
+					b.memset0(sl, h7)
+				} else if v != "undef" && v != "poison" {
+					h8 := b.addrOf(t, v)
+					h9 := b.layout(t).size
+					b.memcpy(sl, h8, h9)
+				}
+			}
+			p, _ := b.gepTo(t, sl, ps[2:])
+			if b.isBig(et) {
+				if ev == "zeroinitializer" {
+					h10 := b.layout(et).size
+					b.memset0(p, h10)
+				} else if ev != "undef" && ev != "poison" {
+					h11 := b.addrOf(et, ev)
+					h12 := b.layout(et).size
+					b.memcpy(p, h11, h12)
+				}
+			} else {
+				if b.usesSlot(ev) {
+					ev = b.materialize(ev)
+				}
+				b.line("  store " + et + " " + ev + ", ptr " + p)
+			}
+			b.addr[lhs] = sl
+			b.typ[lhs] = t
+			return
+		}
+	case lhs == "" && strings.HasPrefix(rhs, "ret ") && retBig:
+		t, v := baSplitTypeValue(rhs[len("ret "):])
+		if v == "zeroinitializer" {
+			h13 := b.layout(t).size
+			b.memset0("%ba.ret", h13)
+		} else if v != "undef" && v != "poison" {
+			h14 := b.addrOf(t, v)
+			h15 := b.layout(t).size
+			b.memcpy("%ba.ret", h14, h15)
+		}
+		b.line("  ret void" + dbg)
+		return
+	}
+	if strings.Contains(rhs, "call ") && b.lowerCall(lhs, rhs, dbg) {
+		return
+	}
+	if b.usesSlot(s) {
+		m := b.materialize(s)
+		b.line(m + dbg)
+		return
+	}
+	b.line(raw)
+}
+
+type baCall struct {
+	head   string // "call ", "tail call " …
+	attrs  string // calling convention and return attributes
+	ret    string
+	callee string // @name or %value
+	args   Vec[string]
+	tail   string // after ")"
+	ccc    bool
+}
+
+// parseCall takes apart the right side of a call instruction.
+func baParseCall(rhs string) (baCall, bool) {
+	ci := strings.Index(rhs, "call ")
+	if ci < 0 {
+		return baCall{}, false
+	}
+	c := baCall{head: rhs[:ci+len("call ")]}
+	rest := rhs[ci+len("call "):]
+	for {
+		sp := strings.Index(rest, " ")
+		if sp < 0 {
+			return baCall{}, false
+		}
+		w := rest[:sp]
+		if w == "fastcc" || w == "ccc" || w == "noundef" || w == "zeroext" || w == "signext" || w == "noalias" {
+			c.attrs += w + " "
+			c.ccc = c.ccc || w == "ccc"
+			rest = rest[sp+1:]
+			continue
+		}
+		break
+	}
+	te := baTypeEnd(rest, 0)
+	c.ret = strings.TrimSpace(rest[:te])
+	after := strings.TrimSpace(rest[te:])
+	if !strings.HasPrefix(after, "@") && !strings.HasPrefix(after, "%") {
+		return baCall{}, false
+	}
+	open := strings.Index(after, "(")
+	if open < 0 {
+		return baCall{}, false
+	}
+	c.callee = after[:open]
+	closeIdx := matchingParen(after, open)
+	if closeIdx < 0 {
+		return baCall{}, false
+	}
+	c.tail = after[closeIdx+1:]
+	if a := strings.TrimSpace(after[open+1 : closeIdx]); a != "" {
+		c.args = baSplitTop(a)
+	}
+	return move c, true
+}
+
+// callLowered: the call follows the in-memory convention for big values —
+// a direct call of a lowered function, or an indirect goc call (not ccc)
+// with a big result or argument.
+func (b *bigAgg) callLowered(c *const baCall) bool {
+	if strings.HasPrefix(c.callee, "@") {
+		return b.lowered[c.callee[1:]]
+	}
+	if c.ccc {
+		return false
+	}
+	if b.isBig(c.ret) {
+		return true
+	}
+	for i := 0; i < len(c.args); i++ {
+		at, _ := baSplitTypeValue(c.args[i])
+		if b.isBig(at) {
+			return true
+		}
+	}
+	return false
+}
+
+// lowerCall rewrites a call that follows the in-memory convention.
+func (b *bigAgg) lowerCall(lhs string, rhs string, dbg string) bool {
+	c, ok := baParseCall(rhs)
+	if !ok || !b.callLowered(&c) {
+		return false
+	}
+	head, attrs, t, tail := c.head, c.attrs, c.ret, c.tail
+	name := c.callee
+	args := move c.args
+	nargs := Vec[string]{}
+	for i := 0; i < len(args); i++ {
+		at, av := baSplitTypeValue(args[i])
+		if b.isBig(at) {
+			nargs = append(nargs, "ptr "+b.addrOf(at, av))
+		} else {
+			if b.usesSlot(av) {
+				av = b.materialize(av)
+			}
+			nargs = append(nargs, at+" "+av)
+		}
+	}
+	if b.isBig(t) {
+		sl := b.slot(t)
+		all := Vec[string]{"ptr " + sl}
+		for i := 0; i < len(nargs); i++ {
+			all = append(all, nargs[i])
+		}
+		b.line("  " + head + attrs + "void " + name + "(" + strings.Join(all[:], ", ") + ")" + tail + dbg)
+		if lhs != "" {
+			b.addr[lhs] = sl
+			b.typ[lhs] = t
+		}
+	} else {
+		pre := ""
+		if lhs != "" {
+			pre = lhs + " = "
+		}
+		b.line("  " + pre + head + attrs + t + " " + name + "(" + strings.Join(nargs[:], ", ") + ")" + tail + dbg)
+	}
+	return true
+}
