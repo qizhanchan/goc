@@ -72,6 +72,11 @@ type LocalInfo struct {
 	Closure   int  // 1 + the ClosureID of the literal `f := func…` binds (19 2.4); 0: none
 	// Referenced: an identifier (or a closure's capture) names it.
 	Referenced bool
+	// Refs: identifiers that name it; StoreRefs: those that are only the
+	// target of an assignment, ++ or -- (x = e, x.f = e, x[i]++ of what x
+	// owns): Refs == StoreRefs > 0 means it is changed and never read.
+	Refs      int
+	StoreRefs int
 	// ReadOnlyBind: the payload v of `switch v := e.(type)` on an enum
 	// value (not a pointer, not consumed): a read-only place (08 2.9).
 	ReadOnlyBind bool
@@ -4963,6 +4968,7 @@ func (c *Checker) checkStmt(sid int) {
 		}
 		c.checkConstAssign(c.Prog.Tree.Stmts[sid].X)
 		c.markWritten(c.Prog.Tree.Stmts[sid].X)
+		c.countStore(c.Prog.Tree.Stmts[sid].X)
 	case StDefer:
 		dx := c.Prog.Tree.Stmts[sid].X
 		if dx != NoNode && c.Prog.Tree.Exprs[c.stripParens(dx)].Kind == ExAwait {
@@ -5370,6 +5376,7 @@ func (c *Checker) checkAssignStmt(sid int) {
 			c.assigningWhole = true
 			c.markWritten(lhsID)
 			c.assigningWhole = false
+			c.countStore(lhsID)
 			// Reassignment invalidates narrowing on this path
 			if lpk != "" && !wasNarrowed {
 				c.clearNarrowed(lpk)
@@ -5429,6 +5436,7 @@ func (c *Checker) assignFromMulti(lhsID int, t int, rhsID int) {
 	c.assigningWhole = true
 	c.markWritten(lhsID)
 	c.assigningWhole = false
+	c.countStore(lhsID)
 	if lpk != "" {
 		c.clearNarrowed(lpk)
 	}
@@ -5634,7 +5642,7 @@ func (c *Checker) checkConstIfStmt(sid int) {
 		return
 	}
 	if cv.Kind != CKBool {
-		c.errorAt(c.Prog.Tree.Exprs[cond].Span, "const if condition is not constant")
+		c.errorAt(c.Prog.Tree.Exprs[cond].Span, "const if condition is not constant: const if keeps or drops code when compiling, so it needs a constant (a const, meta.Kind[T]() == ...); for a value known only when running, write if")
 		c.ConstChoice[constChoiceKey(c.curFunc, sid)] = -1
 		return
 	}
@@ -6271,6 +6279,14 @@ func (c *Checker) checkSwitchStmt(sid int) {
 			c.checkStmt(c.Prog.Tree.Stmts[sid].Cases[ci].Body[bi])
 		}
 		if key := c.subKey(c.curFunc, sid, ci); isTypeSw {
+			if lid, ok := c.CaseBindLocal[key]; ok && c.ConsumingEnumSwitch(c.curFunc, sid) {
+				var li *const LocalInfo = &c.Funcs[c.curFunc].Locals[lid]
+				if li.StoreRefs > 0 && li.Refs == li.StoreRefs {
+					// Go's copy semantics, but nearly always a mistake: the
+					// changes go with the branch's copy (goc-ui typesetting).
+					c.warnAt(c.Prog.Tree.Stmts[sid].Cases[ci].Span, "`"+li.Name+"` is changed but never read: a switch that consumes its operand binds a copy of the payload, dropped at the end of the case; to change the enum e in place, switch on a pointer to it: switch "+li.Name+" := (&e).(type)")
+				}
+			}
 			if wt, whole := c.CaseBindWhole[key]; whole && c.TP.Types[c.TP.Underlying(wt)].Kind == TKEnum && !c.Funcs[c.curFunc].Locals[c.CaseBindLocal[key]].Referenced {
 				// The branch never names v: it takes nothing, and the
 				// switched enum stays whole (e is still usable there).
@@ -6580,6 +6596,7 @@ func (c *Checker) checkIdentExpr(eid int, expected int) int {
 			}
 			c.setRes(eid, ExprResolution{Kind: ResLocal, Type: lt, TargetID: lid, Narrowed: narrowed})
 			c.Funcs[c.curFunc].Locals[lid].Referenced = true
+			c.Funcs[c.curFunc].Locals[lid].Refs++
 			if c.selInner != eid && c.Funcs[c.curFunc].Locals[lid].IsCapture {
 				c.noteCaptureUse(lid, Vec[int]{}, true)
 			}
@@ -8946,6 +8963,19 @@ func (c *Checker) checkCompLitExpr(eid int, expected int) int {
 				c.checkExpr(elt, vt)
 				c.errorAt(c.Prog.Tree.Exprs[elt].Span, "missing key in map literal")
 			}
+		}
+	} else if nA > 0 && (tk == TKBuiltin || tk == TKPtr || tk == TKUnsafePtr || tk == TKFunc || tk == TKIface || tk == TKRc || tk == TKWeak || tk == TKOpt || tk == TKTuple) {
+		// An int, a string, a pointer... has no literal with elements: an
+		// elided `{…}` element of such a type (`[][2]int{{{1, 2}}}`) is
+		// this error, not a zero value that drops them. An empty `T{}`
+		// stays the zero value (`unsafe.Ptr[T]{}`, a null pointer).
+		what := "composite literal of type " + c.TP.TypeName(tid)
+		if tyNode == NoNode {
+			what = "{…} for an element of type " + c.TP.TypeName(tid)
+		}
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "invalid "+what+": a literal {…} makes a struct, an array, a slice, a Vec or a map")
+		for i := 0; i < nA; i++ {
+			c.checkExpr(c.Prog.Tree.Exprs[eid].Args[i], TInvalid)
 		}
 	}
 	c.setRes(eid, ExprResolution{Kind: ResNone, Type: tid})
@@ -13315,6 +13345,43 @@ func (c *const Checker) nilNarrows(cond int, when bool) Vec[string] {
 		}
 	}
 	return out
+}
+
+// countStore: the assignment target x is (a part of) a local's own value,
+// reached through fields, array and Vec elements and map entries, not
+// through a pointer, a view or a shared handle: one of its Refs is then
+// only a store (LocalInfo.StoreRefs).
+func (c *Checker) countStore(x int) {
+	for depth := 0; x != NoNode && depth < 64; depth++ {
+		k := c.Prog.Tree.Exprs[x].Kind
+		if k == ExParen {
+			x = c.Prog.Tree.Exprs[x].X
+			continue
+		}
+		if k == ExSelector || k == ExIndex {
+			bx := c.Prog.Tree.Exprs[x].X
+			bt := c.getRes(bx).Type
+			if bt <= TInvalid {
+				return
+			}
+			bk := c.TP.Types[c.TP.Underlying(bt)].Kind
+			if k == ExSelector && bk != TKStruct {
+				return
+			}
+			if k == ExIndex && bk != TKArray && bk != TKVec && bk != TKMap {
+				return
+			}
+			x = bx
+			continue
+		}
+		if k == ExIdent && c.curFunc >= 0 {
+			r := c.getRes(x)
+			if r.Kind == ResLocal && r.TargetID >= 0 && r.TargetID < len(c.Funcs[c.curFunc].Locals) {
+				c.Funcs[c.curFunc].Locals[r.TargetID].StoreRefs++
+			}
+		}
+		return
+	}
 }
 
 // bindWholeTypeSwitch binds `v` of `switch v := x.(type)` in a default
