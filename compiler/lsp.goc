@@ -8,8 +8,12 @@
 // cached per package. Requests read the index: when the buffer no longer
 // checks (a syntax error half-way through an edit), the last good index
 // answers, its positions mapped line by line onto the buffer as it is.
-// Edits that arrive together are checked once (the check waits until no
-// further message is already buffered).
+//
+// Threads (lsp_sched.goc): one reads messages, two check packages, and the
+// main one owns the server's state and answers. A request whose package is
+// being checked waits for it without holding up the others; going to a
+// definition does not wait at all while the last index still knows the
+// name under the cursor.
 //
 // Features (lsp_features.goc): diagnostics (errors, warnings, goc vet),
 // hover, definition, type definition, implementation, references,
@@ -76,7 +80,21 @@ type lspFolder struct {
 	Uri string `json:"uri"`
 }
 
+type lspDynamic struct {
+	DynamicRegistration bool `json:"dynamicRegistration"`
+}
+
+type lspWorkspaceCaps struct {
+	DidChangeWatchedFiles lspDynamic `json:"didChangeWatchedFiles"`
+}
+
+type lspClientCaps struct {
+	Workspace lspWorkspaceCaps `json:"workspace"`
+}
+
 type lspParams struct {
+	Id               ?json.RawMessage     `json:"id"` // $/cancelRequest
+	Capabilities     lspClientCaps        `json:"capabilities"`
 	TextDocument     lspDocument          `json:"textDocument"`
 	Position         lspPosition          `json:"position"`
 	ContentChanges   Vec[lspChange]      `json:"contentChanges"`
@@ -117,82 +135,37 @@ type lspServer struct {
 	// Open buffers: absolute paths and their texts (parallel; few entries).
 	paths   Vec[string]
 	texts   Vec[string]
-	in      stdinReader
-	pending string
 	// Checked packages, by lspServer.indexKey.
 	indexes Vec[lspIndex]
-	// Packages to check again before the next request or idle moment.
-	dirty map[string]bool
+	// The index slot requests read instead of their package's own, -1 for
+	// none: set while one is answered before its package is checked.
+	pick int
 	// Files with diagnostics published, by package key: cleared when a
 	// later check finds nothing there.
 	published map[string]string
 	// Workspace symbols: parsed declarations per file (lsp_features.goc).
-	ws lspWorkspace
+	ws    lspWorkspace
+	sched lspSched
+	// References: a module's directories holding .goc files, and which of
+	// them import a package (lsp_features.goc importers); dropped when a
+	// .goc file or goc.mod changes.
+	modDirs   map[string]Vec[string]
+	importing map[string]Vec[string]
+	// The client reports file changes when asked to.
+	canWatch bool
 }
 
-func runLsp(stdRoot string) int {
-	s := lspServer{stdRoot: stdRoot, in: newStdinReader(), dirty: map[string]bool{}, published: map[string]string{},
-		ws: newLspWorkspace()}
-	if err := s.in.Check(); err != nil {
-		fmt.Fprintln(&os.Stderr(), "goc lsp:", err.Error())
-		return 1
-	}
-	running := true
-	for running {
-		// Check what changed once nothing more is waiting: a burst of
-		// edits costs one check.
-		if !lspHasMessage(s.pending) {
-			s.flush()
-		}
-		body, ok := s.readMessage()
-		if !ok {
-			break
-		}
-		var msg lspMessage
-		if err := json.Unmarshal(body, &msg); err != nil {
-			// Answer a request whose params do not decode, so the client
-			// does not wait for it; JSON that does not parse gets a parse
-			// error with a null id (JSON-RPC 2.0).
-			var env lspEnvelope
-			if eerr := json.Unmarshal(body, &env); eerr != nil {
-				lspSend("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}")
-			} else if id, ok := idText(&env.Id); ok {
-				lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":-32602,\"message\":\"invalid params\"}}")
-			}
-			continue
-		}
-		if msg.Method == "exit" {
-			running = false
-		} else {
-			s.handle(&msg)
-		}
-	}
-	return 0
-}
-
-// lspHasMessage: a whole message is already buffered.
-func lspHasMessage(pending string) bool {
-	h := strings.Index(pending, "\r\n\r\n")
-	if h < 0 {
-		return false
-	}
-	for _, line := range strings.Split(pending[:h], "\r\n") {
-		if strings.HasPrefix(strings.ToLower(line), "content-length:") {
-			v, err := strconv.Atoi(strings.TrimSpace(line[len("content-length:"):]))
-			if err != nil {
-				return true
-			}
-			return len(pending)-h-4 >= v
-		}
-	}
-	return true
+// lspReader reads the client's messages from standard input.
+type lspReader struct {
+	in      stdinReader
+	pending string
 }
 
 // readMessage returns the next message body (Content-Length framing). The
 // header block and the body are bounded (lspMaxHeader, lspMaxBody), and the
 // body is read into one buffer of its declared size: a large message costs
 // one copy, not one per chunk.
-func (s *lspServer) readMessage() (Vec[byte], bool) {
+func (s *lspReader) readMessage() (Vec[byte], bool) {
 	buf := make(Vec[byte], 65536)
 	for {
 		hdrEnd := strings.Index(s.pending, "\r\n\r\n")
@@ -583,28 +556,6 @@ func lspKeyDir(key string) string {
 	return key[:len(key)-2]
 }
 
-// markDirty schedules a check of the packages a file is in.
-func (s *lspServer) markDirty(path string) {
-	if !strings.HasSuffix(path, ".goc") {
-		return
-	}
-	s.dirty[lspIndexKey(path)] = true
-	// A non-test file is in the test package too, when it was checked.
-	if !strings.HasSuffix(path, "_test.goc") {
-		tk := filepath.Dir(path) + "|t"
-		if s.findIndex(tk) >= 0 {
-			s.dirty[tk] = true
-		}
-	}
-	// Packages that load this file's package: their index has its
-	// declarations.
-	for i := 0; i < len(s.indexes); i++ {
-		if s.indexes[i].Key != lspIndexKey(path) && s.indexes[i].fileOf(path) >= 0 {
-			s.dirty[s.indexes[i].Key] = true
-		}
-	}
-}
-
 func (s *const lspServer) findIndex(key string) int {
 	for i := 0; i < len(s.indexes); i++ {
 		if s.indexes[i].Key == key {
@@ -621,59 +572,20 @@ func (s *lspServer) storeIndex(move idx lspIndex) int {
 			return i
 		}
 	}
-	// A handful of packages stay checked; the oldest goes first.
-	if len(s.indexes) >= 16 {
-		s.indexes.Remove(0)
+	// A handful of packages stay checked; the oldest without an open file
+	// goes first.
+	if len(s.indexes) >= lspMaxIndexes {
+		out := 0
+		for i := 0; i < len(s.indexes); i++ {
+			if !s.hasOpen(s.indexes[i].Key) {
+				out = i
+				break
+			}
+		}
+		s.indexes.Remove(out)
 	}
 	s.indexes = append(s.indexes, move idx)
 	return len(s.indexes) - 1
-}
-
-// flush checks every package an edit touched.
-func (s *lspServer) flush() {
-	for len(s.dirty) > 0 {
-		key := ""
-		for k := range s.dirty {
-			key = k
-			break
-		}
-		s.check(key)
-	}
-}
-
-// check loads, checks and indexes one package and publishes its
-// diagnostics. A package that does not parse keeps its last index.
-func (s *lspServer) check(key string) {
-	delete(s.dirty, key)
-	dir := lspKeyDir(key)
-	test := strings.HasSuffix(key, "|t")
-	prog := LoadProgramOverlay(dir, s.stdRoot, test, s.overlay())
-	errs := Vec[string]{}
-	warns := Vec[string]{}
-	own := Vec[string]{}
-	if prog.MainPkg >= 0 && prog.MainPkg < len(prog.Packages) {
-		for i := 0; i < len(prog.Packages[prog.MainPkg].FileIDs); i++ {
-			own = append(own, prog.Tree.Files[prog.Packages[prog.MainPkg].FileIDs[i]].Path)
-		}
-	}
-	for _, e := range prog.Errors {
-		errs = append(errs, e)
-	}
-	if len(prog.Errors) == 0 {
-		chk := CheckProgram(&prog)
-		mir := BuildMir(&chk)
-		CheckBorrows(&chk, &mir)
-		for _, e := range chk.Errors {
-			errs = append(errs, e)
-		}
-		for _, w := range chk.Warnings {
-			warns = append(warns, w)
-		}
-		ov := s.overlay()
-		idx := lspBuildIndex(&chk, key, &ov, s.stdRoot)
-		s.storeIndex(move idx)
-	}
-	s.publish(key, dir, &own, &errs, &warns)
 }
 
 // lspDiagJSON is one diagnostic at a compiler position.
@@ -687,7 +599,8 @@ func lspDiagJSON(text string, line int, col int, severity int, source string, ms
 // publish sends the diagnostics of every file of the package: its own
 // files (vet runs on the open ones), any file of its directory an error
 // names, and those published before (now empty, so cleared).
-func (s *lspServer) publish(key string, dir string, own *const Vec[string], errs *const Vec[string], warns *const Vec[string]) {
+func (s *lspServer) publish(key string, own *const Vec[string], errs *const Vec[string], warns *const Vec[string]) {
+	dir := lspKeyDir(key)
 	files := Vec[string]{}
 	seen := map[string]bool{}
 	for _, p := range *own {
@@ -711,59 +624,65 @@ func (s *lspServer) publish(key string, dir string, own *const Vec[string], errs
 	}
 	now := ""
 	for _, path := range files {
-		text := s.source(path)
-		b := lspList{}
-		for _, e := range *errs {
-			file, line, col, msg, ok := splitDiag(e)
-			if !ok {
-				// A load error with no position: on the first line of the
-				// file it names.
-				if strings.HasPrefix(e, path+":") {
-					b.add(lspDiagJSON(text, 1, 1, 1, "goc", strings.TrimSpace(e[len(path)+1:])))
-				}
-				continue
-			}
-			if file == path {
-				b.add(lspDiagJSON(text, line, col, 1, "goc", msg))
-			}
-		}
-		for _, w := range *warns {
-			file, line, col, msg, ok := splitDiag(w)
-			if ok && file == path {
-				b.add(lspDiagJSON(text, line, col, 2, "goc", strings.TrimPrefix(msg, "warning: ")))
-			}
-		}
-		if s.isOpen(path) {
-			for _, v := range Vet(text) {
-				ls := lspLineStart(text, v.Line-1)
-				if ls < 0 {
-					continue
-				}
-				le := lspLineEnd(text, ls)
-				a := ls
-				for a < le && (text[a] == ' ' || text[a] == '\t') {
-					a++
-				}
-				b.add("{\"range\":" + lspRangeJSON(text, a, le) + ",\"severity\":2,\"source\":\"goc vet\",\"message\":" + lspQuote(v.Message) + "}")
-			}
-		}
-		if b.n > 0 {
+		if s.publishFile(path, errs, warns) > 0 {
 			now += path + "\n"
 		}
-		lspSend("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":" +
-			lspQuote(pathToURI(path)) + ",\"diagnostics\":" + b.json() + "}}")
 	}
 	s.published[key] = now
 }
 
-// indexFor is the index slot of the package a file is in, checked first
-// when an edit is pending; -1 when it never checked.
-func (s *lspServer) indexFor(path string) int {
-	key := lspIndexKey(path)
-	if s.dirty[key] || s.findIndex(key) < 0 {
-		s.check(key)
+// publishFile sends one file's diagnostics out of its package's, and
+// returns how many there are.
+func (s *const lspServer) publishFile(path string, errs *const Vec[string], warns *const Vec[string]) int {
+	text := s.source(path)
+	b := lspList{}
+	for _, e := range *errs {
+		file, line, col, msg, ok := splitDiag(e)
+		if !ok {
+			// A load error with no position: on the first line of the
+			// file it names.
+			if strings.HasPrefix(e, path+":") {
+				b.add(lspDiagJSON(text, 1, 1, 1, "goc", strings.TrimSpace(e[len(path)+1:])))
+			}
+			continue
+		}
+		if file == path {
+			b.add(lspDiagJSON(text, line, col, 1, "goc", msg))
+		}
 	}
-	if i := s.findIndex(key); i >= 0 {
+	for _, w := range *warns {
+		file, line, col, msg, ok := splitDiag(w)
+		if ok && file == path {
+			b.add(lspDiagJSON(text, line, col, 2, "goc", strings.TrimPrefix(msg, "warning: ")))
+		}
+	}
+	if s.isOpen(path) {
+		for _, v := range Vet(text) {
+			ls := lspLineStart(text, v.Line-1)
+			if ls < 0 {
+				continue
+			}
+			le := lspLineEnd(text, ls)
+			a := ls
+			for a < le && (text[a] == ' ' || text[a] == '\t') {
+				a++
+			}
+			b.add("{\"range\":" + lspRangeJSON(text, a, le) + ",\"severity\":2,\"source\":\"goc vet\",\"message\":" + lspQuote(v.Message) + "}")
+		}
+	}
+	lspSend("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":" +
+		lspQuote(pathToURI(path)) + ",\"diagnostics\":" + b.json() + "}}")
+	return b.n
+}
+
+// indexFor is the index slot of the package a file is in; -1 when it never
+// checked. Requests come here once their package is settled
+// (lspServer.needs).
+func (s *const lspServer) indexFor(path string) int {
+	if s.pick >= 0 {
+		return s.pick
+	}
+	if i := s.findIndex(lspIndexKey(path)); i >= 0 {
 		return i
 	}
 	// A file loaded by another package (std, a dependency): any index
@@ -778,7 +697,7 @@ func (s *lspServer) indexFor(path string) int {
 
 // at resolves a position in path: the index slot, the file in it and the
 // byte offset in the text it was indexed from (-1s when unknown).
-func (s *lspServer) at(path string, pos lspPosition) (int, int, int) {
+func (s *const lspServer) at(path string, pos lspPosition) (int, int, int) {
 	ii := s.indexFor(path)
 	if ii < 0 {
 		return -1, -1, -1
@@ -833,7 +752,7 @@ func (s *const lspServer) symLocation(ii int, sym int) string {
 }
 
 // symAt is the symbol named at a position, -1 for none.
-func (s *lspServer) symAt(path string, pos lspPosition) (int, int) {
+func (s *const lspServer) symAt(path string, pos lspPosition) (int, int) {
 	ii, f, off := s.at(path, pos)
 	if ii < 0 || f < 0 || off < 0 {
 		return ii, -1
@@ -862,7 +781,9 @@ func lspCapabilities() string {
 		"\"workspace\":{\"workspaceFolders\":{\"supported\":true}}}"
 }
 
-func (s *lspServer) handle(msg *lspMessage) {
+// handle answers one message. A request gets here once the packages it
+// reads are checked (lspServer.dispatch).
+func (s *lspServer) handle(msg *const lspMessage) {
 	id, hasID := idText(&msg.Id)
 	if !hasID {
 		id = "null"
@@ -871,6 +792,7 @@ func (s *lspServer) handle(msg *lspMessage) {
 	path := uriToPath(p.TextDocument.Uri)
 	switch msg.Method {
 	case "initialize":
+		s.canWatch = p.Capabilities.Workspace.DidChangeWatchedFiles.DynamicRegistration
 		if r := p.RootUri; r != nil {
 			s.root = uriToPath(r)
 		}
@@ -880,28 +802,39 @@ func (s *lspServer) handle(msg *lspMessage) {
 			}
 		}
 		lspReply(id, "{\"capabilities\":"+lspCapabilities()+",\"serverInfo\":{\"name\":\"goc\",\"version\":"+lspQuote(gocVersion)+"}}")
-	case "initialized", "$/cancelRequest", "$/setTrace", "workspace/didChangeConfiguration", "workspace/didChangeWorkspaceFolders":
+	case "initialized":
+		if s.canWatch {
+			lspSend("{\"jsonrpc\":\"2.0\",\"id\":\"goc-watch\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[" +
+				"{\"id\":\"goc-files\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[" +
+				"{\"globPattern\":\"**/*.goc\"},{\"globPattern\":\"**/goc.mod\"}]}}]}}")
+		}
+	case "": // the reply to a request of ours
+	case "$/cancelRequest":
+		s.cancel(&p.Id)
+	case "$/setTrace", "workspace/didChangeConfiguration", "workspace/didChangeWorkspaceFolders":
 	case "shutdown":
 		lspReply(id, "null")
 	case "textDocument/didOpen":
 		s.setDoc(path, p.TextDocument.Text)
-		s.markDirty(path)
+		s.changed(path, true)
+		s.republish(path)
 	case "textDocument/didChange":
 		s.applyChanges(path, &p.ContentChanges)
-		s.markDirty(path)
+		s.changed(path, false)
 	case "textDocument/didSave":
-		s.markDirty(path)
+		s.changed(path, true)
 	case "textDocument/didClose":
 		s.dropDoc(path)
 		// The file on disk is the truth again.
-		s.markDirty(path)
+		s.changed(path, false)
+		s.republish(path)
 	case "workspace/didChangeWatchedFiles":
 		for i := 0; i < len(p.Changes); i++ {
 			fp := uriToPath(p.Changes[i].Uri)
 			if !s.isOpen(fp) {
-				s.markDirty(fp)
+				s.changed(fp, false)
 			}
-			s.ws.forget(fp)
+			s.ws.changedOnDisk(fp, s.root)
 		}
 	case "textDocument/hover":
 		lspReply(id, s.hover(path, p.Position))

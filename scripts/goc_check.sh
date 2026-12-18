@@ -903,6 +903,15 @@ if guarded python3 -I tests/lsp/features.py "$LSP_GOC" tests/lsp/features >"$out
 else
   echo "goc lsp features: FAILED"; diff "$out/lsp_features.out" tests/lsp/features.want | head -10; status=1
 fi
+# Answers while packages are being checked: definitions from the last index
+# after an edit, unsaved edits reaching importers, unreported disk changes,
+# cancelled requests, the order at shutdown.
+if guarded python3 -I tests/lsp/sched.py "$LSP_GOC" >"$out/lsp_sched.out" 2>&1 &&
+   diff -q "$out/lsp_sched.out" tests/lsp/sched.want >/dev/null; then
+  echo "goc lsp sched: ok"
+else
+  echo "goc lsp sched: FAILED"; diff "$out/lsp_sched.out" tests/lsp/sched.want | head -10; status=1
+fi
 
 # The async database packages (Spec27): database/sql and its driver
 # contract against fake drivers, database/redis against a fake server in

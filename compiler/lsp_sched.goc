@@ -1,0 +1,637 @@
+// goc lsp scheduling: which package is checked when, and which requests
+// wait for it.
+//
+// The main thread owns the lspServer. It takes events from one queue: the
+// client's messages (a thread reads them) and finished checks (two threads
+// make them, each from a job that owns all it needs). A package an edit
+// touched is dirty; it is checked when a request waits for it, or, if it
+// has a file open or diagnostics shown, once typing pauses. Others stay
+// dirty until something asks.
+//
+// What an edit touches is decided by content: opening, saving or closing a
+// file whose text is the one last checked changes nothing.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"mem"
+	"os"
+	"path/filepath"
+	"queue"
+	"strings"
+	"thread"
+	"time"
+)
+
+const (
+	lspMaxIndexes   = 48
+	lspMaxImporters = 40
+	// How long after the last edit a package nobody waits for is checked.
+	lspQuiet = 200 * time.Millisecond
+	// The checker recurses over expressions and statements; the main
+	// thread's 8 MiB is what builds run with.
+	lspCheckStack = 64 << 20
+	lspCheckers   = 2
+)
+
+// lspJob is one package to check, with the editor's buffers.
+type lspJob struct {
+	Key     string
+	StdRoot string
+	Overlay map[string]string
+}
+
+// lspChecked is a finished check. Idx is nil when the package does not
+// load (a syntax error): its last index stays.
+type lspChecked struct {
+	Key   string
+	Idx   ?lspIndex
+	Own   Vec[string]
+	Errs  Vec[string]
+	Warns Vec[string]
+}
+
+// lspEvent is a message from the client (Done nil) or a finished check.
+type lspEvent struct {
+	Body Vec[byte]
+	Done ?lspChecked
+	Ws   ?lspWsScan
+	Eof  bool
+}
+
+// lspWaiting is a request waiting for checks.
+type lspWaiting struct {
+	Msg   lspMessage
+	Needs Vec[string]
+	// Importing packages already checked for it: once each, whatever
+	// becomes of their index.
+	Asked map[string]bool
+}
+
+type lspSched struct {
+	jobs    queue.Queue[lspJob]
+	dirty   map[string]bool
+	running Vec[string]
+	// Files that changed while a check that may have read them ran:
+	// looked at again when it ends.
+	touched Vec[string]
+	// Packages whose last check stopped at a syntax error: their index, if
+	// any, is of an older text.
+	broken  map[string]bool
+	waiting Vec[lspWaiting]
+	recent  string // the package edited or opened last
+	editAt  int64
+}
+
+func runLsp(stdRoot string) int {
+	in := newStdinReader()
+	if err := in.Check(); err != nil {
+		fmt.Fprintln(&os.Stderr(), "goc lsp:", err.Error())
+		return 1
+	}
+	events := queue.New[lspEvent](256)
+	jobs := queue.New[lspJob](lspCheckers)
+	out := events
+	reader := thread.Spawn(new(move func() { lspReadLoop(out) }))
+	reader.Detach()
+	for i := 0; i < lspCheckers; i++ {
+		todo := jobs
+		done := events
+		checker := thread.SpawnStack(lspCheckStack, new(move func() { lspCheckLoop(todo, done) }))
+		checker.Detach()
+	}
+	s := lspServer{stdRoot: stdRoot, published: map[string]string{}, ws: newLspWorkspace(), pick: -1,
+		modDirs: map[string]Vec[string]{}, importing: map[string]Vec[string]{},
+		sched: lspSched{jobs: jobs, dirty: map[string]bool{}, broken: map[string]bool{}}}
+	ending := false
+	for !ending || len(s.sched.waiting) > 0 {
+		// What arrives together is looked at together.
+		wait := time.Duration(-1)
+		if events.Len() == 0 {
+			wait = s.schedule()
+		}
+		if wait < 0 {
+			wait = time.Hour
+		}
+		ev, ok := events.RecvTimeout(wait)
+		if !ok {
+			continue
+		}
+		if ev == nil {
+			break
+		}
+		if ev.Eof {
+			ending = true
+		} else if done := mem.Take(&ev.Done); done != nil {
+			s.finish(move done)
+		} else if ws := mem.Take(&ev.Ws); ws != nil {
+			s.walked(move ws)
+		} else if !ending {
+			ending = s.receive(&ev.Body)
+		}
+		// The workspace's files, for workspace/symbol, once the root is
+		// known (lsp_features.goc lspWorkspace).
+		if !s.ws.started && s.root != "" {
+			s.ws.started = true
+			root := s.root
+			wsOut := events
+			walker := thread.SpawnStack(lspCheckStack, new(move func() { wsOut.Send(lspEvent{Ws: lspWsWalk(root)}) }))
+			walker.Detach()
+		}
+	}
+	return 0
+}
+
+func lspReadLoop(out queue.Queue[lspEvent]) {
+	rd := lspReader{in: newStdinReader()}
+	for {
+		body, ok := rd.readMessage()
+		if !ok {
+			out.Send(lspEvent{Eof: true})
+			return
+		}
+		out.Send(lspEvent{Body: move body})
+	}
+}
+
+func lspCheckLoop(in queue.Queue[lspJob], out queue.Queue[lspEvent]) {
+	for {
+		job := in.Recv()
+		if job == nil {
+			return
+		}
+		out.Send(lspEvent{Done: lspCheck(move job)})
+	}
+}
+
+// lspCheck loads, checks and indexes one package.
+func lspCheck(move job lspJob) lspChecked {
+	res := lspChecked{Key: job.Key}
+	started := time.NowUnixNano()
+	ov := map[string]string{}
+	for k, v := range job.Overlay {
+		ov[k] = v
+	}
+	prog := LoadProgramOverlay(lspKeyDir(job.Key), job.StdRoot, strings.HasSuffix(job.Key, "|t"), move ov)
+	if prog.MainPkg >= 0 && prog.MainPkg < len(prog.Packages) {
+		for i := 0; i < len(prog.Packages[prog.MainPkg].FileIDs); i++ {
+			res.Own = append(res.Own, prog.Tree.Files[prog.Packages[prog.MainPkg].FileIDs[i]].Path)
+		}
+	}
+	for _, e := range prog.Errors {
+		res.Errs = append(res.Errs, e)
+	}
+	if len(prog.Errors) > 0 {
+		return res
+	}
+	chk := CheckProgram(&prog)
+	chk.OwnBodies = true
+	mir := BuildMir(&chk)
+	CheckBorrows(&chk, &mir)
+	for _, e := range chk.Errors {
+		res.Errs = append(res.Errs, e)
+	}
+	for _, w := range chk.Warnings {
+		res.Warns = append(res.Warns, w)
+	}
+	idx := lspBuildIndex(&chk, job.Key, &job.Overlay, job.StdRoot)
+	idx.Started = started
+	for _, e := range res.Errs {
+		idx.Errs = append(idx.Errs, e)
+	}
+	for _, w := range res.Warns {
+		idx.Warns = append(idx.Warns, w)
+	}
+	res.Idx = move idx
+	return res
+}
+
+// --- what is stale ---
+
+func (s *const lspServer) isRunning(key string) bool {
+	for _, k := range s.sched.running {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
+// settled: nothing more is to be learned about a package by waiting.
+func (s *const lspServer) settled(key string) bool {
+	return !s.sched.dirty[key] && !s.isRunning(key) && (s.sched.broken[key] || s.findIndex(key) >= 0)
+}
+
+// hasOpen: a file of the package is open in the editor.
+func (s *const lspServer) hasOpen(key string) bool {
+	dir := lspKeyDir(key)
+	for _, p := range s.paths {
+		if filepath.Dir(p) == dir && (strings.HasSuffix(key, "|t") || !strings.HasSuffix(p, "_test.goc")) {
+			return true
+		}
+	}
+	return false
+}
+
+// changed marks the packages that read a file as dirty, those for which
+// its text is not the one they were checked with. disk: look for changes
+// to the files of its own package and what that imports, too, which the
+// client may not have reported.
+func (s *lspServer) changed(path string, disk bool) {
+	if filepath.Base(path) == "goc.mod" || strings.HasSuffix(path, ".goc") {
+		s.modDirs = map[string]Vec[string]{}
+		s.importing = map[string]Vec[string]{}
+	}
+	if filepath.Base(path) == "goc.mod" {
+		for i := 0; i < len(s.indexes); i++ {
+			if s.indexes[i].ModFile == path {
+				s.sched.dirty[s.indexes[i].Key] = true
+			}
+		}
+		return
+	}
+	if !strings.HasSuffix(path, ".goc") {
+		return
+	}
+	s.sched.recent = lspIndexKey(path)
+	s.sched.editAt = time.NowUnixNano()
+	if len(s.sched.running) > 0 {
+		s.sched.touched = append(s.sched.touched, path)
+	}
+	s.compare(path, disk)
+}
+
+// compare is changed for the packages that are not being checked.
+func (s *lspServer) compare(path string, disk bool) {
+	own := lspIndexKey(path)
+	if s.findIndex(own) < 0 && !s.isRunning(own) && s.isOpen(path) {
+		s.sched.dirty[own] = true
+	}
+	text := s.source(path)
+	dir := filepath.Dir(path)
+	for i := 0; i < len(s.indexes); i++ {
+		key := s.indexes[i].Key
+		if s.sched.dirty[key] || s.isRunning(key) {
+			continue
+		}
+		mine := lspKeyDir(key) == dir
+		if strings.HasSuffix(key, "|n") && mine && strings.HasSuffix(path, "_test.goc") {
+			continue
+		}
+		f := s.indexes[i].fileOf(path)
+		if f >= 0 {
+			if s.indexes[i].Texts[f] != text || s.sched.broken[key] {
+				s.sched.dirty[key] = true
+				continue
+			}
+		} else if s.indexes[i].hasDir(dir) && !strings.HasSuffix(path, "_test.goc") || mine {
+			// A new file of a package it reads.
+			s.sched.dirty[key] = true
+			continue
+		}
+		if disk && mine && s.diskChanged(i) {
+			s.sched.dirty[key] = true
+		}
+	}
+}
+
+func (idx *const lspIndex) hasDir(dir string) bool {
+	for _, d := range idx.Dirs {
+		if d == dir {
+			return true
+		}
+	}
+	return false
+}
+
+// lspNewer: path was written to at or after a time.
+func lspNewer(path string, since int64) bool {
+	fi, err := os.Stat(path)
+	return err != nil || fi.ModTime().UnixNano() >= since
+}
+
+// diskChanged: a file an index was made from is not what it was. Only
+// files written since are read. An index found unchanged is taken as made
+// now, so they are not read again.
+func (s *lspServer) diskChanged(ii int) bool {
+	now := time.NowUnixNano()
+	since := s.indexes[ii].Started
+	if m := s.indexes[ii].ModFile; m != "" && lspNewer(m, since) {
+		return true
+	}
+	for i := 0; i < len(s.indexes[ii].Dirs); i++ {
+		d := s.indexes[ii].Dirs[i]
+		if lspNewer(d, since) && lspDirFiles(d) != s.indexes[ii].DirFiles[i] {
+			return true
+		}
+	}
+	for f := 0; f < len(s.indexes[ii].Files); f++ {
+		p := s.indexes[ii].Files[f]
+		if s.isOpen(p) {
+			if s.source(p) != s.indexes[ii].Texts[f] {
+				return true
+			}
+		} else if lspNewer(p, since) && s.source(p) != s.indexes[ii].Texts[f] {
+			return true
+		}
+	}
+	s.indexes[ii].Started = now
+	return false
+}
+
+// republish shows a file's diagnostics again when it was opened or closed
+// (goc vet reads open files only) and no check is due that would.
+func (s *lspServer) republish(path string) {
+	key := lspIndexKey(path)
+	ii := s.findIndex(key)
+	if ii < 0 || !s.settled(key) || s.sched.broken[key] || s.indexes[ii].fileOf(path) < 0 {
+		return
+	}
+	n := s.publishFile(path, &s.indexes[ii].Errs, &s.indexes[ii].Warns)
+	if n > 0 && !strings.Contains("\n"+s.published[key], "\n"+path+"\n") {
+		s.published[key] = s.published[key] + path + "\n"
+	}
+}
+
+// --- checks ---
+
+// schedule starts the checks that are due and returns how long to wait for
+// the next one, -1 for until something happens.
+func (s *lspServer) schedule() time.Duration {
+	// What requests wait for, in their order.
+	for w := 0; w < len(s.sched.waiting); w++ {
+		for k := 0; k < len(s.sched.waiting[w].Needs); k++ {
+			if len(s.sched.running) >= lspCheckers {
+				return -1
+			}
+			key := s.sched.waiting[w].Needs[k]
+			if !s.isRunning(key) && !s.settled(key) {
+				s.start(key)
+			}
+		}
+	}
+	// Diagnostics: one at a time, leaving a thread to requests.
+	if len(s.sched.running) > 0 || len(s.sched.dirty) == 0 {
+		return -1
+	}
+	next := ""
+	if s.sched.dirty[s.sched.recent] && s.hasOpen(s.sched.recent) {
+		next = s.sched.recent
+	} else {
+		for k := range s.sched.dirty {
+			if (s.hasOpen(k) || s.published[k] != "") && (next == "" || k < next) {
+				next = k
+			}
+		}
+	}
+	if next == "" {
+		return -1
+	}
+	// A package never checked has nothing to show yet: do not wait.
+	if s.findIndex(next) >= 0 || s.sched.broken[next] {
+		left := s.sched.editAt + int64(lspQuiet) - time.NowUnixNano()
+		if left > 0 {
+			return time.Duration(left)
+		}
+	}
+	s.start(next)
+	return -1
+}
+
+func (s *lspServer) start(key string) {
+	delete(s.sched.dirty, key)
+	s.sched.running = append(s.sched.running, key)
+	s.sched.jobs.Send(lspJob{Key: key, StdRoot: s.stdRoot, Overlay: s.overlay()})
+}
+
+// finish takes a check's result and answers the requests it was for.
+func (s *lspServer) finish(move res lspChecked) {
+	key := res.Key
+	left := Vec[string]{}
+	for _, k := range s.sched.running {
+		if k != key {
+			left = append(left, k)
+		}
+	}
+	s.sched.running = move left
+	if idx := mem.Take(&res.Idx); idx != nil {
+		delete(s.sched.broken, key)
+		s.storeIndex(move idx)
+	} else {
+		s.sched.broken[key] = true
+	}
+	// Files edited meanwhile: was it with their text as it is now?
+	touched := Vec[string]{}
+	for _, p := range s.sched.touched {
+		touched = append(touched, p)
+	}
+	if len(s.sched.running) == 0 {
+		s.sched.touched = Vec[string]{}
+	}
+	for _, p := range touched {
+		if s.sched.broken[key] && filepath.Dir(p) == lspKeyDir(key) {
+			s.sched.dirty[key] = true
+		}
+		s.compare(p, false)
+	}
+	if !s.sched.dirty[key] {
+		s.publish(key, &res.Own, &res.Errs, &res.Warns)
+	}
+	s.retry()
+}
+
+// --- requests ---
+
+// receive handles one message; true when it ends the session.
+func (s *lspServer) receive(body *const Vec[byte]) bool {
+	var msg lspMessage
+	if err := json.Unmarshal((*body)[:], &msg); err != nil {
+		// Answer a request whose params do not decode, so the client
+		// does not wait for it; JSON that does not parse gets a parse
+		// error with a null id (JSON-RPC 2.0).
+		var env lspEnvelope
+		if eerr := json.Unmarshal((*body)[:], &env); eerr != nil {
+			lspSend("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}")
+		} else if id, ok := idText(&env.Id); ok && env.Method != "" {
+			lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":-32602,\"message\":\"invalid params\"}}")
+		}
+		return false
+	}
+	if msg.Method == "exit" {
+		return true
+	}
+	w := lspWaiting{Msg: move msg, Asked: map[string]bool{}}
+	if !s.dispatch(&w) {
+		s.sched.waiting = append(s.sched.waiting, move w)
+	}
+	return false
+}
+
+// retry answers the waiting requests that can be answered now.
+func (s *lspServer) retry() {
+	keep := Vec[lspWaiting]{}
+	all := mem.Take(&s.sched.waiting)
+	for len(all) > 0 {
+		w := all.Remove(0)
+		if !s.dispatch(&w) {
+			keep = append(keep, move w)
+			s.sched.waiting = append(s.sched.waiting, lspWaiting{})
+		}
+	}
+	s.sched.waiting = move keep
+}
+
+// cancel answers a waiting request the client gave up on.
+func (s *lspServer) cancel(id *const ?json.RawMessage) {
+	want, ok := idText(id)
+	if !ok {
+		return
+	}
+	for i := 0; i < len(s.sched.waiting); i++ {
+		if have, ok2 := idText(&s.sched.waiting[i].Msg.Id); ok2 && have == want {
+			s.sched.waiting.Remove(i)
+			lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + want + ",\"error\":{\"code\":-32800,\"message\":\"request cancelled\"}}")
+			return
+		}
+	}
+}
+
+// dispatch answers a message unless packages must be checked first, which
+// it then notes in w.Needs.
+func (s *lspServer) dispatch(w *lspWaiting) bool {
+	s.pick = s.early(&w.Msg)
+	if s.pick < 0 {
+		w.Needs = s.needs(&w.Msg, &w.Asked)
+		if len(w.Needs) > 0 {
+			return false
+		}
+		// The session ends after the requests before it.
+		if w.Msg.Method == "shutdown" && len(s.sched.waiting) > 0 {
+			return false
+		}
+	}
+	s.handle(&w.Msg)
+	s.pick = -1
+	return true
+}
+
+// early is the index slot that answers a navigation request although the
+// file's package is not settled, or -1: one that has the file and a name
+// under the cursor on a line not edited since, declared on one too. The
+// package's own index first, then those of packages that import it (a
+// definition just gone to, in a file not checked by itself yet).
+func (s *const lspServer) early(msg *const lspMessage) int {
+	hover := false
+	switch msg.Method {
+	case "textDocument/definition", "textDocument/declaration", "textDocument/typeDefinition":
+	case "textDocument/hover", "textDocument/documentHighlight":
+		hover = true
+	default:
+		return -1
+	}
+	path := uriToPath(msg.Params.TextDocument.Uri)
+	key := lspIndexKey(path)
+	if s.settled(key) {
+		return -1
+	}
+	own := s.findIndex(key)
+	if hover && own >= 0 {
+		// What it shows may have changed with the edit: wait.
+		return -1
+	}
+	text := s.source(path)
+	for k := -1; k < len(s.indexes); k++ {
+		i := k
+		if k < 0 {
+			i = own
+		}
+		if i < 0 || k == own {
+			continue
+		}
+		f := s.indexes[i].fileOf(path)
+		if f < 0 {
+			continue
+		}
+		off := lspOffset(text, msg.Params.Position.Line, msg.Params.Position.Character)
+		if off < 0 {
+			return -1
+		}
+		if text != s.indexes[i].Texts[f] {
+			lm := newLspLineMap(s.indexes[i].Texts[f], text)
+			off = lspMapOffset(text, s.indexes[i].Texts[f], off, &lm, true)
+		}
+		if off < 0 {
+			continue
+		}
+		o := s.indexes[i].occAt(f, off)
+		if o < 0 {
+			continue
+		}
+		sym := s.indexes[i].Occs[o].Sym
+		if msg.Method == "textDocument/typeDefinition" && !lspIsTypeKind(s.indexes[i].Syms[sym].Kind) {
+			sym = s.indexes[i].Syms[sym].TypeSym
+		}
+		if sym >= 0 && s.indexes[i].Syms[sym].File >= 0 && s.symLocation(i, sym) != "" {
+			return i
+		}
+	}
+	return -1
+}
+
+// needs are the packages to check before a request is answered.
+func (s *lspServer) needs(msg *const lspMessage, asked *map[string]bool) Vec[string] {
+	out := Vec[string]{}
+	path := ""
+	wide := false
+	switch msg.Method {
+	case "textDocument/definition", "textDocument/declaration", "textDocument/typeDefinition", "textDocument/implementation",
+		"textDocument/hover", "textDocument/documentHighlight", "textDocument/prepareRename", "textDocument/completion",
+		"textDocument/signatureHelp", "textDocument/semanticTokens/full", "textDocument/semanticTokens/range",
+		"textDocument/inlayHint", "textDocument/codeAction", "textDocument/prepareCallHierarchy", "textDocument/prepareTypeHierarchy":
+		path = uriToPath(msg.Params.TextDocument.Uri)
+	case "textDocument/references", "textDocument/rename":
+		path = uriToPath(msg.Params.TextDocument.Uri)
+		wide = true
+	case "callHierarchy/incomingCalls":
+		path = uriToPath(msg.Params.Item.Uri)
+		wide = true
+	case "callHierarchy/outgoingCalls", "typeHierarchy/supertypes", "typeHierarchy/subtypes":
+		path = uriToPath(msg.Params.Item.Uri)
+	default:
+		return out
+	}
+	key := lspIndexKey(path)
+	if !s.settled(key) {
+		out = append(out, key)
+		return out
+	}
+	if !wide {
+		return out
+	}
+	// References: every package checked so far, as it is now, and the
+	// workspace's packages that import this one.
+	for i := 0; i < len(s.indexes); i++ {
+		if k := s.indexes[i].Key; !s.settled(k) {
+			out = append(out, k)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	pos := msg.Params.Position
+	if msg.Method == "callHierarchy/incomingCalls" {
+		pos = msg.Params.Item.SelectionRange.Start
+	}
+	ii, sym := s.symAt(path, pos)
+	if ii < 0 || sym < 0 {
+		return out
+	}
+	for _, k := range s.importers(ii, sym) {
+		if !asked[k] && !s.settled(k) {
+			out = append(out, k)
+		}
+		asked[k] = true
+	}
+	return out
+}
