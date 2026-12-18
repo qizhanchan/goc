@@ -460,34 +460,38 @@ else
 fi
 
 # Labels (9.6) on CPU samples; GOCDEBUG=peakheap and rccycles (9.9); the
-# HTTP endpoints (9.7).
+# HTTP endpoints (9.7). lb_why names the parts that failed.
 lb_ok=1
+lb_why=""
 mkdir -p "$out/labels"
 if "$GOC" build -o "$out/labels/lbl" tests/goc/prof_labels >"$out/labels/build" 2>&1; then
   (cd "$out/labels" && GOCPROF=cpu=cpu.pb && export GOCPROF && guarded ./lbl >/dev/null 2>&1)
-  LC_ALL=C grep -a -q '/orders' "$out/labels/cpu.pb" && LC_ALL=C grep -a -q 'tenant' "$out/labels/cpu.pb" || lb_ok=0
+  LC_ALL=C grep -a -q '/orders' "$out/labels/cpu.pb" && LC_ALL=C grep -a -q 'tenant' "$out/labels/cpu.pb" || { lb_ok=0; lb_why="$lb_why cpu-labels"; }
 else
-  lb_ok=0
+  lb_ok=0; lb_why="$lb_why labels-build"
 fi
 if [ -x "$out/gocprof/busy" ]; then
   (cd "$out/labels" && GOCDEBUG=peakheap=peak.pb && export GOCDEBUG && guarded "$out/gocprof/busy" >peak.out 2>&1)
-  [ -s "$out/labels/peak.pb" ] && grep -q '^GOCDEBUG=peakheap: about [0-9.]* MiB in use at the peak' "$out/labels/peak.out" || lb_ok=0
+  [ -s "$out/labels/peak.pb" ] && grep -q '^GOCDEBUG=peakheap: about [0-9.]* MiB in use at the peak' "$out/labels/peak.out" || { lb_ok=0; lb_why="$lb_why peakheap"; }
 else
-  lb_ok=0
+  lb_ok=0; lb_why="$lb_why peakheap-binary"
 fi
 if "$GOC" build -o "$out/labels/pp" tests/goc/pprof_http >"$out/labels/ppbuild" 2>&1; then
   if command -v curl >/dev/null 2>&1; then
     ppport=$((20000 + $$ % 20000))
     "$out/labels/pp" $ppport >/dev/null 2>&1 &
     pppid=$!
-    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do curl -s -o /dev/null "http://127.0.0.1:$ppport/" && break; sleep 0.2; done
+    # Up to 15 s for the server to listen: under a loaded machine (the
+    # selfhost phases run at once) 3 s was not always enough.
+    i=0
+    while [ $i -lt 75 ]; do curl -s --max-time 2 -o /dev/null "http://127.0.0.1:$ppport/" && break; sleep 0.2; i=$((i + 1)); done
     for ep in heap threads mutex block tasks 'await?seconds=1' 'trace?seconds=1'; do
       f="$out/labels/pp_${ep%%\?*}.pb"
-      code=$(curl -s -o "$f" -w '%{http_code}' "http://127.0.0.1:$ppport/debug/pprof/$ep")
-      [ "$code" = 200 ] && [ -s "$f" ] || lb_ok=0
+      code=$(curl -s --max-time 30 -o "$f" -w '%{http_code}' "http://127.0.0.1:$ppport/debug/pprof/$ep")
+      [ "$code" = 200 ] && [ -s "$f" ] || { lb_ok=0; lb_why="$lb_why endpoint:$ep=$code"; }
     done
-    grep -q '"traceEvents"' "$out/labels/pp_trace.pb" || lb_ok=0
-    curl -s "http://127.0.0.1:$ppport/debug/pprof/threads?debug=1" | grep -q '^1 thread, 1 distinct stack' || lb_ok=0
+    grep -q '"traceEvents"' "$out/labels/pp_trace.pb" || { lb_ok=0; lb_why="$lb_why trace-json"; }
+    curl -s --max-time 30 "http://127.0.0.1:$ppport/debug/pprof/threads?debug=1" | grep -q '^1 thread, 1 distinct stack' || { lb_ok=0; lb_why="$lb_why threads-debug"; }
     kill $pppid 2>/dev/null; wait $pppid 2>/dev/null
   fi
 else
@@ -498,14 +502,14 @@ fi
 if "$GOC" build -o "$out/labels/rcc" tests/goc/rccycles >"$out/labels/rccbuild" 2>&1; then
   (GOCDEBUG=rccycles && export GOCDEBUG && guarded "$out/labels/rcc" >"$out/labels/rcc.out" 2>&1)
   RC='  main\.node  tests/goc/rccycles/main\.goc:22:12, called from main\.main  tests/goc/rccycles/main\.goc'
-  tr '\n' '|' <"$out/labels/rcc.out" | grep -q "GOCDEBUG=rccycles: 3 cycles of rc\.Rc values still alive at exit (never freed):||cycle 1: 2 values, [0-9]* bytes; made at:|$RC:47:7|$RC:48:7||cycle 2: 2 values, [0-9]* bytes; made at:|$RC:54:7|$RC:55:7||cycle 3: 2 values, [0-9]* bytes; made at:|$RC:58:7|$RC:59:7|\$" || lb_ok=0
+  tr '\n' '|' <"$out/labels/rcc.out" | grep -q "GOCDEBUG=rccycles: 3 cycles of rc\.Rc values still alive at exit (never freed):||cycle 1: 2 values, [0-9]* bytes; made at:|$RC:47:7|$RC:48:7||cycle 2: 2 values, [0-9]* bytes; made at:|$RC:54:7|$RC:55:7||cycle 3: 2 values, [0-9]* bytes; made at:|$RC:58:7|$RC:59:7|\$" || { lb_ok=0; lb_why="$lb_why rccycles"; }
 else
-  lb_ok=0
+  lb_ok=0; lb_why="$lb_why rccycles-build"
 fi
 if [ $lb_ok = 1 ]; then
   echo "goc labels + peakheap + rccycles + pprof endpoints: ok"
 else
-  echo "goc labels + peakheap + rccycles + pprof endpoints: FAILED"; cat "$out/labels/build" "$out/labels/peak.out" "$out/labels/ppbuild" "$out/labels/rcc.out" 2>/dev/null | head -20; status=1
+  echo "goc labels + peakheap + rccycles + pprof endpoints: FAILED:$lb_why"; cat "$out/labels/build" "$out/labels/peak.out" "$out/labels/ppbuild" "$out/labels/rcc.out" 2>/dev/null | head -20; status=1
 fi
 
 # `unsafe @contract func Cpp.f(p []const T)` lowers the slice to the C

@@ -14,7 +14,8 @@
 # (SELFHOST_GOC_CHECK=1, the default) and, with
 # SELFHOST_SANITIZE=1 (the default), scripts/sanitize.sh; then
 # scripts/stdlib_check.sh (SELFHOST_STDLIB=1, the default), also with
-# SANITIZE=address when ASan is among the sanitizers.
+# SANITIZE=address when ASan is among the sanitizers. SELFHOST_QUICK=1
+# leaves out the sanitizer phases.
 set -e
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -38,13 +39,15 @@ seed=${GOC_SEED:-}
 # GOC_SKIP_CABI=1: the runtime and bridges are built already (CI builds
 # them, and the seed, in the step before).
 [ "${GOC_SKIP_CABI:-0}" = 1 ] || scripts/build_cabi.sh
-if [ -z "$seed" ]; then
-  scripts/build_goc.sh
-  seed="$root/bin/goc"
-fi
-
 export GOC_ROOT="$root"
-guarded "$seed" build -o "$out/stage1" compiler
+if [ -z "$seed" ]; then
+  # The bin/goc there was compiles compiler/ into a new bin/goc: that is
+  # stage 1 (built by the previous compiler from these sources).
+  GOC_SKIP_CABI=1 scripts/build_goc.sh
+  cp "$root/bin/goc" "$out/stage1"
+else
+  guarded "$seed" build -o "$out/stage1" compiler
+fi
 guarded "$out/stage1" build -o "$out/a/stage2" compiler
 # Stage 3: another directory, another name, another working directory, and
 # the toolchain tree at another absolute path: $out/b/root holds a copy of
@@ -104,6 +107,10 @@ gocc=0
 [ "${SELFHOST_GOC_CHECK:-1}" = 1 ] && gocc=1
 san=0
 [ "${SELFHOST_SANITIZE:-1}" = 1 ] && san=1
+# SELFHOST_QUICK=1: the fixed point, goc_check and the stdlib comparison
+# only, without the two sanitizer phases (for iterating; run the whole
+# check before merging).
+[ "${SELFHOST_QUICK:-0}" = 1 ] && san=0
 std=0
 [ "${SELFHOST_STDLIB:-1}" = 1 ] && std=1
 stdasan=0

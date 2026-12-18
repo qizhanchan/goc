@@ -13,6 +13,18 @@ if [ ! -x "$CXX" ]; then
   AR="ar"
 fi
 
+# Nothing to do when no input changed since the last full build: the
+# sources under bridge/ and runtime/, this script and the toolchain. The
+# stamp holds their digest (GOC_FORCE_CABI=1 rebuilds anyway).
+stamp=runtime/cabi/.build-stamp
+digest=$({ find bridge runtime -type f \( -name '*.cpp' -o -name '*.c' -o -name '*.h' -o -name '*.inc' -o -name '*.m' \) | LC_ALL=C sort | xargs shasum; shasum scripts/build_cabi.sh; echo "$CXX $LLVM_DIR"; "$CXX" --version 2>/dev/null | head -1; } | shasum | cut -d' ' -f1)
+if [ "${GOC_FORCE_CABI:-0}" != 1 ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$digest" ] &&
+   [ -f runtime/cabi/libgoc_rt.a ] && [ -f bridge/llvm/libgoc_llvm_bridge.a ] && [ -x bin/goc-clang ]; then
+  echo "runtime and bridges up to date"
+  exit 0
+fi
+rm -f "$stamp"
+
 echo "building bridge/llvm/libgoc_llvm_bridge.a ..."
 "$CXX" -std=c++17 -O2 -fno-exceptions -Wall -Wextra \
   -isystem "$LLVM_DIR/include" \
@@ -148,3 +160,5 @@ build_rt runtime/cabi/libgoc_rt_tsan.a "-fsanitize=thread" -O1
 
 echo "built:"
 ls -lh bridge/llvm/libgoc_llvm_bridge.a runtime/cabi/libgoc_rt*.a runtime/bare/libgoc_bare*.a
+
+echo "$digest" >"$stamp"
