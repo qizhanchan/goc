@@ -91,3 +91,38 @@ goc 侧代码：`compiler/lsp.goc`（分发）、`lsp_sched.goc`（线程与调�
 6. P2 项：A3、B5、C3、C4、C11；go-code 侧的 C10。
 
 每项都在 `tests/lsp/` 下加回归测试（probe / session / features / sched 四套，由 `scripts/goc_check.sh` 运行），并在 go-code 里实测（日志代理 + 无头的 go-code + qui-agent）。
+
+## 4. 实施结果（2026-12-18）
+
+| # | 状态 | 做法 | 回归测试 |
+|---|---|---|---|
+| A1 | ✅ | `needs()` 只把已经 settled 的包记进 `asked`，没检查完的继续等 | sched：多个 importer 时 references 结果完整 |
+| A2 | ✅ | `importers()` 收集声明包的 `\|t`，以及只在测试文件里 import 它的包（`dir\|t`）；未导出的名字也算本包测试；声明包自身的 `\|n` 也会检查 | sched：references 和 rename 覆盖 lib_test、t_test |
+| A3 | ✅ | `lspGuDirs` 的上限从 400 提到 4000 | — |
+| B1 | ✅ | references（Code Vision）只等从没检查过的包和打开着的包；其余旧索引按"声明位置行映射"直接读，再在后台逐个更新（`sched.stale`）；rename 仍然全部等新的 | sched：编辑后 references 正确，行号已平移 |
+| B2 | ✅ | 依赖文件只留声明（不存 Occs、Hints、局部变量）；文本和依赖符号的字符串在各索引间共享（`lspShare`）；空闲时 `malloc_zone_pressure_relief` / `malloc_trim`；`goc/stats` 请求可看各索引大小 | — |
+| B2+ | ✅ | **codegen 泄漏**：`else if` 分支里的实参临时值，所在帧槽在先生成的 `return` 处没有 drop。现在 `return` 处先放标记，整个函数生成完再填入全部帧槽的 drop（`withFrameDrops`）。影响所有 goc 程序 | tests/goc/refcounts：temporary argument in an else-if branch（旧编译器 333，新编译器 0） |
+| B3 | ✅（部分） | `GOC_LSP_TRACE=1` 输出每次检查的各阶段耗时；检查器不检查依赖的函数体（`Program.OwnBodies`，goc-leap 59 个包诊断完全一致）；建索引时跳过依赖文件；completion、hover、highlight、signatureHelp、codeAction、definition 最多等 150ms，之后用旧索引回答 | sched：长时间检查期间的 hover、completion、definition |
+| B4 | ✅ | 检查线程增到 3 个，没有打开文件的包最多占 2 个 | — |
+| B5 | ✅ | 后台遍历工作区时发 `$/progress`（"Reading workspace symbols"） | sched：progress |
+| — | ✅ | 不再给"没打开、也从没报过诊断"的文件发空的 publishDiagnostics（go-code 实测：818 条降到 5 条） | sched：diagnostics sent for |
+| — | ✅ | 行映射从"公共前缀 + 后缀"改为 patience diff：两处编辑之间的行也能映射 | features：多处编辑后补全仍然认得局部变量 |
+| C1 | ✅ | `lsp_complete.goc`：textEdit；函数 snippet；子序列匹配；按期望类型排序（实参、return、`x =`）；结构体字面量字段；import 路径；未导入的包（std 和模块内），选中后自动加 import | features：completion 六条 |
+| C2 | ✅（部分） | 按 `only` 过滤；缺失 import 也查模块内的包；enum switch 的"补全 case"/"加 default"；`source.organizeImports`（删未用的 import、补缺的）；refactor：extract variable、fill struct | features 和 sched：code actions |
+| C3 | ✅ | `textDocument/selectionRange`（按文本里的括号对，跳过字符串和注释） | features：selectionRange |
+| C4 | ✅ | hover 类型时显示 Implements / Implemented by | features：hover Rect |
+| C11 | ✅ | `completionItem/resolve` 原样返回 | features |
+| C2④ | ❌ | 实现接口方法桩：类型不满足接口时，诊断里没有缺哪些方法，无从触发 | — |
+| C10 | ❌ | go-code 侧：goc 不在 `extFormatters` 里。q-code-editor 里有别人进行中的 gulang→goc 改名，这次没去动 | — |
+| B3③ | ❌ | 依赖包检查结果的缓存（按包的内容哈希）：编译器的大改动，单独立项 | — |
+
+go-code 实测（无头 go-code + 日志代理，根目录为 `/opt/go_work/src/github.com`，打开 goc-leap `olap/vec/dict.goc`）：
+
+| | 改动前 | 改动后 |
+|---|---|---|
+| Code Vision 首轮 references 最长等待 | 原版约 3 s，但结果不全（`NewDictStrings` 0 处）；修好 A1/A2 后、加第 3 个线程前 9.0 s | 5.4 s（7 处，正确） |
+| 编辑后 references p50 | — | 4 ms |
+| completion | — | 60 ms |
+| publishDiagnostics 条数（30 s） | 818（加过滤前） | 5 |
+| 同一个包反复检查 15 次后的 RSS | 158 → 251 MB | 159 → 173 MB（持平） |
+| 一轮 Code Vision 后的 RSS（vec） | 713 MB | 409 MB |

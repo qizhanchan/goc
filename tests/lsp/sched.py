@@ -23,6 +23,10 @@ def main():
     goc = sys.argv[1]
     with tempfile.TemporaryDirectory() as d:
         run(goc, os.path.realpath(d))
+    with tempfile.TemporaryDirectory() as d:
+        run_refs(goc, os.path.realpath(d))
+    with tempfile.TemporaryDirectory() as d:
+        run_slow(goc, os.path.realpath(d))
 
 
 def run(goc, d):
@@ -146,6 +150,144 @@ def run(goc, d):
     r, _ = until(i)
     print("hover before shutdown:", "extra" in str(r))
     print("shutdown:", until("bye")[0], "exit status:", s.proc.wait(timeout=TIMEOUT))
+
+
+# References over more importers than there are checker threads, through
+# test files (the package's own and an importer's that imports it only in
+# its tests), after an edit (importers read as they were, their lines
+# mapped), rename, and implementations in other packages.
+RLIB = ("package lib\n\ntype Shape interface {\n\tArea() int\n}\n\n"
+        "func Twice(x int) int {\n\treturn helper(x) * 2\n}\n\nfunc helper(x int) int {\n\treturn x\n}\n")
+RLIB_TEST = ('package lib\n\nimport "testing"\n\nfunc TestTwice(t *testing.T) {\n'
+             '\tif Twice(helper(1)) != 2 {\n\t\tt.Fatal("no")\n\t}\n}\n')
+
+
+def importer(name):
+    return ('package %s\n\nimport "example.com/r/lib"\n\ntype Sq%s struct{ N int }\n\n'
+            'func (q *const Sq%s) Area() int {\n\treturn lib.Twice(q.N)\n}\n') % (name, name, name)
+
+
+def run_refs(goc, d):
+    files = {"goc.mod": "module example.com/r\n", "lib/lib.goc": RLIB, "lib/lib_test.goc": RLIB_TEST,
+             "t/t.goc": "package t\n\nfunc One() int { return 1 }\n",
+             "t/t_test.goc": 'package t\n\nimport (\n\t"example.com/r/lib"\n\t"testing"\n)\n\n'
+                             'func TestT(t *testing.T) {\n\t_ = lib.Twice(One())\n}\n'}
+    for n in ("a1", "a2", "a3", "a4"):
+        files[n + "/" + n + ".goc"] = importer(n)
+    files["u/u.goc"] = "package u\n\nfunc Eight() int {\n\treturn lib.Twice(4)\n}\n"
+    for n, t in files.items():
+        os.makedirs(os.path.dirname(os.path.join(d, n)), exist_ok=True)
+        with open(os.path.join(d, n), "w") as f:
+            f.write(t)
+    uri = "file://" + os.path.join(d, "lib/lib.goc")
+    published = set()
+    s = Server(goc)
+    ids = [0]
+
+    def ask(method, text, find, **more):
+        i = text.index(find)
+        ids[0] += 1
+        p = {"textDocument": {"uri": uri},
+             "position": {"line": text.count("\n", 0, i), "character": i - text.rfind("\n", 0, i) - 1}}
+        p.update(more)
+        s.send({"jsonrpc": "2.0", "id": ids[0], "method": method, "params": p})
+        while True:
+            r = s.msgs.get(timeout=TIMEOUT)
+            if r.get("method") == "textDocument/publishDiagnostics":
+                published.add(os.path.relpath(r["params"]["uri"][7:], d))
+            elif r.get("id") == ids[0] and "method" not in r:
+                return r.get("result", r.get("error"))
+
+    def locs(r):
+        return " ".join(sorted("%s:%d" % (os.path.relpath(x["uri"][7:], d), x["range"]["start"]["line"] + 1) for x in r))
+
+    s.send({"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": {"rootUri": "file://" + d,
+                                                                             "capabilities": {"window": {"workDoneProgress": True}}}})
+    s.reply("init")
+    s.send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+    # The walk of the root for workspace symbols is shown as progress.
+    seen = []
+    while len(seen) < 3:
+        m = s.msgs.get(timeout=TIMEOUT)
+        if m.get("method") == "window/workDoneProgress/create":
+            seen.append("create")
+            s.send({"jsonrpc": "2.0", "id": m["id"], "result": None})
+        elif m.get("method") == "$/progress":
+            v = m["params"]["value"]
+            seen.append(v["kind"] + (" " + v["title"] if "title" in v else ""))
+    print("progress:", " | ".join(seen))
+    s.send({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uri, "languageId": "goc", "version": 1, "text": RLIB}}})
+    ctx = {"context": {"includeDeclaration": False}}
+    print("references of Twice:", locs(ask("textDocument/references", RLIB, "Twice", **ctx)))
+    print("references of helper:", locs(ask("textDocument/references", RLIB, "helper(x int", **ctx)))
+    print("implementations of Shape:", locs(ask("textDocument/implementation", RLIB, "Shape")))
+    # Two lines above Twice: the importers are not checked again first.
+    moved = "// one\n// two\n" + RLIB
+    s.send({"jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": moved}]}})
+    print("references after an edit:", locs(ask("textDocument/references", moved, "Twice", **ctx)))
+    r = ask("textDocument/rename", moved, "Twice", newName="Double")
+    print("rename Twice:", " ".join(sorted("%s=%d" % (os.path.relpath(u[7:], d), len(e)) for u, e in r["changes"].items())))
+    # Importers checked for references show no diagnostics: none sent.
+    print("diagnostics sent for:", " ".join(sorted(published)))
+    # A package of the module used without its import.
+    uu = "file://" + os.path.join(d, "u/u.goc")
+    s.send({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uu, "languageId": "goc", "version": 1, "text": files["u/u.goc"]}}})
+    while True:
+        m = s.notification("textDocument/publishDiagnostics")
+        if m["params"]["uri"] == uu:
+            break
+    dg = m["params"]["diagnostics"]
+    ids[0] += 1
+    s.send({"jsonrpc": "2.0", "id": ids[0], "method": "textDocument/codeAction", "params": {
+        "textDocument": {"uri": uu}, "range": dg[0]["range"], "context": {"diagnostics": dg}}})
+    r = s.reply(ids[0])["result"]
+    print("code actions for lib:", " | ".join(a["title"] for a in r))
+    s.proc.kill()
+
+
+# A package whose check takes long (a quarter of a million lines): what
+# is under the cursor is answered from the last index once it has waited
+# lspStaleAfter, before the check ends (no diagnostics come first).
+def run_slow(goc, d):
+    body = ["package main\n\nimport \"fmt\"\n"]
+    for i in range(30000):
+        body.append("func f%d(x int) int {\n\ty := x + %d\n\tif y > 3 {\n\t\treturn y * 2\n\t}\n\treturn y\n}\n" % (i, i))
+    body.append("func main() {\n\tfmt.Println(f1(2))\n}\n")
+    text = "\n".join(body)
+    with open(os.path.join(d, "goc.mod"), "w") as f:
+        f.write("module example.com/slow\n")
+    with open(os.path.join(d, "main.goc"), "w") as f:
+        f.write(text)
+    uri = "file://" + os.path.join(d, "main.goc")
+    s = Server(goc)
+    s.send({"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": {"rootUri": "file://" + d, "capabilities": {}}})
+    s.reply("init")
+    s.send({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uri, "languageId": "goc", "version": 1, "text": text}}})
+    s.notification("textDocument/publishDiagnostics")
+    i = text.index("f1(2)")
+    pos = {"line": text.count("\n", 0, i), "character": i - text.rfind("\n", 0, i) - 1}
+    for n, method in enumerate(("textDocument/hover", "textDocument/completion", "textDocument/definition")):
+        s.send({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": uri, "version": 2 + n}, "contentChanges": [{"text": text + "\n" * (n + 1)}]}})
+        s.send({"jsonrpc": "2.0", "id": n, "method": method,
+                "params": {"textDocument": {"uri": uri}, "position": dict(pos, character=pos["character"] + (2 if n == 1 else 0))}})
+        diags = 0
+        while True:
+            m = s.msgs.get(timeout=TIMEOUT)
+            if m.get("method") == "textDocument/publishDiagnostics":
+                diags += 1
+            elif m.get("id") == n:
+                break
+        r = m.get("result")
+        what = (r["contents"]["value"].split("\n")[1] if n == 0 else
+                "f1 in items: %s" % any(x["label"] == "f1" for x in r["items"]) if n == 1 else
+                "line %d" % (r["range"]["start"]["line"] + 1))
+        print("%s during a long check: %s; diagnostics before it: %d" % (method.split("/")[1], what, diags))
+    s.proc.kill()
 
 
 main()

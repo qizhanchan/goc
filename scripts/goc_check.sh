@@ -895,8 +895,9 @@ else
   echo "goc lsp session: FAILED"; diff "$out/lsp_session.out" tests/lsp/session.want | head -10; status=1
 fi
 # Every feature over a two-file package with Chinese text (UTF-16
-# columns), edits that break and restore it, code actions, formatting,
-# call and type hierarchy.
+# columns), edits that break and restore it, completion in context, code
+# actions and refactorings, selection ranges, formatting, call and type
+# hierarchy.
 if guarded python3 -I tests/lsp/features.py "$LSP_GOC" tests/lsp/features >"$out/lsp_features.out" 2>&1 &&
    diff -q "$out/lsp_features.out" tests/lsp/features.want >/dev/null; then
   echo "goc lsp features: ok"
@@ -905,7 +906,9 @@ else
 fi
 # Answers while packages are being checked: definitions from the last index
 # after an edit, unsaved edits reaching importers, unreported disk changes,
-# cancelled requests, the order at shutdown.
+# cancelled requests, the order at shutdown; references and rename through
+# importers and test files, stale importers after an edit, answers from the
+# last index while a long check runs, progress, diagnostics sent.
 if guarded python3 -I tests/lsp/sched.py "$LSP_GOC" >"$out/lsp_sched.out" 2>&1 &&
    diff -q "$out/lsp_sched.out" tests/lsp/sched.want >/dev/null; then
   echo "goc lsp sched: ok"

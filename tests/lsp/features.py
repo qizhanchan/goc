@@ -107,7 +107,8 @@ def main():
         return {"textDocument": {"uri": uri[name]}, "position": {"line": line, "character": col16}}
 
     s = Server(goc, d)
-    r = s.request("initialize", {"rootUri": "file://" + d, "capabilities": {}})
+    r = s.request("initialize", {"rootUri": "file://" + d, "capabilities": {
+        "textDocument": {"completion": {"completionItem": {"snippetSupport": True}}}}})
     caps = r["capabilities"]
     print("initialize:", caps["positionEncoding"], "sync", caps["textDocumentSync"]["change"],
           "providers", len([k for k in caps if k.endswith("Provider")]))
@@ -222,6 +223,42 @@ def main():
     print("hover describe (fixed):", hover("shapes.goc", "describe(&r"))
     print("diagnostics (fixed):", len(s.diags.get("shapes.goc", [])))
 
+    # Completion in context: an import path, a function as a snippet over
+    # the word typed, a subsequence, the fields of a struct literal not
+    # given yet, values of the type an argument takes first, and members
+    # of a package not imported (choosing one adds the import).
+    edited = files["shapes.goc"].replace('\t"strings"\n', '\t"strings"\n\t"strc\n', 1).replace(
+        '\tfmt.Println("中文"',
+        '\tdesc\n\tdscr\n\tr2 := Rect{W: 1, }\n\t_ = describe(&r, )\n\tstrconv.Ito\n\tfmt.Println("中文"', 1)
+    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["shapes.goc"], "version": 4},
+                                        "contentChanges": [{"text": edited}]})
+
+    def complete(marker, delta):
+        i = edited.index(marker) + delta
+        p = {"line": edited.count("\n", 0, i), "character": len(edited[edited.rfind("\n", 0, i) + 1:i].encode("utf-16-le")) // 2}
+        c = s.request("textDocument/completion", {"textDocument": {"uri": uri["shapes.goc"]}, "position": p})
+        return sorted(c["items"], key=lambda x: x.get("sortText", x["label"]))
+
+    def edit(it):
+        e = it["textEdit"]
+        return "%s %s-%s %r" % (it["label"], pos(e["range"]["start"]), pos(e["range"]["end"]), e["newText"])
+
+    items = complete('"strc', 5)
+    print("completion import path:", " ".join(i["label"] for i in items[:3]), "|", edit(items[0]))
+    items = complete("\tdesc\n", 5)
+    print("completion snippet:", edit(items[0]), "format", items[0].get("insertTextFormat"))
+    items = complete("\tdscr\n", 5)
+    print("completion subsequence:", items[0]["label"])
+    items = complete("Rect{W: 1, }", 11)
+    print("completion literal fields:", " ".join(i["label"] for i in items if i["kind"] == 5), "|", items[0]["textEdit"]["newText"])
+    items = complete("describe(&r, )", 13)
+    print("completion argument of type string:", " ".join(i["label"] for i in items[:3]))
+    items = complete("strconv.Ito", 11)
+    print("completion package not imported:", " ".join(i["label"] for i in items),
+          "| adds", " ".join(e["newText"].strip() for e in items[0].get("additionalTextEdits", [])))
+    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["shapes.goc"], "version": 5},
+                                        "contentChanges": [{"text": files["shapes.goc"]}]})
+
     # Signature help inside describe(&r, |"长方形").
     sh = s.request("textDocument/signatureHelp", at("shapes.goc", "\"长方形\")"))
     sig = sh["signatures"][0]
@@ -236,14 +273,77 @@ def main():
     acts = s.request("textDocument/codeAction", {"textDocument": {"uri": uri["util.goc"]}, "range": dg[0]["range"] if dg else {},
                                                  "context": {"diagnostics": dg}})
     print("codeActions:", " | ".join(a["title"] for a in acts))
+    acts = s.request("textDocument/codeAction", {"textDocument": {"uri": uri["util.goc"]}, "range": dg[0]["range"] if dg else {},
+                                                 "context": {"diagnostics": dg, "only": ["source.organizeImports"]}})
+    print("codeActions only organizeImports:", " | ".join(a["title"] + " " + a["kind"] for a in acts))
     s.notify("textDocument/didChange", {"textDocument": {"uri": uri["util.goc"], "version": 3}, "contentChanges": [{"text": files["util.goc"]}]})
+
+    def apply(text, edits):
+        """The text with LSP edits applied (UTF-16 columns)."""
+        lines = text.split("\n")
+        def off(p):
+            ln = lines[p["line"]]
+            return sum(len(l) + 1 for l in lines[:p["line"]]) + len(ln.encode("utf-16-le")[:p["character"] * 2].decode("utf-16-le"))
+        for e in sorted(edits, key=lambda e: off(e["range"]["start"]), reverse=True):
+            text = text[:off(e["range"]["start"])] + e["newText"] + text[off(e["range"]["end"]):]
+        return text
+
+    # A switch on an enum that misses a variant: its case added, or a
+    # default. An unused import dropped by organizing imports.
+    sw = files["util.goc"].replace("package main\n", 'package main\n\nimport "strings"\n', 1) + \
+        "\nfunc colorName(c Color) string {\n\tswitch c {\n\tcase Red:\n\t\treturn \"red\"\n\t}\n\treturn \"\"\n}\n"
+    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["util.goc"], "version": 4}, "contentChanges": [{"text": sw}]})
+    s.request("textDocument/hover", at("util.goc", "double(x"))
+    dg = [x for x in s.diags.get("util.goc", []) if "enum" in x["message"]]
+    print("diagnostics enum switch:", " | ".join(rng(x["range"]) + " " + x["message"] for x in dg))
+    acts = s.request("textDocument/codeAction", {"textDocument": {"uri": uri["util.goc"]}, "range": dg[0]["range"],
+                                                 "context": {"diagnostics": dg}})
+    for a in acts:
+        if a["kind"].startswith("refactor"):
+            continue
+        if a["kind"] == "quickfix":
+            body = apply(sw, a["edit"]["changes"][uri["util.goc"]])
+            print("codeAction %s:" % a["title"], json.dumps(body[body.index("\tswitch"):body.index("\treturn \"\"")]))
+        else:
+            body = apply(sw, a["edit"]["changes"][uri["util.goc"]])
+            print("codeAction %s:" % a["title"], json.dumps(body[:body.index("func double")]))
+    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["util.goc"], "version": 5}, "contentChanges": [{"text": files["util.goc"]}]})
 
     # Formatting a badly indented copy.
     ugly = files["util.goc"].replace("\treturn x * 2", "      return x*2")
-    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["util.goc"], "version": 4}, "contentChanges": [{"text": ugly}]})
+    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["util.goc"], "version": 6}, "contentChanges": [{"text": ugly}]})
     fm = s.request("textDocument/formatting", {"textDocument": {"uri": uri["util.goc"]}, "options": {"tabSize": 4, "insertSpaces": False}})
     print("formatting:", " ".join(rng(e["range"]) + "=" + json.dumps(e["newText"]) for e in fm))
-    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["util.goc"], "version": 5}, "contentChanges": [{"text": files["util.goc"]}]})
+    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["util.goc"], "version": 7}, "contentChanges": [{"text": files["util.goc"]}]})
+
+    # Extend selection from the 3 in `return double(Limit) + double(3)`.
+    sr = s.request("textDocument/selectionRange", {"textDocument": {"uri": uri["util.goc"]}, "positions": [at("util.goc", "3)")["position"]]})
+    chain = []
+    node = sr[0]
+    while node:
+        chain.append(rng(node["range"]))
+        node = node.get("parent")
+    print("selectionRange:", " ".join(chain))
+    # Extract `double(Limit) + double(3)`; fill `Rect{}`.
+    src = files["util.goc"]
+    i = src.index("double(Limit)")
+    j = src.index("double(3)") + len("double(3)")
+    p0 = {"line": src.count("\n", 0, i), "character": i - src.rfind("\n", 0, i) - 1}
+    p1 = {"line": src.count("\n", 0, j), "character": j - src.rfind("\n", 0, j) - 1}
+    acts = s.request("textDocument/codeAction", {"textDocument": {"uri": uri["util.goc"]}, "range": {"start": p0, "end": p1},
+                                                 "context": {"diagnostics": [], "only": ["refactor"]}})
+    for a in acts:
+        print("codeAction %s:" % a["title"], json.dumps(apply(src, a["edit"]["changes"][uri["util.goc"]]).split("func useDouble")[1]))
+    fill = src + "\nfunc zero() Rect {\n\treturn Rect{}\n}\n"
+    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["util.goc"], "version": 8}, "contentChanges": [{"text": fill}]})
+    i = fill.index("Rect{}") + 5
+    p0 = {"line": fill.count("\n", 0, i), "character": i - fill.rfind("\n", 0, i) - 1}
+    acts = s.request("textDocument/codeAction", {"textDocument": {"uri": uri["util.goc"]}, "range": {"start": p0, "end": p0},
+                                                 "context": {"diagnostics": [], "only": ["refactor.rewrite"]}})
+    for a in acts:
+        print("codeAction %s:" % a["title"], json.dumps(apply(fill, a["edit"]["changes"][uri["util.goc"]]).split("func zero")[1]))
+    s.notify("textDocument/didChange", {"textDocument": {"uri": uri["util.goc"], "version": 9}, "contentChanges": [{"text": files["util.goc"]}]})
+    print("completionItem/resolve:", s.request("completionItem/resolve", {"label": "double", "kind": 3}))
 
     # Call hierarchy of double, type hierarchy of Rect.
     items = s.request("textDocument/prepareCallHierarchy", at("util.goc", "double(x"))

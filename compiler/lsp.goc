@@ -62,6 +62,7 @@ type lspDiagIn struct {
 type lspContext struct {
 	IncludeDeclaration bool            `json:"includeDeclaration"`
 	Diagnostics        Vec[lspDiagIn] `json:"diagnostics"`
+	Only               Vec[string]    `json:"only"`
 }
 
 // lspItem is a call or type hierarchy item sent back by the client.
@@ -88,8 +89,26 @@ type lspWorkspaceCaps struct {
 	DidChangeWatchedFiles lspDynamic `json:"didChangeWatchedFiles"`
 }
 
+type lspCompletionItemCaps struct {
+	SnippetSupport bool `json:"snippetSupport"`
+}
+
+type lspCompletionCaps struct {
+	CompletionItem lspCompletionItemCaps `json:"completionItem"`
+}
+
+type lspTextDocumentCaps struct {
+	Completion lspCompletionCaps `json:"completion"`
+}
+
+type lspWindowCaps struct {
+	WorkDoneProgress bool `json:"workDoneProgress"`
+}
+
 type lspClientCaps struct {
-	Workspace lspWorkspaceCaps `json:"workspace"`
+	Workspace    lspWorkspaceCaps    `json:"workspace"`
+	TextDocument lspTextDocumentCaps `json:"textDocument"`
+	Window       lspWindowCaps       `json:"window"`
 }
 
 type lspParams struct {
@@ -106,6 +125,7 @@ type lspParams struct {
 	RootUri          ?string              `json:"rootUri"`
 	WorkspaceFolders ?Vec[lspFolder]     `json:"workspaceFolders"`
 	Changes          Vec[lspFileEvent]   `json:"changes"`
+	Positions        Vec[lspPosition]    `json:"positions"`
 }
 
 type lspMessage struct {
@@ -137,12 +157,19 @@ type lspServer struct {
 	texts   Vec[string]
 	// Checked packages, by lspServer.indexKey.
 	indexes Vec[lspIndex]
+	// Texts and dependency declarations' strings the indexes share
+	// (lspServer.share), and stores since the pools were last rebuilt.
+	textPool map[string]string
+	strPool  map[string]string
+	stores   int
 	// The index slot requests read instead of their package's own, -1 for
 	// none: set while one is answered before its package is checked.
 	pick int
 	// Files with diagnostics published, by package key: cleared when a
 	// later check finds nothing there.
 	published map[string]string
+	// Files the client shows diagnostics for (lspServer.publishFile).
+	shown map[string]bool
 	// Workspace symbols: parsed declarations per file (lsp_features.goc).
 	ws    lspWorkspace
 	sched lspSched
@@ -153,6 +180,14 @@ type lspServer struct {
 	importing map[string]Vec[string]
 	// The client reports file changes when asked to.
 	canWatch bool
+	// The client takes snippets in completion items, and work done
+	// progress (lspServer.progress).
+	snippets bool
+	progress bool
+	// Packages that may be imported (lsp_complete.goc packagesFor): the
+	// standard library's, each module's (dropped with modDirs).
+	stdPkgs Vec[string]
+	modPkgs map[string]Vec[string]
 }
 
 // lspReader reads the client's messages from standard input.
@@ -566,6 +601,17 @@ func (s *const lspServer) findIndex(key string) int {
 }
 
 func (s *lspServer) storeIndex(move idx lspIndex) int {
+	s.stores++
+	if s.stores >= 32 {
+		// Drop what no index holds any more.
+		s.stores = 0
+		s.textPool = map[string]string{}
+		s.strPool = map[string]string{}
+		for i := 0; i < len(s.indexes); i++ {
+			lspShare(&s.textPool, &s.strPool, &s.indexes[i])
+		}
+	}
+	lspShare(&s.textPool, &s.strPool, &idx)
 	for i := 0; i < len(s.indexes); i++ {
 		if s.indexes[i].Key == idx.Key {
 			s.indexes[i] = move idx
@@ -586,6 +632,42 @@ func (s *lspServer) storeIndex(move idx lspIndex) int {
 	}
 	s.indexes = append(s.indexes, move idx)
 	return len(s.indexes) - 1
+}
+
+// lspShare makes an index hold the same strings (one buffer, counted
+// references) as the others for what they have in common: the texts of
+// the files they read, and the code, doc and detail of the dependencies'
+// declarations. Each index is a whole program, and the packages of a
+// workspace mostly import the same ones.
+func lspShare(texts *map[string]string, strs *map[string]string, idx *lspIndex) {
+	for f := 0; f < len(idx.Texts); f++ {
+		p := idx.Files[f]
+		if t, ok := (*texts)[p]; ok && t == idx.Texts[f] {
+			idx.Texts[f] = t
+		} else {
+			(*texts)[p] = idx.Texts[f]
+		}
+	}
+	for j := 0; j < len(idx.Syms); j++ {
+		f := idx.Syms[j].File
+		if f >= 0 && idx.Own[f] {
+			continue
+		}
+		idx.Syms[j].Code = lspIntern(strs, idx.Syms[j].Code)
+		idx.Syms[j].Doc = lspIntern(strs, idx.Syms[j].Doc)
+		idx.Syms[j].Detail = lspIntern(strs, idx.Syms[j].Detail)
+	}
+}
+
+func lspIntern(pool *map[string]string, t string) string {
+	if t == "" {
+		return t
+	}
+	if v, ok := (*pool)[t]; ok {
+		return v
+	}
+	(*pool)[t] = t
+	return t
 }
 
 // lspDiagJSON is one diagnostic at a compiler position.
@@ -632,8 +714,11 @@ func (s *lspServer) publish(key string, own *const Vec[string], errs *const Vec[
 }
 
 // publishFile sends one file's diagnostics out of its package's, and
-// returns how many there are.
-func (s *const lspServer) publishFile(path string, errs *const Vec[string], warns *const Vec[string]) int {
+// returns how many there are. None are sent for a file not open that
+// shows none already: a package checked for references (its importers,
+// their tests) has dozens of files, and a check would otherwise clear
+// each of them.
+func (s *lspServer) publishFile(path string, errs *const Vec[string], warns *const Vec[string]) int {
 	text := s.source(path)
 	b := lspList{}
 	for _, e := range *errs {
@@ -670,6 +755,14 @@ func (s *const lspServer) publishFile(path string, errs *const Vec[string], warn
 			b.add("{\"range\":" + lspRangeJSON(text, a, le) + ",\"severity\":2,\"source\":\"goc vet\",\"message\":" + lspQuote(v.Message) + "}")
 		}
 	}
+	if b.n == 0 && !s.shown[path] && !s.isOpen(path) {
+		return 0
+	}
+	if b.n > 0 {
+		s.shown[path] = true
+	} else {
+		delete(s.shown, path)
+	}
 	lspSend("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":" +
 		lspQuote(pathToURI(path)) + ",\"diagnostics\":" + b.json() + "}}")
 	return b.n
@@ -685,14 +778,21 @@ func (s *const lspServer) indexFor(path string) int {
 	if i := s.findIndex(lspIndexKey(path)); i >= 0 {
 		return i
 	}
-	// A file loaded by another package (std, a dependency): any index
-	// that has it.
+	// A package that does not check by itself: an index that has the
+	// file as its own (the test variant), else any that has it (its
+	// declarations only).
+	any := -1
 	for i := 0; i < len(s.indexes); i++ {
-		if s.indexes[i].fileOf(path) >= 0 {
-			return i
+		if f := s.indexes[i].fileOf(path); f >= 0 {
+			if s.indexes[i].Own[f] {
+				return i
+			}
+			if any < 0 {
+				any = i
+			}
 		}
 	}
-	return -1
+	return any
 }
 
 // at resolves a position in path: the index slot, the file in it and the
@@ -773,10 +873,11 @@ func lspCapabilities() string {
 		"\"implementationProvider\":true,\"referencesProvider\":true,\"documentHighlightProvider\":true," +
 		"\"renameProvider\":{\"prepareProvider\":true},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true," +
 		"\"documentFormattingProvider\":true,\"documentRangeFormattingProvider\":true," +
-		"\"completionProvider\":{\"triggerCharacters\":[\".\"]}," +
+		"\"completionProvider\":{\"triggerCharacters\":[\".\",\"\\\"\",\"/\"]}," +
 		"\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"],\"retriggerCharacters\":[\")\"]}," +
 		"\"semanticTokensProvider\":{\"legend\":" + lspTokenLegend + ",\"full\":true,\"range\":true}," +
-		"\"inlayHintProvider\":true,\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}," +
+		"\"inlayHintProvider\":true,\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\",\"source.organizeImports\",\"refactor.extract.variable\",\"refactor.rewrite.fillStruct\"]}," +
+		"\"selectionRangeProvider\":true," +
 		"\"callHierarchyProvider\":true,\"typeHierarchyProvider\":true," +
 		"\"workspace\":{\"workspaceFolders\":{\"supported\":true}}}"
 }
@@ -793,6 +894,8 @@ func (s *lspServer) handle(msg *const lspMessage) {
 	switch msg.Method {
 	case "initialize":
 		s.canWatch = p.Capabilities.Workspace.DidChangeWatchedFiles.DynamicRegistration
+		s.snippets = p.Capabilities.TextDocument.Completion.CompletionItem.SnippetSupport
+		s.progress = p.Capabilities.Window.WorkDoneProgress
 		if r := p.RootUri; r != nil {
 			s.root = uriToPath(r)
 		}
@@ -876,11 +979,15 @@ func (s *lspServer) handle(msg *const lspMessage) {
 	case "textDocument/inlayHint":
 		lspReply(id, s.inlayHints(path, p.Range.Start.Line, p.Range.End.Line))
 	case "textDocument/codeAction":
-		lspReply(id, s.codeActions(path, &p.Context))
+		lspReply(id, s.codeActions(path, &p.Range, &p.Context))
 	case "textDocument/prepareCallHierarchy":
 		lspReply(id, s.prepareHierarchy(path, p.Position, false))
 	case "callHierarchy/incomingCalls":
 		lspReply(id, s.incomingCalls(&p.Item))
+	case "textDocument/selectionRange":
+		lspReply(id, s.selectionRanges(path, &p.Positions))
+	case "goc/stats":
+		lspReply(id, s.stats())
 	case "callHierarchy/outgoingCalls":
 		lspReply(id, s.outgoingCalls(&p.Item))
 	case "textDocument/prepareTypeHierarchy":
@@ -917,3 +1024,50 @@ func (l *const lspList) json() string {
 	return "[" + l.b.String() + "]"
 }
 
+
+// stats is what the server holds, per index: its files (and those of its
+// own package), the bytes of their texts, symbols, occurrences and hints.
+// A request of goc's own (goc/stats), for measuring.
+func (s *const lspServer) stats() string {
+	l := lspList{}
+	for i := 0; i < len(s.indexes); i++ {
+		idx := &s.indexes[i]
+		bytes := 0
+		own := 0
+		code := 0
+		for f := 0; f < len(idx.Texts); f++ {
+			bytes += len(idx.Texts[f])
+			if idx.FilePkg[f] == idx.MainPkg {
+				own++
+			}
+		}
+		for j := 0; j < len(idx.Syms); j++ {
+			code += len(idx.Syms[j].Code) + len(idx.Syms[j].Doc) + len(idx.Syms[j].Detail)
+		}
+		l.add("{\"key\":" + lspQuote(idx.Key) + ",\"files\":" + strconv.Itoa(len(idx.Files)) + ",\"own\":" + strconv.Itoa(own) +
+			",\"textBytes\":" + strconv.Itoa(bytes) + ",\"syms\":" + strconv.Itoa(len(idx.Syms)) + ",\"symText\":" + strconv.Itoa(code) +
+			",\"occs\":" + strconv.Itoa(len(idx.Occs)) + ",\"hints\":" + strconv.Itoa(len(idx.Hints)) + "}")
+	}
+	return "{\"indexes\":" + l.json() + ",\"open\":" + strconv.Itoa(len(s.paths)) + ",\"wsEntries\":" + strconv.Itoa(len(s.ws.entries)) +
+		",\"running\":" + strconv.Itoa(len(s.sched.running)) + ",\"dirty\":" + strconv.Itoa(len(s.sched.dirty)) +
+		",\"stale\":" + strconv.Itoa(len(s.sched.stale)) + "}"
+}
+
+// beginProgress shows work the client may want to know of (window/
+// workDoneProgress), when it takes progress: the walk of the root. The
+// title says neither loading nor indexing: an editor may hold navigation
+// while those run, and this work does not stand in its way.
+func (s *const lspServer) beginProgress(token string, title string) {
+	if !s.progress {
+		return
+	}
+	lspSend("{\"jsonrpc\":\"2.0\",\"id\":" + lspQuote(token+"-create") + ",\"method\":\"window/workDoneProgress/create\",\"params\":{\"token\":" + lspQuote(token) + "}}")
+	lspSend("{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":" + lspQuote(token) + ",\"value\":{\"kind\":\"begin\",\"title\":" + lspQuote(title) + "}}}")
+}
+
+func (s *const lspServer) endProgress(token string) {
+	if !s.progress {
+		return
+	}
+	lspSend("{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":" + lspQuote(token) + ",\"value\":{\"kind\":\"end\"}}}")
+}

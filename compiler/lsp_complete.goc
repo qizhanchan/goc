@@ -1,0 +1,800 @@
+// goc lsp completion: what may be written at the cursor, from the package
+// index (lsp_index.goc) and the text as it is now.
+//
+// The context is read from the text: an import path, a member after `x.`
+// (of a package not imported yet too: choosing one adds the import), the
+// fields of a struct literal, or a name. Names are matched by prefix
+// (case ignored) or, starting with the same letter, as a subsequence
+// (`nds` finds NewDictStrings), and ranked: what has the type expected
+// there (an argument, a return value, the right of an assignment) first,
+// then locals, the package's own declarations, imports, packages not
+// imported, builtins and keywords. Each item replaces the word typed so
+// far (textEdit); functions come with their parameters as a snippet when
+// the client takes snippets.
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+func lspCompletionKind(sk int, isParamOrLocal bool) int {
+	switch sk {
+	case lspSkModule:
+		return 9
+	case lspSkMethod:
+		return 2
+	case lspSkFunction:
+		return 3
+	case lspSkField:
+		return 5
+	case lspSkStruct:
+		return 22
+	case lspSkInterface:
+		return 8
+	case lspSkEnum:
+		return 13
+	case lspSkEnumMem:
+		return 20
+	case lspSkConstant:
+		return 21
+	case lspSkClass:
+		return 7
+	}
+	return 6
+}
+
+func lspHasPrefixFold(name string, prefix string) bool {
+	return len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)
+}
+
+// lspMatch: how well name matches what was typed, -1 for not at all: 0
+// for a prefix with the same case, 1 for a prefix with another case, 2 for
+// a subsequence starting with the same letter.
+func lspMatch(name string, typed string) int {
+	if typed == "" || strings.HasPrefix(name, typed) {
+		return 0
+	}
+	if lspHasPrefixFold(name, typed) {
+		return 1
+	}
+	if len(typed) < 2 || len(name) == 0 || !strings.EqualFold(name[:1], typed[:1]) {
+		return -1
+	}
+	if lspFuzzy(name, typed) {
+		return 2
+	}
+	return -1
+}
+
+var lspBuiltins = Vec[string]{"append", "cap", "clear", "copy", "delete", "len", "make", "max", "min", "new", "panic", "print", "println",
+	"bool", "byte", "rune", "string", "error", "any", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16",
+	"uint32", "uint64", "uintptr", "float32", "float64", "Vec", "Box", "true", "false", "nil"}
+
+var lspKeywords = Vec[string]{"break", "case", "const", "continue", "default", "defer", "else", "fallthrough", "for", "func",
+	"if", "import", "interface", "map", "package", "range", "return", "select", "struct", "switch", "type", "unsafe", "var",
+	"move", "async", "await"}
+
+// lspCompletion is one answer being built.
+type lspCompletion struct {
+	text  string // the file as it is now
+	from  int    // the word being replaced: [from, to)
+	to    int
+	rng   string // its range, as JSON (made once: it counts lines)
+	typed string
+	// The type expected at the cursor, as written ("" when unknown).
+	want  string
+	snip  bool
+	items lspList
+	seen  map[string]bool
+}
+
+// add adds one item. group orders the groups; the match orders within one.
+func (c *lspCompletion) add(label string, kind int, detail string, doc string, group int, newText string, snippet bool, extra string) {
+	if c.seen[label] {
+		return
+	}
+	m := lspMatch(label, c.typed)
+	if m < 0 {
+		return
+	}
+	c.seen[label] = true
+	out := "{\"label\":" + lspQuote(label) + ",\"kind\":" + strconv.Itoa(kind)
+	if detail != "" {
+		out += ",\"detail\":" + lspQuote(detail)
+	}
+	if doc != "" {
+		out += ",\"documentation\":{\"kind\":\"markdown\",\"value\":" + lspQuote(doc) + "}"
+	}
+	out += ",\"sortText\":" + lspQuote(strconv.Itoa(group)+strconv.Itoa(m)+label) + ",\"filterText\":" + lspQuote(label)
+	if snippet {
+		out += ",\"insertTextFormat\":2"
+	}
+	if c.rng == "" {
+		c.rng = lspRangeJSON(c.text, c.from, c.to)
+	}
+	out += ",\"textEdit\":{\"range\":" + c.rng + ",\"newText\":" + lspQuote(newText) + "}"
+	c.items.add(out + extra + "}")
+}
+
+// lspResultType is the result written in a function's signature, "" for
+// none or several.
+func lspResultType(code string) string {
+	open := strings.Index(code, "(")
+	if open < 0 {
+		return ""
+	}
+	if strings.HasPrefix(code, "func (") {
+		// Past the receiver.
+		if e := lspMatchClose(code, open); e > 0 {
+			if n := strings.Index(code[e:], "("); n >= 0 {
+				open = e + n
+			}
+		}
+	}
+	e := lspMatchClose(code, open)
+	if e < 0 {
+		return ""
+	}
+	r := strings.TrimSpace(code[e:])
+	if k := strings.Index(r, " from "); k >= 0 {
+		r = strings.TrimSpace(r[:k])
+	}
+	r = strings.TrimSuffix(strings.TrimSpace(strings.TrimSuffix(r, "{")), " ")
+	if r == "" || strings.HasPrefix(r, "(") {
+		return ""
+	}
+	return r
+}
+
+// lspParamType is the type of a parameter as indexed ("name type").
+func lspParamType(p string) string {
+	if sp := strings.Index(p, " "); sp >= 0 {
+		return strings.TrimSpace(p[sp+1:])
+	}
+	return ""
+}
+
+// lspSameType: a value of type have fits where want is written, as far as
+// the text tells: the same type, or a borrow of it.
+func lspSameType(have string, want string) bool {
+	if have == "" || want == "" {
+		return false
+	}
+	norm := func(t string) string {
+		t = strings.TrimPrefix(strings.TrimPrefix(t, "*const "), "*")
+		t = strings.TrimPrefix(t, "move ")
+		if k := strings.LastIndex(t, "."); k >= 0 && !strings.Contains(t, "[") {
+			t = t[k+1:]
+		}
+		return strings.TrimSpace(t)
+	}
+	return norm(have) == norm(want)
+}
+
+// symType is the type of a value symbol as written: a variable's or
+// field's, a function's result.
+func (s *const lspServer) symType(ii int, j int) string {
+	sy := &s.indexes[ii].Syms[j]
+	switch sy.Kind {
+	case lspSkFunction, lspSkMethod:
+		return lspResultType(sy.Code)
+	case lspSkVariable, lspSkConstant, lspSkField:
+		return sy.Detail
+	case lspSkEnumMem:
+		if sy.Parent >= 0 {
+			return s.indexes[ii].Syms[sy.Parent].Name
+		}
+	}
+	return ""
+}
+
+// item adds symbol j of index ii.
+func (s *const lspServer) item(c *lspCompletion, ii int, j int, group int, extra string) {
+	sy := &s.indexes[ii].Syms[j]
+	g := group
+	if c.want != "" && lspSameType(s.symType(ii, j), c.want) {
+		g = 0
+	}
+	newText := sy.Name
+	snippet := false
+	if (sy.Kind == lspSkFunction || sy.Kind == lspSkMethod) && c.snip && (c.to >= len(c.text) || c.text[c.to] != '(') {
+		var b strings.Builder
+		b.WriteString(lspSnippetEscape(sy.Name) + "(")
+		for k := 0; k < len(sy.Params); k++ {
+			if k > 0 {
+				b.WriteString(", ")
+			}
+			n := sy.Params[k]
+			if sp := strings.Index(n, " "); sp >= 0 {
+				n = n[:sp]
+			}
+			b.WriteString("${" + strconv.Itoa(k+1) + ":" + lspSnippetEscape(n) + "}")
+		}
+		b.WriteString(")$0")
+		newText = b.String()
+		snippet = true
+	}
+	c.add(sy.Name, lspCompletionKind(sy.Kind, sy.IsLocal), sy.Detail, sy.Doc, g, newText, snippet, extra)
+}
+
+// lspSnippetEscape escapes what a snippet gives a meaning to.
+func lspSnippetEscape(t string) string {
+	t = strings.ReplaceAll(t, "\\", "\\\\")
+	t = strings.ReplaceAll(t, "$", "\\$")
+	return strings.ReplaceAll(t, "}", "\\}")
+}
+
+func (s *lspServer) completion(path string, pos lspPosition) string {
+	cur := s.source(path)
+	off := lspOffset(cur, pos.Line, pos.Character)
+	if off < 0 {
+		return "null"
+	}
+	a := off
+	for a > 0 && isIdentByte(cur[a-1]) {
+		a--
+	}
+	c := lspCompletion{text: cur, from: a, to: off, typed: cur[a:off], snip: s.snippets, seen: map[string]bool{}}
+	if from, ok := lspImportPathAt(cur, off); ok {
+		s.importPaths(&c, path, from)
+		return "{\"isIncomplete\":false,\"items\":" + c.items.json() + "}"
+	}
+	ii := s.indexFor(path)
+	f := -1
+	if ii >= 0 {
+		f = s.indexes[ii].fileOf(path)
+	}
+	if a > 0 && cur[a-1] == '.' {
+		if f >= 0 {
+			s.members(&c, ii, f, path, a-1)
+		}
+		return "{\"isIncomplete\":false,\"items\":" + c.items.json() + "}"
+	}
+	if f >= 0 {
+		c.want = s.expectedType(ii, f, cur, a)
+		s.literalFields(&c, ii, f, a)
+		at := s.oldOffset(ii, f, cur, a)
+		encl := s.enclAt(ii, f, at)
+		// Locals of the enclosing function declared before the cursor,
+		// innermost (latest) first.
+		for j := len(s.indexes[ii].Syms) - 1; j >= 0; j-- {
+			if !s.indexes[ii].Syms[j].IsLocal || s.indexes[ii].Syms[j].Encl != encl || encl < 0 ||
+				s.indexes[ii].Syms[j].File != f || s.indexes[ii].Syms[j].Pos > at {
+				continue
+			}
+			s.item(&c, ii, j, 1, "")
+		}
+		pkg := s.indexes[ii].FilePkg[f]
+		for j := 0; j < len(s.indexes[ii].Syms); j++ {
+			if s.indexes[ii].Syms[j].IsLocal || s.indexes[ii].Syms[j].Parent >= 0 || s.indexes[ii].Syms[j].Pkg != pkg ||
+				s.indexes[ii].Syms[j].Kind == lspSkModule {
+				continue
+			}
+			s.item(&c, ii, j, 2, "")
+		}
+		for _, im := range s.indexes[ii].Imports {
+			if im.File == f && im.Alias != "_" && im.Alias != "." {
+				s.item(&c, ii, im.Sym, 3, "")
+			}
+		}
+		// Packages not imported yet: choosing one adds its import.
+		if c.typed != "" {
+			for _, p := range s.packagesFor(path) {
+				name := p[strings.LastIndex(p, "\x00")+1:]
+				ip := p[:strings.Index(p, "\x00")]
+				if c.seen[name] || name == "main" || lspMatch(name, c.typed) < 0 {
+					continue
+				}
+				c.add(name, 9, "\""+ip+"\"", "", 4, name, false, ",\"additionalTextEdits\":["+lspImportEdit(cur, ip)+"]")
+			}
+		}
+	}
+	for _, n := range lspBuiltins {
+		c.add(n, 3, "builtin", "", 5, n, false, "")
+	}
+	if c.typed != "" {
+		for _, n := range lspKeywords {
+			c.add(n, 14, "", "", 6, n, false, "")
+		}
+	}
+	return "{\"isIncomplete\":false,\"items\":" + c.items.json() + "}"
+}
+
+// members adds what may follow `x.` (the dot at dot): a package's
+// exported declarations, a value's fields and methods. A name that is no
+// declaration but a package not imported yet gives that package's, with
+// its import added when one is chosen.
+func (s *lspServer) members(c *lspCompletion, ii int, f int, path string, dot int) {
+	owner := s.receiverSym(ii, f, c.text, dot, 0)
+	if owner >= 0 {
+		if s.indexes[ii].Syms[owner].Kind == lspSkModule {
+			pkg := s.indexes[ii].Syms[owner].Pkg
+			for j := 0; j < len(s.indexes[ii].Syms); j++ {
+				if s.indexes[ii].Syms[j].Pkg != pkg || s.indexes[ii].Syms[j].Parent >= 0 || s.indexes[ii].Syms[j].IsLocal ||
+					s.indexes[ii].Syms[j].Kind == lspSkModule || !lspIsExported(s.indexes[ii].Syms[j].Name) {
+					continue
+				}
+				s.item(c, ii, j, 1, "")
+			}
+			return
+		}
+		t := owner
+		if !lspIsTypeKind(s.indexes[ii].Syms[owner].Kind) {
+			t = s.indexes[ii].Syms[owner].TypeSym
+		}
+		for depth := 0; depth < 4 && t >= 0; depth++ {
+			next := -1
+			for j := 0; j < len(s.indexes[ii].Syms); j++ {
+				if s.indexes[ii].Syms[j].Parent != t {
+					continue
+				}
+				if s.indexes[ii].Syms[j].Embedded && next < 0 {
+					next = s.indexes[ii].Syms[j].TypeSym
+				}
+				s.item(c, ii, j, depth+1, "")
+			}
+			t = next
+		}
+		return
+	}
+	// `strings.` without the import.
+	b := dot
+	for b > 0 && isIdentByte(c.text[b-1]) {
+		b--
+	}
+	name := c.text[b:dot]
+	if !lspIsIdent(name) || (b > 0 && c.text[b-1] == '.') {
+		return
+	}
+	for _, p := range s.packagesFor(path) {
+		if p[strings.LastIndex(p, "\x00")+1:] != name {
+			continue
+		}
+		ip := p[:strings.Index(p, "\x00")]
+		jj, pkg := s.packageIndex(ip)
+		if jj < 0 {
+			continue
+		}
+		extra := ",\"additionalTextEdits\":[" + lspImportEdit(c.text, ip) + "]"
+		for j := 0; j < len(s.indexes[jj].Syms); j++ {
+			if s.indexes[jj].Syms[j].Pkg != pkg || s.indexes[jj].Syms[j].Parent >= 0 || s.indexes[jj].Syms[j].IsLocal ||
+				s.indexes[jj].Syms[j].Kind == lspSkModule || !lspIsExported(s.indexes[jj].Syms[j].Name) {
+				continue
+			}
+			s.item(c, jj, j, 1, extra)
+		}
+		return
+	}
+}
+
+// packageIndex is an index that has the package of an import path among
+// its packages, and its number there; -1s for none.
+func (s *const lspServer) packageIndex(ip string) (int, int) {
+	for jj := 0; jj < len(s.indexes); jj++ {
+		for p := 0; p < len(s.indexes[jj].PkgPaths); p++ {
+			if s.indexes[jj].PkgPaths[p] == ip || (p == s.indexes[jj].MainPkg && s.indexes[jj].ImportPath == ip) {
+				return jj, p
+			}
+		}
+	}
+	return -1, -1
+}
+
+// expectedType is the type written where the value at a goes, "" when the
+// text does not tell: a parameter's for an argument, the function's
+// result after `return`, the variable's after `x =`.
+func (s *const lspServer) expectedType(ii int, f int, cur string, a int) string {
+	i := a
+	for i > 0 && (cur[i-1] == ' ' || cur[i-1] == '\t') {
+		i--
+	}
+	if i >= 6 && cur[i-6:i] == "return" && (i == 6 || !isIdentByte(cur[i-7])) {
+		if e := s.enclAt(ii, f, s.oldOffset(ii, f, cur, a)); e >= 0 {
+			return lspResultType(s.indexes[ii].Syms[e].Code)
+		}
+		return ""
+	}
+	if i > 0 && cur[i-1] == '=' && (i < 2 || (cur[i-2] != '=' && cur[i-2] != '!' && cur[i-2] != '<' && cur[i-2] != '>' && cur[i-2] != ':')) {
+		j := i - 1
+		for j > 0 && (cur[j-1] == ' ' || cur[j-1] == '\t') {
+			j--
+		}
+		k := j
+		for k > 0 && isIdentByte(cur[k-1]) {
+			k--
+		}
+		if k < j {
+			if sym := s.nameSym(ii, f, s.oldOffset(ii, f, cur, k), cur[k:j]); sym >= 0 {
+				return s.symType(ii, sym)
+			}
+		}
+		return ""
+	}
+	ca, ce, commas := lspCallAt(cur, a)
+	if ca < 0 {
+		return ""
+	}
+	sym := s.callSym(ii, f, cur, ca, ce)
+	if sym < 0 || commas >= len(s.indexes[ii].Syms[sym].Params) {
+		return ""
+	}
+	return lspParamType(s.indexes[ii].Syms[sym].Params[commas])
+}
+
+// literalFields adds the fields of the struct literal the cursor is in, at
+// a key's place, those not given yet first.
+func (s *const lspServer) literalFields(c *lspCompletion, ii int, f int, a int) {
+	cur := c.text
+	// Back to the unclosed `{`; only blanks between the last `,` or the
+	// brace and the word.
+	depth := 0
+	keyPlace := true
+	i := a - 1
+	for i >= 0 {
+		ch := cur[i]
+		if ch == ')' || ch == ']' || ch == '}' {
+			depth++
+		} else if ch == '(' || ch == '[' {
+			if depth == 0 {
+				return
+			}
+			depth--
+		} else if ch == '{' {
+			if depth == 0 {
+				break
+			}
+			depth--
+		} else if depth == 0 && ch == ',' {
+			break
+		} else if depth == 0 && ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' {
+			keyPlace = false
+		}
+		i--
+	}
+	if i < 0 || !keyPlace {
+		return
+	}
+	brace := i
+	for brace >= 0 && cur[brace] != '{' {
+		// After a `,`: on to the brace.
+		d := 0
+		for brace >= 0 {
+			ch := cur[brace]
+			if ch == ')' || ch == ']' || ch == '}' {
+				d++
+			} else if ch == '(' || ch == '[' {
+				if d == 0 {
+					// The comma is an argument's: no literal.
+					return
+				}
+				d--
+			} else if ch == '{' {
+				if d == 0 {
+					break
+				}
+				d--
+			}
+			brace--
+		}
+	}
+	if brace <= 0 {
+		return
+	}
+	e := brace
+	for e > 0 && (cur[e-1] == ' ' || cur[e-1] == '\t') {
+		e--
+	}
+	if e > 0 && cur[e-1] == ']' {
+		// `Pair[int]{`: the type arguments.
+		d := 0
+		k := e - 1
+		for k >= 0 {
+			if cur[k] == ']' {
+				d++
+			} else if cur[k] == '[' {
+				d--
+				if d == 0 {
+					break
+				}
+			}
+			k--
+		}
+		if k < 0 {
+			return
+		}
+		e = k
+	}
+	b := e
+	for b > 0 && isIdentByte(cur[b-1]) {
+		b--
+	}
+	if b == e {
+		return
+	}
+	t := -1
+	if b > 0 && cur[b-1] == '.' {
+		if owner := s.receiverSym(ii, f, cur, b-1, 0); owner >= 0 {
+			t = s.memberNamed(ii, owner, cur[b:e])
+		}
+	} else {
+		t = s.nameSym(ii, f, s.oldOffset(ii, f, cur, b), cur[b:e])
+	}
+	if t < 0 || s.indexes[ii].Syms[t].Kind != lspSkStruct {
+		return
+	}
+	given := cur[brace:a]
+	for j := 0; j < len(s.indexes[ii].Syms); j++ {
+		if s.indexes[ii].Syms[j].Parent != t || s.indexes[ii].Syms[j].Kind != lspSkField {
+			continue
+		}
+		n := s.indexes[ii].Syms[j].Name
+		if lspGivenKey(given, n) {
+			continue
+		}
+		c.add(n, 5, s.indexes[ii].Syms[j].Detail, s.indexes[ii].Syms[j].Doc, 0, n+": ", false, "")
+	}
+}
+
+// lspGivenKey: `name:` is a key at the top level of a literal's text.
+func lspGivenKey(lit string, name string) bool {
+	for k := 0; k+len(name) < len(lit); k++ {
+		k2 := strings.Index(lit[k:], name)
+		if k2 < 0 {
+			return false
+		}
+		k += k2
+		before := k == 0 || !isIdentByte(lit[k-1])
+		j := k + len(name)
+		for j < len(lit) && (lit[j] == ' ' || lit[j] == '\t') {
+			j++
+		}
+		if before && j < len(lit) && lit[j] == ':' && (j+1 >= len(lit) || lit[j+1] != '=') {
+			return true
+		}
+	}
+	return false
+}
+
+// lspCallAt finds the call whose arguments the offset is in: the callee's
+// name [a, e) and how many commas come before the offset at the call's
+// level; -1s when it is in none.
+func lspCallAt(cur string, off int) (int, int, int) {
+	depth := 0
+	commas := 0
+	i := off - 1
+	for i >= 0 {
+		ch := cur[i]
+		if ch == ')' || ch == ']' || ch == '}' {
+			depth++
+		} else if ch == '(' || ch == '[' || ch == '{' {
+			if depth == 0 {
+				if ch != '(' {
+					return -1, -1, 0
+				}
+				break
+			}
+			depth--
+		} else if ch == ',' && depth == 0 {
+			commas++
+		} else if ch == ';' && depth == 0 {
+			return -1, -1, 0
+		}
+		i--
+	}
+	if i <= 0 {
+		return -1, -1, 0
+	}
+	e := i
+	// `f[T](`: the type arguments.
+	if e > 0 && cur[e-1] == ']' {
+		d := 0
+		k := e - 1
+		for k >= 0 {
+			if cur[k] == ']' {
+				d++
+			} else if cur[k] == '[' {
+				d--
+				if d == 0 {
+					break
+				}
+			}
+			k--
+		}
+		if k < 0 {
+			return -1, -1, 0
+		}
+		e = k
+	}
+	a := e
+	for a > 0 && isIdentByte(cur[a-1]) {
+		a--
+	}
+	if a == e {
+		return -1, -1, 0
+	}
+	return a, e, commas
+}
+
+// callSym is the function a callee name [a, e) of the text as it is now
+// names, -1 for none.
+func (s *const lspServer) callSym(ii int, f int, cur string, a int, e int) int {
+	name := cur[a:e]
+	sym := -1
+	if a > 0 && cur[a-1] == '.' {
+		if owner := s.receiverSym(ii, f, cur, a-1, 0); owner >= 0 {
+			sym = s.memberNamed(ii, owner, name)
+		}
+	} else {
+		old := s.indexes[ii].Texts[f]
+		lm := newLspLineMap(old, cur)
+		if m := lspMapOffset(cur, old, a, &lm, true); m >= 0 {
+			if o := s.indexes[ii].occAt(f, m); o >= 0 {
+				sym = s.indexes[ii].Occs[o].Sym
+			}
+		}
+		if sym < 0 {
+			sym = s.nameSym(ii, f, s.oldOffset(ii, f, cur, a), name)
+		}
+	}
+	if sym < 0 {
+		return -1
+	}
+	if k := s.indexes[ii].Syms[sym].Kind; k != lspSkFunction && k != lspSkMethod {
+		return -1
+	}
+	return sym
+}
+
+// --- import paths and packages ---
+
+// lspImportPathAt: the offset is in the path of an import, from (the byte
+// after the opening quote) to it.
+func lspImportPathAt(text string, off int) (int, bool) {
+	ls := lspLineStartOf(text, off)
+	line := text[ls:off]
+	q := strings.Index(line, "\"")
+	if q < 0 || strings.Count(line, "\"") != 1 {
+		return 0, false
+	}
+	head := strings.TrimSpace(line[:q])
+	if strings.HasPrefix(head, "import") {
+		return ls + q + 1, true
+	}
+	// In an `import (` block: an alias or nothing before the quote.
+	if head != "" && !lspIsIdent(head) && head != "_" && head != "." {
+		return 0, false
+	}
+	k := strings.LastIndex(text[:ls], "import (")
+	if k < 0 || strings.Contains(text[k:ls], ")") {
+		return 0, false
+	}
+	return ls + q + 1, true
+}
+
+// importPaths adds the packages that may be imported, the path typed so
+// far being text[from:to].
+func (s *lspServer) importPaths(c *lspCompletion, path string, from int) {
+	c.from = from
+	c.rng = ""
+	c.typed = c.text[from:c.to]
+	for _, p := range s.packagesFor(path) {
+		ip := p[:strings.Index(p, "\x00")]
+		// Matched on the whole path; the label is the path.
+		if !strings.HasPrefix(ip, c.typed) && !strings.Contains(ip, "/"+c.typed) {
+			continue
+		}
+		typed := c.typed
+		c.typed = ""
+		c.add(ip, 9, p[strings.LastIndex(p, "\x00")+1:], "", 1, ip, false, "")
+		c.typed = typed
+	}
+}
+
+// packagesFor are the packages a file may import: the standard library's
+// and those of its module, as "path\x00name" (cached).
+func (s *lspServer) packagesFor(path string) Vec[string] {
+	out := Vec[string]{}
+	if len(s.stdPkgs) == 0 && s.stdRoot != "" {
+		lspPackagesUnder(s.stdRoot, "", &s.stdPkgs, 0, true)
+	}
+	for _, p := range s.stdPkgs {
+		out = append(out, p)
+	}
+	mod := lspModRoot(filepath.Dir(path))
+	if mod == "" {
+		return out
+	}
+	if _, ok := s.modPkgs[mod]; !ok {
+		found := Vec[string]{}
+		if mp := lspModulePath(mod); mp != "" {
+			lspPackagesUnder(mod, mp, &found, 0, false)
+		}
+		s.modPkgs[mod] = move found
+	}
+	for _, p := range s.modPkgs[mod] {
+		out = append(out, p)
+	}
+	return out
+}
+
+// lspModulePath is the module path a goc.mod in dir declares, "" if none.
+func lspModulePath(dir string) string {
+	t, err := os.ReadFileString(filepath.Join(dir, "goc.mod"))
+	if err != nil {
+		return ""
+	}
+	for _, l := range strings.Split(t, "\n") {
+		l = strings.TrimSpace(l)
+		if strings.HasPrefix(l, "module ") {
+			return strings.Trim(strings.TrimSpace(l[len("module "):]), "\"")
+		}
+	}
+	return ""
+}
+
+// lspPackagesUnder collects the packages under dir (import path prefix
+// ip): "path\x00name", the name read from a file's package clause. Not
+// internal packages of the standard library, tests or nested modules.
+func lspPackagesUnder(dir string, ip string, out *Vec[string], depth int, std bool) {
+	if depth > 8 || len(*out) >= 2000 {
+		return
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	if depth > 0 && !std {
+		for _, e := range ents {
+			if !e.IsDir() && e.Name() == "goc.mod" {
+				return
+			}
+		}
+	}
+	first := ""
+	for _, e := range ents {
+		n := e.Name()
+		if e.IsDir() {
+			if strings.HasPrefix(n, ".") || strings.HasPrefix(n, "_") || n == "testdata" || n == "node_modules" ||
+				(std && (n == "internal" || n == "vendor")) {
+				continue
+			}
+			sub := n
+			if ip != "" {
+				sub = ip + "/" + n
+			}
+			lspPackagesUnder(filepath.Join(dir, n), sub, out, depth+1, std)
+		} else if first == "" && strings.HasSuffix(n, ".goc") && !strings.HasSuffix(n, "_test.goc") {
+			first = n
+		}
+	}
+	if first == "" || ip == "" {
+		return
+	}
+	name := lspPackageClause(filepath.Join(dir, first))
+	if name == "" || name == "main" {
+		return
+	}
+	*out = append(*out, ip+"\x00"+name)
+}
+
+// lspPackageClause is the name a file's package clause gives.
+func lspPackageClause(path string) string {
+	t, err := os.ReadFileString(path)
+	if err != nil {
+		return ""
+	}
+	for _, l := range strings.Split(t, "\n") {
+		l = strings.TrimSpace(l)
+		if strings.HasPrefix(l, "package ") {
+			n := strings.TrimSpace(l[len("package "):])
+			if sp := strings.IndexAny(n, " \t/"); sp >= 0 {
+				n = n[:sp]
+			}
+			return n
+		}
+	}
+	return ""
+}
