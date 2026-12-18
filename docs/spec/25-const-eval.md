@@ -124,6 +124,7 @@ Every type belongs to exactly one kind. New kinds may be added in the future, so
 | `meta.TypeName[T]()` | `string` constant. For named types, `"pkg.TypeName"` (predeclared types have no package name; generic instances include type arguments: `geom.Pair[int, bool]`); other types use their source syntax, with named types inside them likewise package-qualified (`Vec[?order.State]`) |
 | `meta.IsOptional[T]()` | Whether `T` is `?U`, equivalent to `meta.Kind[T]() == meta.Optional` |
 | `meta.Implements[T, I]()` | Whether `T` satisfies interface `I` (`Spec23.2.4`; `I` may be a constraint-only interface) |
+| `meta.HasHidden[T]()` | Whether `meta.Fields[T]()` or `meta.Variants[T]()`, at the place of use, leaves out members (see Visibility below); `false` for other kinds |
 | `meta.Fields[T]()` | When `T` is a struct: list of field descriptors in declaration order |
 | `meta.Variants[T]()` | When `T` is an enum: list of variant descriptors in declaration order |
 
@@ -155,7 +156,7 @@ Querying an inapplicable type (`meta.Fields[int]()`) is a compile-time error. Pa
 | `v.Set(p)` | Where `p` is `*E`: switches `*p` to this variant (destroying the old value) with a zero-valued payload; returns `*T` pointing to the new payload if it has a payload, or no result if payloadless. Compile-time error if the payload type has no zero value |
 | `v.Make(x)` | Constructs a value of this variant, equivalent to `E.VariantName(x)`, passing `x` as a `move` argument to the payload; when payloadless, write `v.Make()`. Works for any payload type |
 
-- **Visibility**: outside the package declaring `T`, `meta.Fields[T]()` lists only exported fields, and `meta.Variants[T]()` lists only exported variants. Thus, for a value currently in an unexported variant, no expansion in an external library will match (`v.Is` and `v.Payload` all miss), and the library must decide how to handle that.
+- **Visibility**: outside the package declaring `T`, `meta.Fields[T]()` lists only exported fields, and `meta.Variants[T]()` lists only exported variants. Thus, for a value currently in an unexported variant, no expansion in an external library will match (`v.Is` and `v.Payload` all miss), and the library must decide how to handle that. A library that must see every field (a byte-layout encoder, say) checks `meta.HasHidden[T]()` and rejects such types instead of silently skipping fields.
 - Imported C/C++ types expose `meta.Fields` only for aggregate types whose members are all public.
 - Borrows obtained from `f.Of(p)`, `v.Payload(p)`, and `v.Set(p)` are subject to borrow checking as usual: they are simply alternative syntax for field selection, type switches, and assignment, and the result borrows from `p`.
 

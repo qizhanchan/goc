@@ -124,6 +124,7 @@ func f[T any](a Vec[int], p ?*X) {
 | `meta.TypeName[T]()` | `string` 常量。具名类型是"包名.类型名"（预声明的类型没有包名；泛型的实例带上类型实参：`geom.Pair[int, bool]`）；其余类型是它在源码里的写法，其中的具名类型同样带包名（`Vec[?order.State]`） |
 | `meta.IsOptional[T]()` | `T` 是不是 `?U`，等于 `meta.Kind[T]() == meta.Optional` |
 | `meta.Implements[T, I]()` | `T` 是否满足接口 `I`（`Spec23.2.4`；`I` 可以是只能作约束的接口） |
+| `meta.HasHidden[T]()` | 在使用处，`meta.Fields[T]()` 或 `meta.Variants[T]()` 是否漏掉了成员（见下文可见性）；其他种类为 `false` |
 | `meta.Fields[T]()` | `T` 是结构体：字段描述的列表，按声明顺序 |
 | `meta.Variants[T]()` | `T` 是 enum：变体描述的列表，按声明顺序 |
 
@@ -155,7 +156,7 @@ func f[T any](a Vec[int], p ?*X) {
 | `v.Set(p)` | `p` 是 `*E`：把 `*p` 换成这个变体（旧值销毁），载荷取零值；有载荷时结果是指向新载荷的 `*T`，没有载荷时没有结果。载荷类型没有零值时是编译错误 |
 | `v.Make(x)` | 构造这个变体的值，等于写 `E.变体名(x)`，`x` 按 `move` 实参交给载荷；没有载荷时写 `v.Make()`。对任何载荷类型都能用 |
 
-- **可见性**：在声明 `T` 的包之外，`meta.Fields[T]()` 只列出导出的字段，`meta.Variants[T]()` 只列出导出的变体。所以包外的库对一个正处在未导出变体的值，没有一份展开能匹配上（`v.Is`、`v.Payload` 都落空），要自己决定怎么处理。
+- **可见性**：在声明 `T` 的包之外，`meta.Fields[T]()` 只列出导出的字段，`meta.Variants[T]()` 只列出导出的变体。所以包外的库对一个正处在未导出变体的值，没有一份展开能匹配上（`v.Is`、`v.Payload` 都落空），要自己决定怎么处理。必须看到全部字段的库（比如按字节布局编码）用 `meta.HasHidden[T]()` 检查并拒绝这类类型，而不是静默跳过字段。
 - 导入的 C/C++ 类型只对"所有成员都公开的聚合类型"开放 `meta.Fields`。
 - `f.Of(p)`、`v.Payload(p)`、`v.Set(p)` 得到的借用照常受借用检查：它们就是字段选择、类型开关、赋值的另一种写法，结果借自 `p`。
 
