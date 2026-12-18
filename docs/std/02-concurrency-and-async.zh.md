@@ -12,6 +12,7 @@
 |---|---|---|
 | `Spawn` / `SpawnStack` | `move f Box[func() & Owned & Sendable]`，返回 `Handle` | 内部将闭包封装后经 `unsafe.Leak` 与 `unsafe.FuncOf` 交给 OS 线程，新线程经 `unsafe.Adopt` 取回执行并销毁。`SpawnStack` 允许显式指定栈大小以应对深递归或 C 栈开销。`Handle` 内部持 `atomic.Uintptr`（只能移动），`Join`/`Detach` 经 `Swap(0)` 保证幂等。 |
 | `Parallel` | `Parallel(n int, body func(i int) & Shareable)` | fork-join 入口：第 1..n-1 份各在一个其他线程上执行，恰好 `n-1` 个（不按 CPU 核数封顶，方便按角色分工），调用线程执行第 0 份，并在返回前等待全部结束。其他线程取自运行时保留的空闲线程（`goc_os_pool_run`），没有空闲的就新建：不设上限，所以互相等待的回调不会因线程池死锁；把活交给空闲线程只要几微秒，新建要几十微秒（M 系列 Mac 上 `Parallel(8)` 57 → 33 µs）。保留的线程空闲 10 秒后结束，最多 64 个在等。因为回调不会活过本次调用，允许安全借用调用者局部变量。 |
+| `ParallelChunks` | `ParallelChunks[T Sendable](s []T, chunk int, body func(i int, part []T) & Shareable)` | 在一个切片的连续分段上做 `Parallel`：第 `i` 次调用只拿到第 `i` 段的可写视图（每段 `chunk` 个元素，最后一段可能更短）。按行带填充图像、逐行写输出这类工作靠它分到多个线程；单用 `Parallel` 做不到，因为 `& Shareable` 的回调不能捕获可写切片。 |
 | `Both` | `Both(side func() & Sendable, body func())` | 两路 fork-join：`side` 放另一个线程（和 `Parallel` 一样取保留的空闲线程）、`body` 留本线程，返回前汇合。两条回调对同一变量的冲突修改由借用检查器按同次调用别名规则（`Spec12.2.6`）拒绝。 |
 | `Go` | `Go(move f Box[func() & Owned & Sendable])` | 相当于 `Spawn` + `Detach`，但用保留的空闲线程（没有空闲的就新建），`f` 返回后线程回去等下一件活：用于频繁启动的短任务，比如 `exec.Offload` 的阻塞调用。长期运行的线程仍用 `Spawn`。 |
 | `Scope` | `Scope(body func(g *const Group))`，`g.Spawn(move f Box[func() & Owned & Sendable])` | 面向 accept 循环等动态派发场景：无需逐个保存 `Handle`，`Scope` 在 `body` 返回且组内全部线程结束后才返回（计数放在 `Scope` 栈帧上）。**与 Rust `std::thread::scope` 的关键区别**：组内线程不借用外部局部变量，要求 `Owned`；需借用局部变量时请使用 `Parallel` 或 `Both`。 |
