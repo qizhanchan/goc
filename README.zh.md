@@ -56,6 +56,7 @@ goc version
 ```bash
 scripts/build_goc.sh        # 构建运行时、LLVM 桥、bin/goc-clang 和 bin/goc
 scripts/selfhost.sh         # 三阶段自举：stage2 与 stage3 必须逐字节相同，再跑全部回归
+scripts/check.sh            # 开发中用：核心检查当场跑完，其余放后台（合并前用 `gate`）
 ```
 
 第一次构建时还没有 `bin/goc`，`build_goc.sh` 先用 clang 把 `bootstrap/seed.ll.xz` 编成种子 `bin/goc-seed`，

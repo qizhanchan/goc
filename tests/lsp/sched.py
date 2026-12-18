@@ -262,7 +262,8 @@ def run_slow(goc, d):
     with open(os.path.join(d, "main.goc"), "w") as f:
         f.write(text)
     uri = "file://" + os.path.join(d, "main.goc")
-    s = Server(goc)
+    env = {k: v for k, v in os.environ.items() if k != "GOC_LSP_STALE_MS"}
+    s = Server(goc, env)
     s.send({"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": {"rootUri": "file://" + d, "capabilities": {}}})
     s.reply("init")
     s.send({"jsonrpc": "2.0", "method": "textDocument/didOpen",

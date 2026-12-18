@@ -56,6 +56,7 @@ Comparison scripts also require Go; WebAssembly targets require `wasi-libc`, `wa
 ```bash
 scripts/build_goc.sh        # Build runtime, LLVM bridge, bin/goc-clang, and bin/goc
 scripts/selfhost.sh         # 3-stage self-hosting: stage2 and stage3 must be byte-for-byte identical, then run all regressions
+scripts/check.sh            # while developing: the core checks now, the rest in the background (`gate` before merging)
 ```
 
 On the first build when `bin/goc` does not exist yet, `build_goc.sh` compiles `bootstrap/seed.ll.xz` with clang into `bin/goc-seed`,

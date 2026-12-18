@@ -15,7 +15,8 @@
 # SELFHOST_SANITIZE=1 (the default), scripts/sanitize.sh; then
 # scripts/stdlib_check.sh (SELFHOST_STDLIB=1, the default), also with
 # SANITIZE=address when ASan is among the sanitizers. SELFHOST_QUICK=1
-# leaves out the sanitizer phases.
+# leaves out the sanitizer phases; SELFHOST_PART is goc_check.sh's
+# GOC_CHECK_PART (scripts/check.sh gate: core).
 set -e
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -92,6 +93,9 @@ if diff -q "$out/control.out" tests/goc/control.out >/dev/null; then
 else
   echo "selfhost: stage3 control.goc output differs"; exit 1
 fi
+# SELFHOST_KEEP=path keeps a copy of stage 3 there (scripts/check.sh gate
+# runs the side checks with it after this script has ended).
+[ -n "${SELFHOST_KEEP:-}" ] && cp "$stage3" "$SELFHOST_KEEP"
 # The four checks of stage 3 are independent: they run at the same time
 # (each in its own temporary directories), and are reported in this order.
 # SELFHOST_SERIAL=1 runs them one after another.
@@ -124,7 +128,7 @@ start_phase() {
 }
 # SELFHOST_GOC_CHECK=0 skips scripts/goc_check.sh (CI runs it, and the
 # others, as jobs of their own on the stage 2 they build: equal to stage 3).
-[ $gocc = 1 ] && start_phase goc_check env GOC="$stage3" scripts/goc_check.sh
+[ $gocc = 1 ] && start_phase goc_check env GOC="$stage3" GOC_CHECK_PART="${SELFHOST_PART:-all}" scripts/goc_check.sh
 [ $san = 1 ] && start_phase sanitize env GOC="$stage3" SANITIZER_COMPILER=goc scripts/sanitize.sh
 # The standard library's examples against Go's (and, with
 # SELFHOST_SANITIZE, under ASan: the goc side only, as the Go side is the

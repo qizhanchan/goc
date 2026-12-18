@@ -252,8 +252,10 @@ func ExamplePipeline() {
 	// done 2
 }
 
-// serveConn is the server side of ExampleConn.
-func serveConn(srv *textproto.Conn) {
+// serveConn is the server side of ExampleConn. It returns what the read
+// after the client's last line gets (EOF, once the client closes); the
+// example prints it after both sides are done, so the order is fixed.
+func serveConn(srv *textproto.Conn) error {
 	line, _ := srv.ReadLine()
 	srv.PrintfLine("250-hi %s", line)
 	srv.PrintfLine("250 ok")
@@ -277,13 +279,14 @@ func serveConn(srv *textproto.Conn) {
 	line, err = srv.ReadLine()
 	srv.PrintfLine("%s", fmt.Sprintf("got %q %v", line, err))
 	_, err = srv.ReadLine()
-	fmt.Println("server:", err)
 	srv.Close()
+	return err
 }
 
 func ExampleConn() {
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	done := make(chan bool)
+	var serverErr error
 	go func() {
 		defer close(done)
 		s, err := ln.Accept()
@@ -292,7 +295,7 @@ func ExampleConn() {
 			return
 		}
 		srv := textproto.NewConn(s)
-		serveConn(srv)
+		serverErr = serveConn(srv)
 	}()
 	c, err := textproto.Dial("tcp", ln.Addr().String())
 	fmt.Println(err)
@@ -344,6 +347,7 @@ func ExampleConn() {
 	_ = &c.Pipeline
 	fmt.Println(c.Close())
 	<-done
+	fmt.Println("server:", serverErr)
 	_, err = textproto.Dial("tcp", "127.0.0.1:1")
 	fmt.Println(err != nil)
 	ln.Close()

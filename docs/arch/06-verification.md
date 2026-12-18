@@ -93,3 +93,39 @@ freshly built goc program the same way:
 ```bash
 GUARD_SECS=30 GUARD_MB=1024 scripts/guard.sh ./a.out
 ```
+
+## 7. Tiers: what to wait for
+
+All of the above takes ten minutes or more; most of it is rarely the first to
+break. `scripts/check.sh` splits it in two:
+
+| Tier | What | Waited for |
+|---|---|---|
+| core | `goc_check.sh`'s core part (`GOC_CHECK_PART=core`): `tests/lang`, `tests/goc`, r3 and spec cases, the `fail_*` cases, the borrow and MIR goldens, `tests/modules`, `goc test`/`bench`, `fmt`, `vet` and the package commands | yes |
+| side | `goc_check.sh`'s side part: the examples (against Go, with C and C++ libraries, audits, benchmarks), reports and tracebacks, profiling, native and wasm targets, C/C++ directories, lldb, `goc debug`, LSP, database packages, `-sanitize`, the scripts' own tests; `sanitize.sh`; `stdlib_check.sh` under ASan | no: in the background |
+
+```bash
+scripts/check.sh            # fast: bin/goc if stale, the core, stdlib_check.sh
+                            # on the std packages changed since the merge base
+                            # with dev; then the side (and all of stdlib_check.sh)
+                            # in the background
+scripts/check.sh gate       # before merging: selfhost.sh with the core and all
+                            # of stdlib_check.sh; then the side, on stage 3
+scripts/check.sh status     # the background run: running, ok, or what failed
+scripts/check.sh wait       # wait for it
+scripts/check.sh side       # the side, in the foreground
+```
+
+The side part of `goc_check.sh` is ten groups that do not depend on each other
+and run at the same time (`GOC_CHECK_PART=profiling,debug` runs two of them;
+`scripts/goc_check.sh` with no setting still runs everything). The background
+run works on a copy of the tree (in `$TMPDIR/goc-check-*`, with the compiler
+under test as its `bin/goc`), so edits and rebuilds made meanwhile do not
+reach it; its results stay in `.check/`. A new background run stops the
+previous one.
+
+On macOS, the first run of every newly built binary is scanned (XProtect,
+about 0.1-0.2 s, one binary at a time across the machine): the core part runs
+some 300 new binaries, so this is a large part of its time. Adding the
+terminal (and any app that runs the checks) under System Settings > Privacy &
+Security > Developer Tools exempts the programs it starts.

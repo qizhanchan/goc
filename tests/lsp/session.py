@@ -23,11 +23,18 @@ def frame(msg):
     return b"Content-Length: %d\r\n\r\n" % len(body) + body
 
 
+# A check slowed down by a loaded machine (the checks run side by side)
+# is still waited for: the server answers from its last index only after
+# GOC_LSP_STALE_MS (150 by default). sched.py's run_slow tests that path
+# with the default.
+STALE_ENV = dict(os.environ, GOC_LSP_STALE_MS="10000")
+
+
 class Server:
-    def __init__(self, goc):
+    def __init__(self, goc, env=STALE_ENV):
         self.proc = subprocess.Popen([goc, "lsp"], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE)
+                                     stderr=subprocess.PIPE, env=env)
         self.msgs = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
 

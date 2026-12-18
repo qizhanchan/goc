@@ -25,8 +25,11 @@ def frame(msg):
 
 class Server:
     def __init__(self, goc, root):
+        # A check slowed down by a loaded machine is still waited for
+        # (session.py's STALE_ENV).
         self.proc = subprocess.Popen([goc, "lsp"], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     env=dict(os.environ, GOC_LSP_STALE_MS="10000"))
         self.msgs = queue.Queue()
         self.diags = {}
         self.next_id = 100

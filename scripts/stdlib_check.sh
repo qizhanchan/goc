@@ -10,6 +10,8 @@
 #
 #   scripts/stdlib_check.sh              every package
 #   scripts/stdlib_check.sh strings      packages whose path contains "strings"
+#   STDLIB_PKGS="strings net/url" scripts/stdlib_check.sh
+#                                        exactly these packages
 #   BENCH=. scripts/stdlib_check.sh x   also run the benchmarks of x in both
 #   STDLIB_O=2 scripts/stdlib_check.sh  goc tests built at -O2 (the
 #                                        default is -O0, or $CHECK_O, unless
@@ -144,7 +146,11 @@ pkgs=()
 while IFS= read -r f; do
   pkg=${f#std/}
   pkg=${pkg%/example_test.go}
-  case "$pkg" in *"$filter"*) pkgs+=("$pkg") ;; esac
+  if [ -n "${STDLIB_PKGS:-}" ]; then
+    case " $STDLIB_PKGS " in *" $pkg "*) pkgs+=("$pkg") ;; esac
+  else
+    case "$pkg" in *"$filter"*) pkgs+=("$pkg") ;; esac
+  fi
 # A `goc test` running meanwhile copies packages into .goc-test-* dirs.
 done < <(find std -name '.goc-test-*' -prune -o -name example_test.go -print | sort)
 [ ${#pkgs[@]} -eq 0 ] && { echo "no packages match '$filter'"; exit 1; }

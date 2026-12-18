@@ -3,7 +3,9 @@
 # examples against Go (including mathcalc's CBLAS import), tests/lang without C++ imports,
 # tests/modules, the fail_* tests the new front end already checks, and
 # tests/goc (cases for the new front end only). Run scripts/build_goc.sh
-# first. Exits non-zero on any failure.
+# first. Exits non-zero on any failure. GOC_CHECK_PART (at the end) runs
+# the core part, the side part, or named parts; scripts/check.sh runs the
+# core and leaves the side to the background.
 cd "$(dirname "$0")/.." || exit 1
 status=0
 out=$(mktemp -d "${TMPDIR:-/tmp}/goc_check.XXXXXX")
@@ -76,6 +78,7 @@ run_pool() {
   return 0
 }
 
+side_examples() {
 for d in mathcalc lrucache webserver orders pipeline; do
   if ! "$GOC" build -O "$O" -o "$out/$d" "$(exdir $d)" >"$out/$d.build" 2>&1; then
     echo "goc $(exdir $d): build failed"; grep -v "warning" "$out/$d.build" | head -10; status=1; continue
@@ -116,6 +119,8 @@ if guarded "$GOC" test -O "$O" examples/08-packages/textstat >"$out/ex_textstat.
 else
   echo "goc test examples/08-packages/textstat: FAILED"; tail -10 "$out/ex_textstat.out"; status=1
 fi
+}
+side_cexamples() {
 # examples/23-llama-server needs llama.cpp and a model to run (its run.sh
 # runs it): here it is only built, where llama.cpp is installed.
 if pkg-config --exists llama 2>/dev/null; then
@@ -217,6 +222,8 @@ for ad in mathcalc sqlite rocksdb onnx; do
   fi
 done
 
+}
+side_reports() {
 # Static inline functions in a header get a compiler-generated C wrapper
 # (`F|...|gocw_name` in the manifest and an `L|lib.a` link line).
 if "$GOC" build -O "$O" -o "$out/inline" tests/goc/inline >"$out/inline.build" 2>&1 &&
@@ -348,6 +355,8 @@ else
   echo "goc GOCCRASH + symbolize: FAILED"; cat "$out/gc.out" "$out/gc.sym" "$out/gc.wrong" 2>/dev/null | head -30; status=1
 fi
 
+}
+side_profiling() {
 # GOCPROF (Spec34.9.5): profiles of a program that does not ask for them,
 # written when it ends; goc run -cpuprofile is the same.
 gp_ok=1
@@ -511,7 +520,9 @@ if [ $lb_ok = 1 ]; then
 else
   echo "goc labels + peakheap + rccycles + pprof endpoints: FAILED:$lb_why"; cat "$out/labels/build" "$out/labels/peak.out" "$out/labels/ppbuild" "$out/labels/rcc.out" 2>/dev/null | head -20; status=1
 fi
+}
 
+side_native() {
 # `unsafe @contract func Cpp.f(p []const T)` lowers the slice to the C
 # pointer and length pair; the declared result must match the Clang manifest.
 mkdir -p "$out/contract_pkg"
@@ -650,6 +661,8 @@ else
   echo "goc -target errors: FAILED"; cat "$out/w64.err" "$out/tmm.err" | head -5; status=1
 fi
 
+}
+side_wasm() {
 # WebAssembly (docs/spec 33): a module without WASI, run by node through
 # runtime/wasm/goc.mjs; WASI 0.1 and 0.2 programs, run by wasmtime; the
 # assembly demo on wasm32; a WASI program through goc.mjs; and a few
@@ -719,6 +732,8 @@ else
   status=1
 fi
 
+}
+core_runs() {
 # tests/lang/x.goc prints x.out; tests/goc/x.goc prints x.out; so do the
 # Regression cases in tests/goc/r3.
 runs=""
@@ -731,6 +746,8 @@ done
 # shellcheck disable=SC2086
 run_pool run $runs
 
+}
+side_cxx() {
 # Directories with C and C++ imports run too: C++ classes,
 # overloads, templates, and @implements in cpp_handles, implements and cxx.
 for d in tests/lang/*/ tests/goc/cnames/ tests/goc/cxx/ tests/goc/cxx2/ tests/goc/cxx_ctor/ tests/goc/cxx_overload/; do
@@ -795,7 +812,9 @@ if command -v nm >/dev/null 2>&1; then
     echo "goc links the runtime's string functions: FAILED (weak bridge fallbacks)"; echo "$weak"; status=1
   fi
 fi
+}
 
+core_goldens() {
 # Borrow-checker golden: every line marked `// error` in
 # examples/07-ownership/rejected/borrow_errors.goc is rejected.
 guarded "$GOC" -check examples/07-ownership/rejected/borrow_errors.goc >"$out/borrow_errors.err" 2>&1
@@ -807,6 +826,20 @@ if [ "$got" = "$want" ]; then
 else
   echo "goc borrow_errors: errors on lines [$got], want [$want]"; head -20 "$out/borrow_errors.err"; status=1
 fi
+
+# warn_*.goc: each line marked `// WARN` gets a warning from -check, and
+# no other line does; the program is accepted.
+for t in tests/goc/warn_*.goc; do
+  "$GOC" -check "$t" >"$out/warn.err" 2>&1
+  rc=$?
+  want=$(grep -n "// WARN" "$t" | cut -d: -f1 | tr '\n' ' ')
+  got=$(grep ": warning: " "$out/warn.err" | sed 's/.*\.goc:\([0-9]*\):.*/\1/' | sort -n | uniq | tr '\n' ' ')
+  if [ $rc = 0 ] && [ "$got" = "$want" ]; then
+    echo "goc $t: warnings on lines $got"
+  else
+    echo "goc $t: warnings on lines [$got], want [$want] (exit $rc)"; head -5 "$out/warn.err"; status=1
+  fi
+done
 
 # MIR golden tests: the explicit CFG (basic blocks, terminators, scope
 # exits) must stay stable for a few representative programs.
@@ -852,6 +885,8 @@ done
 # shellcheck disable=SC2086
 run_pool fail $fails
 
+}
+side_debug() {
 # tests/debug: what lldb shows of a goc -debug build (macOS, lldb).
 if [ "$(uname -s)" = Darwin ] && command -v lldb >/dev/null 2>&1; then
   # lldb's status is checked, not lost in a pipe into sed.
@@ -948,6 +983,8 @@ for p in std/database/sql std/database/sql/driver std/database/redis std/databas
   fi
 done
 
+}
+core_testmode() {
 # tests/goc/testmode: `goc test` and `goc bench`. A passing
 # test, a failing test (non-zero status), and a benchmark through testing.M.
 if guarded "$GOC" test -O "$O" -v tests/goc/testmode >"$out/testmode.out" 2>&1 &&
@@ -996,6 +1033,8 @@ if guarded "$GOC" test -O "$O" -v tests/goc/testmixed >"$out/testmixed.out" 2>&1
 else
   echo "goc test (mixed internal/external tests, two binaries): FAILED"; head -5 "$out/testmixed.out"; status=1
 fi
+}
+side_sanitize() {
 # -sanitize reaches the test build: a deliberate heap use-after-free that
 # passes without ASan is reported with it.
 if [ -f runtime/cabi/libgoc_rt_asan.a ]; then
@@ -1015,6 +1054,8 @@ if ! "$GOC" test -O "$O" -sanitize=memory tests/goc/testmode >"$out/san_missing.
 else
   echo "goc -sanitize without its runtime: FAILED (silent fallback?)"; head -5 "$out/san_missing.out"; status=1
 fi
+}
+core_cmds() {
 if guarded "$GOC" bench -O "$O" -benchtime=10x tests/goc/testmode >"$out/bench.out" 2>&1 &&
    grep -q "^BenchmarkTiny" "$out/bench.out" &&
    grep -q "ns/op" "$out/bench.out"; then
@@ -1075,6 +1116,8 @@ else
   echo "goc vet/build/test on packages: FAILED"; head -5 "$out/gtool/multi.out" "$out/gtool/dots.out"; status=1
 fi
 
+}
+side_scripts() {
 # The scripts' own regression tests: guard.sh kills the
 # whole process group, example_output.py keeps `Unordered output`.
 if sh tests/scripts/guard_test.sh >"$out/guard_test.out" 2>&1; then
@@ -1109,6 +1152,60 @@ for t in tests/scripts/test_*.py; do
   else
     echo "scripts $t: FAILED"; tail -10 "$out/pytest.out"; status=1
   fi
+done
+}
+
+
+# GOC_CHECK_PART chooses what runs (default `all`): `core` is what
+# every change has to pass before anything else, and fast: tests/lang,
+# tests/goc, r3 and spec run and fail cases, the borrow and MIR goldens,
+# tests/modules, `goc test`/`bench`, fmt, vet and the package commands.
+# `side` is the rest: the examples (against Go, C and C++ libraries,
+# audits, benchmarks), reports and tracebacks, profiling, native and
+# wasm targets, C/C++ directories, lldb/`goc debug`/LSP, the database
+# packages, -sanitize, and the scripts' own tests. scripts/check.sh runs
+# the core and leaves the side to the background. `all` runs both; a
+# comma-separated list of the names below runs those parts.
+CORE_PARTS="runs goldens testmode cmds"
+SIDE_PARTS="examples cexamples reports profiling native wasm cxx debug sanitize scripts"
+core_sel=""
+side_sel=""
+for w in $(echo "${GOC_CHECK_PART:-all}" | tr ',' ' '); do
+  case " $w " in
+    " all ") core_sel="$CORE_PARTS"; side_sel="$SIDE_PARTS" ;;
+    " core ") core_sel="$CORE_PARTS" ;;
+    " side ") side_sel="$SIDE_PARTS" ;;
+    *)
+      if echo " $CORE_PARTS " | grep -q " $w "; then core_sel="$core_sel $w"
+      elif echo " $SIDE_PARTS " | grep -q " $w "; then side_sel="$side_sel $w"
+      else echo "goc_check: unknown part $w (core, side, all, or one of: $CORE_PARTS $SIDE_PARTS)" >&2; exit 2
+      fi ;;
+  esac
+done
+
+for g in $core_sel; do
+  t0=$(date +%s)
+  "core_$g"
+  echo "goc_check part $g ($(($(date +%s) - t0))s): done"
+done
+
+# The side parts depend neither on each other nor on the core: they run at
+# the same time, each in a subshell with its output in a file, and are
+# reported in the order above with the time each took.
+for g in $side_sel; do
+  (
+    status=0
+    t0=$(date +%s)
+    "side_$g"
+    if [ $status = 0 ]; then r=ok; else r=FAILED; fi
+    echo "goc_check part $g ($(($(date +%s) - t0))s): $r"
+    exit $status
+  ) >"$out/part_$g.log" 2>&1 &
+  eval "pid_$g=$!"
+done
+for g in $side_sel; do
+  eval "wait \$pid_$g" || status=1
+  cat "$out/part_$g.log"
 done
 
 exit $status

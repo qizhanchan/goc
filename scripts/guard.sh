@@ -23,12 +23,24 @@ guarded() {
   gpid=$!
   # `kill -9 -PGID`, not `kill -9 -- -PGID`: dash's kill (Linux's /bin/sh)
   # rejects `--` and would then kill nothing.
+  # Most commands end within a fraction of a second: the first tenth of a
+  # second is watched in steps of 0.01s, so a quick one costs no more than
+  # that. Then every 0.1s, the group's RSS every 0.2s (`ps -A` lists every
+  # process on the machine: with many guards at once its cost adds up).
   ticks=0
+  quick=0
   while kill -0 $gpid 2>/dev/null; do
-    rss=$(guard_rss $gpid)
-    if [ -n "$rss" ] && [ "$rss" -gt $((GUARD_MB * 1024)) ]; then
-      echo "guard: killed $1 at ${rss}KB" >&2
-      kill -9 -$gpid 2>/dev/null; kill -9 $gpid 2>/dev/null; wait $gpid 2>/dev/null; return 137
+    if [ $quick -lt 10 ]; then
+      quick=$((quick + 1))
+      sleep 0.01
+      continue
+    fi
+    if [ $((ticks % 2)) = 0 ]; then
+      rss=$(guard_rss $gpid)
+      if [ -n "$rss" ] && [ "$rss" -gt $((GUARD_MB * 1024)) ]; then
+        echo "guard: killed $1 at ${rss}KB" >&2
+        kill -9 -$gpid 2>/dev/null; kill -9 $gpid 2>/dev/null; wait $gpid 2>/dev/null; return 137
+      fi
     fi
     if [ $ticks -ge $((GUARD_SECS * 10)) ]; then
       echo "guard: $1 ran past ${GUARD_SECS}s" >&2
