@@ -120,7 +120,7 @@ This is the explicit escape hatch for library authors (`fmt`, `json`, deep equal
   not `Shareable`); a by-reference literal carries borrows, which are computed by the rules for `*T` and `*const T` (`Spec11.1.1`).
   Package-level functions have no captures and satisfy all three.
 - A function type with more suffixes can implicitly convert to one with fewer; the reverse is not allowed.
-- Only these three names may be used as suffixes. `Box[func(A) R]` already requires the closure to satisfy `Owned` (`Spec19.2.3`), so `& Owned` need not be written there; `& Owned` is only meaningful on callback parameters.
+- Only these three names may be used as suffixes. Boxing a literal or named function already requires it to satisfy `Owned` (`Spec19.2.3`), but boxing a `move` callback parameter that lacks `& Owned` gives a box that may still borrow. So `Box[func(A) R]` without the suffix does not satisfy `Owned`; write `Box[func(A) R & Owned]` where an `Owned` box is needed (an element of `rc.Rc`, `sync.Mutex`, a queue).
 - A type parameter cannot have a function type as its constraint (`Spec19.2.1`).
 
 ### 2.9 Properties on Dynamic Interfaces
