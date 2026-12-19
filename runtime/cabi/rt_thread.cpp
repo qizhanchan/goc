@@ -27,6 +27,7 @@
 #include <vector>
 
 #if defined(__APPLE__)
+#include <os/lock.h>
 #include <sys/event.h>
 #elif defined(__linux__)
 #include <sys/epoll.h>
@@ -326,101 +327,171 @@ struct PoolJob {
   void (*start)(void*);
   void* arg;
   const goc_caller_loc* site;
-  int32_t done;   // 1 once start has returned (joined jobs)
-  bool detached;  // nobody joins: the worker frees it
+  // Joined jobs: 0 running, 2 joiner asleep on it, 1 start has returned.
+  // The worker swaps in 1 and wakes only when it took out 2; once the
+  // joiner sees 1 it frees the job, so the worker never reads it after.
+  int32_t done;
+  bool detached;    // nobody joins: the worker frees it
 };
 
 struct PoolWorker {
+  pthread_mutex_t mu;  // guards the sleep on cv only
   pthread_cond_t cv;
-  PoolJob* job;  // under Pool::mu
+  std::atomic<PoolJob*> job{nullptr};  // stored by the submitter that took w off the idle list
+  std::atomic<bool> sleeping{false};   // set under mu before w sleeps on cv
+};
+
+// PoolLock guards the idle list. It is held for a push or a pop only, so
+// an adaptive lock (os_unfair_lock spins before it parks) serves fork-join
+// bursts better than a pthread mutex, which parks at once on macOS.
+struct PoolLock {
+#if defined(__APPLE__)
+  os_unfair_lock l = OS_UNFAIR_LOCK_INIT;
+  void lock() { os_unfair_lock_lock(&l); }
+  void unlock() { os_unfair_lock_unlock(&l); }
+#else
+  pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+  void lock() { ::pthread_mutex_lock(&m); }
+  void unlock() { ::pthread_mutex_unlock(&m); }
+#endif
 };
 
 struct Pool {
-  pthread_mutex_t mu;
+  PoolLock mu;
   std::vector<PoolWorker*> idle;
 };
 
 Pool& pool() {
-  static Pool* p = [] {
-    auto* q = new Pool();  // never freed: workers outlive main
-    ::pthread_mutex_init(&q->mu, nullptr);
-    return q;
-  }();
+  static Pool* p = new Pool();  // never freed: workers outlive main
   return *p;
 }
 
 constexpr size_t kPoolMaxIdle = 64;
 constexpr int64_t kPoolIdleNs = int64_t{10} * 1000000000;
+// Fork-join code hands out jobs in quick succession (a decoder's per-band
+// Parallel calls), so a worker that finishes one spins this long for the
+// next before it sleeps, and a joiner spins before it sleeps on done: a
+// job handed to a spinning worker costs a store, not a kernel wakeup
+// (Go's idle Ms spin the same way). MV11.
+constexpr int64_t kPoolSpinNs = 50000;
+constexpr int64_t kJoinSpinNs = 20000;
 
-void pool_run_job(PoolJob* j) {
+inline void cpu_relax() {
+#if defined(__aarch64__)
+  __asm__ __volatile__("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+  __asm__ __volatile__("pause");
+#endif
+}
+
+// pool_run_job runs j and returns whether w went back on the idle list.
+// It goes back before the joiner is told the job is done: a fork-join
+// caller's next Parallel then finds every worker idle instead of
+// spawning threads for the ones still on their way back.
+bool pool_run_job(PoolWorker* w, PoolJob* j) {
   // As a new thread would: its spawn site, no profiler labels.
   goc_rt::trace_set_spawn_site(j->site);
   goc_prof_labels_swap(nullptr);
   j->start(j->arg);
   goc_prof_labels_swap(nullptr);
+  Pool& pl = pool();
+  pl.mu.lock();
+  bool idle = pl.idle.size() < kPoolMaxIdle;
+  if (idle) pl.idle.push_back(w);
+  pl.mu.unlock();
   if (j->detached) {
     delete j;
-    return;
+  } else {
+    int32_t* done = &j->done;
+    if (__atomic_exchange_n(done, 1, __ATOMIC_ACQ_REL) == 2) {
+      goc_futex_wake(done);  // only hashes the address: j may be gone
+    }
   }
-  __atomic_store_n(&j->done, 1, __ATOMIC_RELEASE);
-  goc_futex_wake(&j->done);  // only hashes the address: j may be gone
+  return idle;
+}
+
+// pool_wait_job waits for the next job on w (already on the idle list):
+// spinning first, then sleeping on w->cv; nullptr when it timed out and
+// left the idle list.
+PoolJob* pool_wait_job(PoolWorker* w) {
+  int64_t t0 = goc_rt::trace_now_ns();
+  for (int k = 0;; k++) {
+    if (PoolJob* j = w->job.exchange(nullptr, std::memory_order_acquire)) return j;
+    cpu_relax();
+    if ((k & 63) == 63 && goc_rt::trace_now_ns() - t0 > kPoolSpinNs) break;
+  }
+  struct timespec ts;
+#if defined(__APPLE__)
+  ::clock_gettime(CLOCK_REALTIME, &ts);
+#else
+  ::clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+  ts.tv_sec += static_cast<time_t>(kPoolIdleNs / 1000000000);
+  ::pthread_mutex_lock(&w->mu);
+  // Dekker with pool_submit: it stores job then loads sleeping, w stores
+  // sleeping then loads job (all seq_cst), so one of them sees the other.
+  w->sleeping.store(true, std::memory_order_seq_cst);
+  PoolJob* j = nullptr;
+  for (;;) {
+    j = w->job.exchange(nullptr, std::memory_order_seq_cst);
+    if (j != nullptr) break;
+    if (::pthread_cond_timedwait(&w->cv, &w->mu, &ts) == ETIMEDOUT) {
+      j = w->job.exchange(nullptr, std::memory_order_seq_cst);
+      break;
+    }
+  }
+  w->sleeping.store(false, std::memory_order_relaxed);
+  ::pthread_mutex_unlock(&w->mu);
+  if (j != nullptr) return j;
+  // Timed out: leave the idle list and end, unless a submitter took w off
+  // it meanwhile (it stored the job under the pool lock, so it is there now).
+  Pool& pl = pool();
+  pl.mu.lock();
+  bool listed = false;
+  for (size_t i = 0; i < pl.idle.size(); i++) {
+    if (pl.idle[i] == w) {
+      pl.idle[i] = pl.idle.back();
+      pl.idle.pop_back();
+      listed = true;
+      break;
+    }
+  }
+  pl.mu.unlock();
+  if (listed) return nullptr;
+  return w->job.exchange(nullptr, std::memory_order_acquire);
 }
 
 void pool_worker_main(void* p) {
   auto* w = static_cast<PoolWorker*>(p);
-  Pool& pl = pool();
-  PoolJob* j = w->job;  // the first job, set before the thread started
-  w->job = nullptr;
+  PoolJob* j = w->job.exchange(nullptr, std::memory_order_acquire);  // the first job, set before the thread started
   for (;;) {
-    pool_run_job(j);
-    ::pthread_mutex_lock(&pl.mu);
-    if (pl.idle.size() >= kPoolMaxIdle) {
-      ::pthread_mutex_unlock(&pl.mu);
-      break;
-    }
-    pl.idle.push_back(w);
-    struct timespec ts;
-#if defined(__APPLE__)
-    ::clock_gettime(CLOCK_REALTIME, &ts);
-#else
-    ::clock_gettime(CLOCK_MONOTONIC, &ts);
-#endif
-    ts.tv_sec += static_cast<time_t>(kPoolIdleNs / 1000000000);
-    while (w->job == nullptr) {
-      if (::pthread_cond_timedwait(&w->cv, &pl.mu, &ts) == ETIMEDOUT && w->job == nullptr) break;
-    }
-    j = w->job;
-    w->job = nullptr;
-    if (j == nullptr) {  // timed out: leave the idle list and end
-      for (size_t i = 0; i < pl.idle.size(); i++) {
-        if (pl.idle[i] == w) {
-          pl.idle[i] = pl.idle.back();
-          pl.idle.pop_back();
-          break;
-        }
-      }
-      ::pthread_mutex_unlock(&pl.mu);
-      break;
-    }
-    ::pthread_mutex_unlock(&pl.mu);
+    if (!pool_run_job(w, j)) break;
+    j = pool_wait_job(w);
+    if (j == nullptr) break;
   }
   ::pthread_cond_destroy(&w->cv);
+  ::pthread_mutex_destroy(&w->mu);
   delete w;
 }
 
 void pool_submit(PoolJob* j) {
   Pool& pl = pool();
-  ::pthread_mutex_lock(&pl.mu);
+  pl.mu.lock();
   if (!pl.idle.empty()) {
     PoolWorker* w = pl.idle.back();
     pl.idle.pop_back();
-    w->job = j;
-    ::pthread_cond_signal(&w->cv);
-    ::pthread_mutex_unlock(&pl.mu);
+    w->job.store(j, std::memory_order_seq_cst);
+    pl.mu.unlock();
+    if (w->sleeping.load(std::memory_order_seq_cst)) {
+      ::pthread_mutex_lock(&w->mu);
+      ::pthread_cond_signal(&w->cv);
+      ::pthread_mutex_unlock(&w->mu);
+    }
     return;
   }
-  ::pthread_mutex_unlock(&pl.mu);
+  pl.mu.unlock();
   auto* w = new PoolWorker();
+  ::pthread_mutex_init(&w->mu, nullptr);
 #if defined(__APPLE__)
   ::pthread_cond_init(&w->cv, nullptr);
 #else
@@ -430,7 +501,7 @@ void pool_submit(PoolJob* j) {
   ::pthread_cond_init(&w->cv, &a);
   ::pthread_condattr_destroy(&a);
 #endif
-  w->job = j;
+  w->job.store(j, std::memory_order_release);
   goc_os_thread_detach(goc_os_thread_spawn(&pool_worker_main, w, 0));
 }
 
@@ -457,8 +528,18 @@ void goc_os_pool_go_at(void (*start)(void* arg), void* arg, const goc_caller_loc
 void goc_os_pool_join(uintptr_t h) {
   if (h == 0) return;
   auto* j = reinterpret_cast<PoolJob*>(h);
-  while (__atomic_load_n(&j->done, __ATOMIC_ACQUIRE) == 0) {
-    goc_futex_wait(&j->done, 0, -1);
+  if (__atomic_load_n(&j->done, __ATOMIC_ACQUIRE) == 0) {
+    int64_t t0 = goc_rt::trace_now_ns();
+    for (int k = 0; __atomic_load_n(&j->done, __ATOMIC_ACQUIRE) == 0; k++) {
+      cpu_relax();
+      if ((k & 63) == 63 && goc_rt::trace_now_ns() - t0 > kJoinSpinNs) break;
+    }
+  }
+  int32_t zero = 0;
+  if (__atomic_compare_exchange_n(&j->done, &zero, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    while (__atomic_load_n(&j->done, __ATOMIC_ACQUIRE) != 1) {
+      goc_futex_wait(&j->done, 2, -1);
+    }
   }
   delete j;
 }
