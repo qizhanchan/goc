@@ -23,6 +23,11 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Linker/Linker.h"
+#include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
+#include "llvm/Support/ThreadPool.h"
+#include <chrono>
+#include "llvm/Transforms/Utils/SplitModule.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -47,6 +52,19 @@
 #include "llvm/Transforms/Scalar/InductiveRangeCheckElimination.h"
 
 namespace {
+
+// GOC_LLVM_TIMES=1 prints how long each step of compile_impl took.
+struct PhaseTimer {
+  bool on = std::getenv("GOC_LLVM_TIMES") != nullptr;
+  std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
+  void mark(const char* what) {
+    if (!on) return;
+    auto now = std::chrono::steady_clock::now();
+    std::fprintf(stderr, "goc llvm: %-10s %8.2f s\n", what,
+                 std::chrono::duration<double>(now - t).count());
+    t = now;
+  }
+};
 
 thread_local std::string g_last_err;
 thread_local std::string g_last_str;
@@ -348,6 +366,81 @@ std::string call_type_mismatches(llvm::Module& mod) {
   return out;
 }
 
+// codegen_partitions compiles the optimized mod to objects. A large module
+// is split (SplitModule) into partitions compiled on threads, each in a
+// context of its own from the partition's bitcode, as LLVM's LTO does: code
+// generation is about a third of a large build and needs no cross-function
+// view (CT1). The count depends on the module only, never on the machine,
+// so a build is the same everywhere (selfhost compares stage binaries);
+// GOC_CODEGEN_PARTS overrides it.
+std::string codegen_partitions(llvm::Module& mod, llvm::TargetMachine* tm, const std::string& triple_str,
+                               int32_t opt_level, std::vector<llvm::SmallVector<char, 0>>& out) {
+  // About 60k instructions a partition (a goc-ui test binary has ~500k
+  // after optimization); below two partitions' worth, one.
+  uint64_t ninst = 0;
+  for (llvm::Function& f : mod) {
+    if (!f.isDeclaration()) ninst += f.getInstructionCount();
+  }
+  unsigned parts = static_cast<unsigned>(ninst / 60000);
+  if (parts > 8) parts = 8;
+  if (const char* env = std::getenv("GOC_CODEGEN_PARTS")) {
+    parts = static_cast<unsigned>(std::atoi(env));
+  }
+  if (parts <= 1 || llvm::Triple(triple_str).isWasm()) {
+    out.resize(1);
+    llvm::raw_svector_ostream os(out[0]);
+    llvm::legacy::PassManager pass;
+    if (tm->addPassesToEmitFile(pass, os, nullptr, llvm::CodeGenFileType::ObjectFile)) {
+      return "TargetMachine cannot emit object file for " + triple_str;
+    }
+    pass.run(mod);
+    return "";
+  }
+  std::vector<llvm::SmallVector<char, 0>> bcs;
+  llvm::SplitModule(
+      mod, parts,
+      [&](std::unique_ptr<llvm::Module> part) {
+        bcs.emplace_back();
+        llvm::raw_svector_ostream os(bcs.back());
+        llvm::WriteBitcodeToFile(*part, os);
+      },
+      /*PreserveLocals=*/false);
+  out.resize(bcs.size());
+  std::vector<std::string> errs(bcs.size());
+  std::vector<std::unique_ptr<llvm::TargetMachine>> tms;
+  for (size_t i = 0; i < bcs.size(); ++i) {
+    std::string e;
+    tms.push_back(create_target_machine(triple_str, opt_level, e));
+    if (!tms.back()) return e;
+  }
+  {
+    llvm::DefaultThreadPool pool(llvm::hardware_concurrency(static_cast<unsigned>(bcs.size())));
+    for (size_t i = 0; i < bcs.size(); ++i) {
+      pool.async([&, i] {
+        llvm::LLVMContext ctx;
+        auto m = llvm::parseBitcodeFile(
+            llvm::MemoryBufferRef(llvm::StringRef(bcs[i].data(), bcs[i].size()), "goc-part"), ctx);
+        if (!m) {
+          errs[i] = "reading partition " + std::to_string(i) + ": " + llvm::toString(m.takeError());
+          return;
+        }
+        llvm::raw_svector_ostream os(out[i]);
+        llvm::legacy::PassManager pass;
+        if (tms[i]->addPassesToEmitFile(pass, os, nullptr, llvm::CodeGenFileType::ObjectFile)) {
+          errs[i] = "TargetMachine cannot emit object file for " + triple_str;
+          return;
+        }
+        pass.run(**m);
+      });
+    }
+    pool.wait();
+  }
+  for (const std::string& e : errs) {
+    if (!e.empty()) return e;
+  }
+  return "";
+}
+
 // What compile_impl writes: an object file, the optimized IR, or the
 // target's assembly (`goc build -S`, docs/spec 33 3.1).
 enum class EmitKind { Object, IR, Assembly };
@@ -360,10 +453,12 @@ const char* compile_impl(const char* ir_text, int32_t opt_level,
     return set_err("null input or output path");
   }
 
+  PhaseTimer timer;
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic sm_err;
   std::unique_ptr<llvm::Module> mod =
       llvm::parseAssemblyString(ir_text, sm_err, ctx);
+  timer.mark("parse");
   if (!mod) {
     std::string msg;
     llvm::raw_string_ostream os(msg);
@@ -404,36 +499,41 @@ const char* compile_impl(const char* ir_text, int32_t opt_level,
     }
   }
 
+  timer.mark("verify");
   run_opt_pipeline(*mod, tm.get(), opt_level);
+  timer.mark("optimize");
 
   if (kind == EmitKind::Object && pcln_path && *pcln_path) {
     // The object in memory first: goc.pcln is built from its line tables
     // (Spec34.2, pcln.cpp).
     std::vector<std::string> names = goc_pcln::externalize_functions(*mod);
-    llvm::SmallVector<char, 0> objbuf;
-    {
-      llvm::raw_svector_ostream os(objbuf);
-      llvm::legacy::PassManager pass;
-      if (tm->addPassesToEmitFile(pass, os, nullptr, llvm::CodeGenFileType::ObjectFile)) {
-        return set_err("TargetMachine cannot emit object file for " + triple_str);
+    std::vector<llvm::SmallVector<char, 0>> objbufs;
+    std::string cgerr = codegen_partitions(*mod, tm.get(), triple_str, opt_level, objbufs);
+    if (!cgerr.empty()) return set_err(std::move(cgerr));
+    timer.mark(("codegen/" + std::to_string(objbufs.size())).c_str());
+    // Partition 0 is out_path; partition k, out_path.part<k>.o, which the
+    // driver links too (target.goc).
+    std::vector<llvm::StringRef> objrefs;
+    for (size_t k = 0; k < objbufs.size(); ++k) {
+      std::string path = k == 0 ? std::string(out_path)
+                                : std::string(out_path) + ".part" + std::to_string(k) + ".o";
+      std::error_code oec;
+      llvm::raw_fd_ostream odest(path, oec, llvm::sys::fs::OF_None);
+      if (oec) {
+        return set_err("could not open output file " + path + ": " + oec.message());
       }
-      pass.run(*mod);
+      odest.write(objbufs[k].data(), objbufs[k].size());
+      odest.flush();
+      if (odest.has_error()) {
+        std::string em = odest.error().message();
+        odest.clear_error();
+        return set_err("failed writing object output: " + em);
+      }
+      objrefs.push_back(llvm::StringRef(objbufs[k].data(), objbufs[k].size()));
     }
-    std::error_code oec;
-    llvm::raw_fd_ostream odest(out_path, oec, llvm::sys::fs::OF_None);
-    if (oec) {
-      return set_err("could not open output file " + std::string(out_path) + ": " + oec.message());
-    }
-    odest.write(objbuf.data(), objbuf.size());
-    odest.flush();
-    if (odest.has_error()) {
-      std::string em = odest.error().message();
-      odest.clear_error();
-      return set_err("failed writing object output: " + em);
-    }
-    std::string perr = goc_pcln::build(*mod, tm.get(), llvm::StringRef(objbuf.data(), objbuf.size()),
-                                      names, pcln_path);
+    std::string perr = goc_pcln::build(*mod, tm.get(), objrefs, names, pcln_path);
     if (!perr.empty()) return set_err(std::move(perr));
+    timer.mark("pcln");
     return "";
   }
 

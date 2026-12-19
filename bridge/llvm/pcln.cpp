@@ -258,7 +258,7 @@ class CallFinder {
   std::unordered_map<uint64_t, std::pair<uint64_t, llvm::StringRef>> text_;
 };
 
-std::string build(llvm::Module& mod, llvm::TargetMachine* tm, llvm::StringRef object,
+std::string build(llvm::Module& mod, llvm::TargetMachine* tm, const std::vector<llvm::StringRef>& objects,
                   const std::vector<std::string>& func_names, const char* out_path) {
   // Absolute source path -> display path (compiler/codegen_debug.goc).
   std::unordered_map<std::string, std::string> display;
@@ -280,14 +280,6 @@ std::string build(llvm::Module& mod, llvm::TargetMachine* tm, llvm::StringRef ob
     }
   }
 
-  auto obj = llvm::object::ObjectFile::createObjectFile(
-      llvm::MemoryBufferRef(object, "goc-program.o"));
-  if (!obj) {
-    return "goc.pcln: reading the object: " + llvm::toString(obj.takeError());
-  }
-  std::unique_ptr<llvm::DWARFContext> dwarf = llvm::DWARFContext::create(**obj);
-  std::vector<FuncSym> funcs = function_symbols(**obj, want);
-  CallFinder call_finder(tm, **obj);
   std::vector<uint64_t> call_offs;
   size_t stats_undecoded = 0;
 
@@ -326,6 +318,15 @@ std::string build(llvm::Module& mod, llvm::TargetMachine* tm, llvm::StringRef ob
   std::vector<std::vector<Row>> func_rows;  // per function: its rows
   size_t stats_nrows = 0, stats_ninl = 0;
 
+  for (llvm::StringRef object : objects) {
+  auto obj = llvm::object::ObjectFile::createObjectFile(
+      llvm::MemoryBufferRef(object, "goc-program.o"));
+  if (!obj) {
+    return "goc.pcln: reading the object: " + llvm::toString(obj.takeError());
+  }
+  std::unique_ptr<llvm::DWARFContext> dwarf = llvm::DWARFContext::create(**obj);
+  std::vector<FuncSym> funcs = function_symbols(**obj, want);
+  CallFinder call_finder(tm, **obj);
   for (const FuncSym& f : funcs) {
     llvm::object::SectionedAddress lo{f.addr, f.section};
     llvm::DILineInfoTable lines = dwarf->getLineInfoForAddressRange(lo, f.size, spec);
@@ -420,6 +421,7 @@ std::string build(llvm::Module& mod, llvm::TargetMachine* tm, llvm::StringRef ob
     fouts.push_back(FuncOut{static_cast<uint32_t>(f.size), 0, 0, fname, ffile});
     fnames.push_back(f.name);
   }
+  }  // objects
 
   // Rows: offsets in units of the instruction size where it is fixed
   // (arm64), unless some row breaks it; the node only when it changes.

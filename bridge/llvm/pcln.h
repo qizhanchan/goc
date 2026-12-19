@@ -18,9 +18,10 @@ namespace goc_pcln {
 // pcln.o can point at it; returns their names. Call after optimization.
 std::vector<std::string> externalize_functions(llvm::Module& mod);
 
-// Builds the table from `object` (mod compiled by tm) and writes pcln.o to
-// out_path. Returns "" or an error.
-std::string build(llvm::Module& mod, llvm::TargetMachine* tm, llvm::StringRef object,
+// Builds the table from `objects` (mod compiled by tm, in one object or in
+// partitions, one object each) and writes pcln.o to out_path. Returns "" or
+// an error.
+std::string build(llvm::Module& mod, llvm::TargetMachine* tm, const std::vector<llvm::StringRef>& objects,
                   const std::vector<std::string>& func_names, const char* out_path);
 
 }  // namespace goc_pcln
