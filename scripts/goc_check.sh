@@ -875,6 +875,14 @@ for d in tests/modules/*/; do
     echo "goc $d: FAILED"; cat "$out/m_$name.build" "$out/m_$name.err" 2>/dev/null | head -10; status=1
   fi
 done
+# goc test of a package with //go:embed: the test copy sits in a
+# .goc-test-* directory inside the package, patterns still name its files.
+if guarded "$GOC" test -O "$O" tests/modules/goembed >"$out/goembed_test.out" 2>&1 &&
+   grep -q "^ok" "$out/goembed_test.out"; then
+  echo "goc test tests/modules/goembed: ok"
+else
+  echo "goc test tests/modules/goembed: FAILED"; grep -v warning "$out/goembed_test.out" | head -10; status=1
+fi
 
 # fail_*.goc: each line marked ERROR or GOC-ERROR is reported (on that line).
 # A fail_x.goc that imports a C header finds it in tests/lang/x/.
