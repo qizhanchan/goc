@@ -1,0 +1,344 @@
+package main
+
+// //go:embed (Go's embed directive): each directive's variable gets an
+// initializer holding the files' contents. The source text is not changed:
+// goEmbedInits returns the initializer text by declaration line, and
+// parseValueSpec parses it with every token placed at the variable's name,
+// so byte offsets of the rest of the file stay those of the source.
+//
+//	//go:embed hello.txt
+//	var s string                 → = "…"
+//	var b []const byte           → = []const byte("…")
+//	var f embed.FS               → = embed.FS{Files: []const embed.File{…}}
+//
+// A []const byte of a constant string and a []const File literal are static
+// views (27 AG1), so nothing is copied at startup. Patterns follow Go's
+// cmd/go: paths relative to the source file's directory, path.Match globs,
+// a directory embeds its tree except names starting with '.' or '_' unless
+// the pattern starts with "all:".
+
+import (
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+type embedFile struct {
+	name string // slash-separated, relative to the package directory; directories end in "/"
+	data string
+}
+
+// goEmbedInits returns the initializer of each //go:embed variable by the
+// 1-based line of its declaration; errs are "path:line:col: msg".
+func goEmbedInits(srcPath string, src string) (map[int]string, Vec[string]) {
+	errs := Vec[string]{}
+	inits := map[int]string{}
+	if !strings.Contains(src, "//go:embed") {
+		return inits, errs
+	}
+	dir := filepath.Dir(srcPath)
+	lines := strings.Split(src, "\n")
+	i := 0
+	for i < len(lines) {
+		t := strings.TrimSpace(lines[i])
+		if !isEmbedDirective(t) {
+			i++
+			continue
+		}
+		dirLine := i + 1
+		patterns := Vec[string]{}
+		where := srcPath + ":" + strconv.Itoa(dirLine) + ":1: "
+		// Directive lines, then blank lines and line comments, then the
+		// declaration.
+		j := i
+		bad := false
+		for j < len(lines) {
+			tj := strings.TrimSpace(lines[j])
+			if isEmbedDirective(tj) {
+				ps, err := parseEmbedPatterns(strings.TrimSpace(tj[len("//go:embed"):]))
+				if err != "" {
+					errs = append(errs, srcPath+":"+strconv.Itoa(j+1)+":1: //go:embed: "+err)
+					bad = true
+				}
+				for _, p := range ps {
+					patterns = append(patterns, p)
+				}
+				j++
+				continue
+			}
+			if tj == "" || strings.HasPrefix(tj, "//") {
+				j++
+				continue
+			}
+			break
+		}
+		i = j + 1
+		if bad {
+			continue
+		}
+		if j >= len(lines) {
+			errs = append(errs, where+"//go:embed must be followed by a variable declaration")
+			continue
+		}
+		decl := strings.TrimSpace(lines[j])
+		if k := strings.Index(decl, "//"); k >= 0 {
+			decl = strings.TrimSpace(decl[:k])
+		}
+		if strings.HasPrefix(decl, "var ") {
+			decl = strings.TrimSpace(decl[4:])
+		}
+		sp := strings.IndexAny(decl, " \t")
+		if sp < 0 || strings.Contains(decl, "=") || strings.Contains(decl, ",") || strings.HasPrefix(decl, "(") {
+			errs = append(errs, srcPath+":"+strconv.Itoa(j+1)+":1: //go:embed applies to a single variable declared with a type and no initializer: var name string, []const byte or embed.FS")
+			continue
+		}
+		name := decl[:sp]
+		typ := strings.TrimSpace(decl[sp:])
+		kind := 0 // 1 string, 2 []const byte, 3 FS
+		qual := ""
+		switch {
+		case typ == "string":
+			kind = 1
+		case typ == "[]const byte":
+			kind = 2
+		case typ == "[]byte":
+			errs = append(errs, srcPath+":"+strconv.Itoa(j+1)+":1: //go:embed variable "+name+": write []const byte (a package variable is read-only; the bytes are static)")
+			continue
+		case strings.HasSuffix(typ, ".FS") && !strings.ContainsAny(typ, " []*"):
+			kind = 3
+			qual = typ[:len(typ)-3]
+		default:
+			errs = append(errs, srcPath+":"+strconv.Itoa(j+1)+":1: //go:embed cannot apply to var "+name+" of type "+typ+": use string, []const byte or embed.FS")
+			continue
+		}
+		files, ferr := embedMatch(dir, patterns[:], kind == 3)
+		if ferr != "" {
+			errs = append(errs, where+"//go:embed: "+ferr)
+			continue
+		}
+		var init string
+		if kind == 1 || kind == 2 {
+			if len(files) != 1 || strings.HasSuffix(files[0].name, "/") {
+				errs = append(errs, where+"//go:embed: a string or []const byte variable embeds exactly one file")
+				continue
+			}
+			init = strconv.Quote(files[0].data)
+			if kind == 2 {
+				init = "[]const byte(" + init + ")"
+			}
+		} else {
+			b := strings.Builder{}
+			b.WriteString(qual + ".FS{Files: []const " + qual + ".File{")
+			for k, f := range files {
+				if k > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString("{Name: " + strconv.Quote(f.name) + ", Data: " + strconv.Quote(f.data) + "}")
+			}
+			b.WriteString("}}")
+			init = b.String()
+		}
+		inits[j+1] = init
+	}
+	return inits, errs
+}
+
+func isEmbedDirective(t string) bool {
+	return t == "//go:embed" || strings.HasPrefix(t, "//go:embed ") || strings.HasPrefix(t, "//go:embed\t")
+}
+
+// parseEmbedPatterns splits a directive's arguments: space-separated, Go
+// string syntax allowed for names with spaces.
+func parseEmbedPatterns(s0 string) (Vec[string], string) {
+	out := Vec[string]{}
+	s := s0
+	for {
+		s = strings.TrimLeft(s, " \t")
+		if s == "" {
+			break
+		}
+		if s[0] == '"' || s[0] == '`' {
+			q := s[0]
+			end := 1
+			for end < len(s) && s[end] != q {
+				if q == '"' && s[end] == '\\' {
+					end++
+				}
+				end++
+			}
+			if end >= len(s) {
+				return out, "invalid quoted string in //go:embed: " + s
+			}
+			v, err := strconv.Unquote(s[:end+1])
+			if err != nil {
+				return out, "invalid quoted string in //go:embed: " + s[:end+1]
+			}
+			out = append(out, v)
+			s = s[end+1:]
+			continue
+		}
+		k := strings.IndexAny(s, " \t")
+		if k < 0 {
+			out = append(out, s)
+			break
+		}
+		out = append(out, s[:k])
+		s = s[k:]
+	}
+	if len(out) == 0 {
+		return out, "usage: //go:embed pattern..."
+	}
+	return out, ""
+}
+
+// embedMatch returns the files the patterns name, with their parent
+// directories when forFS, sorted as embed.FS needs.
+func embedMatch(dir string, patterns []const string, forFS bool) (Vec[embedFile], string) {
+	names := map[string]bool{}
+	files := Vec[embedFile]{}
+	for _, p0 := range patterns {
+		p := p0
+		all := false
+		if strings.HasPrefix(p, "all:") {
+			all = true
+			p = p[len("all:"):]
+		}
+		if !embedValidPattern(p) {
+			return files, "invalid pattern syntax: " + p0
+		}
+		matches, gerr := filepath.Glob(filepath.Join(dir, filepath.FromSlash(p)))
+		if gerr != nil {
+			return files, "invalid pattern syntax: " + p0
+		}
+		count := 0
+		for _, m := range matches {
+			rel, rerr := filepath.Rel(dir, m)
+			if rerr != nil {
+				continue
+			}
+			rel = filepath.ToSlash(rel)
+			info, serr := os.Stat(m)
+			if serr != nil {
+				return files, "cannot embed " + rel + ": " + serr.Error()
+			}
+			if info.IsDir() {
+				n, werr := embedWalk(m, rel, all, &names, &files)
+				if werr != "" {
+					return files, werr
+				}
+				if n == 0 {
+					return files, "cannot embed directory " + rel + ": contains no embeddable files"
+				}
+				count += n
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				return files, "cannot embed irregular file " + rel
+			}
+			if !names[rel] {
+				data, rerr2 := os.ReadFileString(m)
+				if rerr2 != nil {
+					return files, "cannot embed " + rel + ": " + rerr2.Error()
+				}
+				names[rel] = true
+				files = append(files, embedFile{name: rel, data: data})
+			}
+			count++
+		}
+		if count == 0 {
+			return files, "pattern " + p0 + ": no matching files found"
+		}
+	}
+	if forFS {
+		// The directories leading to each file, as embed.FS lists them.
+		n := len(files)
+		for k := 0; k < n; k++ {
+			d := path.Dir(files[k].name)
+			for d != "." && d != "/" {
+				if !names[d+"/"] {
+					names[d+"/"] = true
+					files = append(files, embedFile{name: d + "/"})
+				}
+				d = path.Dir(d)
+			}
+		}
+	}
+	slices.SortFunc(files[:], func(a, b embedFile) int {
+		adir, aelem := embedSplit(a.name)
+		bdir, belem := embedSplit(b.name)
+		if adir != bdir {
+			return strings.Compare(adir, bdir)
+		}
+		return strings.Compare(aelem, belem)
+	})
+	return files, ""
+}
+
+// embedSplit is embed.FS's split: the directory and final element.
+func embedSplit(name0 string) (string, string) {
+	name := strings.TrimSuffix(name0, "/")
+	i := strings.LastIndexByte(name, '/')
+	if i < 0 {
+		return ".", name
+	}
+	return name[:i], name[i+1:]
+}
+
+// embedValidPattern: Go's rule — unrooted, no "." or ".." or empty
+// elements, no trailing slash.
+func embedValidPattern(p string) bool {
+	if p == "" || strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") {
+		return false
+	}
+	for _, e := range strings.Split(p, "/") {
+		if e == "" || e == "." || e == ".." {
+			return false
+		}
+	}
+	if _, err := path.Match(p, ""); err != nil {
+		return false
+	}
+	return true
+}
+
+// embedWalk adds the files under dir (rel is its slash path), skipping
+// names starting with '.' or '_' unless all; it returns how many it found.
+func embedWalk(dir string, rel string, all bool, names *map[string]bool, files *Vec[embedFile]) (int, string) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, "cannot embed directory " + rel + ": " + err.Error()
+	}
+	n := 0
+	for k := 0; k < len(ents); k++ {
+		nm := ents[k].Name()
+		if !all && (strings.HasPrefix(nm, ".") || strings.HasPrefix(nm, "_")) {
+			continue
+		}
+		full := filepath.Join(dir, nm)
+		r := rel + "/" + nm
+		if ents[k].IsDir() {
+			c, werr := embedWalk(full, r, all, names, files)
+			if werr != "" {
+				return n, werr
+			}
+			n += c
+			continue
+		}
+		if !ents[k].Type().IsRegular() {
+			continue
+		}
+		if !(*names)[r] {
+			data, rerr := os.ReadFileString(full)
+			if rerr != nil {
+				return n, "cannot embed " + r + ": " + rerr.Error()
+			}
+			(*names)[r] = true
+			*files = append(*files, embedFile{name: r, data: data})
+		}
+		n++
+	}
+	return n, ""
+}
