@@ -884,6 +884,17 @@ else
   echo "goc test tests/modules/goembed: FAILED"; grep -v warning "$out/goembed_test.out" | head -10; status=1
 fi
 
+# B.Skip ends the benchmark (the runner runs it on a thread of its own);
+# the benchmarks after it still run.
+if guarded "$GOC" bench -v -benchtime 10x tests/benchskip >"$out/benchskip.out" 2>&1 &&
+   grep -q -- "--- SKIP: BenchmarkSkipped" "$out/benchskip.out" &&
+   grep -q "^BenchmarkRuns" "$out/benchskip.out" &&
+   ! grep -q "still running" "$out/benchskip.out"; then
+  echo "goc bench tests/benchskip: ok"
+else
+  echo "goc bench tests/benchskip: FAILED"; head -10 "$out/benchskip.out"; status=1
+fi
+
 # fail_*.goc: each line marked ERROR or GOC-ERROR is reported (on that line).
 # A fail_x.goc that imports a C header finds it in tests/lang/x/.
 fails=""
