@@ -111,7 +111,7 @@ and thread boundaries are expressed through constraints on signatures (`Spec26.1
 When `r` has type `rc.Rc[T]`, `*r` is the shared value `r` points to, and is a **read-only place**:
 
 - **Selecting through `r` selects through `*r`**: `r.f` is `(*r).f`, and `r.M()` calls `T`'s `*const T` method (also when `r` is a pointer to an `rc.Rc[T]`).
-  `T`'s own members come first: the handle's own methods `Get`, `With`, `StrongCount`, `ID`, `Same` and `Downgrade` are reached by `r.name` only when `T` has no member of that name.
+  `T`'s own members come first: the handle's own methods `Get`, `With`, `StrongCount`, `ID`, `Same`, `Downgrade` and `Ptr` are reached by `r.name` only when `T` has no member of that name; a defined type over an `rc.Rc` (`type H rc.Rc[S]`) reaches its own methods before either.
   So on an `rc.Rc[cell.RefCell[X]]` write `r.BorrowMut()` and `r.With(func(x *X) {…})` directly.
 - **`&r` lends the shared value**: where a `*const T` (or a `*const I` for an interface `T` satisfies) is wanted, `&r` is one; with no type wanted (`h := &r`)
   it is a `*const rc.Rc[T]`, converted implicitly where a `*const T` is wanted (`Spec13.1.5`), and selecting through it reaches `T` too. An argument that wants a `*const T` takes `r` itself.
@@ -165,6 +165,9 @@ Standard library types outside 1.1 and 1.5 (`arena.Arena`, `arena.Handle`, `list
 | `&*b` with no type wanted (`p := &*b`, a type argument to infer) | `b.Ptr()`; `&b` is a `*Box[T]` there |
 | `(&*b).M()`, `(&*b).(T)` | `b.M()`, `b.(T)`: selecting through and asserting on a `Box` already reach the value it holds |
 | `&*r`, `(&*r).M()` (`r` an `rc.Rc[T]`) | `&r`, `r`, `r.M()` (1.6) |
+| `&*r` with no type wanted | `r.Ptr()`: a `*const T`, like `b.Ptr()` |
+| `&o` (`o` a `?Box[T]` or `?rc.Rc[T]` narrowed non-nil) | `&o`: lends the value inside, as `&b` does |
+| `(&**x).(T)` (`x` an `rc.Rc[Box[I]]`, or a pointer to a `Box[I]` or an `rc.Rc[Box[I]]`) | `x.(T)`: the assertion goes through handles and pointers to the `Box[I]` inside; with an `rc.Rc` or a `*const` on the way it is read-only and asserts only `*const T`, `?*const T` |
 | `&*p` (`p` a pointer): a reborrow | `p`: a pointer that is not moved is reborrowed, and `p` is usable again once the new borrow ends (`Spec14.1.1`) |
 | `&*p` (`p` a `*const ?T` whose `*p` is narrowed non-nil) | `p`: with `*p` narrowed, reading `p` gives a `*const T` (`Spec6`); the `*const ?T` itself is asked for by the type wanted |
 
