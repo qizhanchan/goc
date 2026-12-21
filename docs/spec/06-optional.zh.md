@@ -90,6 +90,8 @@ OptSelector  = PrimaryExpr "?." identifier .
 
 - 在已收窄的 `π` 上调用 `*T` 接收者的方法、把它传给 `*T` 参数，借出的都是里面的值，收窄保持。
 - 所以 `if n.Next != nil { old := mem.Take(&n.Next) … }` 可以写：`mem.Take` 的参数是 `*?Box[Node]`，拿到的是可空位置本身，`n.Next` 之后不再算已收窄。
+- **收窄的指针**：`p` 是类型为 `*const ?T` 的局部变量或参数，`*p` 已收窄时，把 `p` 当值读（实参、初始化、`return`、推断类型实参）得到 `*const T`，指向里面的值（`Spec10.1.9`）。
+  要的就是 `*const ?T` 时（目标类型是它），得到的是 `p` 本身。`*p`、`p.f`、`&p`、`move p`、给 `p` 赋值不受影响。
 
 ### 2.6 空值合并 `a ?? b`
 

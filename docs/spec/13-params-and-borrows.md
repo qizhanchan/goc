@@ -75,6 +75,7 @@ Implicit in all assignable contexts:
 | a | `[]T` | `[]const T` | |
 | c | `*Box[T]` | `*T` | Unbox `Box` |
 | c | `*const Box[T]` | `*const T` | Unbox `Box` |
+| c | `*rc.Rc[T]`, `*const rc.Rc[T]` | `*const T` | The shared value is read-only (`Spec10.1.6`) |
 | d | Pointer or `Box` of concrete type | Pointer or `Box` of dynamic interface | `Spec23.2.5` |
 | e | `T`, `nil` | `?T` | `Spec6` |
 
@@ -177,7 +178,7 @@ discount(&b, 10)    // &b unboxes Box
 | Do not allow implicit read-only borrows in argument position, requiring `&x` | "Passing a value to an interface parameter" in `Spec23.2.3` would become an isolated exception |
 | Make `Vec[T]` to `[]const T` implicit in all assignable contexts | `Req{body: buf}` would silently leave a long-lived borrow, while `var p *const Vec[byte] = buf` still requires `&buf` |
 | Keep internally mutable types copyable | `func bump(n atomic.Int64) { n.Add(1) }` would mutate a copy with no error |
-| Do not provide `*Box[T]` -> `*T` unboxing, leaving only `&*b` | Redundant syntax |
+| Do not provide `*Box[T]` -> `*T` unboxing, leaving only `&*b` | Redundant syntax; `&*` is no longer a form of the language (`Spec10.1.9`) |
 | Disallow results from borrowing from copyable value parameters while allowing them to borrow from move-only value parameters | Rules would vary by type, and signatures wouldn't show where borrows come from |
 | Write consuming parameters as `var x T` with no marker at the call site | `var` is the wrong word, and the call site wouldn't show that the argument is taken away |
 | Have `&x` take a writable borrow first and downgrade when the target is `*const T` | False conflict on `Pair{a: &x, b: &x}` |

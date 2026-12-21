@@ -75,6 +75,7 @@ func (r Req) Body() []const byte { return r.body }  // 正确：借自 r 携带�
 | a | `[]T` | `[]const T` | |
 | c | `*Box[T]` | `*T` | 解 `Box` |
 | c | `*const Box[T]` | `*const T` | 解 `Box` |
+| c | `*rc.Rc[T]`、`*const rc.Rc[T]` | `*const T` | 共享的值只读（`Spec10.1.6`） |
 | d | 具体类型的指针、`Box` | 动态接口的指针、`Box` | `Spec23.2.5` |
 | e | `T`、`nil` | `?T` | `Spec6` |
 
@@ -177,7 +178,7 @@ discount(&b, 10)    // &b 解 Box
 | 实参位置不隐式只读借用，维持必须写 `&x` | `Spec23.2.3` 里"值传给接口参数"会成为孤立的例外 |
 | `Vec[T]` 到 `[]const T` 在所有可赋值上下文里都隐式 | `Req{body: buf}` 会悄悄留下一个长命的借用，而 `var p *const Vec[byte] = buf` 却要写 `&buf` |
 | 内部可变类型维持可拷贝 | `func bump(n atomic.Int64) { n.Add(1) }` 改的是副本，没有任何报错 |
-| 解 `Box` 不提供 `*Box[T]` → `*T` 转换，只留 `&*b` | 写法冗余 |
+| 解 `Box` 不提供 `*Box[T]` → `*T` 转换，只留 `&*b` | 写法冗余；`&*` 已不是合法写法（`Spec10.1.9`） |
 | 可拷贝的值参数不能被结果借用，只能移动的值参数可以 | 规则随类型而变，签名上看不出借用从哪来 |
 | 消耗参数写作 `var x T` 且调用处不写标记 | `var` 词不达意，调用处也看不出实参被拿走 |
 | `&x` 在目标是 `*const T` 时先取可写借用再降级 | `Pair{a: &x, b: &x}` 误报冲突 |

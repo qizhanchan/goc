@@ -45,7 +45,7 @@ A place expression is formed from variable names, field selections `x.f`, derefe
   For types without a `drop` declaration, destruction does not count as a use.
 - When a borrow is used again in a later iteration of a loop, it stays alive across the back-edge.
 - A borrow of a temporary value lives until the end of the enclosing full statement (`Spec13.1.5`). Taking the address of a temporary (`&T{…}`, `&mk()`) borrows a temporary slot in the current function that becomes invalid when the function ends, so it cannot be returned or stored somewhere longer-lived (heap-allocated objects are written `new(T{…})`).
-- **Reborrowing**: obtaining another borrow from a writable borrow `p` (`&*p`, `&p.f`, `p[lo:hi]`, passing `p` to a `*T` parameter) makes `p` unusable while the new borrow is alive, and restores `p` once it ends. Read-only borrows can be copied freely, with all copies usable concurrently.
+- **Reborrowing**: obtaining another borrow from a writable borrow `p` (using `p` without `move`: `q := p`, passing `p` to a `*T` parameter; `&p.f`, `p[lo:hi]`) makes `p` unusable while the new borrow is alive, and restores `p` once it ends. Read-only borrows can be copied freely, with all copies usable concurrently.
 
 ### 2.4 Origins of a Borrow
 
@@ -58,7 +58,7 @@ The checker tracks an **origin set** for every borrow (and every borrow-carrying
   | Expression | Origins of the result |
   |---|---|
   | `&x`, `&x.f`, `x[lo:hi]` (`x` is an owned place or temporary) | `x` (with its path) |
-  | `&*p`, `&p.f`, `p[lo:hi]` (`p` is a borrow) | Origins of `p` |
+  | `p` (without `move`), `&p.f`, `p[lo:hi]` (`p` is a borrow) | Origins of `p` |
   | Result of calling `f(a, b)` | Union of the origins of the arguments corresponding to the result's declared origin parameters (2.7) |
   | Copying or moving a borrow-carrying value | Travels with the value |
   | Reading a borrow-carrying value through a borrow `b` (copy of `*b`, `b.f`, `b[i]`, or extracted via `Spec14.1.3`, `Spec14.1.4`) | Union of the origin sets **carried** by each origin of `b` |

@@ -185,7 +185,7 @@ func readAll(r *io.Reader) string { … }
 sr := strings.NewReader("hello")
 readAll(&sr)
 var rb Box[io.Reader] = new(strings.NewReader("boxed"))
-readAll(&*rb)
+readAll(&rb)
 ```
 
 Type assertions take pointers only: `x.(*T)` (panics on failure) and `x.(?*T)` (nil on failure). There is

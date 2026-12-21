@@ -69,7 +69,7 @@ This package belongs to the core layer (does not use the heap) and is usable on 
 
 - `c.Borrow()` and `c.BorrowMut()` give the guards `RefGuard[T]` and `RefMutGuard[T]`. A guard borrows `c` read-only: while it lives, `c` cannot be assigned, moved or dropped. A guard has a `drop`, so its destruction is a use (`Spec12.2.3`).
 - A guard's `g.Ptr()` gives `*const T` (`RefGuard`) or `*T` (`RefMutGuard`) and borrows `g`: read-only for a read guard, mutably for a write guard, so one guard has only one usable `*T` at a time. The pointer cannot outlive the guard: not past the guard's block, not returned.
-- `Box[T]`'s `b.Ptr()` is `&*b` and borrows `b`: a `*T` where `b` is a writable place, a `*const T` where it is read-only (through a `*const`, a value parameter that borrows its argument; as in 1.3). `b` owns what it points to, so assigning or moving `b` while the borrow lives is a compile error.
+- `Box[T]`'s `b.Ptr()` is a pointer to the value it holds and borrows `b`: a `*T` where `b` is a writable place, a `*const T` where it is read-only (through a `*const`, a value parameter that borrows its argument; as in 1.3). `b` owns what it points to, so assigning or moving `b` while the borrow lives is a compile error.
 - An address inside what a call's result points to (`&(*f())[i]`, `&(*f()).x`, `&(*g.Ptr())[0]`) carries the borrows that result carries.
 
 ### 1.5 Library Types Known to the Language
@@ -110,7 +110,13 @@ and thread boundaries are expressed through constraints on signatures (`Spec26.1
 
 When `r` has type `rc.Rc[T]`, `*r` is the shared value `r` points to, and is a **read-only place**:
 
-- `&*r` has type `*const T`; `(*r).f` and calling `*const T` methods on `r` go through it. Reading out a copyable value (`x := *r`) copies as usual.
+- **Selecting through `r` selects through `*r`**: `r.f` is `(*r).f`, and `r.M()` calls `T`'s `*const T` method (also when `r` is a pointer to an `rc.Rc[T]`).
+  `T`'s own members come first: the handle's own methods `Get`, `With`, `StrongCount`, `ID`, `Same` and `Downgrade` are reached by `r.name` only when `T` has no member of that name.
+  So on an `rc.Rc[cell.RefCell[X]]` write `r.BorrowMut()` and `r.With(func(x *X) {…})` directly.
+- **`&r` lends the shared value**: where a `*const T` (or a `*const I` for an interface `T` satisfies) is wanted, `&r` is one; with no type wanted (`h := &r`)
+  it is a `*const rc.Rc[T]`, converted implicitly where a `*const T` is wanted (`Spec13.1.5`), and selecting through it reaches `T` too. An argument that wants a `*const T` takes `r` itself.
+  A writable `*rc.Rc[T]` (to replace the handle itself) is asked for by the type wanted.
+- Reading out a copyable value (`x := *r`) copies as usual.
 - Cannot be written: `*r = v`, `(*r).f = v`, and `*T` methods are compile errors. To mutate a shared value, put `cell.Cell` or `cell.RefCell` inside `T` (1.7).
 - Cannot be moved out: `move *r` and `move (*r).f` are compile errors.
 - `r` must be a place (a variable, field, `*p`): `*f()` is a compile error, since the temporary handle would be released at the end of the statement.
@@ -119,7 +125,7 @@ When `r` has type `rc.Rc[T]`, `*r` is the shared value `r` points to, and is a *
 - `rc.Weak[T]` has no dereference: call `Upgrade` first.
 
 ```go
-h := &*hr                    // hr is rc.Rc[Handler]
+h := &hr                     // hr is rc.Rc[Handler]
 await h.Serve(&req, &w)      // synchronous With cannot do this: callbacks cannot await
 ```
 
@@ -148,6 +154,19 @@ Standard library types outside 1.1 and 1.5 (`arena.Arena`, `arena.Handle`, `list
 
 - Their methods are ordinary methods, iteration uses iterators (`Spec21.2.6`), and they have no special syntax.
 - The language specification does not mention them; how they are implemented internally (`unsafe`, runtime support) is up to the library.
+
+### 1.9 No `&*`
+
+`&*x` (and `&(*x)`) is not a form of the language, whatever `x` is; the diagnostic names the form to write. Each of its former uses has a more direct form:
+
+| Former form | Form now |
+|---|---|
+| `&*b` (`b` a `Box[T]`) where a pointer to `T` is wanted | `&b`: lends the value `b` holds and, like `&*b`, borrows `b`; an argument that wants a `*const T` takes `b` itself (`Spec13.1.5`) |
+| `&*b` with no type wanted (`p := &*b`, a type argument to infer) | `b.Ptr()`; `&b` is a `*Box[T]` there |
+| `(&*b).M()`, `(&*b).(T)` | `b.M()`, `b.(T)`: selecting through and asserting on a `Box` already reach the value it holds |
+| `&*r`, `(&*r).M()` (`r` an `rc.Rc[T]`) | `&r`, `r`, `r.M()` (1.6) |
+| `&*p` (`p` a pointer): a reborrow | `p`: a pointer that is not moved is reborrowed, and `p` is usable again once the new borrow ends (`Spec14.1.1`) |
+| `&*p` (`p` a `*const ?T` whose `*p` is narrowed non-nil) | `p`: with `*p` narrowed, reading `p` gives a `*const T` (`Spec6`); the `*const ?T` itself is asked for by the type wanted |
 
 ## 2. Rejected Alternatives
 

@@ -174,7 +174,7 @@ func readAll(r *io.Reader) string { … }
 sr := strings.NewReader("hello")
 readAll(&sr)
 var rb Box[io.Reader] = new(strings.NewReader("boxed"))
-readAll(&*rb)
+readAll(&rb)
 ```
 
 类型断言只有指针形式：`x.(*T)`（失败 panic）、`x.(?*T)`（失败为 nil）。没有 comma-ok。

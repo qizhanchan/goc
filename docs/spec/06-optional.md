@@ -90,6 +90,8 @@ Deferred calls are type-checked at `defer` using the narrowing active there, and
 
 - Calling a `*T`-receiver method on a narrowed `π`, or passing it to a `*T` parameter, borrows the inner value, so narrowing is preserved.
 - Thus `if n.Next != nil { old := mem.Take(&n.Next) … }` works: `mem.Take` takes `*?Box[Node]`, receiving the nullable place itself, after which `n.Next` is no longer considered narrowed.
+- **A narrowed pointer**: when `p` is a local variable or parameter of type `*const ?T` and `*p` is narrowed, reading `p` as a value (an argument, an initializer, a `return`, a type argument to infer) gives a `*const T` to the value inside (`Spec10.1.9`).
+  Where the `*const ?T` itself is wanted (the target type is that), it is `p` itself. `*p`, `p.f`, `&p`, `move p` and assigning `p` are unaffected.
 
 ### 2.6 Null Coalescing `a ?? b`
 

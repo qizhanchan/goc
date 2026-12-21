@@ -23,7 +23,7 @@ When using a place expression as a value (assigning to a variable, passing to a 
 - Move-only type: must be written `move place`; this is **moving out**. Omitting it is a compile error whose diagnostic offers two options: write `move`, or borrow it.
 - A type parameter without a `Copy` constraint is treated as move-only: `move` must be written, and when instantiated with a copyable type it simply copies.
 - A variable of an exclusive borrow type (`*T`, `[]T`) is treated as move-only: write `move p` when storing it elsewhere or passing it to a `move` parameter.
-  Passing it to an ordinary `*T` parameter is a reborrow (no `move` written), and `p` remains usable after the call; `&*p` and `s[:]` are explicit reborrows.
+  Using `p` without `move` (`q := p`, passing it to an ordinary `*T` parameter) is a reborrow: `p` is usable again once the new borrow ends; `s[:]` is a slice's explicit reborrow (`Spec10.1.9`).
 - After `move x`, `x` is unusable regardless of whether the receiving side actually consumes it; reassigning it restores usability.
   A variable `move`d on one branch is considered moved out after the branches join.
 - A `move`d value can be given to any position that takes a value. When given to a value parameter (not a `move` parameter), it becomes a temporary living until the end of the statement and is then destructed.
