@@ -171,6 +171,7 @@ type BorrowFunc struct {
 	f22Path  BorrowPath
 	f22On    bool
 	f22NoZero bool // the assignment's target has no zero value (14 1.4)
+	f22Global int  // `g = f(g)` on a package-level place: the target expression (else NoNode)
 	// Parallel assignment (`a.x, a.y = a.y, a.x`): every target is set
 	// again by the statement, so moving one out is allowed.
 	swapLocals Vec[int]
@@ -1714,7 +1715,6 @@ func (b *BorrowFunc) addDef(local int, path BorrowPath, at Span, info BorrowInfo
 	b.addEventAt(b.curBlock, move ev)
 }
 
-
 func (b *BorrowFunc) addEscape(at Span, info BorrowInfo) {
 	b.addStoreEscape(at, info, -1, false)
 }
@@ -1787,7 +1787,7 @@ func (b *const BorrowFunc) globalMoveRoot(eid int) int {
 	for eid != NoNode {
 		var e *const ExprNode = &b.chk.Prog.Tree.Exprs[eid]
 		switch e.Kind {
-		case ExParen:
+		case ExParen, ExUnsafe:
 			eid = e.X
 		case ExIdent:
 			if b.resOf(eid).Kind == ResGlobal {
@@ -1810,6 +1810,62 @@ func (b *const BorrowFunc) globalMoveRoot(eid int) int {
 		}
 	}
 	return NoNode
+}
+
+// samePlaceExpr: x and y name the same place written the same way (`g`,
+// `g.f`, `g[k]` with k the same variable or literal): `g = f(g)` takes g
+// out and writes it back in one statement (12 T3).
+func (b *const BorrowFunc) samePlaceExpr(x int, y int) bool {
+	for x != NoNode && (b.chk.Prog.Tree.Exprs[x].Kind == ExParen || b.chk.Prog.Tree.Exprs[x].Kind == ExUnsafe) {
+		x = b.chk.Prog.Tree.Exprs[x].X
+	}
+	for y != NoNode && (b.chk.Prog.Tree.Exprs[y].Kind == ExParen || b.chk.Prog.Tree.Exprs[y].Kind == ExUnsafe) {
+		y = b.chk.Prog.Tree.Exprs[y].X
+	}
+	if x == NoNode || y == NoNode {
+		return false
+	}
+	var ex *const ExprNode = &b.chk.Prog.Tree.Exprs[x]
+	var ey *const ExprNode = &b.chk.Prog.Tree.Exprs[y]
+	if ex.Kind != ey.Kind {
+		return false
+	}
+	switch ex.Kind {
+	case ExIdent:
+		rx := b.resOf(x)
+		ry := b.resOf(y)
+		return rx.Kind == ry.Kind && rx.TargetID == ry.TargetID && ex.Text == ey.Text
+	case ExSelector:
+		rx := b.resOf(x)
+		if rx.Kind == ResGlobal {
+			ry := b.resOf(y)
+			return ry.Kind == ResGlobal && rx.TargetID == ry.TargetID && ex.Text == ey.Text
+		}
+		return ex.Text == ey.Text && b.samePlaceExpr(ex.X, ey.X)
+	case ExIndex:
+		return b.samePlaceExpr(ex.X, ey.X) && b.sameIndexExpr(ex.Y, ey.Y)
+	}
+	return false
+}
+
+func (b *const BorrowFunc) sameIndexExpr(x int, y int) bool {
+	if x == NoNode || y == NoNode {
+		return false
+	}
+	var ex *const ExprNode = &b.chk.Prog.Tree.Exprs[x]
+	var ey *const ExprNode = &b.chk.Prog.Tree.Exprs[y]
+	if ex.Kind != ey.Kind {
+		return false
+	}
+	switch ex.Kind {
+	case ExIntLit, ExStringLit, ExRuneLit:
+		return ex.Text == ey.Text
+	case ExIdent:
+		rx := b.resOf(x)
+		ry := b.resOf(y)
+		return rx.Kind == ry.Kind && rx.TargetID == ry.TargetID && ex.Text == ey.Text
+	}
+	return false
 }
 
 // implicitMoveOK: moving (local, path) out without writing `move` is one
@@ -1881,7 +1937,7 @@ func (b *BorrowFunc) collectValueKind(eid int, mv bool) BorrowInfo {
 		// `x := g.f`, `x := gm[k]`) would hand over memory the variable
 		// still owns: it is freed when x drops and the variable then reads
 		// empty or freed data (12 T1). Explicit `move g` is reported by sema.
-		if g := b.globalMoveRoot(eid); g != NoNode {
+		if g := b.globalMoveRoot(eid); g != NoNode && !(b.f22Global != NoNode && b.samePlaceExpr(eid, b.f22Global)) {
 			name := b.chk.Prog.Tree.Exprs[g].Text
 			b.reportOnce(b.chk.exprStartSpan(eid), "globalmove:"+strconv.Itoa(eid), "cannot move out of package-level variable "+name+" (12 T1): borrow it (&"+name+"..., or a *const view), copy it with Clone, or use mem.Take / mem.Replace")
 		}
@@ -3434,6 +3490,10 @@ func (b *BorrowFunc) collectAssign(sid int) {
 		}
 		b.f22On = false
 		b.f22NoZero = false
+		b.f22Global = NoNode
+		if !p.Ok && b.hasZeroValue(lt) && b.globalMoveRoot(lhs) != NoNode {
+			b.f22Global = lhs
+		}
 		if p.Ok && b.hasZeroValue(lt) {
 			b.f22On = true
 			b.f22Local = p.Local
@@ -3448,6 +3508,7 @@ func (b *BorrowFunc) collectAssign(sid int) {
 		infos = append(infos, b.collectValueForTarget(st.RHS[i], lt, b.isMoveOnlyType(lt)))
 		b.f22On = false
 		b.f22NoZero = false
+		b.f22Global = NoNode
 	}
 	b.swapLocals = Vec[int]{}
 	b.swapPaths = Vec[BorrowPath]{}
@@ -4465,7 +4526,7 @@ func newBorrowFunc(chk *const Checker, out *BorrowOut, mp *MirProgram, fid int, 
 	onlyConst := chk.Funcs[fid].IsMono && (len(chk.Funcs[fid].TypeParams) > 0 || len(chk.Funcs[fid].RecvTypeParams) > 0)
 	// One literal (the pointer fields have no zero value), built last:
 	// a stage-0 seed treats b.chk as a mutable borrow of chk.
-	return BorrowFunc{fid: fid, body: &mp.Bodies[fid], reported: map[string]bool{}, curBlock: -1, switchTag: -1, resultHolder: -1, locals: locals, chk: chk, out: out, tempLocals: map[int]int{}, rangeHolders: map[int]int{}, onlyConstRegions: onlyConst}
+	return BorrowFunc{fid: fid, body: &mp.Bodies[fid], reported: map[string]bool{}, curBlock: -1, switchTag: -1, resultHolder: -1, f22Global: NoNode, locals: locals, chk: chk, out: out, tempLocals: map[int]int{}, rangeHolders: map[int]int{}, onlyConstRegions: onlyConst}
 }
 
 // checkMoveParamKinds: outside methods, `move` on a copyable parameter that
