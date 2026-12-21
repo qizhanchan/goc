@@ -13,7 +13,7 @@ There are only two, in the universe scope, requiring no import (`Spec2.1.3`):
 | Type | Syntax provided by the language |
 |---|---|
 | `Vec[T]` | Literal `Vec[T]{a, b}`; `make(Vec[T], n)`, `make(Vec[T], n, cap)`; `append`; `len`, `cap`; indexing `v[i]`; slicing `v[lo:hi]` (produces a view); `range`; implicit conversion to `[]const T` in argument position (`Spec13.1.5`); conversions `Vec[byte](s)` and `string(v)`; the methods in 1.2 |
-| `Box[T]` | `new(x)`; dereference `*b`; automatic dereference when selecting fields or calling methods through it; implicit conversion `*Box[T]` to `*T` (`Spec13.1.5`); conversion to `Box[I]` (`Spec23.2.5`); `case Box[T]` in a type switch (`Spec23.2.8`) |
+| `Box[T]` | `new(x)`; dereference `*b`; automatic dereference when selecting fields or calling methods through it; implicit conversion `*Box[T]` to `*T` (`Spec13.1.5`); `b.Ptr()` (1.4); conversion to `Box[I]` (`Spec23.2.5`); `case Box[T]` in a type switch (`Spec23.2.8`) |
 
 - `Vec[T]`: owned, growable, move-only; its zero value is empty and does not allocate.
 - `Box[T]`: owns a heap-allocated `T`, move-only, has no zero value. `Box[T]{…}` is not a valid composite literal; constructing a `Box[T]` must use `new(…)` (such as `new(T{…})`).
@@ -64,6 +64,13 @@ and Go already auto-dereferences pointers to arrays in this way.
 
 `Cell[T]` and `RefCell[T]` are no longer predeclared identifiers; they live in package `cell`: `cell.Cell[T]` and `cell.RefCell[T]`.
 This package belongs to the core layer (does not use the heap) and is usable on bare metal.
+
+**Guards and `Ptr` borrow what they come from.** `RefCell`'s run-time check holds only while the guard lives, so every link of the chain is borrow-checked (`Spec12`):
+
+- `c.Borrow()` and `c.BorrowMut()` give the guards `RefGuard[T]` and `RefMutGuard[T]`. A guard borrows `c` read-only: while it lives, `c` cannot be assigned, moved or dropped. A guard has a `drop`, so its destruction is a use (`Spec12.2.3`).
+- A guard's `g.Ptr()` gives `*const T` (`RefGuard`) or `*T` (`RefMutGuard`) and borrows `g`: read-only for a read guard, mutably for a write guard, so one guard has only one usable `*T` at a time. The pointer cannot outlive the guard: not past the guard's block, not returned.
+- `Box[T]`'s `b.Ptr()` is `&*b` and borrows `b`: a `*T` where `b` is a writable place, a `*const T` where it is read-only (through a `*const`, a value parameter that borrows its argument; as in 1.3). `b` owns what it points to, so assigning or moving `b` while the borrow lives is a compile error.
+- An address inside what a call's result points to (`&(*f())[i]`, `&(*f()).x`, `&(*g.Ptr())[0]`) carries the borrows that result carries.
 
 ### 1.5 Library Types Known to the Language
 
@@ -169,4 +176,4 @@ Fixed at release: the only predeclared library types are `Vec` and `Box`; the na
 
 ## 4. Implementation Gaps
 
-There are currently no known implementation gaps. Rejecting `Box[T]{…}` (1.1), the seven predeclared methods on `Vec`/`map` (1.2), auto-dereferencing containers through pointers (1.3), the `cell` package (1.4), `sync.Mutex` waiting by thread and panicking on recursive locking (1.5), dereferencing `rc.Rc[T]` (1.6), and `unsafe.Cell[T]` with read-only receivers on synchronization types (1.7) are all implemented; `arena.Arena`, `arena.Handle`, and `Deque` in `container/deque` are ordinary library types (their methods are ordinary methods, and `Deque` is traversed via an iterator), and closing `os.File`, `net.Conn`, and `net.Listener` is done by `drop` declarations in the library (1.8). The methods of `rc.Rc`, `rc.Weak`, and `sync.Mutex` are written in their respective packages (generic functions such as `rc.rcGet`), so they have method sets and satisfy interfaces like ordinary types; when called directly, the compiler generates the same operations inline (1.5: the language only depends on their properties).
+There are currently no known implementation gaps. The borrows of guards and `Ptr` (1.4) are covered by `tests/goc/spec/fail_W2_guard_ptr_escape.goc`, `fail_W1_box_ptr_escape.goc` and `W2_guard_ptr_ok.goc`. Rejecting `Box[T]{…}` (1.1), the seven predeclared methods on `Vec`/`map` (1.2), auto-dereferencing containers through pointers (1.3), the `cell` package (1.4), `sync.Mutex` waiting by thread and panicking on recursive locking (1.5), dereferencing `rc.Rc[T]` (1.6), and `unsafe.Cell[T]` with read-only receivers on synchronization types (1.7) are all implemented; `arena.Arena`, `arena.Handle`, and `Deque` in `container/deque` are ordinary library types (their methods are ordinary methods, and `Deque` is traversed via an iterator), and closing `os.File`, `net.Conn`, and `net.Listener` is done by `drop` declarations in the library (1.8). The methods of `rc.Rc`, `rc.Weak`, and `sync.Mutex` are written in their respective packages (generic functions such as `rc.rcGet`), so they have method sets and satisfy interfaces like ordinary types; when called directly, the compiler generates the same operations inline (1.5: the language only depends on their properties).

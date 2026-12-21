@@ -534,6 +534,10 @@ func (b *const BorrowFunc) borrowWalk(tid int, visited *map[int]bool) bool {
 	switch ti.Kind {
 	case TKPtr, TKSlice, TKIface:
 		return true
+	case TKRefGuard, TKRefMutGuard:
+		// A RefCell guard borrows its cell: the cell must outlive it, or
+		// the guard's release writes freed memory (10 1.4).
+		return true
 	case TKTypeParam:
 		return !ti.TPOwned
 	case TKUnsafePtr:
@@ -599,6 +603,10 @@ func (b *BorrowFunc) readOnlyBorrowDepth(tid int, depth int) bool {
 	switch b.chk.TP.Types[u].Kind {
 	case TKPtr, TKSlice:
 		return b.chk.TP.Types[u].IsConst
+	case TKRefGuard, TKRefMutGuard:
+		// Both guards hold the cell through a *const: exclusive use of
+		// what is inside is the cell's run-time check, not the borrow's.
+		return true
 	case TKOpt, TKArray:
 		return b.readOnlyBorrowDepth(b.chk.TP.Types[u].Elem, depth+1)
 	case TKStruct, TKTuple:
@@ -1146,6 +1154,16 @@ func (b *BorrowFunc) resolveBorrows(ev BorrowEvent, st BorrowFlow, holder int) V
 	return added
 }
 
+// loanOwnsPointee: the stand-in loan l hangs from a Box (the variable or
+// field at its path), which owns the value the borrow points into.
+func (b *BorrowFunc) loanOwnsPointee(l *const BorrowLoan) bool {
+	if l.Place < 0 || l.Place >= len(b.locals) {
+		return false
+	}
+	t := b.placeType(b.locals[l.Place].Type, &l.Path)
+	return t > TInvalid && b.chk.TP.Types[b.underlying(t)].Kind == TKBox
+}
+
 func (b *BorrowFunc) checkUse(at Span, entity int, path BorrowPath, kind int, reinitializes bool, st BorrowFlow, liveAfter Vec[int], ignoredHolder int, rebinds bool) {
 	if entity < 0 {
 		return
@@ -1166,7 +1184,9 @@ func (b *BorrowFunc) checkUse(at Span, entity int, path BorrowPath, kind int, re
 		// Only a field that itself holds a pointer or view: assigning an
 		// owned field (`s.v = Vec{}` while `a := s.v[:]` lives) drops what
 		// the loan points into.
-		if l.Pointee && !l.Slot && (rebinds || kind == BvDef && len(l.Path.Steps) > 0 && borrowPathSame(path, l.Path) && b.fieldHoldsBorrow(entity, &l.Path)) {
+		// A Box owns what it points to: assigning it drops that (`p :=
+		// &*b; b = new(…)` left p dangling), so it is no rebinding.
+		if l.Pointee && !l.Slot && (rebinds && !b.loanOwnsPointee(l) || kind == BvDef && len(l.Path.Steps) > 0 && borrowPathSame(path, l.Path) && b.fieldHoldsBorrow(entity, &l.Path)) {
 			continue
 		}
 		if l.Place != entity || l.Holder == entity || l.Holder == ignoredHolder {
@@ -1648,6 +1668,39 @@ func mergeBorrowInfo(move a BorrowInfo, c BorrowInfo) BorrowInfo {
 	return a
 }
 
+// builtinRecvBorrow: the borrow a built-in method's result takes of its
+// receiver recvEx (a RefCell guard of its cell, Ptr of a guard or a Box).
+// A receiver reached through a pointer carries what that pointer carries;
+// a temporary receiver is a slot that ends with the statement.
+func (b *BorrowFunc) builtinRecvBorrow(recvEx int, isMut bool, at Span) BorrowInfo {
+	p := b.placeOf(recvEx)
+	if p.Ok {
+		if isMut {
+			b.addMutBorrow(p.Local, p.Path, at)
+		} else {
+			b.addRead(p.Local, p.Path, at)
+		}
+		if p.Behind || b.isPtrLikeType(b.resOf(recvEx).Type) {
+			return b.borrowInfoFromLocal(p.Local, !isMut)
+		}
+		// Box.Ptr is `&*b`: what the Box holds, behind it (a value
+		// parameter's Box points into the caller's object, 04 G3).
+		viaBox := b.chk.TP.Types[b.underlying(b.resOf(recvEx).Type)].Kind == TKBox
+		return borrowInfoDirect(BorrowSource{Local: p.Local, Path: cloneBorrowPath(p.Path), IsMut: isMut, Behind: p.Behind || viaBox})
+	}
+	if b.ownedTemp(recvEx) {
+		bi := b.collectValue(recvEx, false)
+		tl := b.tempLocal(recvEx, b.resOf(recvEx).Type)
+		b.addDef(tl, BorrowPath{}, at, bi, true, false)
+		return borrowInfoDirect(BorrowSource{Local: tl, IsMut: isMut})
+	}
+	bi := b.collectValue(recvEx, false)
+	if !isMut {
+		bi = downgradeBorrowInfo(bi)
+	}
+	return bi
+}
+
 func (b *BorrowFunc) addRead(local int, path BorrowPath, at Span) {
 	if local < 0 {
 		return
@@ -1766,6 +1819,68 @@ func (b *BorrowFunc) collectAddrOperands(eid int) {
 	default:
 		b.collectValue(eid, false)
 	}
+}
+
+// addrRootValue: the expression at the root of the place expression eid
+// that is not itself a place (a call, a conversion): for `(*f()).n` and
+// `f()[i]` it is `f()`. NoNode when the root is a name.
+func (b *BorrowFunc) addrRootValue(eid int) int {
+	for eid != NoNode {
+		var e *const ExprNode = &b.chk.Prog.Tree.Exprs[eid]
+		switch e.Kind {
+		case ExParen, ExUnsafe, ExSelector, ExOptChain, ExIndex, ExSlice, ExTypeAssert:
+			eid = e.X
+			continue
+		case ExUnary:
+			if e.Op == TokStar {
+				eid = e.X
+				continue
+			}
+			return eid
+		case ExIdent:
+			return NoNode
+		}
+		return eid
+	}
+	return NoNode
+}
+
+// addrRootBorrows: the root value of eid (addrRootValue) is a borrow (a
+// pointer or a view), so an address inside it lives as long as it does.
+func (b *BorrowFunc) addrRootBorrows(eid int) bool {
+	r := b.addrRootValue(eid)
+	return r != NoNode && b.isBorrowType(b.resOf(r).Type)
+}
+
+// collectAddrRoot collects the operands of the place expression eid as
+// collectAddrOperands does and gives the borrows its root value carries.
+func (b *BorrowFunc) collectAddrRoot(eid int) BorrowInfo {
+	if eid == NoNode {
+		return emptyBorrowInfo()
+	}
+	var e *const ExprNode = &b.chk.Prog.Tree.Exprs[eid]
+	switch e.Kind {
+	case ExParen, ExUnsafe, ExSelector, ExOptChain, ExTypeAssert:
+		return b.collectAddrRoot(e.X)
+	case ExIndex:
+		b.collectValue(e.Y, false)
+		return b.collectAddrRoot(e.X)
+	case ExSlice:
+		if e.Y != NoNode {
+			b.collectValue(e.Y, false)
+		}
+		if e.Z != NoNode {
+			b.collectValue(e.Z, false)
+		}
+		return b.collectAddrRoot(e.X)
+	case ExUnary:
+		if e.Op == TokStar {
+			return b.collectAddrRoot(e.X)
+		}
+	case ExIdent:
+		return emptyBorrowInfo()
+	}
+	return b.collectValue(eid, false)
 }
 
 func (b *BorrowFunc) collectValue(eid int, mv bool) BorrowInfo {
@@ -1976,10 +2091,17 @@ func (b *BorrowFunc) collectValueKind(eid int, mv bool) BorrowInfo {
 	case ExUnary:
 		if e.Op == TokAmp {
 			p := b.placeOf(e.X)
-			if xe := b.chk.stripParens(e.X); !p.Ok && b.chk.Prog.Tree.Exprs[xe].Kind == ExUnary && b.chk.Prog.Tree.Exprs[xe].Op == TokStar {
-				// `&*f()` (`&a[i]` on a C++ class, 32 2.14): the pointer the
-				// call gave, with the borrows it carries.
-				return b.collectValue(b.chk.Prog.Tree.Exprs[xe].X, false)
+			if !p.Ok && !b.ownedTemp(e.X) && b.addrRootBorrows(e.X) {
+				// `&*f()` (`&a[i]` on a C++ class, 32 2.14), `&(*f()).n`,
+				// `&(*g.Ptr())[0]`, `&f()[i]`: a part of what a pointer or
+				// a view that is not a place points to. The address carries
+				// that value's borrows (it used to carry none, so it outlived
+				// what the call borrowed).
+				bi := b.collectAddrRoot(e.X)
+				if b.isReadOnlyBorrowType(res.Type) {
+					bi = downgradeBorrowInfo(bi)
+				}
+				return bi
 			}
 			if !p.Ok && b.ownedTemp(e.X) {
 				// `&T{…}`, `&mk()`: the address of a temporary, which lives
@@ -2450,12 +2572,22 @@ func (b *BorrowFunc) collectCall(eid int) BorrowInfo {
 				return info
 			}
 		}
-		if (name == "RefGuard.Get" || name == "RefGuard.Ptr" || name == "RefMutGuard.Ptr" || name == "RefMutGuard.Set") && funID != NoNode && b.chk.Prog.Tree.Exprs[funID].Kind == ExSelector {
+		if (name == "RefGuard.Get" || name == "RefMutGuard.Set") && funID != NoNode && b.chk.Prog.Tree.Exprs[funID].Kind == ExSelector {
 			// A use of the guard: it keeps the guard live (34 AO6 asks
 			// whether a guard is live across an await).
 			if gp := b.placeOf(b.chk.Prog.Tree.Exprs[funID].X); gp.Ok {
 				b.addRead(gp.Local, BorrowPath{}, at)
 			}
+		}
+		if (name == "RefCell.Borrow" || name == "RefCell.BorrowMut" || name == "RefGuard.Ptr" || name == "RefMutGuard.Ptr" || name == "Box.Ptr") && funID != NoNode && b.chk.Prog.Tree.Exprs[funID].Kind == ExSelector {
+			// The result borrows the receiver: a guard its cell, the
+			// pointer from Ptr the guard or the Box (10 1.4). Without it
+			// the pointer outlived the guard (another BorrowMut, a Set,
+			// the cell moved) or the Box, and wrote freed memory.
+			// A *T from RefMutGuard.Ptr or Box.Ptr borrows its receiver
+			// mutably, so two of them cannot alias.
+			isMut := name == "RefMutGuard.Ptr" || name == "Box.Ptr" && !b.isReadOnlyBorrowType(res.Type)
+			return b.builtinRecvBorrow(b.chk.Prog.Tree.Exprs[funID].X, isMut, at)
 		}
 		if name == "errors.As" && nArgs == 1 {
 			// The result points into the error's object, which the error

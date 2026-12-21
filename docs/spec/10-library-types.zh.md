@@ -13,7 +13,7 @@
 | 类型 | 语言为它提供的语法 |
 |---|---|
 | `Vec[T]` | 字面量 `Vec[T]{a, b}`；`make(Vec[T], n)`、`make(Vec[T], n, cap)`；`append`；`len`、`cap`；下标 `v[i]`；切片 `v[lo:hi]`（得到视图）；`range`；在实参位置隐式转成 `[]const T`（`Spec13.1.5`）；`Vec[byte](s)` 和 `string(v)` 的转换；1.2 的方法 |
-| `Box[T]` | `new(x)`；解引用 `*b`；经它选字段和调方法时自动解引用；`*Box[T]` 隐式转成 `*T`（`Spec13.1.5`）；转成 `Box[I]`（`Spec23.2.5`）；类型开关里的 `case Box[T]`（`Spec23.2.8`） |
+| `Box[T]` | `new(x)`；解引用 `*b`；经它选字段和调方法时自动解引用；`*Box[T]` 隐式转成 `*T`（`Spec13.1.5`）；`b.Ptr()`（1.4）；转成 `Box[I]`（`Spec23.2.5`）；类型开关里的 `case Box[T]`（`Spec23.2.8`） |
 
 - `Vec[T]`：拥有、可增长、只能移动，零值是空的，不分配。
 - `Box[T]`：拥有一个堆上的 `T`，只能移动，没有零值。`Box[T]{…}` 不是合法的复合字面量，构造 `Box[T]` 必须使用 `new(…)`（如 `new(T{…})`）。
@@ -64,6 +64,13 @@ Go 对指向数组的指针也是这样自动解引用的。
 
 `Cell[T]`、`RefCell[T]` 不再是预声明标识符，放进包 `cell`：`cell.Cell[T]`、`cell.RefCell[T]`。
 这个包属于核心层（不用堆），裸机可用。
+
+**守卫与 `Ptr` 借用它们的来源。** `RefCell` 的运行时检查只在守卫活着时有效，所以这条链上的每一环都按借用检查（`Spec12`）：
+
+- `c.Borrow()`、`c.BorrowMut()` 的结果是守卫 `RefGuard[T]`、`RefMutGuard[T]`。守卫只读地借用 `c`：守卫活着时 `c` 不能被赋值、移走或销毁。守卫有 `drop`，销毁也算使用（`Spec12.2.3`）。
+- 守卫的 `g.Ptr()` 给出 `*const T`（`RefGuard`）或 `*T`（`RefMutGuard`），结果借用 `g`：只读守卫是只读借用，可写守卫是可写借用，所以同一个守卫同时只有一个 `*T` 可用。指针不能活得比守卫久：不能留到守卫所在的块之后，不能返回。
+- `Box[T]` 的 `b.Ptr()` 等同 `&*b`，结果借用 `b`：`b` 在可写的位置时是 `*T`，在只读的位置（经 `*const`、借用实参的值参数）时是 `*const T`（同 1.3）。`b` 拥有它指向的值，所以借用活着时给 `b` 赋值、移走 `b` 都是编译错误。
+- 指向调用结果所指之处的地址（`&(*f())[i]`、`&(*f()).x`、`&(*g.Ptr())[0]`）带着这个结果带的借用。
 
 ### 1.5 语言认识的库类型
 
@@ -169,4 +176,4 @@ v0.1 禁止、以后放开不破坏已有代码：
 
 ## 4. 实现差距
 
-目前无已知的实现差距。`Box[T]{…}` 报错（1.1）、`Vec`/`map` 七个预声明方法（1.2）、经指针使用容器自动解引用（1.3）、`cell` 包（1.4）、`sync.Mutex` 按线程等待与递归加锁 panic（1.5）、`rc.Rc[T]` 解引用（1.6）、`unsafe.Cell[T]` 与同步类型的只读接收者（1.7）均已实现；`arena.Arena`、`arena.Handle`、`container/deque` 的 `Deque` 是普通的库类型（方法是普通方法，`Deque` 经迭代器遍历），`os.File`、`net.Conn`、`net.Listener` 的关闭是库里的 `drop` 声明（1.8）。`rc.Rc`、`rc.Weak`、`sync.Mutex` 的方法写在各自的包里（`rc.rcGet` 等泛型函数），它们因此像普通类型一样有方法集、满足接口；直接调用时编译器就地生成同样的操作（1.5：语言只依赖它们的性质）。
+目前无已知的实现差距。守卫与 `Ptr` 的借用（1.4）由 `tests/goc/spec/fail_W2_guard_ptr_escape.goc`、`fail_W1_box_ptr_escape.goc`、`W2_guard_ptr_ok.goc` 覆盖。`Box[T]{…}` 报错（1.1）、`Vec`/`map` 七个预声明方法（1.2）、经指针使用容器自动解引用（1.3）、`cell` 包（1.4）、`sync.Mutex` 按线程等待与递归加锁 panic（1.5）、`rc.Rc[T]` 解引用（1.6）、`unsafe.Cell[T]` 与同步类型的只读接收者（1.7）均已实现；`arena.Arena`、`arena.Handle`、`container/deque` 的 `Deque` 是普通的库类型（方法是普通方法，`Deque` 经迭代器遍历），`os.File`、`net.Conn`、`net.Listener` 的关闭是库里的 `drop` 声明（1.8）。`rc.Rc`、`rc.Weak`、`sync.Mutex` 的方法写在各自的包里（`rc.rcGet` 等泛型函数），它们因此像普通类型一样有方法集、满足接口；直接调用时编译器就地生成同样的操作（1.5：语言只依赖它们的性质）。
