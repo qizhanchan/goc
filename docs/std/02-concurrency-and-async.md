@@ -51,7 +51,7 @@ Under the exclusive borrowing model, a listening socket (`*net.Listener`) or a r
 
 ### 2.3 Boundaries of `net.Conn`
 
-Synchronous `net.Conn` methods take `*Conn`, so a connection is held by only one thread at a time, and timeout cancellation relies on pre-configured deadlines. Full-duplex cross-thread usage (one thread reading while another writes to the same connection) is not yet provided and will be designed together with connection read/write splitting when concrete requirements arise (see [03-spec-feedback.md](03-spec-feedback.md), Section 6.1).
+Synchronous `net.Conn` methods take `*Conn`, so a connection is held by only one thread at a time, and timeout cancellation relies on pre-configured deadlines. `net.Conn.Stopper()` gives a handle whose `Stop()`, from any thread, shuts the connection down and so ends a `Read` or `Write` in progress; `tls.Conn.HandshakeContext` uses it. Full-duplex cross-thread usage (one thread reading while another writes to the same connection) is not yet provided and will be designed together with connection read/write splitting when concrete requirements arise (see [03-spec-feedback.md](03-spec-feedback.md), Section 6.1).
 
 ## 3. Per-Core Event Loops and Async Runtime
 
@@ -100,7 +100,7 @@ For high-concurrency network and database services, goc's primary model is **one
 
 - **Server request body**: Before invoking the handler, the connection task finishes reading the request headers (bounded by `MaxHeaderBytes`) and the framed request body (`Content-Length` or chunked decoding with trailers). If it exceeds `Server.MaxBodyBytes` (defaulting to `DefaultMaxBodyBytes` = 10 MiB), the server immediately responds with `413` and closes the connection without invoking the handler; requests with `Expect: 100-continue` receive `100 Continue` before reading the body. `Server.BeforeBody`, if set, runs between the two, once the headers are in and before any of the body is read: it can refuse a request (a missing token, say) by writing a response, so that a stranger's body takes no memory. This keeps `r.Body` a synchronous `io.Reader`, allowing ecosystem code such as `io.ReadAll` and `json.NewDecoder(r.Body)` to work unchanged.
 - **Client response body**: `Transport.RoundTrip` reads the entire response body before returning (up to `Transport.MaxResponseBodyBytes`, defaulting to 64 MiB) and immediately returns the idle connection to the per-core lock-free connection pool (`cell.Var`), eliminating the common Go pitfall of exhausting the connection pool by forgetting to `Close` the response body.
-- True streaming `async` request/response bodies are left as a forward-compatible extension (see [03-spec-feedback.md](03-spec-feedback.md), Section 6.2).
+- **Streamed response bodies**: with `Request.Stream`, `RoundTrip` and `Client.Do` return once the headers are in, and the body is read from the connection with `Response.Stream`, a `BodyStream` whose `Read` is `async`. The connection goes back to the pool at the end of the body; closing or dropping the stream earlier closes the connection. After `101 Switching Protocols` the stream is the connection itself: one task may read it while another writes. Streamed request bodies are still an extension (see [03-spec-feedback.md](03-spec-feedback.md), Section 6.2).
 
 ### 4.4 Async Client, Zero-Value Resolution, and Thin Blocking Wrappers
 
@@ -113,8 +113,17 @@ For high-concurrency network and database services, goc's primary model is **one
 
 - **Subtask sets and borrowing**: Connection tasks run as a subtask set inside `ServeOn`'s frame and can therefore safely borrow `Server`; when `ServeOn` is canceled, subtasks are destroyed first in LIFO order.
 - **Timeouts and true cancellation**: Server `ReadTimeout`, `ReadHeaderTimeout`, `WriteTimeout`, and `IdleTimeout` are enforced by a subtask polling at one-quarter of the timeout interval and triggering `eventloop.ShutdownFd`. Client `Client.Timeout`, request context deadlines, `ResponseHeaderTimeout`, `ExpectContinueTimeout` (waiting for `100 Continue` or timing out before sending the request body), and server `TimeoutHandler` are all implemented via `future.Race` with timers, immediately canceling the handler or request at timeout suspension points (`Spec27.3.7`) and fully restoring Go semantics.
-- **Async DNS resolution**: `Transport.DialContext`/`Dial` is `async`; the default dialer connects directly for IP addresses and runs `net.ResolveTCPAddr` on a worker thread via `exec.Offload` for hostnames, without blocking the event loop.
+- **Cancellation from other threads**: a request whose context can be canceled is raced against `rt.Done(ctx)`, which an `exec.Signal` wakes from any thread; it ends the wait for a free connection (`MaxConnsPerHost`), the name lookup, connecting, the TLS handshake, the headers, and the reads of a streamed body.
+- **Async DNS resolution**: `Transport.DialContext`/`Dial` is `async`; the default dialer connects directly for IP addresses and looks hostnames up on a worker thread via `exec.Offload`, without blocking the event loop. It tries every address, and the other address family after 300 ms (RFC 8305).
 - **Difference between `Close` and `Shutdown`**: `Shutdown` closes the listener, calls `shutdown(2)` on idle connections, and waits for each `ServeOn` to return, guaranteeing that the port is released upon return; `Close` immediately calls `shutdown(2)` on all connections without waiting for the accept loop to exit—if immediate port rebinding is required, wait on `Shutdown`.
+
+### 4.6 HTTPS and `crypto/tls`
+
+- **One protocol, two connections**: `crypto/tls` is one engine without I/O (records in, records out; the handshake is an `async` function that waits for input). `tls.Conn` runs it over a `net.Conn` for threads, `tls.AsyncConn` over an `exec.Conn` for async functions. An `AsyncConn` may be read by one task and written by another.
+- **Shared configurations**: Go shares a `*tls.Config` and says not to change it; here it is a `sync.Ref[tls.Config]`, which cannot be changed. `tls.CloneConfig` makes a variant; the callbacks it does not replace are those of the original.
+- **Verification** is on by default, against the system's roots (`crypto/x509`; on macOS the Security framework). It may block, so an `AsyncConn` runs it on a worker thread. The errors are Go's: `tls.CertificateVerificationError` with the chain, around `x509.UnknownAuthorityError`, `x509.HostnameError` or `x509.CertificateInvalidError` (`errors.As`).
+- **Servers**: `Server.ServeTLS` and `ListenAndServeTLS` block, as `Serve` does; `Server.ServeTLSOn(rt, ln, config)` is the async form. `Request.TLS` and `Response.TLS` hold the connection's state.
+- **Not there yet**: HTTP/2, Encrypted Client Hello, QUIC, and an `https://` proxy for an `https://` URL.
 
 ## 5. Async Generic `database/sql` and Driver Ecosystem
 

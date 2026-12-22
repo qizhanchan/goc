@@ -75,6 +75,7 @@ One of the core responsibilities of the standard library is to validate the comp
 
 ### 6.2 Streaming `async` Request and Response Bodies in `net/http`
 
+- **Status**: response bodies can be streamed since `Request.Stream`/`Response.Stream` (a concrete type with `async` methods, next to the synchronous `Body`); request bodies cannot.
 - **Scenario**: The current async `net/http` uses a bounded pre-buffering model (`MaxBodyBytes` 10 MiB / `MaxResponseBodyBytes` 64 MiB), balancing interoperability with the synchronous `io.Reader` ecosystem and memory safety, but it is not yet suited for large-file streaming uploads/downloads, SSE, or long-lived bidirectional streams.
 - **Spec link**: `Spec27.3.1` does not currently support `async` methods in dynamic interfaces, making streaming `async` read/write interfaces difficult to express as dynamic polymorphism in middleware and general request body fields, forcing reliance on generic constraints or boxed `async func`s.
 - **Evolution feedback**: Future extensions for streaming `async` HTTP bodies must be co-designed with `Spec27`'s forward-compatible evolution for "`async` methods in dynamic interfaces" and "`async` iteration".

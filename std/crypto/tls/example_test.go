@@ -286,3 +286,26 @@ func ExampleConfig_verifyConnection() {
 	// Output:
 	// true true
 }
+
+func ExampleVersionName() {
+	fmt.Println(tls.VersionName(tls.VersionTLS13), tls.VersionName(0x0305))
+	fmt.Println(tls.CipherSuiteName(tls.TLS_AES_128_GCM_SHA256), tls.X25519MLKEM768, tls.PSSWithSHA256)
+	for _, s := range tls.InsecureCipherSuites() {
+		fmt.Println(s.Name, s.Insecure)
+	}
+	// Output:
+	// TLS 1.3 0x0305
+	// TLS_AES_128_GCM_SHA256 X25519MLKEM768 PSSWithSHA256
+	// TLS_RSA_WITH_RC4_128_SHA true
+	// TLS_RSA_WITH_3DES_EDE_CBC_SHA true
+	// TLS_RSA_WITH_AES_128_CBC_SHA true
+	// TLS_RSA_WITH_AES_256_CBC_SHA true
+	// TLS_RSA_WITH_AES_128_CBC_SHA256 true
+	// TLS_RSA_WITH_AES_128_GCM_SHA256 true
+	// TLS_RSA_WITH_AES_256_GCM_SHA384 true
+	// TLS_ECDHE_ECDSA_WITH_RC4_128_SHA true
+	// TLS_ECDHE_RSA_WITH_RC4_128_SHA true
+	// TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA true
+	// TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 true
+	// TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256 true
+}

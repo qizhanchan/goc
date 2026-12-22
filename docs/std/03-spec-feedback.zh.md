@@ -75,6 +75,7 @@
 
 ### 6.2 `net/http` 流式 `async` 请求体与响应体
 
+- **现状**：响应体已可流式读取（`Request.Stream`/`Response.Stream`，一个带 `async` 方法的具体类型，与同步的 `Body` 并存）；请求体还不行。
 - **暴露场景**：当前异步 `net/http` 采用带容量上限（`MaxBodyBytes` 10 MiB / `MaxResponseBodyBytes` 64 MiB）的预读缓冲模型，兼顾了与同步 `io.Reader` 生态的互操作与内存安全，但尚不适合大文件流式上传/下载、SSE 或长连接双向流。
 - **规则关联**：`Spec27.3.1` 暂不支持动态接口里的 `async` 方法，导致流式 `async` 读写接口在中间件与通用请求体字段中难以直接表达为动态多态，只能依托泛型约束或装箱 `async func`。
 - **演进反馈**：未来扩展流式 `async` HTTP 体时，需与 `Spec27` 对"动态接口中的 `async` 方法"及"`async` 迭代"的前向兼容演进协同设计。

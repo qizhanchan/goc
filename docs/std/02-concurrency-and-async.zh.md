@@ -51,7 +51,7 @@
 
 ### 2.3 `net.Conn` 的边界
 
-同步 `net.Conn` 的方法接收 `*Conn`，同一时刻只归一个线程持有，超时中止依靠预先设置的 deadline。当前尚未提供跨线程全双工（一线程读、另一线程写同一连接）接口，待实际需求明确时连同连接读写拆分一并设计（见 [03-spec-feedback.md](03-spec-feedback.zh.md) 第 6.1 节）。
+同步 `net.Conn` 的方法接收 `*Conn`，同一时刻只归一个线程持有，超时中止依靠预先设置的 deadline。`net.Conn.Stopper()` 返回一个句柄，任意线程调用其 `Stop()` 都会断开连接，从而结束正在进行的 `Read` 或 `Write`；`tls.Conn.HandshakeContext` 就用它。当前尚未提供跨线程全双工（一线程读、另一线程写同一连接）接口，待实际需求明确时连同连接读写拆分一并设计（见 [03-spec-feedback.md](03-spec-feedback.zh.md) 第 6.1 节）。
 
 ## 3. 每核事件循环与异步运行时
 
@@ -100,7 +100,7 @@
 
 - **服务端请求体**：连接任务在调用处理器前先读完请求头（受 `MaxHeaderBytes` 限制）并按分帧（`Content-Length` 或 chunked 扫描解包及 trailer）读完请求体。若超过 `Server.MaxBodyBytes`（默认 `DefaultMaxBodyBytes` 为 10 MiB），直接回复 `413` 并关闭连接，不调用处理器；带 `Expect: 100-continue` 的请求在读体前先回 `100 Continue`。设了 `Server.BeforeBody` 时，它在读完请求头、还没读请求体时运行：写出响应就是拒绝（例如缺少令牌），陌生人的请求体因此不占内存。这样 `r.Body` 保持同步 `io.Reader`，`io.ReadAll`、`json.NewDecoder(r.Body)` 等生态代码可原样工作。
 - **客户端响应体**：`Transport.RoundTrip` 在返回前读完响应体（上限 `Transport.MaxResponseBodyBytes`，默认 64 MiB）并立刻将空闲连接放回本核无锁连接池（`cell.Var`），从根源消除了 Go 中"忘记 `Close` 响应体导致连接池耗尽"的常见缺陷。
-- 真正的流式 `async` 请求体/响应体留作向前兼容扩展（见 [03-spec-feedback.md](03-spec-feedback.zh.md) 第 6.2 节）。
+- **流式响应体**：设置 `Request.Stream` 后，`RoundTrip` 与 `Client.Do` 读完响应头就返回，响应体由 `Response.Stream`（`BodyStream`，其 `Read` 为 `async`）从连接上随到随读。读到末尾时连接放回连接池；提前关闭或丢弃该流则关闭连接。收到 `101 Switching Protocols` 后，这个流就是连接本身：可以一个任务读、另一个任务写。流式请求体仍留作扩展（见 [03-spec-feedback.md](03-spec-feedback.zh.md) 第 6.2 节）。
 
 ### 4.4 异步客户端、零值解析与阻塞薄封装
 
@@ -113,8 +113,17 @@
 
 - **子任务集与借用**：连接任务作为 `ServeOn` 帧内的子任务集运行，因此可安全借用 `Server`；当 `ServeOn` 被取消时，子任务按后进先出顺序优先销毁。
 - **超时与真取消**：服务端的 `ReadTimeout`、`ReadHeaderTimeout`、`WriteTimeout`、`IdleTimeout` 由按四分之一超时周期巡检的子任务触发 `eventloop.ShutdownFd` 执行；客户端的 `Client.Timeout`、请求 context 期限、`ResponseHeaderTimeout`、`ExpectContinueTimeout`（等待 `100 Continue` 或超时后再发请求体）以及服务端的 `TimeoutHandler` 均以 `future.Race` 加定时器实现，在超时挂起点立即取消处理器或请求（`Spec27.3.7`），完整恢复 Go 语义。
-- **异步域名解析**：`Transport.DialContext`/`Dial` 为 `async`；默认拨号对 IP 地址直连，对域名通过 `exec.Offload` 在辅助线程执行 `net.ResolveTCPAddr`，不阻塞事件循环。
+- **其他线程发起的取消**：context 可取消的请求与 `rt.Done(ctx)` 竞速，后者由 `exec.Signal` 从任意线程唤醒；等待空闲连接（`MaxConnsPerHost`）、域名解析、建连、TLS 握手、等响应头以及读取流式响应体都会因此结束。
+- **异步域名解析**：`Transport.DialContext`/`Dial` 为 `async`；默认拨号对 IP 地址直连，对域名通过 `exec.Offload` 在辅助线程解析，不阻塞事件循环。它会依次尝试每个地址，300 ms 后同时尝试另一个地址族（RFC 8305）。
 - **`Close` 与 `Shutdown` 的差异**：`Shutdown` 关闭监听、对空闲连接调用 `shutdown(2)` 并等待每个 `ServeOn` 返回，保证返回时端口已释放；`Close` 立即对所有连接调用 `shutdown(2)` 但不等待监听循环退出，若需确保端口立即可重新绑定应等待 `Shutdown`。
+
+### 4.6 HTTPS 与 `crypto/tls`
+
+- **一套协议，两种连接**：`crypto/tls` 是一个不做 I/O 的引擎（记录进、记录出；握手是等待输入的 `async` 函数）。`tls.Conn` 把它架在 `net.Conn` 上供线程使用，`tls.AsyncConn` 架在 `exec.Conn` 上供异步函数使用。`AsyncConn` 可以一个任务读、另一个任务写。
+- **共享的配置**：Go 共享 `*tls.Config` 并约定不得修改；这里是 `sync.Ref[tls.Config]`，本来就改不了。要变体用 `tls.CloneConfig`，没有替换的回调沿用原配置的。
+- **证书验证**默认开启，按系统信任的根证书进行（`crypto/x509`；macOS 上用 Security 框架）。验证可能阻塞，所以 `AsyncConn` 把它放到辅助线程上。错误类型同 Go：带证书链的 `tls.CertificateVerificationError`，里面是 `x509.UnknownAuthorityError`、`x509.HostnameError` 或 `x509.CertificateInvalidError`（用 `errors.As` 取）。
+- **服务端**：`Server.ServeTLS` 与 `ListenAndServeTLS` 同 `Serve` 一样阻塞；异步形式是 `Server.ServeTLSOn(rt, ln, config)`。`Request.TLS` 与 `Response.TLS` 是连接的状态。
+- **尚未提供**：HTTP/2、Encrypted Client Hello、QUIC，以及用 `https://` 代理访问 `https://` 地址。
 
 ## 5. 异步泛型 `database/sql` 与驱动体系
 
