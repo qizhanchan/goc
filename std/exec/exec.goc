@@ -60,7 +60,7 @@ type state struct {
 	loop    eventloop.Loop
 	fds     Vec[ioWait]
 	tokWait map[uint64]future.Waker // timers and listeners
-	fired   map[uint64]bool         // timers that have fired
+	fired   map[uint64]bool         // timers and signals in use: whether they have fired
 	nextTok uint64
 	ready   Vec[int]
 	head    int
@@ -79,6 +79,7 @@ var loops atomic.Int64
 type offHandle struct {
 	w    eventloop.Waker
 	done sync.Mutex[Vec[uint64]]
+	gone sync.Mutex[Vec[uint64]] // signals without a handle left, to forget
 }
 
 // An Rt is a handle to an executor; copies refer to the same one. It
@@ -429,7 +430,7 @@ func (rt *const Rt) run() error {
 						})
 					}
 					for _, t := range toks {
-						s.fired[t] = true
+						s.setFired(t)
 						if w := s.tokWait.Take(t); w != nil {
 							wake = append(wake, w)
 						}
@@ -437,7 +438,7 @@ func (rt *const Rt) run() error {
 					continue
 				}
 				if ev.Timer {
-					s.fired[ev.Token] = true
+					s.setFired(ev.Token)
 				}
 				if w := s.tokWait.Take(ev.Token); w != nil {
 					wake = append(wake, w)
@@ -787,26 +788,44 @@ func (rt *const Rt) onToken(token uint64) tokLeaf {
 	return tokLeaf{rt: *rt, token: token}
 }
 
+// setFired notes that a timer or a signal has fired, unless nothing will ask
+// any more.
+func (s *state) setFired(tok uint64) {
+	if _, ok := s.fired[tok]; ok {
+		s.fired[tok] = true
+	}
+}
+
+// A timer is Sleep's token; it goes when the sleeping task does.
+type timer struct {
+	rt  Rt
+	tok uint64
+}
+
+drop (t *timer) {
+	tok := t.tok
+	t.rt.s.With(func(s *state) { delete(s.fired, tok) })
+}
+
 // Sleep waits for d.
 async func (rt *const Rt) Sleep(d time.Duration) {
 	tok := uint64(0)
 	rt.s.With(func(s *state) {
 		tok = s.nextTok
 		s.nextTok++
+		s.fired[tok] = false
 		s.loop.After(d, tok)
 	})
+	own := timer{rt: *rt, tok: tok}
 	for {
 		fired := false
 		rt.s.With(func(s *state) {
 			fired = s.fired[tok]
-			if fired {
-				delete(s.fired, tok)
-			}
 		})
 		if fired {
 			return
 		}
-		_ = await rt.onToken(tok)
+		_ = await own.rt.onToken(tok)
 	}
 }
 
@@ -836,6 +855,18 @@ func Current() curLeaf { return curLeaf{} }
 type Signal struct {
 	h   offHandle
 	tok uint64
+	ref sync.Ref[signalRef]
+}
+
+// signalRef lets the executor forget a signal with its last copy.
+type signalRef struct {
+	tok  uint64
+	gone sync.Mutex[Vec[uint64]]
+}
+
+drop (r *signalRef) {
+	tok := r.tok
+	r.gone.With(func(v *Vec[uint64]) { v.push(tok) })
 }
 
 // NewSignal returns a Signal whose Wait runs on rt. The first one makes
@@ -851,14 +882,23 @@ func (rt *const Rt) NewSignal() (Signal, error) {
 				err = werr
 				return
 			}
-			s.off = offHandle{w: w, done: sync.NewMutex[Vec[uint64]](Vec[uint64]{})}
+			s.off = offHandle{w: w, done: sync.NewMutex[Vec[uint64]](Vec[uint64]{}), gone: sync.NewMutex[Vec[uint64]](Vec[uint64]{})}
 		}
 		h = s.off
 		tok = s.nextTok
 		s.nextTok++
+		s.fired[tok] = false
+		if x := h; x != nil {
+			x.gone.With(func(v *Vec[uint64]) {
+				for _, t := range *v {
+					delete(s.fired, t)
+				}
+				v.Clear()
+			})
+		}
 	})
 	if x := h; x != nil {
-		return Signal{h: x, tok: tok}, nil
+		return Signal{h: x, tok: tok, ref: sync.NewRef(signalRef{tok: tok, gone: x.gone})}, nil
 	}
 	return _, err
 }
@@ -879,7 +919,7 @@ async func (sg *const Signal) Wait(rt Rt) {
 		rt.s.With(func(s *state) {
 			fired = s.fired[tok]
 			if fired {
-				delete(s.fired, tok)
+				s.fired[tok] = false
 			}
 		})
 		if fired {
