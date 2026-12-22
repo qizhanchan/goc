@@ -179,21 +179,21 @@ Values are printed on the line below the message, each as its source text (runs 
 - Each check's failure call is distinct: the compiler does not merge failure calls from multiple checks (merging would degrade their location to their common scope).
 - Inside a `@track_caller` function, the location is reported at the call site (7.1).
 
-### 4.6 `RefCell` Conflicts
+### 4.6 `Var` Conflicts
 
 A borrow conflict report identifies the cell and the two conflicting calls:
 
 ```
-panic: RefCell: already mutably borrowed: Cache.keys
+panic: Var: already mutably borrowed: Cache.keys
   this:  With       main.goc:20:9   in main.(*Cache).has
   held:  With       main.goc:32:9   in main.(*Cache).put
 ```
 
-- The first line is `RefCell: already mutably borrowed` (cell is exclusively borrowed) or `RefCell: already borrowed` (cell is shared-borrowed, this call wants exclusive), followed by the cell's name: the field path from its enclosing struct (`Cache.keys`, `Cache.inner.keys`); the variable name if not a field; omitted if neither.
+- The first line is `Var: already mutably borrowed` (cell is exclusively borrowed) or `Var: already borrowed` (cell is shared-borrowed, this call wants exclusive), followed by the cell's name: the field path from its enclosing struct (`Cache.keys`, `Cache.inner.keys`); the variable name if not a field; omitted if neither.
 - The `this` line is the current call: method (`Get`, `Set`, `With`, `Borrow`, `BorrowMut`), location (of the method name), and enclosing function.
 - The `held` line is the borrow still holding the cell, formatted the same as `this`.
 - The cell records the borrow holding it: `With` and `BorrowMut` record themselves; `Borrow` records itself when the cell is unborrowed. When another `Borrow` occurs while a shared borrow is already held, the record switches to "more than one," in which case the `held` line prints only the count of shared borrows and states that locations were not recorded (1.1: the record must not point to an already-ended borrow).
-- The record is a pointer to static read-only data: each `RefCell` adds one pointer of size, and each `With`, `Borrow`, and `BorrowMut` adds one store. `Get` and `Set` do not hold the cell and do not record.
+- The record is a pointer to static read-only data: each `Var` adds one pointer of size, and each `With`, `Borrow`, and `BorrowMut` adds one store. `Get` and `Set` do not hold the cell and do not record.
 
 ### 4.7 Multiple Threads Panicking Simultaneously
 
@@ -325,7 +325,7 @@ func Caller() Location
 
 ### 7.4 `error` Locations
 
-- `errors.New` and `fmt.Errorf` are `@track_caller`. Errors they construct record the call site: one extra pointer in the runtime error object, with no change to the size of an `error` value itself. Errors constructed with `new(E{…})` record the location of that expression.
+- `errors.New` and `fmt.Errorf` are `@track_caller`. Errors they construct record the call site: one extra pointer in the runtime error object, with no change to the size of an `error` value itself. Errors constructed with `Box(E{…})` record the location of that expression.
 - `%v` output is unchanged. `%+v` prints the location of each layer in the error chain below the message, from innermost (creation) to outermost (last wrap):
 
 ```
@@ -343,7 +343,7 @@ load config: open config.json: no such file or directory
 ### 7.5 Standard Library
 
 - The following functions are `@track_caller`: `errors.New`, `fmt.Errorf`, `thread.Spawn`, `thread.SpawnStack`, `thread.Go`.
-- When compiler-builtin methods (`Vec.Remove`, `Vec.Insert`, `Vec.Truncate`, `cell.RefCell` methods, etc.) fail, the top frame of the call stack is already the call site, so they do not need this attribute.
+- When compiler-builtin methods (`Vec.Remove`, `Vec.Insert`, `Vec.Truncate`, `cell.Var` methods, etc.) fail, the top frame of the call stack is already the call site, so they do not need this attribute.
 
 ## 8. Threads, Tasks, and Locks
 
@@ -531,8 +531,8 @@ async func (a *const App) Serve(req *web.Request, w *web.Response) {
 ### 9.9 Memory Issues
 
 - `GOCDEBUG` is a comma-separated list of settings; unrecognized settings print a `GOCDEBUG: …` line to stderr.
-- `GOCDEBUG=rccycles`: records the contents and creation call stack of every `rc.Rc`, and sets the heap sampling rate to 1 (9.4) so the `heap` in-use table holds every heap block and its size. On normal process exit, scans conservatively word-by-word starting from the contents of each still-live value: a word equal to another live value's address is a reference; a word equal to the start address of a heap block (`Vec` buffer, `map` slot, `Box`) continues scanning words of that block until reaching another value (scanning at most 16 MiB per value). Strongly connected components are found and printed to stderr in value creation order, showing value count, byte count, and creation locations (top two frames with locations: `<func>  <file>:<line>:<col>, called from <func>  <file>:<line>:<col>`, deduplicated with counts). Prints a line even when no cycles are found.
-  - `rc.Weak` and `rc.Rc` store the same address, so word scanning cannot distinguish strong from weak: words pointing to a value that still has `rc.Weak` references are not treated as references (otherwise parent weak pointers would be reported as cycles, violating 1.1). When such words are encountered, a note at the end of the report states that cycles through them are not reported.
+- `GOCDEBUG=rccycles`: records the contents and creation call stack of every `shared.Ptr`, and sets the heap sampling rate to 1 (9.4) so the `heap` in-use table holds every heap block and its size. On normal process exit, scans conservatively word-by-word starting from the contents of each still-live value: a word equal to another live value's address is a reference; a word equal to the start address of a heap block (`Vec` buffer, `map` slot, `Box`) continues scanning words of that block until reaching another value (scanning at most 16 MiB per value). Strongly connected components are found and printed to stderr in value creation order, showing value count, byte count, and creation locations (top two frames with locations: `<func>  <file>:<line>:<col>, called from <func>  <file>:<line>:<col>`, deduplicated with counts). Prints a line even when no cycles are found.
+  - `shared.Weak` and `shared.Ptr` store the same address, so word scanning cannot distinguish strong from weak: words pointing to a value that still has `shared.Weak` references are not treated as references (otherwise parent weak pointers would be reported as cycles, violating 1.1). When such words are encountered, a note at the end of the report states that cycles through them are not reported.
   - Recorded only when set, zero overhead otherwise; when set, every allocation records a sample, noticeably slowing allocation-heavy programs.
 - `GOCDEBUG=peakheap=<file>` (defaults to `heap-peak.pb` when no filename is given): estimates bytes in use via 9.4 sampling, and whenever usage exceeds the previous peak by 1/16, snapshots the current in-use values per allocation site; on normal process exit, writes the last snapshot as a heap profile (`inuse_objects`, `inuse_space`) and prints peak size, time, and filename to stderr. Because peak is sampled, it may underestimate by up to 1/16.
 - `GOC_SMALLALLOC=0` (read once at startup): heap blocks come from the C library's `malloc` instead of the runtime's small-object allocator (blocks up to 4 KiB with alignment up to 16: per-thread size-class pages, frees from other threads handed back to the owning thread, empty pages beyond 32 MiB returned to the system). For comparing the two, and for tools that observe `malloc` (`malloc_size`, heap checkers). AddressSanitizer builds (`-sanitize=address`) always use `malloc`.
@@ -571,24 +571,7 @@ Verified against benchmarks in `bench/` (heap sampling: `bench/heapsample/run.sh
 
 ## 11. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Unwind the stack on panic to print the stack trace (`libunwind`, `_Unwind_Backtrace`) | Unwinders allocate and take locks (`dl_iterate_phdr`), violating `Spec22.1.2`; frame pointers are always preserved, so walking frame pointers suffices |
-| Parse DWARF in-process on panic | Requires memory allocation, violating 1.3; on macOS DWARF is not in the executable and dSYM is usually absent in deployment |
-| Invoke external `llvm-symbolizer` on crash | Absent on users' machines; `fork`/`exec` mid-panic is unsafe |
-| Use only the symbol table | Lacks line numbers and inlined frames, and disappears after `strip`; kept only as a fallback when no location table exists (2.6) |
-| Pass the location as an argument to the runtime at every check site | Only locates the faulting frame while other frames still lack locations; used only to pass values (4.5) |
-| Print hexadecimal arguments like Go | In optimized code arguments are long gone from their original slots, so printed values are often wrong (violating 1.1); needed values are passed explicitly at check sites per 4.5 |
-| Print only the faulting function by default, requiring an env var for stack traces (Rust's `RUST_BACKTRACE`) | Usually unset on the first production crash, losing the most needed information until reproduced |
-| Write the report first, then non-blockingly try to flush stdout | Program's own output appears after the report, reading as if the program kept running after panic; also drops the whole buffer silently if another thread merely happens to be writing a line (`Spec22.2`) |
-| Print source snippets in reports by reading source files from disk | Production machines usually lack source files, or they may have changed; location tables store only display paths, not build-time paths. See 12 |
-| Have `RefCell` record borrow sites only in `-debug` builds | Conflicts often occur only on production paths (reentrancy, interleaving tasks on one thread), so release builds would lose the "still held by" half of the report (4.6) |
-| Have `RefCell` record the locations of all still-held shared borrows | Would require allocating a record per borrow and finding/removing itself on release, making every `Borrow` and release expensive; the most common conflicts are one exclusive or one shared borrow, which are already exact (4.6) |
-| Pass call-site location in a thread-local when calling `@track_caller` functions via function values or interfaces | Every indirect call would pay an extra thread-local write, which is a function call on macOS; slows all indirect calls for the sake of a few functions |
-| Bundle a custom profile viewer | pprof tooling is already complete; format compatibility is more useful (1.5) |
-| Reconstruct suspension locations via a "state number → location" table: record one entry per suspension point and read LLVM's stored suspension index from the coroutine frame | Frame offset of the index and the mapping from indices to suspension points are internal details of LLVM coroutine lowering that vary across LLVM versions and optimizations, giving wrong locations if misread (violating 1.1); nor does the table know the next awaited coroutine. Two stores per suspension are negligible |
-| Have the snapshotting thread read other threads' task tables directly | That thread might be freeing the coroutine frame of a just-finished task; reading inside its own signal handler prevents concurrent modification |
-| Write execution traces in Perfetto protobuf | Requires shipping TrackEvent encoding just for smaller files; JSON opens in both viewers and is human-readable. Can be added later (12) |
+See the section for Spec34 in [Spec35](35-rationale.md).
 
 ## 12. Forward Compatibility
 
@@ -610,7 +593,3 @@ Fixed upon release:
 - Semantics of `@track_caller` (7.1, 7.3), and `errors.Is` ignoring locations (7.4);
 - Profiles are pprof protobuf (1.5), and the semantics of `SetHeapProfileRate` (9.4);
 - Function name formatting in 3.1 (tools and log rules match against it).
-
-## 13. Implementation Gaps
-
-None currently.

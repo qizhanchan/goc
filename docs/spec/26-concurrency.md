@@ -29,7 +29,7 @@ The only rules in the specification related to concurrency are the following, al
 | Type properties `Sendable` (can be transferred whole to another thread) and `Shareable` (can be read concurrently by multiple threads) | `Spec11.1.1`, `Spec24.2.3` |
 | Data races are undefined behavior; memory model and happens-before | `Spec29.1.1`, `Spec29.2.5` |
 | Package-level variables: read-only in safe code after initialization; non-shareable ones require `unsafe` | `Spec17` |
-| `panic`, `main` return, and `os.Exit` terminate the entire process | `Spec22` |
+| An uncaught `panic`, `main` return, and `os.Exit` terminate the entire process | `Spec22` |
 | Synchronization types recognized by the language: types in `sync/atomic`, `sync.Mutex[T]` | `Spec10.1.5` |
 | C calling back on another thread | `Spec31.1.3` |
 
@@ -65,7 +65,7 @@ Thread entry points are library code written with `unsafe`, subject to `Spec29.1
 2. Values and closures retained past the call's return require `Owned` in their signature; those without it are genuinely no longer used before returning, without relying on `drop`.
 3. Spawning a thread happens-before it begins executing, and thread termination happens-before a call waiting on it returns (`Spec29.2.5`).
 4. Frameworks that interleave multiple pieces of code on a single thread (stackful coroutines, fibers, event loops) are likewise library matters; the language neither checks them nor alters its rules for them:
-   - Each piece of code has its own stack and can only share handles; aliasing among them is governed as usual by borrow rules and `cell.RefCell`'s runtime checks.
+   - Each piece of code has its own stack and can only share handles; aliasing among them is governed as usual by borrow rules and `cell.Var`'s runtime checks.
    - Resuming suspended code on a different thread effectively transfers everything on its stack to that thread, which the language cannot check: entry points that migrate must be `unsafe func`.
    - Stack usage when calling C/C++ on a self-allocated stack (`Spec29.1.1` item 10) is the framework's responsibility.
    - On such a thread, synchronous code cannot express "write sequentially, wait mid-way": waiting either blocks the thread or requires the framework to switch stacks. This is filled in by `async` and `await` (`Spec27`): the compiler transforms `async` functions into frames, executors are libraries, and frames do not move or switch threads once started.
@@ -89,7 +89,7 @@ close(jobs)
 // Here: use a chosen library. Below uses the standard library's thread and queue; their APIs are library-defined, not part of the spec
 jobs := queue.New[Job](100)                           // handle, copyable; Job satisfies Sendable and Owned
 for w := 0; w < 4; w++ {
-	thread.Spawn(new(move func() { worker(w, jobs) }))  // captures w and handle jobs by value
+	thread.Spawn(Box(move func() { worker(w, jobs) }))  // captures w and handle jobs by value
 }
 jobs.Send(move j)
 jobs.Close()
@@ -108,14 +108,7 @@ Every difference is a compile-time error.
 
 ## 4. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Keep `go`, `chan`, `select`, `<-` as syntax; single-threaded cooperative tasks, thread-safe `chan T`, implemented in a library | Same syntax as Go, but without preemption, parallelism, or growable task stacks: an infinite loop stalls all tasks on the thread, a blocking C call stalls the thread, and stack-heavy C calls must be offloaded manually—none of which can be caught as errors. Once the syntax belongs to the language, rules for locks, blocking calls, C wrappers, panic, and process exit would all have to revolve around that single task model |
-| Run `go` tasks on a multi-threaded preemptive scheduler (matching Go) | Requires growable stacks, preemption points, and scheduler-coordinated allocators and syscall handling, violating `Spec0.5.1`; everything passed to a task would have to satisfy `Sendable`, making thread-bound C libraries unusable |
-| Omit `go` and `chan`, but still specify a task runtime in the spec (special-cased scoped entry points with borrows, `sync.Mutex` waiting per task, C-call obligations on task stacks) | Effectively still mandates a concurrency model in the language, just with library syntax; programs that do not use it would still bear its rules |
-| Remove only `go`, keeping `chan T` as a built-in type | Blocking send/receive on a channel must suspend the "current task", which requires a scheduler; a channel without a scheduler is just a locked queue, for which a library type suffices |
-| Keep `<-` and `select` as syntax operating on types implementing library interfaces | Syntax semantics would be library-defined, yet blocking and waking would still require a scheduler convention recognized by the language |
-| Return `go`, `chan`, `select` to ordinary identifiers | Re-introducing syntax later would break code using them as names; ported Go code would get cryptic syntax errors |
+See the section for Spec26 in [Spec35](35-rationale.md).
 
 ## 5. Forward Compatibility
 
@@ -130,7 +123,3 @@ Frozen upon release:
 - The language includes no scheduler or executor, and all concurrency rules are in terms of threads; once started, an `async` function's frame is driven on a single thread (`Spec27`)
 - `go`, `chan`, and `select` are reserved words with no syntax, and `<-` is a token
 - Thread safety is expressed in signatures via `Sendable`, `Shareable`, and `Owned`, and the compiler recognizes no specific thread entry points
-
-## 6. Implementation Gaps
-
-All rules of this specification have been implemented; there are currently no known implementation gaps.

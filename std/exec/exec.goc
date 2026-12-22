@@ -32,13 +32,12 @@
 package exec
 
 import (
-	"cell"
 	"errors"
 	"eventloop"
 	"future"
 	"mem"
 	"net/netip"
-	"rc"
+	"shared"
 	"sync"
 	"sync/atomic"
 	"thread"
@@ -84,14 +83,14 @@ type offHandle struct {
 // An Rt is a handle to an executor; copies refer to the same one. It
 // belongs to the thread that made it.
 type Rt struct {
-	s rc.Rc[cell.RefCell[state]]
+	s shared.Var[state]
 }
 
 // New returns an executor with a new event loop.
 func New() (Rt, error) {
 	l, err := eventloop.New()
-	c := cell.NewRefCell[state](state{loop: move l, tokWait: map[uint64]future.Waker{}, fired: map[uint64]bool{}, nextTok: tokenBase + 1, num: int(loops.Add(1))})
-	return Rt{s: rc.New[cell.RefCell[state]](move c)}, err
+	s := state{loop: move l, tokWait: map[uint64]future.Waker{}, fired: map[uint64]bool{}, nextTok: tokenBase + 1, num: int(loops.Add(1))}
+	return Rt{s: shared.NewVar(move s)}, err
 }
 
 // Close releases the event loop and what the executor holds (wakers
@@ -124,7 +123,7 @@ func (rt *const Rt) Spawn(move t future.Task[struct{}]) {
 // Dropping the handle cancels the task if it has not finished (22 AD4,
 // 34 AO7), unless Detach let it go.
 type JoinHandle[R Owned] struct {
-	j rc.Rc[cell.RefCell[joinState[R]]]
+	j shared.Var[joinState[R]]
 }
 
 type joinState[R Owned] struct {
@@ -152,7 +151,7 @@ drop (h *JoinHandle[R]) {
 // Spawn starts t on rt and returns its handle (rt.Spawn starts a task
 // without one). It runs when rt runs (Run, Block).
 func Spawn[R Owned](rt *const Rt, move t future.Task[R]) JoinHandle[R] {
-	j := rc.New[cell.RefCell[joinState[R]]](cell.NewRefCell[joinState[R]](joinState[R]{}))
+	j := shared.NewVar(joinState[R]{})
 	rt.Spawn(future.New(runJoined[R](move t, j)))
 	return JoinHandle[R]{j: j}
 }
@@ -174,7 +173,7 @@ func (h *const JoinHandle[R]) Detach() {
 	(*h.j).With(func(s *joinState[R]) { s.detached = true })
 }
 
-async func runJoined[R Owned](move t future.Task[R], j rc.Rc[cell.RefCell[joinState[R]]]) {
+async func runJoined[R Owned](move t future.Task[R], j shared.Var[joinState[R]]) {
 	fr := (move t).Start()
 	_ = await innerOf[R](&fr, j)
 }
@@ -183,10 +182,10 @@ async func runJoined[R Owned](move t future.Task[R], j rc.Rc[cell.RefCell[joinSt
 // poll polls it, unless the handle was dropped (then it cancels it).
 type innerLeaf[R Owned] struct {
 	fr *future.Frame[R]
-	j  rc.Rc[cell.RefCell[joinState[R]]]
+	j  shared.Var[joinState[R]]
 }
 
-func innerOf[R Owned](fr *future.Frame[R], j rc.Rc[cell.RefCell[joinState[R]]]) innerLeaf[R] {
+func innerOf[R Owned](fr *future.Frame[R], j shared.Var[joinState[R]]) innerLeaf[R] {
 	return innerLeaf[R]{fr: fr, j: j}
 }
 
@@ -221,10 +220,10 @@ func (l *innerLeaf[R]) Poll(cx *future.Context) future.Poll[bool] {
 
 // joinLeaf is what Join awaits.
 type joinLeaf[R Owned] struct {
-	j rc.Rc[cell.RefCell[joinState[R]]]
+	j shared.Var[joinState[R]]
 }
 
-func joinWait[R Owned](j rc.Rc[cell.RefCell[joinState[R]]]) joinLeaf[R] {
+func joinWait[R Owned](j shared.Var[joinState[R]]) joinLeaf[R] {
 	return joinLeaf[R]{j: j}
 }
 
@@ -285,7 +284,7 @@ func (rt *const Rt) takeSpawned() Vec[future.Task[struct{}]] {
 
 func (rt *const Rt) wakerFor(id int) future.Waker {
 	h := *rt
-	return future.NewWaker(new(move func() {
+	return future.NewWaker(Box(move func() {
 		h.enqueue(id)
 	}))
 }
@@ -301,6 +300,9 @@ func (rt *const Rt) wakerFor(id int) future.Waker {
 func (rt *const Rt) Block(f async func()) error {
 	// The task borrows f's captures: Run returns only when it has
 	// finished, so it does not outlive them (34 AO13).
+	// Checked first: a task left in the queue by Run's panic would outlive
+	// them where runtime.Catch takes it.
+	rt.checkIdle()
 	rt.Spawn(unsafe(future.New(f())))
 	return rt.Run()
 }
@@ -308,17 +310,27 @@ func (rt *const Rt) Block(f async func()) error {
 // Run runs the tasks until none is left. It returns the loop's error, if
 // polling it fails. It panics if it is already running on this executor.
 func (rt *const Rt) Run() error {
-	busy := false
-	rt.s.With(func(s *state) {
-		busy = s.running
-		s.running = true
+	rt.checkIdle()
+	rt.s.With(func(s *state) { s.running = true })
+	// Also when a task's panic is caught outside Run: its tasks end with
+	// run's frames, and the wakes queued for them mean nothing any more.
+	defer rt.s.With(func(s *state) {
+		s.running = false
+		s.ready.Clear()
+		s.head = 0
+		for i := range s.queued {
+			s.queued[i] = false
+		}
 	})
+	return rt.run()
+}
+
+func (rt *const Rt) checkIdle() {
+	busy := false
+	rt.s.With(func(s *state) { busy = s.running })
 	if busy {
 		panic("exec: Run or Block while the executor is running")
 	}
-	err := rt.run()
-	rt.s.With(func(s *state) { s.running = false })
-	return err
 }
 
 func (rt *const Rt) run() error {
@@ -359,7 +371,7 @@ func (rt *const Rt) run() error {
 			if id < 0 {
 				break
 			}
-			if frames[id].Done() {
+			if id >= len(frames) || frames[id].Done() {
 				continue // a wake for a task that has finished
 			}
 			frames[id].Enter(id+1, num)
@@ -852,7 +864,7 @@ async func (sg *const Signal) Wait(rt Rt) {
 // tasks run meanwhile. If the waiting task is dropped, the thread still
 // runs f to the end and its result is dropped. It panics if the system
 // cannot start a thread or the loop cannot make a waker.
-async func Offload[R Sendable & Owned](rt *const Rt, move f Box[func() R & Owned & Sendable]) R {
+async func Offload[R Sendable & Owned](rt *const Rt, move f Box[func() R & Sendable]) R {
 	sg, err := rt.NewSignal()
 	if err != nil {
 		panic("exec: Offload: " + err.Error())
@@ -860,7 +872,7 @@ async func Offload[R Sendable & Owned](rt *const Rt, move f Box[func() R & Owned
 	res := sync.NewMutex[?R](nil)
 	out := res
 	done := sg
-	thread.Go(new(move func() {
+	thread.Go(Box(move func() {
 		res.With(func(p *?R) { *p = f() })
 		done.Fire()
 	}))

@@ -77,23 +77,23 @@ UnaryExpr    = PrimaryExpr | unary_op UnaryExpr | "await" UnaryExpr .
 `async func(A) R` 能出现的位置同 `Spec19.2.1`：回调参数、`Box` 的类型实参、类型声明，以及 `?` 的回调参数。
 
 - **回调参数** `f async func(A) R`：同 `Spec19.2.2`，独占、不能存。调用它要 `await f(a)`；也能作实参传给另一个 `async` 的回调参数。
-- **装箱的** `Box[async func(A) R]`：同 `Spec19.2.3`。`new(move async func(…) {…})`、没有捕获的 `async` 字面量、具名的 `async` 函数装箱（装箱要求 `Owned`，`Spec19.2.3`）。调用要 `await b(a)`，可以多次。`move async func` 的捕获在函数体里只读（`Spec19.2.4`）。约束后缀照 `Spec24.2.8`：`Box[async func() & Sendable]` 要求捕获可转移。
+- **装箱的** `Box[async func(A) R]`：同 `Spec19.2.3`。`Box(move async func(…) {…})`、没有捕获的 `async` 字面量、具名的 `async` 函数装箱（装箱要求 `Owned`，`Spec19.2.3`）。调用要 `await b(a)`，可以多次。`move async func` 的捕获在函数体里只读（`Spec19.2.4`）。约束后缀照 `Spec24.2.8`：`Box[async func() & Sendable]` 要求捕获可转移。
 - 同步和异步不能互换：`async func` 的值不能传给 `func` 参数，反之亦然。要在同步的回调里用，得经执行器（3.8）。
 - 经回调参数或装箱的函数 `await` 时，被调用者的帧大小在编译期不知道，**在堆上分配**，调用完成或被取消时释放。这是 `async` 唯一隐含的分配；直接 `await` 具名的 `async` 函数不分配。
 
 ### 3.5 帧：跨挂起点的局部变量和借用
 
 - 一个 `async` 函数的一次调用有一个**帧**。在某个挂起点之后还要用到的局部变量、参数、临时值、延迟调用的快照（`Spec20.2.5`）放在帧里；其余的可以在线程的栈上。哪些放进帧里是实现的事，观察不到。
-- 被 `await` 的具名 `async` 函数的帧内联在调用者的帧里（3.4 的例外除外）。所以**直接或间接递归的 `async` 函数是编译错误**：帧会无穷大。诊断指出环，提示经装箱的函数调用：`w := new(walk)` 之后 `await w(n.left)`，那时被调用者的帧在堆上（3.4），环被打断。编译器不自动装箱：堆分配要在源码里看得见（`Spec0.2.4`）。泛型的 `async` 函数在实例化时检查环（帧的大小那时才知道）；包之间不能互相导入，环只在一个包里。
+- 被 `await` 的具名 `async` 函数的帧内联在调用者的帧里（3.4 的例外除外）。所以**直接或间接递归的 `async` 函数是编译错误**：帧会无穷大。诊断指出环，提示经装箱的函数调用：`w := Box(walk)` 之后 `await w(n.left)`，那时被调用者的帧在堆上（3.4），环被打断。编译器不自动装箱：堆分配要在源码里看得见（`Spec0.2.4`）。泛型的 `async` 函数在实例化时检查环（帧的大小那时才知道）；包之间不能互相导入，环只在一个包里。
 - **帧不移动。** 它在调用者的帧里，或者在 `future.New` 分配的内存里（3.8），直到调用完成或被取消。所以：
   - 跨挂起点的借用按普通的规则检查，期限照 `Spec12.2.3` 算到最后一次使用。借用自同一帧的局部变量（`id := buf[lo:hi]` 之后 `await`）是合法的；
   - 不需要 `Pin` 一类的概念，也没有"自引用的帧不能移动"这种要用户操心的规则。
-- **挂起期间别的代码碰不到这个帧。** 同一个线程上的别的任务可以在这时运行，但它们拿不到这个帧里的位置：借用只能经参数进来、经返回出去（`Spec12`），能被别的任务看到的只有共享的句柄（`rc.Rc`、`sync.Mutex`），而句柄里只能装不带借用的东西（`Spec11.1.5`）。经共享的句柄修改的东西，冲突由 `cell.RefCell` 在运行时检查，同同步代码里的重入。
-- 挂起和恢复都在同一个线程上（3.10），所以帧里的东西不需要 `Sendable`：`async` 函数里照常可以用 `rc.Rc`、`cell.RefCell`。
+- **挂起期间别的代码碰不到这个帧。** 同一个线程上的别的任务可以在这时运行，但它们拿不到这个帧里的位置：借用只能经参数进来、经返回出去（`Spec12`），能被别的任务看到的只有共享的句柄（`shared.Ptr`、`sync.Mutex`），而句柄里只能装不带借用的东西（`Spec11.1.5`）。经共享的句柄修改的东西，冲突由 `cell.Var` 在运行时检查，同同步代码里的重入。
+- 挂起和恢复都在同一个线程上（3.10），所以帧里的东西不需要 `Sendable`：`async` 函数里照常可以用 `shared.Ptr`、`cell.Var`。
 
 ### 3.6 不能跨挂起点活着的东西
 
-- `cell.RefCell` 的借用守卫（`Borrow`、`BorrowMut` 的结果）在挂起点上还活着是**编译错误**。守卫跨挂起点活着时，同线程的别的任务再借就 panic，而且出不出事取决于调度的次序；这里直接拒绝。诊断提示在 `await` 之前结束守卫（按 `Spec12.2.3`，守卫有 `drop`，销毁也算使用，所以它活到所在块结束，可作临时值用完、放进内层块，或取出拥有的值再 `await`）。
+- `cell.Var` 的借用守卫（`Borrow`、`BorrowMut` 的结果）在挂起点上还活着是**编译错误**。守卫跨挂起点活着时，同线程的别的任务再借就 panic，而且出不出事取决于调度的次序；这里直接拒绝。诊断提示在 `await` 之前结束守卫（按 `Spec12.2.3`，守卫有 `drop`，销毁也算使用，所以它活到所在块结束，可作临时值用完、放进内层块，或取出拥有的值再 `await`）。
 - `sync.Mutex` 本来就写不出来：`m.With(func(v *T) { … })` 的回调是同步的，里面不能 `await`（3.3）。
 - 以后别的库类型要同样的限制，加属性（同 3.11 的做法），不扩展这条的清单。
 
@@ -129,7 +129,7 @@ UnaryExpr    = PrimaryExpr | unary_op UnaryExpr | "await" UnaryExpr .
   - 变参函数不能作 `future.New` 的操作数：`...` 参数是调用处为这次调用造的存储的视图，任务活过这条语句，帧里会留下借用。要传若干个值，让函数接受 `Vec`。
 - **`Task[R]` 什么时候满足 `Sendable`：** 实参都满足 `Sendable` 时，`future.New` 的结果类型带后缀 `& Sendable`（照 `Spec24.2.8` 对函数类型的做法，后缀是类型的一部分）。没开始的任务帧里只有实参，所以它能交给别的线程；开始之后（`Frame`）帧里可能有不可转移的局部变量，所以 `Frame` 永远不能转移。
 - 销毁 `Task` 只销毁实参；销毁 `Frame` 就是取消（3.7），完成了的 `Frame` 销毁时什么也不做。
-- **`Frame` 不移动帧：** 它是指向帧的拥有者，搬动、存进 `Vec`、交给别的函数都只搬指针。所以执行器（任务表、就绪队列、唤醒）用安全的代码就能写：`Vec[?future.Frame[struct{}]]` 加 `rc.Rc[cell.RefCell[…]]` 的就绪队列，`Waker` 的闭包捕获队列的句柄和任务的序号。
+- **`Frame` 不移动帧：** 它是指向帧的拥有者，搬动、存进 `Vec`、交给别的函数都只搬指针。所以执行器（任务表、就绪队列、唤醒）用安全的代码就能写：`Vec[?future.Frame[struct{}]]` 加 `shared.Var[…]` 的就绪队列，`Waker` 的闭包捕获队列的句柄和任务的序号。
 - 帧的内存来自默认的分配器。按核的 slab 一类的分配策略留作以后（见 7）。
 - `Poll` 的契约（对执行器）：返回 `Pending` 时，某个叶子已经把 `cx` 里的 `Waker` 的拷贝留了下来，以后会调用它；执行器在它被调用之后再推进。违反契约（没人唤醒）只会让任务永远不再推进，不是内存错误。
 
@@ -169,7 +169,7 @@ func (x *L) Poll(cx *future.Context) future.Poll[R]
 
 | 规则 | 在 `async` 函数里 |
 |---|---|
-| panic（`Spec22`） | 同同步代码：结束整个进程，不展开，不取消任务 |
+| panic（`Spec22`） | 同同步代码：没有人接就结束整个进程，不取消任务；`future.Catch` 接住时展开并清理沿途的协程帧（`Spec22.1.5`） |
 | `defer`（`Spec20`） | 照常；执行时机加上"取消"（3.7），检查时每个挂起点算一个返回点 |
 | 析构（`Spec16`） | 照常；取消时的顺序见 3.7 |
 | 收窄（`Spec6`）、条件结果（`Spec7`）、移动（`Spec14`） | 照常，按控制流图；挂起点不使收窄失效（挂起期间别人碰不到帧里的位置，3.5） |
@@ -224,8 +224,8 @@ async func serve(move conn exec.TCPConn, kv *KVConn) {
 }
 
 // 任务：future.New 把一次 async 调用做成任务，交给执行器（执行器的接口是库的，不属于规范）
-// pool 是本核的下游连接池：rc.Rc 句柄，池子内部用 cell.RefCell，每次借出、归还都是一次短的同步操作
-async func acceptLoop(ln *exec.TCPListener, ex *exec.Executor, pool rc.Rc[KVPool]) {
+// pool 是本核的下游连接池：shared.Ptr 句柄，池子内部用 cell.Var，每次借出、归还都是一次短的同步操作
+async func acceptLoop(ln *exec.TCPListener, ex *exec.Executor, pool shared.Ptr[KVPool]) {
 	for {
 		conn, err := await ln.Accept()
 		if err != nil {
@@ -235,10 +235,10 @@ async func acceptLoop(ln *exec.TCPListener, ex *exec.Executor, pool rc.Rc[KVPool
 	}
 }
 
-async func handle(move conn exec.TCPConn, pool rc.Rc[KVPool]) {
-	kv := await pool.Get().Checkout()        // 取出一条连接，归这个任务所有（池子的守卫不跨 await，3.6）
+async func handle(move conn exec.TCPConn, pool shared.Ptr[KVPool]) {
+	kv := await pool.Checkout()        // 取出一条连接，归这个任务所有（池子的守卫不跨 await，3.6）
 	await serve(move conn, &kv)              // 借用任务帧里的 kv
-	pool.Get().Return(move kv)               // 被取消时这一行不执行，kv 随帧销毁（3.7）
+	pool.Return(move kv)               // 被取消时这一行不执行，kv 随帧销毁（3.7）
 }
 
 // 错误的写法
@@ -248,7 +248,7 @@ f := fetch(url)                       // 错误：同上；没有 future 值
 await x                               // 错误：操作数不是调用（3.3）
 func() { await tick() }()             // 错误：同步的字面量里不能 await（3.3）
 defer await flush()                   // 错误（3.3）
-g := pool.Get().BorrowMut()           // 池子若是 rc.Rc[cell.RefCell[…]]
+g := pool.BorrowMut()           // 池子若是 shared.Var[…]
 c := await g.Dial()                   // 错误：守卫 g 跨挂起点活着（3.6）；正确的做法见上面的 Checkout
 async func walk(n *Node) { await walk(n.left) }   // 错误：递归的 async 函数（3.5）
 ```
@@ -259,22 +259,7 @@ Go 没有 `async`、`await`，没有同形的写法。Go 用 goroutine 加阻塞
 
 ## 6. 被否决的方案
 
-| 方案 | 否决理由 |
-|---|---|
-| 留到 v0.2，v0.1 只给事件循环和回调 | v0.1 的 `net`、`net/http`、`database/sql` 会按阻塞写法定型，v0.2 再出一套异步 API，造成两代接口并存 |
-| Rust 的做法：调用 `async` 函数得到 future 值，可以存、可以组合，`await` 是对值的操作 | future 值借用着实参，存起来就要写出它借自谁、活多久；本语言没有生命期参数，只能按 `Spec12.2.9` 把它当含借用的值，存进结构体之后几乎不能用。future 值还会被移动，帧里的自引用要 `Pin` 才安全 |
-| 有栈协程（每个任务一段栈，`await` 是切栈） | `Spec26` 已经说明：栈的大小、在协程栈上调 C 的栈用量、迁移都是语言检查不了的；切栈的开销和每任务的内存也高于帧 |
-| 不要 `await` 关键字，在 `async` 函数里调用 `async` 函数就隐式地等待（Kotlin 的 `suspend`） | 挂起点在调用处看不出来，违反 `Spec0.2.4`：读代码的人要知道哪里会让出线程、哪里可能被取消 |
-| `await` 只能出现在语句的顶层（`x := await f()`、`await f()`） | 自然的写法（`if !await a() \|\| !await b()`、复合字面量里的 `await`）都要拆成临时变量；表达式中间挂起的复杂度在编译器里，规则（求值顺序、临时值的寿命）已经定好了 |
-| 取消时只销毁局部变量，不执行延迟调用；或 v0.1 不支持取消 | 只销毁局部变量会让 `defer conn.Close()` 在超时取消时不执行；v0.1 不支持取消再后补，会静默改变"`await` 之后的代码一定执行"的已有语义，违反 `Spec0.2.2` |
-| 跨挂起点的 `RefCell` 守卫只做运行时 panic，由 `goc vet` 提示 | 出不出事取决于调度次序，压测偶发、单测难复现；编译期可直接拦截 |
-| 任务构造只经 `Box[move async func]`，或新增前缀语法 `async f(x)` | `move async func` 的捕获只读（`Spec19.2.4`），无法移出捕获变量，还需引入"只调用一次的装箱函数"；`async f(x)` 多一条语法，让 `async` 不再只是声明修饰符 |
-| 递归的 `async` 函数由编译器在环上自动装箱 | 堆分配发生在哪里源码看不见，改动调用关系就可能悄悄改变分配位置，违反 `Spec0.2.4` |
-| 动态接口也支持 `async` 方法，或约束与动态接口都不支持 | 都不支持会导致标准库写不出对流的静态抽象；动态接口支持需规定动态调用的帧分配与接口值可转移性，留待以后 |
-| 允许任务开始之后迁移（`Frame` 满足 `Sendable`） | 帧里的每个局部变量都得可转移，`rc.Rc`、`cell.RefCell` 在 `async` 函数里不能用 |
-| `async func main()`，语言带一个默认的执行器 | 等于语言钦定了执行器，违反 `Spec26.1.5`；`main` 里调一个库的入口就够 |
-| 阻塞的调用只由 `goc vet` 提示，不进语言 | 在 `async` 函数里直接调 `time.Sleep` 卡住整个线程上的任务是最常见的错，且以后再升成编译错误会破坏已有代码；编译期直接拦截，传递检查留给 `goc vet` |
-| 语言在 v0.1 就提供让用户自己写组合函数的安全原语 | 需另定子帧借着回调的规则，先由标准库提供固定元数的 `Join`、`Race`，安全原语留到以后 |
+见 [Spec35](35-rationale.zh.md) 的 Spec27 一节。
 
 ## 7. 前向兼容
 
@@ -296,14 +281,3 @@ Go 没有 `async`、`await`，没有同形的写法。Go 用 goroutine 加阻塞
 - 帧的内存只在销毁时释放，叶子的 `drop` 一定在它的内存被重用之前执行（3.9）
 - 取消是在挂起点返回：延迟调用和析构照常执行
 - 语言不带执行器
-
-## 8. 实现差距
-
-目前无已知的实现差距。已实现并核实：
-
-- 3.4、3.5：直接 `await` 具名 `async` 函数时被调用者的帧放在调用者的帧里，不论优化级别（`-O0` 的流水线同样运行协程拆分之后的帧省略）；`async` 方法的方法表达式 `T.M` 是 `async` 函数值，接收者在前（方法值 `x.M` 按 `Spec19.2.6` 是编译错误，同步方法也一样）；泛型函数的类型推断穿过 `unsafe.Ptr[G[T]]`。
-- 3.7：取消时，同一条语句里在 `await` 之前已经求出的实参（含按 `move` 交出的）和复合字面量里已经求出的字段被销毁。
-- 3.8、3.10：实参都满足 `Sendable` 时 `future.New` 的结果是 `Task[R] & Sendable`，可以交给别的线程再开始；它也是 `Task[R]`。实参可以是多值调用的展开；变参函数不能作操作数（`...` 参数是借用的视图）。
-- 3.9：叶子的结果是一个类型 `R`（`Poll[R]`），要多个值用结构体或经一层 `async` 函数，这是规则本身。
-- 3.13：`Join3`、`Join4`、`Race3`、`Race4`；`Race` 每次推进时轮流决定先推进哪一支。
-- 调试：`-debug` 下在挂起点之后停住时，调试器能看到帧里的参数和局部变量（`__coro_frame` 及各个名字）。

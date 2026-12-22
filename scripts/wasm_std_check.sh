@@ -43,7 +43,7 @@ done
 #   sockets (none on WASI 0.1; WASI 0.2 runs them): net and the packages
 #     whose tests serve or dial
 SKIP="std/thread std/queue std/exec std/os/exec std/os/signal std/eventloop
-std/context std/os std/os/user std/prof std/runtime/pprof"
+std/context std/os std/os/user std/prof std/runtime std/runtime/pprof"
 NETSKIP="std/net std/net/http std/net/http/httptest std/net/http/httptrace
 std/net/http/cookiejar std/net/rpc std/net/rpc/jsonrpc std/net/smtp std/net/mail
 std/net/textproto std/database/mysql std/database/redis std/log/syslog std/expvar"

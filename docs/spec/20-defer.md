@@ -1,6 +1,6 @@
 # Spec20. `defer`
 
-`defer` is written identically to Go, so it must obey the "same syntax, same semantics" principle: any `defer` that compiles behaves the same as in Go; forms that cannot achieve the same behavior are compile-time errors. There are two exceptions that cannot be caught as errors: deferred calls do not execute on panic (see 2.7), and a called method may internally replace a segment along the path of a deferred place (see 2.4).
+`defer` is written identically to Go, so it must obey the "same syntax, same semantics" principle: any `defer` that compiles behaves the same as in Go; forms that cannot achieve the same behavior are compile-time errors. There are two exceptions that cannot be caught as errors: deferred calls do not execute on an uncaught panic (see 2.7), and a called method may internally replace a segment along the path of a deferred place (see 2.4).
 
 ## 1. Syntax
 
@@ -87,7 +87,7 @@ defer conns[i].Close()     // Error: indexing. Write defer func() { conns[i].Clo
 defer show(v)              // Error: v is a Vec, implicitly converted to a view (2.3)
 ```
 
-Variables captured by reference (outer variables used inside `defer func() { … }()`) are not subject to this restriction: Go's closures also read the variable at execution time, so assigning to it in between shows the new value on both sides. Moving it out is still an error (see 2.5).
+Variables captured by reference (outer variables used inside `defer func() { … }()`) are not subject to the reassignment restriction: Go's closures also read the variable at execution time, so assigning to it in between shows the new value on both sides. Because a caught panic on host targets unwinds and executes the deferred call, **moving out of such a variable (`move x`) after the `defer` is a compile-time error** (even if later reassigned, see 2.5).
 
 **Difference that cannot be caught.** A called function or method may internally replace a segment along the path: calling `c.Reconnect()` after `defer c.conn.Close()`, where `Reconnect` assigns a new connection to `c.conn`; similarly `mem.Replace(&c.conn, d)` or `mem.Take(&c.conn)` (which are ordinary library functions, `Spec14.1.5`). Go closes the old connection, whereas here the new connection is closed. The replacement is not visible at the call site; blocking it would require forbidding any `*T` method call on prefixes of the path after `defer`, which would outlaw even the most common pattern `c.handle()`. This is the second "same syntax, different semantics" exception acknowledged by this spec.
 
@@ -150,19 +150,17 @@ func open() (f File, err error) {
 
 ### 2.6 Execution
 
-- **Timing**: when the function body reaches its end normally, or when `return` executes. `return` first evaluates the results and stores them into the result locations, then executes the deferred calls, and finally returns.
-  `async` functions have a third case: the task is cancelled at a suspension point (`Spec27.3.7`), in which case no results are stored and deferred calls execute directly. Therefore, the check in 2.5 also treats every suspension point in an `async` function as a return point, where named results are treated as unassigned (same as `return _, err`). Deferred calls cannot `await` (`Spec27.3.3`).
+- **Timing**: when the function body reaches its end normally, when `return` executes, or when a panic caught by `runtime.Catch` / `future.Catch` unwinds through the function on host targets (`Spec22.1.5`). `return` first evaluates the results and stores them into the result locations, then executes the deferred calls, and finally returns; on panic unwind no results are returned and registered deferred calls and local destructors run in reverse order.
+  `async` functions have a fourth case: the task is cancelled at a suspension point (`Spec27.3.7`), in which case no results are stored and deferred calls execute directly. Therefore, the check in 2.5 also treats every suspension point in an `async` function as a return point, where named results are treated as unassigned (same as `return _, err`). Deferred calls cannot `await` (`Spec27.3.3`).
 - **Order**: only registered deferred calls (whose `defer` statement was executed) run, in reverse order of registration.
 - Deferred calls may read and write named results (same as Go).
 - Deferred calls and local variable destruction are queued together in reverse order: a deferred call runs before the destruction of variables declared before it, and after the destruction of variables declared after it.
 
 ### 2.7 Cases Where Deferred Calls Do Not Execute
 
-- **panic**: after printing the message, the process terminates with exit code 2 without unwinding the stack, and deferred calls do not execute (`Spec22.1.1`, `Spec22.1.2`). There is no `recover`.
-  The standard output buffer is flushed only if no other code is using it at that moment; otherwise it is discarded (`Spec22.1.2`).
-  This is the only case where goc has the same syntax as Go with different semantics and cannot report a compile error: Go executes deferred calls on panic.
-  Code that relies on "clean up even on panic" (deleting temporary files, writing log footers) must be arranged differently.
-  No unwinding is a language guarantee and will not be changed to unwinding in the future (`Spec16.2.2`, `Spec22.1.5`).
+- **Uncaught panic**: when no `runtime.Catch` / `future.Catch` is active on the thread (or on non-host targets `wasm32` / bare metal), after printing the message the process terminates directly with exit code 2 without unwinding the stack, and deferred calls do not execute (`Spec22.1.1`, `Spec22.1.2`).
+  A panic caught by `runtime.Catch` / `future.Catch` unwinds the stack and executes registered deferred calls in the order of 2.6 (`Spec22.1.5`).
+  On uncaught panic, the standard output buffer is flushed only if no other code is using it at that moment; otherwise it is discarded (`Spec22.1.2`).
 - `os.Exit`, or process termination by signal: deferred calls do not execute (same as Go). See `Spec22.1.7` for the steps when `os.Exit` terminates the process. When `main` returns normally, its own deferred calls execute as usual.
 
 ### 2.8 Summary of Differences from Go
@@ -178,20 +176,11 @@ func open() (f File, err error) {
 | Whole assignment to or moving `f` after `defer f.Close()` | Closes the original one | Compile-time error (2.4) |
 | Called method internally replaces `c.conn` after `defer c.conn.Close()` | Closes the old one | Closes the new one; cannot be caught as an error (2.4) |
 | Backward `goto` across `defer` | Registers once per pass | Compile-time error (2.1) |
-| On panic | Executes deferred calls; can `recover` | Does not execute; process terminates (2.7) |
+| On panic | Executes deferred calls; can `recover` | Unwinds and executes deferred calls when caught by `Catch` (`Spec22.1.5`); terminates process directly when uncaught (2.7) |
 
 ## 3. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Execute `defer` at the end of its enclosing block (or only reject `defer` as the last statement of a nested block) | `if err == nil { defer f.Close() }` would close the file at the end of the `if`, causing subsequent reads to fail at runtime; `defer` in loops would also differ from Go. Both silently change semantics |
-| Go's function-level semantics, also allowed in nested blocks | A deferred call could outlive block-local variables it borrows; dynamic registration in loops would require implicit allocation (`Spec0.5.1`) |
-| Also evaluate borrows at `defer` and hold them until execution | `f` could no longer be used after `defer f.Close()`, breaking the most common idiom |
-| Only check borrow conflicts at return points | Other facts relied upon by the deferred call would go unchecked at execution time: closing after move, dangling views in snapshots, calling methods on `nil` after narrowing is invalidated, reading unassigned named results—all would compile |
-| Only restrict dereferenced pointer variables and `Box` variables along the path | When a root variable or a value-type field is assigned as a whole, the closed object differs from Go with no diagnostic (see the `f` and `c.conn` examples in 2.4) |
-| Forbid calling `*T` methods on prefixes of the deferred place after `defer` to also block internal replacements | Even `defer c.conn.Close()` followed by `c.handle()` could not be written |
-| Register on every pass when `goto` crosses `defer` as in Go; or only specifically forbid backward `goto` across `defer` | An unbounded number of registrations requires implicit allocation (`Spec0.5.1`); forbidding cycles in the control-flow graph (2.1) also covers any future control-flow constructs |
-| Defer all borrows until execution without restricting places | `defer show(v)` or `defer conns[i].Close()` when `v` or `i` is modified in between would produce different results from Go with no diagnostic |
+See the section for Spec20 in [Spec35](35-rationale.md).
 
 ## 4. Forward Compatibility
 
@@ -208,14 +197,10 @@ Frozen upon release:
 - `defer` in the outermost block of a function body executes on function return, in reverse order
 - Copyable operands are evaluated at `defer`
 - Deferred calls can modify named results
-- Panic does not execute deferred calls, and will not in the future
-- Deferred calls are checked as if written at each return point (2.5)
+- Caught panics unwind and run registered deferred calls; uncaught panics do not (`Spec22.1.5`)
+- Deferred calls are checked as if written at each return point (2.5), and variables captured by reference by `defer func()` cannot be moved out afterward
 - `defer` cannot lie on a cycle in the control-flow graph (2.1)
 
 ## 5. Gaps Not Covered by This Spec
 
-Types that own resources such as files or connections can clean up automatically via user-defined destruction (`drop` declarations in `Spec16`), removing the need to manually write `defer x.Close()`. Standard library types that do not yet define `drop` (such as `os.File`) and ad-hoc cleanup logic unsuitable for destructors still use `defer`.
-
-## 6. Implementation Gaps
-
-There are currently no known implementation gaps. Return-point checking of deferred calls covers all rules in 2.5: borrow conflicts and moves (Rules 1 and 2, borrow checking), definite assignment (Rule 3: named results left empty by `return _, err` and unassigned results cannot be used by deferred calls), narrowing (Rule 4: narrowing used at `defer` must hold at every return point and at the end of the function body), and conditional results (Rule 5: conditional results read by a deferred function literal must be confirmed at the return point).
+Types that own resources such as files or connections can clean up automatically via user-defined destruction (`drop` declarations in `Spec16`), removing the need to manually write `defer x.Close()`. `os.File`, `net.Conn` and the like do so. `defer` remains for cleanup that is not tied to a value.

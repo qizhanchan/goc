@@ -47,10 +47,10 @@ switch       type      unsafe     var
 | 库类型 | `Vec` `Box`（只有这两个，见 `Spec10.1.1`） |
 | 约束 | `any` `comparable` `Copy` `Zero` `Owned` `Sendable` `Shareable`（含义见 `Spec24.2.3`） |
 | 常量 | `true` `false` `nil` `iota` |
-| 函数 | `append` `cap` `copy` `delete` `len` `make` `max` `min` `new` `panic` |
+| 函数 | `Box` `append` `cap` `copy` `delete` `len` `make` `max` `min` `panic` |
 | 包 | `meta`（编译期反射，`Spec25.2.5`），不需要导入 |
 
-Go 有而这里没有的预声明标识符：`clear`、`close`、`complex`、`real`、`imag`、`print`、`println`、`recover`，以及类型 `complex64`、`complex128`。用到它们是"未定义的标识符"；`recover`（`Spec22`）和 `close`（没有 channel，`Spec26.1.1`）另给专门的提示。v0.1 没有复数类型和虚数字面量。
+Go 有而这里没有的预声明标识符：`new`、`clear`、`close`、`complex`、`real`、`imag`、`print`、`println`、`recover`，以及类型 `complex64`、`complex128`。用到它们是"未定义的标识符"；`new`（写 `Box(x)`，`Spec10.1.1`）、`recover`（`Spec22`）和 `close`（没有 channel，`Spec26.1.1`）另给专门的提示。v0.1 没有复数类型和虚数字面量。
 
 ### 1.4 遮蔽
 
@@ -75,18 +75,7 @@ Go 有而这里没有的预声明标识符：`clear`、`close`、`complex`、`re
 
 ## 2. 被否决的方案
 
-| 方案 | 否决理由 |
-|---|---|
-| `go`、`chan`、`select`、`<-` 作为并发语法 | 给不出和 Go 对等的含义，见 `Spec26.4` |
-| `go` 是库函数、`chan` 是库类型，`select`、`<-` 是语法 | 语法的含义由库决定；`go`、`chan` 成了普通的名字，Go 的 `go f(x)`、`chan int` 搬过来得到的是看不懂的语法错误 |
-| `go`、`chan`、`select` 放回普通标识符 | 以后要加回语法会破坏已有代码（`Spec0.2.2`） |
-| `move` 作为上下文关键字 | 它要出现在表达式开头（`move x`）和不带名字的参数前（`func(move Vec[int])`），作上下文关键字时后一种写法和"名叫 `move` 的参数"分不开 |
-| `async`、`await` 不保留，以后作上下文关键字 | `await x` 出现在表达式开头，作上下文关键字时和"名叫 `await` 的函数、变量"分不开（同 `move`）；先保留，以后放开不破坏已有代码 |
-| `async`、`await` 只保留、语法留到后续版本 | v0.1 的 `net`、`net/http`、`database/sql` 会按阻塞写法定型，以后再出一套异步 API。规则见 `Spec27` |
-| 预声明约束全部改成小写 | `copy` 已是内建函数名，要换成 `copyable`、`zeroable` 等，与 Go 习惯及现有术语不一致 |
-| 预声明标识符一律不许遮蔽 | Go 代码里 `min`、`max`、`len`、`new`、`copy` 作参数名和变量名很常见 |
-| `nil`、`true`、`false`、`iota` 也允许遮蔽（同 Go） | 遮蔽它们从来不是有意的；禁止是更严的子集，以后还能放开 |
-| `Vec`、`Box` 和五个大写的约束名也照 Go 可以遮蔽 | 它们是常见的用户类型名（几何里的 `Vec`、`Box`），遮蔽之后没有别的写法够得着预声明的那个。先禁止：以后要么放开遮蔽，要么加带限定的写法，都不破坏已有代码 |
+见 [Spec35](35-rationale.zh.md) 的 Spec2 一节。
 
 ## 3. 前向兼容
 
@@ -103,7 +92,3 @@ v0.1 禁止、以后放开不破坏已有代码：
 - 四个上下文关键字的位置
 - `nil`、`true`、`false`、`iota` 不可重新声明
 - 预声明标识符的拼写，包括五个大写的约束名
-
-## 4. 实现差距
-
-目前无已知的实现差距。`unsafe.CChar`、`unsafe.CInt`、`unsafe.CUInt`、`unsafe.CLong`、`unsafe.CULong`（1.5）已按目标平台的 C ABI 实现（见 `Spec30.3.2`）。

@@ -77,23 +77,23 @@ Appearing anywhere else (expression statement `f(args)`, assigned to a variable,
 `async func(A) R` may appear in the same positions as `Spec19.2.1`: callback parameters, type arguments to `Box`, type declarations, and `?` callback parameters.
 
 - **Callback parameters** `f async func(A) R`: as in `Spec19.2.2`, exclusive and cannot be stored. Calling it requires `await f(a)`; it can also be passed as an argument to another `async` callback parameter.
-- **Boxed** `Box[async func(A) R]`: as in `Spec19.2.3`. `new(move async func(…) {…})`, captureless `async` literals, and named `async` functions can be boxed (boxing requires `Owned`, `Spec19.2.3`). Calling it requires `await b(a)` and may be done multiple times. Captures of `move async func` are read-only inside its body (`Spec19.2.4`). Constraint suffixes follow `Spec24.2.8`: `Box[async func() & Sendable]` requires transferable captures.
+- **Boxed** `Box[async func(A) R]`: as in `Spec19.2.3`. `Box(move async func(…) {…})`, captureless `async` literals, and named `async` functions can be boxed (boxing requires `Owned`, `Spec19.2.3`). Calling it requires `await b(a)` and may be done multiple times. Captures of `move async func` are read-only inside its body (`Spec19.2.4`). Constraint suffixes follow `Spec24.2.8`: `Box[async func() & Sendable]` requires transferable captures.
 - Synchronous and asynchronous functions are not interchangeable: an `async func` value cannot be passed to a `func` parameter, or vice versa. To use one in a synchronous callback, go through an executor (3.8).
 - When `await`ing through a callback parameter or a boxed function, the callee's frame size is unknown at compile time and **is allocated on the heap**, freed when the call completes or is cancelled. This is the only implicit allocation in `async`; directly `await`ing a named `async` function does not allocate.
 
 ### 3.5 Frames: Local Variables and Borrows Across Suspension Points
 
 - Each call to an `async` function has a **frame**. Local variables, parameters, temporaries, and deferred-call snapshots (`Spec20.2.5`) that are still needed after some suspension point are placed in the frame; everything else may reside on the thread's stack. What goes into the frame is an implementation detail and not observable.
-- The frame of a directly `await`ed named `async` function is inlined into the caller's frame (except as noted in 3.4). Therefore, **direct or indirect recursion of `async` functions is a compile-time error**: the frame would be infinite. The diagnostic identifies the cycle and suggests calling through a boxed function: `w := new(walk)` followed by `await w(n.left)`, where the callee's frame is on the heap (3.4), breaking the cycle. The compiler does not box automatically: heap allocations must be visible in source (`Spec0.2.4`). Generic `async` functions are checked for cycles at instantiation (when frame sizes become known); since packages cannot import each other cyclically, cycles only occur within a single package.
+- The frame of a directly `await`ed named `async` function is inlined into the caller's frame (except as noted in 3.4). Therefore, **direct or indirect recursion of `async` functions is a compile-time error**: the frame would be infinite. The diagnostic identifies the cycle and suggests calling through a boxed function: `w := Box(walk)` followed by `await w(n.left)`, where the callee's frame is on the heap (3.4), breaking the cycle. The compiler does not box automatically: heap allocations must be visible in source (`Spec0.2.4`). Generic `async` functions are checked for cycles at instantiation (when frame sizes become known); since packages cannot import each other cyclically, cycles only occur within a single package.
 - **Frames do not move.** A frame lives either inside its caller's frame or in memory allocated by `future.New` (3.8) until the call completes or is cancelled. Consequently:
   - Borrows across suspension points are checked by ordinary rules, with lifetimes computed to their last use per `Spec12.2.3`. Borrowing a local variable in the same frame across an `await` (`id := buf[lo:hi]` followed by `await`) is valid;
   - No `Pin`-like concept is needed, and there is no rule about "self-referential frames cannot move" for users to worry about.
-- **Other code cannot access the frame while suspended.** Other tasks on the same thread may run during suspension, but they cannot obtain places inside this frame: borrows can only enter via parameters and exit via returns (`Spec12`), and the only things visible to other tasks are shared handles (`rc.Rc`, `sync.Mutex`), which can only hold borrow-free values (`Spec11.1.5`). Concurrent mutations through shared handles are checked at runtime by `cell.RefCell`, just like reentrancy in synchronous code.
-- Suspension and resumption happen on the same thread (3.10), so items in a frame need not be `Sendable`: `rc.Rc` and `cell.RefCell` can be used as usual in `async` functions.
+- **Other code cannot access the frame while suspended.** Other tasks on the same thread may run during suspension, but they cannot obtain places inside this frame: borrows can only enter via parameters and exit via returns (`Spec12`), and the only things visible to other tasks are shared handles (`shared.Ptr`, `sync.Mutex`), which can only hold borrow-free values (`Spec11.1.5`). Concurrent mutations through shared handles are checked at runtime by `cell.Var`, just like reentrancy in synchronous code.
+- Suspension and resumption happen on the same thread (3.10), so items in a frame need not be `Sendable`: `shared.Ptr` and `cell.Var` can be used as usual in `async` functions.
 
 ### 3.6 Things That Cannot Stay Alive Across Suspension Points
 
-- Keeping a `cell.RefCell` borrow guard (result of `Borrow` or `BorrowMut`) alive across a suspension point is a **compile-time error**. If a guard stays alive across a suspension point, another task on the same thread borrowing it would panic, and whether it fails would depend on scheduling order; it is rejected outright here. The diagnostic suggests ending the guard before `await` (per `Spec12.2.3`, guards have `drop` and destruction counts as a use, so they live until the end of their enclosing block; use them as temporaries, place them in an inner block, or take an owned value before `await`).
+- Keeping a `cell.Var` borrow guard (result of `Borrow` or `BorrowMut`) alive across a suspension point is a **compile-time error**. If a guard stays alive across a suspension point, another task on the same thread borrowing it would panic, and whether it fails would depend on scheduling order; it is rejected outright here. The diagnostic suggests ending the guard before `await` (per `Spec12.2.3`, guards have `drop` and destruction counts as a use, so they live until the end of their enclosing block; use them as temporaries, place them in an inner block, or take an owned value before `await`).
 - `sync.Mutex` is already impossible to hold across `await`: the callback to `m.With(func(v *T) { … })` is synchronous and cannot contain `await` (3.3).
 - If other library types need the same restriction in the future, it will be done via an attribute (like 3.11) rather than extending this list.
 
@@ -129,7 +129,7 @@ The following items in package `future` are recognized by the language (`Spec10.
   - Variadic functions cannot be the operand of `future.New`: a `...` parameter is a view into storage created at the call site for that call, and since the task outlives the statement, a borrow would remain in the frame. To pass multiple values, have the function take a `Vec`.
 - **When `Task[R]` satisfies `Sendable`:** when all arguments satisfy `Sendable`, the result type of `future.New` carries the `& Sendable` suffix (following `Spec24.2.8` for function types, the suffix is part of the type). An unstarted task's frame contains only its arguments, so it can be handed to another thread; once started (`Frame`), the frame may contain non-sendable local variables, so `Frame` can never be transferred.
 - Destroying a `Task` destroys only its arguments; destroying a `Frame` cancels it (3.7), and destroying a completed `Frame` does nothing.
-- **`Frame` does not move the frame:** it is an owning pointer to the frame, so moving it, storing it in a `Vec`, or passing it to other functions only moves the pointer. Thus an executor (task table, ready queue, waking) can be written in safe code: `Vec[?future.Frame[struct{}]]` with a ready queue in `rc.Rc[cell.RefCell[…]]`, where `Waker` closures capture the queue handle and task index.
+- **`Frame` does not move the frame:** it is an owning pointer to the frame, so moving it, storing it in a `Vec`, or passing it to other functions only moves the pointer. Thus an executor (task table, ready queue, waking) can be written in safe code: `Vec[?future.Frame[struct{}]]` with a ready queue in `shared.Var[…]`, where `Waker` closures capture the queue handle and task index.
 - Frame memory comes from the default allocator. Per-core slab or similar allocation strategies are left for the future (see 7).
 - Contract of `Poll` (for executors): when `Pending` is returned, some leaf has retained a copy of the `Waker` in `cx` and will call it later; the executor drives it again after it is called. Violating this contract (never waking) only stalls the task forever and is not a memory error.
 
@@ -169,7 +169,7 @@ Calling a thread-blocking function inside an `async` function stalls not only th
 
 | Rule | Inside `async` functions |
 |---|---|
-| `panic` (`Spec22`) | Same as synchronous code: terminates the entire process without unwinding or cancelling tasks |
+| `panic` (`Spec22`) | Same as synchronous code: uncaught, it ends the whole process and cancels no task; caught by `future.Catch`, it unwinds and cleans up the coroutine frames on its way (`Spec22.1.5`) |
 | `defer` (`Spec20`) | As usual; execution points include "cancellation" (3.7), and each suspension point counts as a return point when checking |
 | Destruction (`Spec16`) | As usual; order on cancellation is in 3.7 |
 | Narrowing (`Spec6`), conditional results (`Spec7`), moves (`Spec14`) | As usual along the control-flow graph; suspension points do not invalidate narrowing (nothing else can access places in the frame during suspension, 3.5) |
@@ -224,8 +224,8 @@ async func serve(move conn exec.TCPConn, kv *KVConn) {
 }
 
 // Tasks: future.New turns an async call into a task handed to an executor (executor APIs are library-defined, not part of the spec)
-// pool is a per-core downstream connection pool: rc.Rc handle, internally using cell.RefCell; each checkout and return is a short synchronous operation
-async func acceptLoop(ln *exec.TCPListener, ex *exec.Executor, pool rc.Rc[KVPool]) {
+// pool is a per-core downstream connection pool: shared.Ptr handle, internally using cell.Var; each checkout and return is a short synchronous operation
+async func acceptLoop(ln *exec.TCPListener, ex *exec.Executor, pool shared.Ptr[KVPool]) {
 	for {
 		conn, err := await ln.Accept()
 		if err != nil {
@@ -235,10 +235,10 @@ async func acceptLoop(ln *exec.TCPListener, ex *exec.Executor, pool rc.Rc[KVPool
 	}
 }
 
-async func handle(move conn exec.TCPConn, pool rc.Rc[KVPool]) {
-	kv := await pool.Get().Checkout()        // checks out a connection owned by this task (pool's guard does not cross await, 3.6)
+async func handle(move conn exec.TCPConn, pool shared.Ptr[KVPool]) {
+	kv := await pool.Checkout()        // checks out a connection owned by this task (pool's guard does not cross await, 3.6)
 	await serve(move conn, &kv)              // borrows kv from the task's frame
-	pool.Get().Return(move kv)               // skipped on cancellation; kv is destroyed with the frame (3.7)
+	pool.Return(move kv)               // skipped on cancellation; kv is destroyed with the frame (3.7)
 }
 
 // Invalid examples
@@ -248,7 +248,7 @@ f := fetch(url)                       // Error: same as above; no future values
 await x                               // Error: operand is not a call (3.3)
 func() { await tick() }()             // Error: cannot await inside a synchronous literal (3.3)
 defer await flush()                   // Error (3.3)
-g := pool.Get().BorrowMut()           // if pool is rc.Rc[cell.RefCell[…]]
+g := pool.BorrowMut()           // if pool is shared.Var[…]
 c := await g.Dial()                   // Error: guard g is alive across a suspension point (3.6); see Checkout above for the right pattern
 async func walk(n *Node) { await walk(n.left) }   // Error: recursive async function (3.5)
 ```
@@ -259,22 +259,7 @@ Go has no `async` or `await`, and no identically shaped syntax. Go achieves the 
 
 ## 6. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Defer until v0.2, providing only event loops and callbacks in v0.1 | v0.1's `net`, `net/http`, and `database/sql` would solidify around blocking APIs, and adding an async API in v0.2 would split the ecosystem into two generations of APIs |
-| Rust's approach: calling an `async` function returns a future value that can be stored and combined, with `await` as an operation on values | A future value borrows its arguments, so storing it requires stating who it borrows from and how long it lives; without lifetime parameters, `Spec12.2.9` would treat it as a borrow-containing value that is nearly unusable in structs. Future values would also move, requiring `Pin` for self-referential frames |
-| Stackful coroutines (a stack per task, `await` switches stacks) | As explained in `Spec26`, stack sizes, C call stack usage on coroutine stacks, and migration cannot be checked by the language; context-switch overhead and per-task memory are also higher than frames |
-| Omit the `await` keyword and implicitly await when calling an `async` function inside an `async` function (Kotlin's `suspend`) | Suspension points would be invisible at call sites, violating `Spec0.2.4`: readers must know where the thread can be yielded and where cancellation can occur |
-| Allow `await` only at the top level of statements (`x := await f()`, `await f()`) | Natural expressions (`if !await a() \|\| !await b()`, `await` in composite literals) would all have to be split into temporary variables; the complexity of mid-expression suspension is inside the compiler, and the rules (evaluation order, temporary lifetimes) are already fixed |
-| Only destroy locals on cancellation without running `defer`; or omit cancellation in v0.1 | Only destroying locals would skip `defer conn.Close()` on timeout cancellation; adding cancellation after v0.1 would silently change the existing semantics of "code after `await` always runs", violating `Spec0.2.2` |
-| Make `RefCell` guards across suspension points a runtime panic only, hinted by `goc vet` | Whether it fails depends on scheduling order—flaky under load and hard to reproduce in unit tests; it can be caught directly at compile time |
-| Construct tasks only via `Box[move async func]`, or add prefix syntax `async f(x)` | `move async func`'s captures are read-only (`Spec19.2.4`), so captured variables cannot be moved out, and it would require a "call-once boxed function"; `async f(x)` adds extra syntax so `async` is no longer just a declaration modifier |
-| Have the compiler automatically box recursive `async` functions on cycles | Heap allocations would be invisible in source, and changing call graphs could silently move allocations, violating `Spec0.2.4` |
-| Support `async` methods in dynamic interfaces as well, or forbid them in both constraints and dynamic interfaces | Forbidding them in both prevents the standard library from expressing static stream abstractions; dynamic interface support requires specifying frame allocation on dynamic calls and interface value transferability, left for later |
-| Allow tasks to migrate after starting (`Frame` satisfies `Sendable`) | Every local variable in the frame would have to be sendable, making `rc.Rc` and `cell.RefCell` unusable in `async` functions |
-| `async func main()` with a default executor built into the language | Would effectively mandate an executor in the language, violating `Spec26.1.5`; calling a library entry point from `main` suffices |
-| Only warn on blocking calls in `goc vet` rather than in the language | Calling `time.Sleep` directly in an `async` function and stalling all tasks on the thread is the most common mistake, and promoting it to a compile error later breaks existing code; catch direct calls at compile time and leave transitive checking to `goc vet` |
-| Provide safe primitives in v0.1 for users to write their own combinators | Requires separate rules for child frames borrowing callbacks; provide fixed-arity `Join` and `Race` in the standard library first, and leave safe primitives for later |
+See the section for Spec27 in [Spec35](35-rationale.md).
 
 ## 7. Forward Compatibility
 
@@ -296,14 +281,3 @@ Frozen upon release:
 - Frame memory is freed only on destruction, and a leaf's `drop` always runs before its memory is reused (3.9)
 - Cancellation returns at the suspension point: deferred calls and destructors run as usual
 - The language includes no executor
-
-## 8. Implementation Gaps
-
-There are currently no known implementation gaps. Implemented and verified:
-
-- 3.4, 3.5: when directly `await`ing a named `async` function, the callee's frame is placed inside the caller's frame regardless of optimization level (the `-O0` pipeline likewise runs frame elision after coroutine splitting); method expressions `T.M` on `async` methods are `async` function values with the receiver first (method values `x.M` are compile-time errors per `Spec19.2.6`, same as synchronous methods); type inference for generic functions works through `unsafe.Ptr[G[T]]`.
-- 3.7: on cancellation, arguments already evaluated before `await` in the same statement (including those passed by `move`) and fields already evaluated in composite literals are destroyed.
-- 3.8, 3.10: when all arguments satisfy `Sendable`, `future.New` returns `Task[R] & Sendable`, which can be handed to another thread to start; it is also a `Task[R]`. Arguments may be the expansion of a multi-value call; variadic functions cannot be the operand (`...` parameters are borrowed views).
-- 3.9: a leaf's result is a single type `R` (`Poll[R]`); returning multiple values uses a struct or a wrapper `async` function, which is part of the rule itself.
-- 3.13: `Join3`, `Join4`, `Race3`, `Race4`; `Race` alternates which branch it polls first on each poll.
-- Debugging: under `-debug`, when stopped after a suspension point, the debugger can inspect parameters and local variables in the frame (`__coro_frame` and each name).

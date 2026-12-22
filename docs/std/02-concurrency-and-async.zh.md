@@ -10,12 +10,12 @@
 
 | 接口 | 签名要点 | 语义与工程考量 |
 |---|---|---|
-| `Spawn` / `SpawnStack` | `move f Box[func() & Owned & Sendable]`，返回 `Handle` | 内部将闭包封装后经 `unsafe.Leak` 与 `unsafe.FuncOf` 交给 OS 线程，新线程经 `unsafe.Adopt` 取回执行并销毁。`SpawnStack` 允许显式指定栈大小以应对深递归或 C 栈开销。`Handle` 内部持 `atomic.Uintptr`（只能移动），`Join`/`Detach` 经 `Swap(0)` 保证幂等。 |
+| `Spawn` / `SpawnStack` | `move f Box[func() & Sendable]`，返回 `Handle` | 内部将闭包封装后经 `unsafe.Leak` 与 `unsafe.FuncOf` 交给 OS 线程，新线程经 `unsafe.Adopt` 取回执行并销毁。`SpawnStack` 允许显式指定栈大小以应对深递归或 C 栈开销。`Handle` 内部持 `atomic.Uintptr`（只能移动），`Join`/`Detach` 经 `Swap(0)` 保证幂等。 |
 | `Parallel` | `Parallel(n int, body func(i int) & Shareable)` | fork-join 入口：第 1..n-1 份各在一个其他线程上执行，恰好 `n-1` 个（不按 CPU 核数封顶，方便按角色分工），调用线程执行第 0 份，并在返回前等待全部结束。其他线程取自运行时保留的空闲线程（`goc_os_pool_run`），没有空闲的就新建：不设上限，所以互相等待的回调不会因线程池死锁；把活交给空闲线程只要几微秒，新建要几十微秒（M 系列 Mac 上 `Parallel(8)` 57 → 33 µs）。保留的线程空闲 10 秒后结束，最多 64 个在等。因为回调不会活过本次调用，允许安全借用调用者局部变量。 |
 | `ParallelChunks` | `ParallelChunks[T Sendable](s []T, chunk int, body func(i int, part []T) & Shareable)` | 在一个切片的连续分段上做 `Parallel`：第 `i` 次调用只拿到第 `i` 段的可写视图（每段 `chunk` 个元素，最后一段可能更短）。按行带填充图像、逐行写输出这类工作靠它分到多个线程；单用 `Parallel` 做不到，因为 `& Shareable` 的回调不能捕获可写切片。 |
 | `Both` | `Both(side func() & Sendable, body func())` | 两路 fork-join：`side` 放另一个线程（和 `Parallel` 一样取保留的空闲线程）、`body` 留本线程，返回前汇合。两条回调对同一变量的冲突修改由借用检查器按同次调用别名规则（`Spec12.2.6`）拒绝。 |
-| `Go` | `Go(move f Box[func() & Owned & Sendable])` | 相当于 `Spawn` + `Detach`，但用保留的空闲线程（没有空闲的就新建），`f` 返回后线程回去等下一件活：用于频繁启动的短任务，比如 `exec.Offload` 的阻塞调用。长期运行的线程仍用 `Spawn`。 |
-| `Scope` | `Scope(body func(g *const Group))`，`g.Spawn(move f Box[func() & Owned & Sendable])` | 面向 accept 循环等动态派发场景：无需逐个保存 `Handle`，`Scope` 在 `body` 返回且组内全部线程结束后才返回（计数放在 `Scope` 栈帧上）。**与 Rust `std::thread::scope` 的关键区别**：组内线程不借用外部局部变量，要求 `Owned`；需借用局部变量时请使用 `Parallel` 或 `Both`。 |
+| `Go` | `Go(move f Box[func() & Sendable])` | 相当于 `Spawn` + `Detach`，但用保留的空闲线程（没有空闲的就新建），`f` 返回后线程回去等下一件活：用于频繁启动的短任务，比如 `exec.Offload` 的阻塞调用。长期运行的线程仍用 `Spawn`。 |
+| `Scope` | `Scope(body func(g *const Group))`，`g.Spawn(move f Box[func() & Sendable])` | 面向 accept 循环等动态派发场景：无需逐个保存 `Handle`，`Scope` 在 `body` 返回且组内全部线程结束后才返回（计数放在 `Scope` 栈帧上）。**与 Rust `std::thread::scope` 的关键区别**：组内线程不借用外部局部变量，要求 `Owned`；需借用局部变量时请使用 `Parallel` 或 `Both`。 |
 | `OnStack` | `OnStack(stackBytes int, f func() & Sendable)` | 在指定栈大小的新线程上同步执行 `f` 并等待返回，用于深递归隔离或小栈深度上限测试。在 ASan（4 倍）和 `-O0`（2 倍）构建下，运行时会按倍率自动放大请求的栈空间，防止插桩或未优化帧导致误判溢出。 |
 | `NumCPU` | `NumCPU() int` | 返回宿主机逻辑核数。 |
 
@@ -62,6 +62,7 @@
 `std/future` 定义语言认识的最小异步协议（`Spec27.3.8`）：
 - `future.New(f(args)) Task[R]`：求值全部 `Owned` 实参并分配帧，得到未启动的 `Task[R]`；`Start()` 将其绑定到当前线程转为 `Frame[R]`（不可转移，不满足 `Sendable`/`Shareable`）。
 - `Poll[R]`（`Ready(R)` / `Pending`）、`Context` 与 `Waker`：执行器驱动 `Frame.Poll(cx)` 推进状态机，底层叶子在 `Pending` 前保存 `Waker` 拷贝并在就绪时唤醒。
+- `future.Catch(f)`、`future.CatchValue(f)`：接住 `f`（含它 `await` 的子任务）里的 panic，变成 `error`；同一执行器上的其他任务不受影响（`Spec22.1.5`）。同步代码用 `runtime.Catch`。`net/http`、`exec/web` 的服务端给每个请求包了一层：处理函数 panic 时记日志、回 500，连接关闭，进程继续。
 - 组合函数 `future.Join` 与 `future.Race`（`Spec27.3.13`）：标准库内部使用 `unsafe(future.New(…))` 将两个 `async` 回调构造为内嵌于组合函数帧内的子帧，对外提供完全安全的签名；两支回调对同一变量的并发写冲突在编译期由 `Spec12.2.6` 拦截，`Race` 在任一支完成后立即销毁（取消）另一支。
 
 ### 3.2 `std/eventloop`：平台事件循环层
@@ -88,7 +89,7 @@
 
 - `Handler` 的 `ServeHTTP` 与 `RoundTripper` 的 `RoundTrip` 均为 `async` 方法。依据 `Spec27.3.1`，带 `async` 方法的接口只能作泛型约束、不能作动态接口。
 - 需要动态持有的位置（`Server.Handler`、`ServeMux` 路由表、中间件链、`Client.Transport`）统一存储 `Box[HandlerFunc]` 与 `Box[RoundTripFunc]`（`HandlerFunc` 为 `async func(w *ResponseWriter, r *Request) & Owned`），并提供 `HandlerOf[H Handler](move h H)` 与 `RoundTripperOf` 辅助装箱（经装箱函数调用会在堆上分配被调用者帧，见 `Spec27.3.4`）。
-- **不再要求处理器 `Sendable`/`Shareable`**：每个 `Server` 归属其运行所在的单个执行器线程（`ServeOn`），处理器在同一线程上并发交错执行，可直接持有本核的 `sql.DB`、`http.Client` 或 `rc.Rc`/`cell.RefCell` 状态，无需加锁。
+- **不再要求处理器 `Sendable`/`Shareable`**：每个 `Server` 归属其运行所在的单个执行器线程（`ServeOn`），处理器在同一线程上并发交错执行，可直接持有本核的 `sql.DB`、`http.Client` 或 `shared.Ptr`/`cell.Var` 状态，无需加锁。
 
 ### 4.2 同步 `ResponseWriter` 与异步 `Flush`
 
@@ -98,7 +99,7 @@
 ### 4.3 有上限预读缓冲的请求体与响应体
 
 - **服务端请求体**：连接任务在调用处理器前先读完请求头（受 `MaxHeaderBytes` 限制）并按分帧（`Content-Length` 或 chunked 扫描解包及 trailer）读完请求体。若超过 `Server.MaxBodyBytes`（默认 `DefaultMaxBodyBytes` 为 10 MiB），直接回复 `413` 并关闭连接，不调用处理器；带 `Expect: 100-continue` 的请求在读体前先回 `100 Continue`。设了 `Server.BeforeBody` 时，它在读完请求头、还没读请求体时运行：写出响应就是拒绝（例如缺少令牌），陌生人的请求体因此不占内存。这样 `r.Body` 保持同步 `io.Reader`，`io.ReadAll`、`json.NewDecoder(r.Body)` 等生态代码可原样工作。
-- **客户端响应体**：`Transport.RoundTrip` 在返回前读完响应体（上限 `Transport.MaxResponseBodyBytes`，默认 64 MiB）并立刻将空闲连接放回本核无锁连接池（`cell.RefCell`），从根源消除了 Go 中"忘记 `Close` 响应体导致连接池耗尽"的常见缺陷。
+- **客户端响应体**：`Transport.RoundTrip` 在返回前读完响应体（上限 `Transport.MaxResponseBodyBytes`，默认 64 MiB）并立刻将空闲连接放回本核无锁连接池（`cell.Var`），从根源消除了 Go 中"忘记 `Close` 响应体导致连接池耗尽"的常见缺陷。
 - 真正的流式 `async` 请求体/响应体留作向前兼容扩展（见 [03-spec-feedback.md](03-spec-feedback.zh.md) 第 6.2 节）。
 
 ### 4.4 异步客户端、零值解析与阻塞薄封装
@@ -121,8 +122,8 @@
 
 ### 5.1 单核单线程的 `sql.DB[C driver.Conn]`
 
-- `sql.DB[C driver.Conn]` 按驱动连接类型 `C` 参数化，连接池存放在本核的 `cell.RefCell` 中，完全无锁且不跨线程共享。**这是与每核事件循环对齐的刻意设计**，而非功能缺口：多核服务在每个核的启动回调中各开一个 `DB`，部署容量规划时总连接数按 `单核 MaxOpenConns × 核数` 估算。
-- 驱动执行异步 I/O 期间，连接对象已从 `RefCell` 池中移出归当前任务所有，严格满足 `Spec27.3.6`（`RefCell` 借用守卫绝不跨挂起点存活）；当活跃连接数达到 `SetMaxOpenConns` 上限时，任务挂起等待连接归还。
+- `sql.DB[C driver.Conn]` 按驱动连接类型 `C` 参数化，连接池存放在本核的 `cell.Var` 中，完全无锁且不跨线程共享。**这是与每核事件循环对齐的刻意设计**，而非功能缺口：多核服务在每个核的启动回调中各开一个 `DB`，部署容量规划时总连接数按 `单核 MaxOpenConns × 核数` 估算。
+- 驱动执行异步 I/O 期间，连接对象已从 `Var` 池中移出归当前任务所有，严格满足 `Spec27.3.6`（`Var` 借用守卫绝不跨挂起点存活）；当活跃连接数达到 `SetMaxOpenConns` 上限时，任务挂起等待连接归还。
 
 ### 5.2 去除全局驱动注册表
 

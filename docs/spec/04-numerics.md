@@ -82,19 +82,10 @@ Saturation is one of the results permitted by Go, so this does not violate "same
 
 ## 3. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Panic on integer overflow | Same form, different meaning from Go; code relying on wrapping such as hashes, checksums, and PRNGs would have to be rewritten. Memory safety does not depend on it: indexing has separate bounds checks |
-| Panic on float-to-integer overflow | Go does not panic; conversion expressions would become fallible operations, and conversions inside loops could not be vectorized |
-| Use hardware instruction results directly for float-to-integer | Out-of-range results would be arbitrary values, differing between arm64 and x86-64 for the same program, and optimizers could treat overflow as impossible |
-| Fold constants using 64-bit integers and `float64` | After `const s = 0.1 + 0.2`, `s == 0.3` is true in Go but would be false here without any warning |
+See the section for Spec4 in [Spec35](35-rationale.md).
 
 ## 4. Forward Compatibility
 
 Not in v0.1, can be added later without breaking existing code: complex numbers; checked and saturating arithmetic (currently provided by library functions); 128-bit integers.
 
 Fixed upon release: integer wrapping; division and shift rules; saturating float-to-integer conversions; exact constant arithmetic.
-
-## 5. Implementation Gaps
-
-No known gaps at present.

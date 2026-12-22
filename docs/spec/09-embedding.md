@@ -96,12 +96,7 @@ There is no difference in semantics. The following forms are valid in Go and com
 
 ## 5. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Omit embedding in v0.1 | The rules are completely determined by Go with no design risk; it is ubiquitous when porting Go code. Several places in `std` had previously diverged from Go APIs due to lacking embedding (`bufio.ReadWriter`, `ecdsa.PrivateKey`, `gzip`'s `Header`, `textproto.Conn`) |
-| Also support embedding `*T`, `Box[T]`, and pointers to dynamic interfaces in v0.1 | Real demand exists (`bufio.ReadWriter`, `struct{ io.Reader }`), but requires extra auto-dereferencing and dynamic-forwarding rules; can be added later without breaking existing code |
-| Treat embedding as inheritance: outer type implicitly converts to embedded type | Introduces subtyping, requiring reworking borrowing, ownership, and layout derivation; Go does not do this either |
-| Report any name conflict as an error at declaration time without depth rules | Having an outer method shadow an embedded type's method of the same name is a common intentional idiom in Go (redefining `String()` on the outer type) |
+See the section for Spec9 in [Spec35](35-rationale.md).
 
 ## 6. Forward Compatibility
 
@@ -117,7 +112,3 @@ Fixed upon release:
 - Naming rule for embedded fields
 - Promotion by shallowest depth, with multiple matches at the same depth being ambiguous
 - No conversion from outer type to embedded type
-
-## 7. Implementation Gaps
-
-There are currently no known implementation gaps. Embedded field declarations (2.1), depth-based promotion and ambiguity checks (2.3), method expressions `T.M` (including promoted methods, 2.3), satisfying interfaces via forwarding methods (including instantiations of generic structs, generating forwarding methods on first conversion to an interface, 2.4), the `Embedded` flag in `meta.Fields` and `encoding/json` flattening embedded struct fields into the outer level using it (shallower fields of the same name take precedence, same as Go, 2.5) are all implemented; in the standard library, `gzip.Reader` and `gzip.Writer` embed `Header`, and `ecdsa.PrivateKey` embeds `PublicKey`. `bufio.ReadWriter` (Go embeds `*Reader` and `*Writer`; 2.1 disallows embedding pointers) and `textproto.Conn` (read/write state cannot be owned in the same struct as the connection) keep named fields with forwarding methods, with reasons documented in their respective doc comments.

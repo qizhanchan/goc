@@ -73,19 +73,19 @@ v2 (extracting `database/sql`, `database/mysql`, `database/redis`) uncovered and
 
 6. **Task taking arguments out of a borrow** (compiler bug): in `future.New(serveConn(h, move c))`, `h` was a borrowed parameter; the borrow checker treated it like a normal call borrow,
    while codegen bitwise-copied it into the task, causing the caller's value to also be destroyed when the task finished. Once `App` held a move-only `sql.DB`, the first connection creation on the second event loop jumped to a null pointer.
-   The borrow checker now treats task arguments as assignments (AO8), reporting errors for moving out of a borrow or passing a move-only value without `move`; `web.Serve` was changed to take ownership of the handler and wrap it in `rc.Rc` for sharing across connection tasks.
+   The borrow checker now treats task arguments as assignments (AO8), reporting errors for moving out of a borrow or passing a move-only value without `move`; `web.Serve` was changed to take ownership of the handler and wrap it in `shared.Ptr` for sharing across connection tasks.
 7. **Parameters of `async` functions are copies**: see the implementation notes in spec 34 (interior-mutable parameters borrow the caller's object across all call forms).
 
 v3 resolved the friction noted in v2:
 
 8. **Destructors (spec 22)**: `sql.Rows`, `Tx`, and `Conn` return the connection to the pool when dropped or when the task is cancelled; uncommitted `Tx` rolls back automatically, eliminating Go's `defer tx.Rollback()`.
    During implementation, the e2e concurrent ordering test caught a bug: rollback was initially queued only before the next command on the connection, so a dropped transaction held the `FOR UPDATE` row lock until other order requests timed out. The driver's `AbortTx` now sends `ROLLBACK` immediately (without waiting for a reply), releasing the lock right away.
-9. **Dereferencing `rc.Rc`** (W3b of spec 14): `h := &*hr` borrows `hr` and can cross `await` points, removing `unsafe` from `web.Serve`.
-10. **`cell.NewRefCell[T](v)`**: allows constructing a `RefCell` even when `T` has no zero value; **`@noreturn`**: no need to write `return` after `os.Exit`; **`exec.Spawn[R]`** returns `JoinHandle[R]`.
+9. **Dereferencing `shared.Ptr`** (W3b of spec 14): `h := &hr` borrows `hr` and can cross `await` points, removing `unsafe` from `web.Serve`.
+10. **`cell.NewVar(v)`**: allows constructing a `Var` even when `T` has no zero value; **`@noreturn`**: no need to write `return` after `os.Exit`; **`exec.Spawn[R]`** returns `JoinHandle[R]`.
 
 Remaining friction:
 
-- Closures cannot move out of variables captured by reference: returning a connection to the pool (held in `rc.Rc[cell.RefCell[…]]`) requires wrapping it in `?T` first and using `mem.Take` inside the closure (intentional rule).
+- Closures cannot move out of variables captured by reference: returning a connection to the pool (held in `shared.Var[…]`) requires wrapping it in `?T` first and using `mem.Take` inside the closure (intentional rule).
 - `defer` cannot `await` (decision in spec 34), so cleanup that needs to wait for a server reply must be called explicitly (e.g., `await tx.Rollback()` when you want to inspect the rollback error).
 - MySQL cannot prepare `START TRANSACTION`: the driver uses the text protocol for these fixed statements (`Begin`, `Commit`, `Rollback`, isolation level) without exposing arbitrary text queries.
 

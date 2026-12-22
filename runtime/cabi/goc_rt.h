@@ -75,6 +75,14 @@ void goc_vec_make(GocVec* out, goc_int elem_size, goc_int elem_align,
 
 __attribute__((noreturn)) void goc_panic(const uint8_t* msg, goc_int len);
 __attribute__((noreturn)) void goc_cxx_panic(const char* what);
+GocError goc_catch(const void* closure_ptr);
+int64_t goc_c_boundary_enter(void);
+void goc_c_boundary_leave(int64_t prev);
+// The drops running on this thread (goc_drop_enter): a caught panic leaves
+// some without their goc_drop_leave. Restore goes back to depth d, taken
+// before, and at 0 runs the drops those had put off.
+int goc_drop_depth(void);
+void goc_drop_depth_restore(int d);
 // A call site passed to a @track_caller function (Spec34.7): static data
 // the compiler emits, never freed.
 typedef struct goc_caller_loc {

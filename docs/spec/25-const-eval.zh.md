@@ -111,9 +111,9 @@ func f[T any](a Vec[int], p ?*X) {
 | `meta.Pointer`、`meta.Box` | `*T`、`*const T`（含指向接口的）；`Box[T]`（含 `Box[I]`） |
 | `meta.Optional` | `?T` |
 | `meta.Func`、`meta.Error`、`meta.Interface` | 函数类型（只会经 `Box[func…]` 的元素类型见到）；`error`；只能作约束或动态类型的接口本身 |
-| `meta.Foreign` | 导入的 C/C++ 类型、`unsafe.Ptr[T]`、`unsafe.Cell[T]` 等 `unsafe` 下的类型；由编译器内建实现的库类型（`rc.Rc`、`rc.Weak`、`sync.Mutex`、`cell.Cell`、`cell.RefCell`、`list.List`、`arena.Arena` 等，见 `Spec10.1.5`、`Spec10.1.8`）：它们对 `meta` 不透明，没有字段描述 |
+| `meta.Foreign` | 导入的 C/C++ 类型、`unsafe.Ptr[T]`、`unsafe.Cell[T]` 等 `unsafe` 下的类型；由编译器内建实现的库类型（`shared.Ptr`、`shared.Weak`、`sync.Mutex`、`cell.Cell`、`cell.Var`，见 `Spec10.1.5`）：它们对 `meta` 不透明，没有字段描述 |
 
-每个类型恰好属于一种。以后加新的种类是可能的，所以对 `meta.Kind[T]()` 的 `const switch` 应当写 `default`。尚未迁移成普通库结构体的编译器内建库类型暂定报告 `meta.Foreign`；它们改成普通结构体（`Spec10.1.8`）之后可能放宽成 `meta.Struct`，这只会让更多代码能用。
+每个类型恰好属于一种。以后加新的种类是可能的，所以对 `meta.Kind[T]()` 的 `const switch` 应当写 `default`。
 
 **类型查询**（类型实参写在方括号里）
 
@@ -234,21 +234,7 @@ func decodeVariant[T any](dec *Decoder, dst *T, name string) error {
 
 ## 4. 被否决的方案
 
-| 方案 | 否决理由 |
-|---|---|
-| 运行时反射（Go 的 `reflect`） | 需要运行时的类型描述表，裸机不可用；经反射写字段绕过移动、销毁、借用检查 |
-| v0.1 支持在编译期调用普通函数（无论是否加 `const func` 标记） | 哪些函数能调、编译期的分配、步数上限、浮点结果和运行时一致，都要另定一整套规则；先不做，以后加不破坏已有代码 |
-| 含依赖 `T` 的区域的泛型函数，整个函数体在每次实例化时重做借用检查 | 区域**外**的代码也会在实例化时报错，`Spec24.2.5` 的目标（库的函数体通过检查，下游换类型实参不在库里报错）就落空了；以后要放宽不破坏已有代码，反过来不行 |
-| 区域里不能可写借用外层变量 | 太严：`encode` 里的 `w.Int(…)`、`decodeVariant` 里的 `x.Set(dst)` 都写不了。要挡的是活过区域的效果，不是借用本身 |
-| `const for` 的单变量是元素，或者强制写两个变量 | 单变量作元素与 Go 和 `Spec21.2.2` 同形不同义；强制写两个变量在只要序号时多余地引入元素 |
-| 没选中的分支也做类型检查 | 平台分支里用到的函数在别的平台上不存在；按类型展开的分支对别的类型本来就不成立 |
-| `meta.Kind` 用代表类型比较（`meta.Kind[int]()`） | 有哪些种类没有一处列得出来；`meta.Kind[struct{}]()`、`meta.Kind[*int]()` 要靠记 |
-| 用 `meta.Same[T, U]()` 代替 `meta.TypeID` 的比较 | `const switch` 的写法用不上；写明 `meta.TypeID` 不是运行时的类型标识即可 |
-| v0.1 不加 `meta.TypeName`，由用户登记名字 | `fmt` 的 `%T` 和调试诊断需要静态类型名，编译器本来就掌握这些信息 |
-| 只留 `Set` 或只留 `Make` | 只留 `Set`：载荷没有零值的变体不能经反射构造。只留 `Make`：解码"先切换再往里填"的写法要多一个局部变量，载荷没有零值时这个变量也声明不了 |
-| `v.Payload(p)` 在变体不符时 panic | 多一个运行时的失败；结果可空之后一次调用同时回答"是不是"和"载荷在哪" |
-| 包外也能看到未导出的变体 | 未导出的名字经反射漏到包外，还能被包外构造 |
-| 宏、代码生成工具 | 生成的代码不在类型检查之内，工具链之外还要一套构建步骤 |
+见 [Spec35](35-rationale.zh.md) 的 Spec25 一节。
 
 ## 5. 前向兼容
 
@@ -261,7 +247,3 @@ v0.1 没有、以后可以加而不破坏已有代码：
 - 依赖 `T` 的区域里移走外层变量、往外层存含借用的值（2.2 的规则 1、2），以及在它之后保留收窄
 
 发布即固定：三种 `const` 语句的含义；没选中的分支不检查；2.5 表里各成员的名字和含义。
-
-## 6. 实现差距
-
-目前无已知的实现差距。`v.Payload(p)` 的结果是 `?*T`（`*p` 不是这个变体时为 `nil`），`v.Set(p)` 在有载荷时得到指向新零值载荷的 `*T`，载荷类型没有零值时报错（2.5）；包外的 `meta.Fields[T]()`、`meta.Variants[T]()` 只列出导出的字段和变体，没选中的 `const if`、`const switch` 分支不做名字解析和类型检查（2.1、2.5），均已核实。

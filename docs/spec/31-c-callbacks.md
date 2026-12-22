@@ -30,7 +30,7 @@ Passing this pointer to C happens in a call to some `@extern` or contract functi
 
 A function called by C (via a pointer from 1.2 or a symbol exported via 1.4) is an ordinary function body; the usual rules are unchanged. Additionally:
 
-- **panic**: does not unwind the stack and terminates the process directly (`Spec22.1.4`), so it will not unwind across C stack frames. Conversely, C++ exceptions will not unwind across goc stack frames either (`Spec32.2.11`).
+- **panic**: entering a C callback boundary hides enclosing outer recovery boundaries; unless caught inside the callback itself via `runtime.Catch`, a panic terminates the process directly (`Spec22.1.4`) and never unwinds across C stack frames. Conversely, C++ exceptions never unwind across goc stack frames either (`Spec32.2.11`).
 - **Threads**: C may call it on any thread, including threads not created by goc libraries. The language has no scheduler and no per-thread runtime state (`Spec26.1.2`), so all language features work as usual on such threads: allocation, atomics, `sync.Mutex`, and panic. How a library that depends on "the current thread belongs to me" (event loops, coroutine frameworks) behaves on foreign threads is defined by that library.
 - Package-level variables follow `Spec17.2.3` as usual: those whose type does not satisfy `Shareable` can only be accessed inside `unsafe(…)`. When C calls back on another thread, this is something the author must account for.
 
@@ -70,7 +70,7 @@ Two usage patterns:
 
 | | Effect | Safe? |
 |---|---|---|
-| `unsafe.Closure[func(A) R]` | Raw function value: two machine words (capture pointer, code pointer). Copyable, does not participate in borrow checking. Does not count as `Owned` (capture types are opaque, `Spec11.1.1`), so types containing it cannot go into `rc.Rc`, `Box[I]`, or package-level variables; to pass to C, cast to `unsafe.Ptr[byte]` | Holding it is safe |
+| `unsafe.Closure[func(A) R]` | Raw function value: two machine words (capture pointer, code pointer). Copyable, does not participate in borrow checking. Does not count as `Owned` (capture types are opaque, `Spec11.1.1`), so types containing it cannot go into `shared.Ptr`, `Box[I]`, or package-level variables; to pass to C, cast to `unsafe.Ptr[byte]` | Holding it is safe |
 | `unsafe.ClosureOf(f)` | Obtained from a callback parameter, a local variable bound to a literal, or `Box[func(A) R]`; ownership unchanged | Safe |
 | Calling `c(args)` | Calls through the raw function value | Unsafe: guarantees the closure and everything it captures are still alive, and this call does not conflict with other uses of them |
 
@@ -109,13 +109,7 @@ Go exports functions via cgo `//export` comments and cannot hand Go function poi
 
 ## 3. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Separate type syntax for C function pointers (e.g., `extern func(A) R`) | `unsafe.Ptr[T]` already means "C's `T*`," which is a C function pointer when `T` is a function type; adding another type syntax adds no capability |
-| Require functions callable from C to carry an attribute (e.g., `@cabi`) to take their pointer | At `FuncOf` time the compiler already knows whether a thunk entry is needed; an attribute only forces the author to write an extra declaration |
-| Automatically turn closures into C function pointers (runtime codegen trampolines) | Requires writable executable memory, which is impossible on bare-metal and hardened systems; C callback conventions already have a `void*` slot |
-| Export using comment directives (`//goc:export`, like cgo), or `@export` without `unsafe` | Exporting is a guarantee affecting memory safety, so per `Spec3.1` it must be an attribute carrying `unsafe` |
-| Panic on scheduler-using operations during callbacks on foreign threads | The language has no scheduler; foreign threads are no different from other threads (`Spec26.1.2`) |
+See the section for Spec31 in [Spec35](35-rationale.md).
 
 ## 4. Forward Compatibility
 
@@ -127,7 +121,3 @@ Prohibited in v0.1, can be relaxed later without breaking existing code:
 - C variadic callbacks
 
 Fixed upon release: `unsafe.Ptr[func(A) R]` is a C function pointer; the meanings of `unsafe.FuncOf`, `unsafe.Leak`, `unsafe.Adopt`, and `unsafe.Closure`; `unsafe @export` uses the exact symbol name written and the C calling convention.
-
-## 5. Implementation Gaps
-
-There are currently no known implementation gaps. `unsafe.Ptr[func…]`, `unsafe.FuncOf`, `unsafe @export`, `unsafe.Leak`, `unsafe.Adopt`, `unsafe.Closure`, `unsafe.ClosureOf`, and callbacks on foreign threads (1.1–1.5) are all implemented; view parameters are split into pointer and `size_t` length on the C side (`unsafe.FuncOf` and `@export` generate thunk entry points, 1.1, 1.2, 1.4); `unsafe.FuncOf` accepts method expressions `T.M` (with the receiver as the first C parameter) and instantiated generic functions `f[int]` (1.2); `goc audit` lists `@export` declarations (1.4).

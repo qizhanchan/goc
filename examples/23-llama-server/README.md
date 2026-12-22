@@ -99,5 +99,5 @@ LLAMA_MODEL=Qwen3-0.6B-Q8_0.gguf examples/23-llama-server/run.sh
 - **One model context, one generation at a time**: handlers wait for the previous generation to finish before starting. The server runs on a single event loop
   and yields after generating each text chunk, so other connections (such as `/health`) still get served during generation.
   For concurrent generation, run one process per core or give each core its own context (`http.ServePerCore`).
-- **Shared state**: handlers are `async func & Owned` and cannot borrow `main`'s variables; the model is stored in `rc.Rc[cell.RefCell[Model]]`
+- **Shared state**: handlers are `async func & Owned` and cannot borrow `main`'s variables; the model is stored in `shared.Var[Model]`
   and borrowed only for the scope of a single call.

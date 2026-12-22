@@ -199,22 +199,7 @@ if a == b { … }                // All payloads are comparable, so == is valid
 
 ## 4. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Always take the first variant as the zero value | Reordering variants would silently change `var s E`, omitted fields, `make`, and map reads, contradicting `2.5` ("variant order is not a public contract") |
-| `int(e)` gives the ordinal and `<` compares by declaration order | Reordering variants would silently change persisted values and comparison results; ordinals can be provided by a library without language commitment |
-| Allow arithmetic on enums (`x++`, `x + 1`, `-x`) | Could produce values not in the declaration, breaking closedness and exhaustiveness checks |
-| Explicit discriminants `Paid = 2` | That is the purpose of integer constants, already covered by `const` + `iota`; having both would duplicate functionality |
-| Prohibit anonymous struct payloads, requiring `E.V(S{…})` | Creating a separate named struct for a one-off payload is overly verbose |
-| Omit generic enums in v0.1 | Common sum types like `Opt[T]` and `Tree[T]` could not be written |
-| Allow `==` only on pure enums, not payload-carrying enums | Testing "is this a particular payloadless variant" would require a full `switch` |
-| Resolve `case` names using normal lexical scope | Variant names are not in package scope, forcing verbose `case Status.Paid:` |
-| Use a single `switch` form for all enums | With payloads, value switch and type switch would have the same meaning—two ways to write one thing |
-| Allow only type switches on payload-carrying enums | Adding a payload to one variant would force rewriting every switch that only inspects variants into a type switch. Splitting by "whether payload is needed" and requiring a binding on type switches keeps one form per task |
-| Omit consuming switch in v0.1 | When a payload is neither copyable nor has a zero value (`T` in `Result[T]`, `Box`, types with `drop`), `mem.Take` and `mem.Replace` cannot be used and even `Unwrap` could not be written; the syntax already exists in `Spec23.2.8` |
-| Add a dedicated "non-exhaustive" marker in v0.1 | An unexported variant already achieves this without new syntax |
-| Hardcode a 64-variant limit in the specification | That is an implementation limit; token and opcode enums easily exceed 64 |
-| `match`, nested patterns, `case` guards, `Result[T, E]` | Introduces too much new syntax clashing with Go style, and error handling already uses `(T, error)` |
+See the section for Spec8 in [Spec35](35-rationale.md).
 
 ## 5. Forward Compatibility
 
@@ -232,7 +217,3 @@ Fixed upon release:
 - Construction uses the full name; `case` uses the unprefixed variant name
 - Exhaustiveness is required when `default` is absent
 - Enums have no integer identity
-
-## 6. Implementation Gaps
-
-There are currently no known implementation gaps. All rules in this document are implemented, and cross-package generic enum construction (`pkg.E[T].V(x)`, including multiple type arguments) is verified by `tests/modules/genenum`.

@@ -29,7 +29,7 @@ By type:
 | Type | What happens on destruction |
 |---|---|
 | Numbers, `bool`, pointers, views, `unsafe.Ptr` | Nothing |
-| `string`, `error`, `rc.Rc[T]`, `sync.Mutex[T]`, and other handles (`Spec10.1.5`) | Decrement reference count; when it reaches zero, destroy what it points to |
+| `string`, `error`, `shared.Ptr[T]`, `sync.Mutex[T]`, and other handles (`Spec10.1.5`) | Decrement reference count; when it reaches zero, destroy what it points to |
 | `Box[T]` | Destroy the inner `T` and free the memory |
 | `Vec[T]`, `map[K]V` | Destroy each element in order (order for `map` is unspecified) and free the memory |
 | Array | Destroy each element in index order |
@@ -66,7 +66,7 @@ Cases that are **not destroyed**:
 - Package-level variables: not destroyed at process exit.
 - Other threads still running when `main` returns: values owned by those threads are not destroyed. `main`'s own local variables are destroyed as usual when it returns (`Spec22.1.7`).
 - `os.Exit`: nothing is destroyed, and C++ static objects are not destructed either (`Spec22.1.7`).
-- Panic: the process terminates directly and nothing is destroyed (`Spec22.1.1`).
+- Uncaught panic: the process terminates directly and nothing is destroyed (`Spec22.1.1`). A panic caught by `runtime.Catch` / `future.Catch` unwinds the stack, destroying locals, temporaries, and coroutine frames in reverse order interleaved with `defer` (`Spec22.1.5`).
 - Values abandoned via `unsafe.Leak` or `mem.Forget`.
 
 Therefore **destruction is not guaranteed to happen**. This is a constraint on libraries, not merely a remark:
@@ -76,8 +76,7 @@ Therefore **destruction is not guaranteed to happen**. This is a constraint on l
   The way to do it is to place the cleanup in the library's own stack frame (take a callback parameter and finish before returning, `Spec26.1.3`), or declare the interface `unsafe func`.
 - Failing to run `drop` may only cause leaks (memory, file descriptors, unreleased locks), never memory errors.
 
-**Panics never unwind the stack.** This is a language guarantee, not a temporary implementation state: panic terminates the entire process with no deferred calls and no destruction, and this will not change (`Spec22.1.1`, `Spec22.1.5`).
-Swap assignment (`Spec14.1.3`), take-and-write-back (`Spec14.1.4`), and gaps left mid-operation in containers written with `unsafe` all depend on this (`Spec22.1.6`).
+**Uncaught panics do not unwind the stack; caught panics unwind and execute `drop` in reverse order.** See `Spec22.1.1`, `Spec22.1.5`, and `Spec22.1.6` (unwind-safety obligations for `unsafe` code).
 
 ### 2.3 Relocation
 
@@ -88,7 +87,7 @@ Libraries retaining closures past the end of a call (`move` callback parameters 
 Among imported C++ types, some cannot be moved bitwise (self-referential `std::string`, `std::mutex`). They are not exceptions, but are kept out:
 non-relocatable types cannot be `move`d, cannot be container elements or type arguments, and can only be constructed in place in local variables or `Box` (`Spec11.1.6`, `Spec32.2.9`).
 
-Destroying a value nested deeper than the thread's stack can recurse (a list or tree of a type that holds `Vec`s, `Box`es or `rc.Rc`s of itself, a `Box` of an interface) relies on it too: once the stack is nearly used up, the implementation relocates the value to a queue instead of destroying it there, and the outermost destruction on that thread destroys the queued values after its own, the last queued first. Destroying a value of any depth thus takes bounded stack; shallower values are destroyed in the order of 2.2, and only those past that depth later than it says.
+Destroying a value nested deeper than the thread's stack can recurse (a list or tree of a type that holds `Vec`s, `Box`es or `shared.Ptr`s of itself, a `Box` of an interface) relies on it too: once the stack is nearly used up, the implementation relocates the value to a queue instead of destroying it there, and the outermost destruction on that thread destroys the queued values after its own, the last queued first. Destroying a value of any depth thus takes bounded stack; shallower values are destroyed in the order of 2.2, and only those past that depth later than it says.
 
 ### 2.4 `drop` Declarations
 
@@ -100,7 +99,7 @@ Destroying a value nested deeper than the thread's stack can recurse (a list or 
 - Inside the body, `x` has type `*T`, pointing to the value about to be destroyed, with all its fields still intact. After the body finishes, fields are destroyed automatically per 2.1—no manual cleanup needed.
 - The body is ordinary code: it can call methods, read and write fields, and `mem.Take` fields. It cannot return a value, and cannot let `x` escape the body (it is a borrow, `Spec15.2.4`).
 - It cannot be called directly and has no name. It is not a method and does not participate in interface satisfaction.
-- A panic inside the body is a panic (process terminates, `Spec22`).
+- A panic inside the body behaves as an ordinary panic; if it occurs during unwinding (double panic), the process terminates directly (`Spec22.1.5`).
 
 ### 2.5 Types with `drop`
 
@@ -168,7 +167,7 @@ drop (f *File) { closefd(f.fd) }  // fallback if not explicitly closed
 ### 2.7 User Types Cannot Define Code to Run on Copy
 
 - In v0.1, "copy with code" belongs exclusively to the types listed in `Spec10.1.5` and types containing them. User types have no way to attach code to copying.
-- To share the same resource across multiple places: put it in `rc.Rc[T]` (single-threaded) or `sync.Mutex[T]` (cross-thread); copying copies the handle, and `T`'s `drop` runs when the last handle is destroyed.
+- To share the same resource across multiple places: put it in `shared.Ptr[T]` (single-threaded) or `sync.Mutex[T]` (cross-thread); copying copies the handle, and `T`'s `drop` runs when the last handle is destroyed.
 - To make an independent copy: write an ordinary method `Clone() T`, visible at the call site.
 - The same applies to imported C++ classes: classes with non-trivial copy constructors are move-only, and the copy constructor is called via a synthesized `Clone()` (`Spec32.2.7`).
 
@@ -212,18 +211,7 @@ mem.Drop(move tmp)                 // early destruction: close now instead of wa
 
 ## 5. Rejected Alternatives
 
-| Alternative | Reason for rejection |
-|---|---|
-| No user destructors; always `defer x.Close()` for resources (Go, Zig) | Ownership already knows where every value ends, so forgetting to close can be eliminated; self-managed containers like `list.List` and `arena` would have to be built into the compiler without destructors (`Spec10.1.8`) |
-| Use a conventional method name for destruction (e.g., `Drop()`, `Close()`), making any type with that method destructible | Interface satisfaction is structural; a method that happens to share that name would silently change a type's copy and destruction behavior |
-| Write as an attribute: `@drop func (f *File) release()` | It would still be a callable method, callable once and then auto-executed again on scope exit |
-| Keep zero values for types with `drop` | A zero value is unconstructed, yet `drop` would run on it: a zero `File{fd: 0}` would close standard input. Requiring authors to make all-zeros harmless is an easy-to-forget convention |
-| Allow `drop` to return `error` | Destruction happens at scope exit, assignment overwrite, and container shrinkage, where there is nowhere to receive an error |
-| Make early destruction and skipping destruction dedicated statements or built-in functions | Ordinary library functions `mem.Drop` and `mem.Forget` are expressive enough without adding keywords |
-| Leave destruction timing of statement-header temporaries unspecified | Bound variables in `switch` and `range` may borrow temporaries from the operand, whereas temporaries in conditions must not outlive the branch or loop; this must be pinned down |
-| Allow user types to define code to run on copy (C++ copy constructors) | Arbitrary code could hide behind `b := a`; the reference-counting use case is already covered by `rc.Rc` and `sync.Mutex`. Opening it later does not break existing code |
-| Logically "pin" values before destruction, allowing self-referential types | All relocations are bitwise (2.3), which is the basis for container growth, `move`, and return-value optimization |
-| Unwind the stack and run destructors on panic (or leave the door open for later), or terminate only the failing piece of code | Unwinding would force every piece of `unsafe` code and every swap assignment to stay sound when interrupted mid-flight; leaving the door open would break existing `unsafe` code the moment unwinding were added. `Spec22` explains why panic terminates the process |
+See the section for Spec16 in [Spec35](35-rationale.md).
 
 ## 6. Forward Compatibility
 
@@ -235,10 +223,4 @@ Disallowed in v0.1, can be opened later without breaking existing code:
 - User-defined copy code and user-defined handle types
 - Isolated launch entry points where panic terminates only that thread (conditions in `Spec22.3`)
 
-Fixed at release: the destruction moments and order in 2.2; destruction is not guaranteed; panics do not unwind the stack; values can be relocated bitwise; `drop` runs before fields are destroyed.
-
-## 7. Implementation Gaps
-
-`drop` declarations on structs and enums (including generic structs; enums have a liveness byte after the payload, same as structs), `mem.Drop`, `mem.Forget`, deferred calls and variable destruction in the same block running in reverse declaration order (`Spec20.2.6`), types with `drop` not having C layout, having no zero value, being non-copyable, disallowing partial moves (enum payloads cannot be moved out via `switch`), and destruction on block exit, overwrite, `Vec` elements, setting `?T` to `nil`, early return, task cancellation, discarded results (`_ = mk()` and expression statements), remaining fields after partial move, and `cell.NewRefCell` are all implemented and verified. Named types whose underlying type is not a struct cannot declare `drop` (2.4; opening left to 6). Closing `os.File`, `net.Conn`, and `net.Listener` is handled by `drop` declarations in the library, while `arena` and `container/deque` are ordinary library types (`Spec10.1.8`); the compiler only handles copying and destruction by property for the handles listed in `Spec10.1.5` (`rc.Rc`, `rc.Weak`, `sync.Mutex`).
-
-There are currently no known implementation gaps.
+Fixed at release: the destruction moments and order in 2.2; destruction is not guaranteed; uncaught panics do not unwind while caught panics unwind and run `drop`; values can be relocated bitwise; `drop` runs before fields are destroyed.

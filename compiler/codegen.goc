@@ -137,6 +137,26 @@ type Codegen struct {
 	curCancel      string
 	asyncDrops     Vec[string]
 	asyncDropTypes Vec[int]
+	// Controlled panic unwinding (host targets only).
+	unwindOn        bool
+	ehLabel         string
+	ehLazy          bool // host func with no EhOrder/async: activate eh.lpad only while temp/guard/range is live
+	ehUsed          bool
+	ehSlot          string
+	ehHasDeferOrPD  bool // true if function has a defer or a drop that can panic (needs ehRetSlot)
+	skipDropZero    bool // true in return tail / eh.body where zeroing a dropped slot is dead
+	ehGuardDepth    int  // number of currently active RefCell/Mutex guards
+	ehHasRangeDrop  bool // true if a range loop with XDrop was emitted
+	ehGuards        Vec[string] // entry-block ptr slots holding active RefCell/Mutex targets
+	ehGuardKind     Vec[int]    // 1 = RefCell, 2 = Mutex, 3 = RefCell read-only
+	allStmtTemps    Vec[string]
+	allStmtTempTypes Vec[int]
+	ehLeafSlots     Vec[string]
+	ehLeafTypes     Vec[int]
+	ehRetSlot       string
+	ehRetLL         string
+	cBoundarySlot   string // non-empty in direct @export functions to hide outer Catch
+	dropPanicCache  map[int]int // tid -> 1 (nounwind), 2 (may panic), 3 (visiting)
 }
 
 // lines: line tables for the location table goc.pcln (Spec34.2),
@@ -181,6 +201,8 @@ func GenerateLLVMIR(chk *Checker, mir *const MirProgram, debug bool, lines bool)
 		curLocalIsPtr:  map[int]bool{},
 		deferSnap:      map[int]string{},
 		preIdx:         map[int]string{},
+		unwindOn:       !chk.Prog.BuildTags["none"] && !chk.Prog.BuildTags["wasm"] && !strings.HasPrefix(chk.Prog.Target, "wasm") && !strings.Contains(chk.Prog.Target, "-none"),
+		dropPanicCache: map[int]int{},
 	}
 	ir := g.emitModule()
 	ir = lowerBigAggregates(ir, chk.Prog.Target, &g.cEntries)
@@ -234,6 +256,21 @@ func (g *Codegen) emit(line string) {
 		}
 	}
 	if !g.blockClosed {
+		if g.ehLabel != "" {
+			if inv, ok := g.canUnwindCall(line); ok {
+				g.ehUsed = true
+				cont := g.nextLbl("inv.ok")
+				full := inv + " to label %" + cont + " unwind label %" + g.ehLabel
+				if g.dbg.enabled && g.dbg.curLoc >= 0 {
+					g.fnBuf.WriteString("  " + full + ", !dbg !" + strconv.Itoa(g.dbg.curLoc) + "\n")
+				} else {
+					g.fnBuf.WriteString("  " + full + "\n")
+				}
+				g.fnBuf.WriteString(cont + ":\n")
+				g.pinInsertedPtr(line)
+				return
+			}
+		}
 		if g.dbg.enabled && g.dbg.curLoc >= 0 && !strings.HasSuffix(line, "[") && line != "]" {
 			g.fnBuf.WriteString("  " + line + ", !dbg !" + strconv.Itoa(g.dbg.curLoc) + "\n")
 		} else {
@@ -400,6 +437,9 @@ func (g *Codegen) addStmtTemp(v string, t int) string {
 	g.emit("store " + llT + " " + v + ", ptr " + name)
 	g.stmtTemps = append(g.stmtTemps, name)
 	g.stmtTempTypes = append(g.stmtTempTypes, t)
+	g.allStmtTemps = append(g.allStmtTemps, name)
+	g.allStmtTempTypes = append(g.allStmtTempTypes, t)
+	g.activateEh()
 	return name
 }
 
@@ -436,6 +476,7 @@ func (g *Codegen) newFrameSlot(t int) string {
 	g.entryBuf.WriteString("  " + zs + "\n")
 	g.frameTemps = append(g.frameTemps, name)
 	g.frameTempTypes = append(g.frameTempTypes, t)
+	g.activateEh()
 	return name
 }
 
@@ -477,12 +518,15 @@ func (g *Codegen) flushStmtTemps() {
 			t := g.stmtTempTypes[i]
 			dropHelper := g.ensureDropHelper(t)
 			g.emit("call void " + dropHelper + "(ptr " + g.stmtTemps[i] + ")")
-			zs := g.zeroStore(t, g.stmtTemps[i])
-			g.emit(zs)
+			if !g.skipDropZero {
+				zs := g.zeroStore(t, g.stmtTemps[i])
+				g.emit(zs)
+			}
 		}
 	}
 	g.stmtTemps = Vec[string]{}
 	g.stmtTempTypes = Vec[int]{}
+	g.maybeDeactivateEh()
 }
 
 func (g *Codegen) newAllocaForType(tid int) string {
@@ -639,10 +683,8 @@ func (g *const Codegen) llvmType(tid int) string {
 		return g.llvmType(ti.Elem)
 	case TKRefCell:
 		return "{ i64, ptr, " + g.llvmType(ti.Elem) + " }" // Spec34.4.6: state, holder, value
-	case TKRefGuard, TKRefMutGuard, TKList, TKArena, TKRc, TKWeak, TKMutex:
+	case TKRefGuard, TKRefMutGuard, TKRc, TKWeak, TKMutex:
 		return "ptr"
-	case TKHandle:
-		return "{ i64, i64 }"
 	case TKStruct:
 		return "%T." + strconv.Itoa(u)
 	case TKEnum:
@@ -996,16 +1038,22 @@ func (g *Codegen) emitRuntimeDecls() {
 		g.buf.WriteString("declare void @llvm.coro.resume(ptr)\n")
 		g.buf.WriteString("declare void @llvm.coro.destroy(ptr)\n")
 		g.buf.WriteString("declare ptr @goc_coro_alloc(i64)\n")
-		g.buf.WriteString("declare void @goc_coro_free(ptr)\n")
-		g.buf.WriteString("declare ptr @goc_future_cx_get()\n")
+		g.buf.WriteString("declare void @goc_coro_free(ptr) nounwind\n")
+		g.buf.WriteString("declare void @goc_coro_resume(ptr)\n")
+		g.buf.WriteString("declare ptr @goc_future_cx_get() nounwind\n")
 		g.buf.WriteString("declare ptr @goc_coro_slot_alloc(i64)\n")
+	}
+	if g.unwindOn {
+		g.buf.WriteString("declare i32 @__gxx_personality_v0(...)\n")
+		g.buf.WriteString("declare i64 @goc_c_boundary_enter() nounwind\n")
+		g.buf.WriteString("declare void @goc_c_boundary_leave(i64) nounwind\n")
 	}
 	g.buf.WriteString("declare ptr @goc_alloc(" + g.iw() + ", " + g.iw() + ")\n")
 	g.buf.WriteString("declare ptr @goc_zalloc(" + g.iw() + ", " + g.iw() + ")\n")
-	g.buf.WriteString("declare void @goc_free(ptr)\n")
+	g.buf.WriteString("declare void @goc_free(ptr) nounwind\n")
 	g.buf.WriteString("declare void @goc_vec_grow(ptr, " + g.iw() + ", " + g.iw() + ", " + g.iw() + ")\n")
 	g.buf.WriteString("declare void @goc_vec_append_n(ptr, " + g.iw() + ", " + g.iw() + ", ptr, " + g.iw() + ")\n")
-	g.buf.WriteString("declare i32 @goc_utf8_decode(ptr, " + g.iw() + ", " + g.iw() + ", ptr)\n")
+	g.buf.WriteString("declare i32 @goc_utf8_decode(ptr, " + g.iw() + ", " + g.iw() + ", ptr) nounwind\n")
 	g.buf.WriteString("declare void @goc_vec_make(ptr, " + g.iw() + ", " + g.iw() + ", " + g.iw() + ", " + g.iw() + ")\n")
 	// nomerge: two panic sites must never become one call with no position
 	// (LLVM folds identical calls and merges their locations), or a report
@@ -1019,10 +1067,10 @@ func (g *Codegen) emitRuntimeDecls() {
 	g.buf.WriteString("declare void @goc_refcell_fail(ptr, ptr) noreturn cold noinline nomerge\n")
 	// @track_caller (Spec34.7): a failure names the call site; errors
 	// remember where they were made.
-	g.buf.WriteString("declare void @goc_set_caller(ptr)\n")
+	g.buf.WriteString("declare void @goc_set_caller(ptr) nounwind\n")
 	g.buf.WriteString("declare void @goc_panic_err(" + g.iw() + ") noreturn nomerge\n")
-	g.buf.WriteString("declare void @goc_err_set_loc(" + g.iw() + ", ptr)\n")
-	g.buf.WriteString("declare void @goc_err_set_wrapped(" + g.iw() + ", " + g.iw() + ")\n")
+	g.buf.WriteString("declare void @goc_err_set_loc(" + g.iw() + ", ptr) nounwind\n")
+	g.buf.WriteString("declare void @goc_err_set_wrapped(" + g.iw() + ", " + g.iw() + ") nounwind\n")
 	// The same checks with the values they saw (Spec34.4.5).
 	g.buf.WriteString("declare void @goc_bounds_fail_v(" + g.iw() + ", " + g.iw() + ", ptr, ptr) noreturn cold noinline nomerge\n")
 	g.buf.WriteString("declare void @goc_slice_fail_v(" + g.iw() + ", " + g.iw() + ", " + g.iw() + ", ptr, ptr) noreturn cold noinline nomerge\n")
@@ -1031,16 +1079,16 @@ func (g *Codegen) emitRuntimeDecls() {
 	g.buf.WriteString("declare void @goc_str_from_bytes(ptr, " + g.iw() + ", ptr)\n")
 	g.buf.WriteString("declare ptr @goc_cstr_from_str(ptr)\n")
 	g.buf.WriteString("declare void @goc_cstr_check(ptr, " + g.iw() + ")\n")
-	g.buf.WriteString("declare void @goc_cstr_free(ptr)\n")
+	g.buf.WriteString("declare void @goc_cstr_free(ptr) nounwind\n")
 	g.buf.WriteString("declare void @goc_str_from_cstr(ptr, ptr)\n")
-	g.buf.WriteString("declare void @goc_str_retain(ptr)\n")
+	g.buf.WriteString("declare void @goc_str_retain(ptr) nounwind\n")
 	g.buf.WriteString("declare ptr @goc_closure_new(" + g.iw() + ", " + g.iw() + ", ptr)\n")
-	g.buf.WriteString("declare void @goc_closure_retain(ptr)\n")
+	g.buf.WriteString("declare void @goc_closure_retain(ptr) nounwind\n")
 	g.buf.WriteString("declare void @goc_closure_release(ptr)\n")
-	g.buf.WriteString("declare void @goc_str_release(ptr)\n")
+	g.buf.WriteString("declare void @goc_str_release(ptr) nounwind\n")
 	g.buf.WriteString("declare void @goc_str_concat(ptr, ptr, ptr)\n")
-	g.buf.WriteString("declare i1 @goc_str_eq(ptr, ptr)\n")
-	g.buf.WriteString("declare i64 @goc_str_cmp(ptr, ptr)\n")
+	g.buf.WriteString("declare i1 @goc_str_eq(ptr, ptr) nounwind\n")
+	g.buf.WriteString("declare i64 @goc_str_cmp(ptr, ptr) nounwind\n")
 	g.buf.WriteString("declare void @goc_str_slice(ptr, " + g.iw() + ", " + g.iw() + ", ptr)\n")
 	g.buf.WriteString("declare void @goc_str_from_rune(i64, ptr)\n")
 	g.buf.WriteString("declare void @goc_str_from_runes(ptr, " + g.iw() + ", ptr)\n")
@@ -1049,16 +1097,16 @@ func (g *Codegen) emitRuntimeDecls() {
 	g.buf.WriteString("declare " + g.iw() + " @goc_err_new_wrapped(ptr, " + g.iw() + ")\n")
 	g.buf.WriteString("declare " + g.iw() + " @goc_err_new_custom(i64, ptr, ptr, i64, ptr)\n")
 	g.buf.WriteString("declare " + g.iw() + " @goc_err_new_custom_aligned(i64, ptr, ptr, i64, i64, ptr)\n")
-	g.buf.WriteString("declare void @goc_err_retain(" + g.iw() + ")\n")
+	g.buf.WriteString("declare void @goc_err_retain(" + g.iw() + ") nounwind\n")
 	g.buf.WriteString("declare void @goc_err_release(" + g.iw() + ")\n")
 	// Inline checks around the counted handles' runtime calls: a static
 	// string (no owner), a nil or static error needs no call.
-	g.buf.WriteString("define internal void @goc_str_retain_i(ptr %s) alwaysinline {\n  %o = load ptr, ptr %s\n  %z = icmp eq ptr %o, null\n  br i1 %z, label %done, label %call\ncall:\n  call void @goc_str_retain(ptr %s)\n  br label %done\ndone:\n  ret void\n}\n")
-	g.buf.WriteString("define internal void @goc_str_release_i(ptr %s) alwaysinline {\n  %o = load ptr, ptr %s\n  %z = icmp eq ptr %o, null\n  br i1 %z, label %done, label %call\ncall:\n  call void @goc_str_release(ptr %s)\n  br label %done\ndone:\n  ret void\n}\n")
-	g.buf.WriteString(strings.ReplaceAll("define internal void @goc_err_retain_i(IW %e) alwaysinline {\n  %b = and IW %e, 1\n  %n = icmp eq IW %e, 0\n  %s = icmp ne IW %b, 0\n  %k = or i1 %n, %s\n  br i1 %k, label %done, label %call\ncall:\n  call void @goc_err_retain(IW %e)\n  br label %done\ndone:\n  ret void\n}\n", "IW", g.iw()))
-	g.buf.WriteString(strings.ReplaceAll("define internal void @goc_err_release_i(IW %e) alwaysinline {\n  %b = and IW %e, 1\n  %n = icmp eq IW %e, 0\n  %s = icmp ne IW %b, 0\n  %k = or i1 %n, %s\n  br i1 %k, label %done, label %call\ncall:\n  call void @goc_err_release(IW %e)\n  br label %done\ndone:\n  ret void\n}\n", "IW", g.iw()))
-	g.buf.WriteString("declare void @goc_err_message(" + g.iw() + ", ptr)\n")
-	g.buf.WriteString("declare " + g.iw() + " @goc_err_unwrap(" + g.iw() + ")\n")
+	g.buf.WriteString("define internal void @goc_str_retain_i(ptr %s) alwaysinline nounwind {\n  %o = load ptr, ptr %s\n  %z = icmp eq ptr %o, null\n  br i1 %z, label %done, label %call\ncall:\n  call void @goc_str_retain(ptr %s)\n  br label %done\ndone:\n  ret void\n}\n")
+	g.buf.WriteString("define internal void @goc_str_release_i(ptr %s) alwaysinline nounwind {\n  %o = load ptr, ptr %s\n  %z = icmp eq ptr %o, null\n  br i1 %z, label %done, label %call\ncall:\n  call void @goc_str_release(ptr %s)\n  br label %done\ndone:\n  ret void\n}\n")
+	g.buf.WriteString(strings.ReplaceAll("define internal void @goc_err_retain_i(IW %e) alwaysinline nounwind {\n  %b = and IW %e, 1\n  %n = icmp eq IW %e, 0\n  %s = icmp ne IW %b, 0\n  %k = or i1 %n, %s\n  br i1 %k, label %done, label %call\ncall:\n  call void @goc_err_retain(IW %e)\n  br label %done\ndone:\n  ret void\n}\n", "IW", g.iw()))
+	g.buf.WriteString(strings.ReplaceAll("define internal void @goc_err_release_i(IW %e) alwaysinline nounwind {\n  %b = and IW %e, 1\n  %n = icmp eq IW %e, 0\n  %s = icmp ne IW %b, 0\n  %k = or i1 %n, %s\n  br i1 %k, label %done, label %call\ncall:\n  call void @goc_err_release(IW %e)\n  br label %done\ndone:\n  ret void\n}\n", "IW", g.iw()))
+	g.buf.WriteString("declare void @goc_err_message(" + g.iw() + ", ptr) nounwind\n")
+	g.buf.WriteString("declare " + g.iw() + " @goc_err_unwrap(" + g.iw() + ") nounwind\n")
 	g.buf.WriteString("declare i1 @goc_err_is(" + g.iw() + ", " + g.iw() + ")\n")
 	g.buf.WriteString("declare ptr @goc_err_as(" + g.iw() + ", i64)\n")
 	g.buf.WriteString("declare ptr @goc_map_get(ptr, ptr, ptr)\n")
@@ -1152,13 +1200,6 @@ func (g *Codegen) emitRuntimeDecls() {
 	g.buf.WriteString("declare i64 @goc_atomic_i64_add(ptr, i64)\n")
 	g.buf.WriteString("declare i64 @goc_atomic_i64_swap(ptr, i64)\n")
 	g.buf.WriteString("declare i1 @goc_atomic_i64_cas(ptr, i64, i64)\n")
-	g.buf.WriteString("declare void @goc_list_push_back(ptr, ptr, " + g.iw() + ")\n")
-	g.buf.WriteString("declare void @goc_list_push_front(ptr, ptr, " + g.iw() + ")\n")
-	g.buf.WriteString("declare i1 @goc_list_pop_front(ptr, ptr, " + g.iw() + ")\n")
-	g.buf.WriteString("declare i1 @goc_list_pop_back(ptr, ptr, " + g.iw() + ")\n")
-	g.buf.WriteString("declare ptr @goc_list_at(ptr, " + g.iw() + ", " + g.iw() + ")\n")
-	g.buf.WriteString("declare " + g.iw() + " @goc_list_len(ptr)\n")
-	g.buf.WriteString("declare void @goc_list_drop(ptr, " + g.iw() + ", ptr)\n")
 	g.buf.WriteString("declare ptr @goc_rc_new(ptr, " + g.iw() + ", ptr)\n")
 	g.buf.WriteString("declare void @goc_rc_retain(ptr)\n")
 	g.buf.WriteString("declare void @goc_rc_release(ptr)\n")
@@ -1567,10 +1608,188 @@ func (g *const Codegen) hasAsyncFuncs() bool {
 	return false
 }
 
+// dropCanPanic reports whether dropping a value of type tid can ever panic
+// (e.g. contains a user-defined drop, dynamic interface/closure box, or C++
+// destructor). Plain strings, errors, Vecs/maps/Boxes of non-panicking types,
+// and RefCell guards never panic on drop and stay nounwind plain calls.
+func (g *Codegen) dropCanPanic(tid int) bool {
+	if tid <= TInvalid || tid >= len(g.chk.TP.Types) {
+		return false
+	}
+	if !g.chk.TP.Types[tid].NeedsDrop {
+		return false
+	}
+	if c, ok := g.dropPanicCache[tid]; ok {
+		return c == 2
+	}
+	g.dropPanicCache[tid] = 3 // visiting (breaks recursive type cycles)
+	u := g.chk.TP.Underlying(tid)
+	res := false
+	if u == TString || u == TError {
+		res = false
+	} else {
+		switch g.chk.TP.Types[u].Kind {
+		case TKRefGuard, TKRefMutGuard:
+			res = false
+		case TKFunc:
+			res = true
+		case TKOpaque:
+			res = g.chk.TP.Types[u].Name != "Cpp.goc.CStrs"
+		case TKBox:
+			ek := g.chk.TP.Types[g.chk.TP.Underlying(g.chk.TP.Types[u].Elem)].Kind
+			if ek == TKIface || ek == TKFunc {
+				res = true
+			} else {
+				res = g.dropCanPanic(g.chk.TP.Types[u].Elem)
+			}
+		case TKVec, TKCell, TKRefCell, TKOpt, TKArray, TKRc, TKWeak, TKMutex:
+			res = g.dropCanPanic(g.chk.TP.Types[u].Elem)
+		case TKMap:
+			res = g.dropCanPanic(g.chk.TP.Types[u].Key) || g.dropCanPanic(g.chk.TP.Types[u].Elem)
+		case TKStruct:
+			if g.chk.TP.Types[u].UserDrop {
+				res = true
+			} else {
+				for i := 0; i < len(g.chk.TP.Types[u].Fields); i++ {
+					if g.dropCanPanic(g.chk.TP.Types[u].Fields[i].Type) {
+						res = true
+						break
+					}
+				}
+			}
+		case TKEnum:
+			if g.chk.TP.Types[u].UserDrop {
+				res = true
+			} else {
+				for i := 0; i < len(g.chk.TP.Types[u].Variants); i++ {
+					if g.dropCanPanic(g.chk.TP.Types[u].Variants[i].Payload) {
+						res = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if res {
+		g.dropPanicCache[tid] = 2
+	} else {
+		g.dropPanicCache[tid] = 1
+	}
+	return res
+}
+
+func (g *Codegen) activateEh() {
+	if g.ehLazy && !g.skipDropZero {
+		g.ehLabel = "eh.lpad"
+	}
+}
+
+func (g *Codegen) maybeDeactivateEh() {
+	if g.ehLazy && len(g.stmtTemps) == 0 && g.ehGuardDepth == 0 && len(g.frameTemps) == 0 && !g.ehHasRangeDrop && len(g.ehLeafSlots) == 0 {
+		g.ehLabel = ""
+	}
+}
+
+// canUnwindCall rewrites a `call` instruction line into an `invoke` prefix
+// when the callee may panic/unwind. LLVM intrinsics, inline asm, nounwind
+// calls, non-panicking drop/retain helpers, and trivial non-panicking
+// runtime helpers stay plain `call`.
+func (g *Codegen) canUnwindCall(line string) (string, bool) {
+	prefix := ""
+	rest := ""
+	if strings.HasPrefix(line, "call ") {
+		rest = line[5:]
+	} else if idx := strings.Index(line, " = call "); idx > 0 {
+		prefix = line[:idx+3]
+		rest = line[idx+8:]
+	} else {
+		return "", false
+	}
+	if strings.HasPrefix(rest, "void asm ") || strings.Contains(rest, " asm ") {
+		return "", false
+	}
+	if strings.Contains(rest, "@llvm.") || strings.Contains(rest, "nounwind") {
+		return "", false
+	}
+	// Non-panicking drop and retain helpers never unwind.
+	if di := strings.Index(rest, "@goc_drop_"); di >= 0 {
+		numStart := di + 10
+		numEnd := numStart
+		for numEnd < len(rest) && rest[numEnd] >= '0' && rest[numEnd] <= '9' {
+			numEnd++
+		}
+		if numEnd > numStart && numEnd < len(rest) && rest[numEnd] == '(' {
+			if tid, err := strconv.Atoi(rest[numStart:numEnd]); err == nil && !g.dropCanPanic(tid) {
+				return "", false
+			}
+		}
+	}
+	if strings.Contains(rest, "@goc_retain_") {
+		return "", false
+	}
+	if strings.Contains(rest, "@goc_free(") ||
+		strings.Contains(rest, "@goc_coro_free(") ||
+		strings.Contains(rest, "@goc_str_release_i(") ||
+		strings.Contains(rest, "@goc_str_retain_i(") ||
+		strings.Contains(rest, "@goc_str_release(") ||
+		strings.Contains(rest, "@goc_str_retain(") ||
+		strings.Contains(rest, "@goc_str_eq(") ||
+		strings.Contains(rest, "@goc_str_cmp(") ||
+		strings.Contains(rest, "@goc_utf8_decode(") ||
+		strings.Contains(rest, "@goc_cstr_free(") ||
+		strings.Contains(rest, "@goc_err_release_i(") ||
+		strings.Contains(rest, "@goc_err_retain_i(") ||
+		strings.Contains(rest, "@goc_err_retain(") ||
+		strings.Contains(rest, "@goc_err_set_loc(") ||
+		strings.Contains(rest, "@goc_err_set_wrapped(") ||
+		strings.Contains(rest, "@goc_err_message(") ||
+		strings.Contains(rest, "@goc_err_unwrap(") ||
+		strings.Contains(rest, "@goc_err_also(") ||
+		strings.Contains(rest, "@goc_closure_retain(") ||
+		strings.Contains(rest, "@goc_rc_retain(") ||
+		strings.Contains(rest, "@goc_weak_retain(") ||
+		strings.Contains(rest, "@goc_weak_release(") ||
+		strings.Contains(rest, "@goc_mutex_retain(") ||
+		strings.Contains(rest, "@goc_mutex_unlock(") ||
+		strings.Contains(rest, "@goc_set_caller(") ||
+		strings.Contains(rest, "@goc_future_cx_get(") ||
+		strings.Contains(rest, "@goc_c_boundary_enter(") ||
+		strings.Contains(rest, "@goc_c_boundary_leave(") ||
+		strings.Contains(rest, "@goc_json_read_") {
+		return "", false
+	}
+	return prefix + "invoke " + rest, true
+}
+
+func (g *Codegen) ensureEhSlot() string {
+	if g.ehSlot == "" {
+		g.ehSlot = "%eh.slot"
+		g.entryBuf.WriteString("  %eh.slot = alloca { ptr, i32 }\n")
+	}
+	return g.ehSlot
+}
+
+// addEhGuard allocates a zeroed entry-block ptr slot for an active
+// RefCell.With (kind 1), Mutex.With (kind 2) or RefCell.WithRO (kind 3) guard.
+func (g *Codegen) addEhGuard(kind int) string {
+	slot := g.nextTmp()
+	g.entryBuf.WriteString("  " + slot + " = alloca ptr\n  store ptr null, ptr " + slot + "\n")
+	g.ehGuards = append(g.ehGuards, slot)
+	g.ehGuardKind = append(g.ehGuardKind, kind)
+	g.ehGuardDepth++
+	g.activateEh()
+	return slot
+}
+
 // emitRet returns v (of LLVM type retLL) from the current function. An
 // async function stores it in its result slot and goes to its final
 // suspension point (34).
 func (g *Codegen) emitRet(retLL string, v string) {
+	if g.cBoundarySlot != "" {
+		prev := g.nextTmp()
+		g.emit(prev + " = load i64, ptr " + g.cBoundarySlot)
+		g.emit("call void @goc_c_boundary_leave(i64 " + prev + ")")
+	}
 	if g.curFunc >= 0 && g.chk.Funcs[g.curFunc].IsAsync {
 		if retLL != "void" {
 			g.emit("store " + retLL + " " + v + ", ptr %arg.ret")
@@ -1612,6 +1831,23 @@ func (g *Codegen) emitFunc(fid int, clID int) {
 	g.curCancel = ""
 	g.asyncDrops = Vec[string]{}
 	g.asyncDropTypes = Vec[int]{}
+	g.ehLabel = ""
+	g.ehLazy = false
+	g.ehUsed = false
+	g.ehSlot = ""
+	g.ehHasDeferOrPD = false
+	g.skipDropZero = false
+	g.ehGuardDepth = 0
+	g.ehHasRangeDrop = false
+	g.ehGuards = Vec[string]{}
+	g.ehGuardKind = Vec[int]{}
+	g.allStmtTemps = Vec[string]{}
+	g.allStmtTempTypes = Vec[int]{}
+	g.ehLeafSlots = Vec[string]{}
+	g.ehLeafTypes = Vec[int]{}
+	g.ehRetSlot = ""
+	g.ehRetLL = ""
+	g.cBoundarySlot = ""
 	isAsync := g.chk.Funcs[fid].IsAsync
 
 	spID := g.beginDebugFunc(fid)
@@ -1638,6 +1874,11 @@ func (g *Codegen) emitFunc(fid int, clID int) {
 		g.fnBuf.WriteString("coro.begin:\n")
 		g.fnBuf.WriteString("  %coro.mem = phi ptr [ null, %entry ], [ %coro.dyn, %coro.alloc ]\n")
 		g.fnBuf.WriteString("  %coro.h = call ptr @llvm.coro.begin(token %coro.id, ptr %coro.mem)\n")
+		// Record whether this frame was dynamically allocated (true) or elided
+		// into the caller's frame by CoroAnnotationElide (false), so shared
+		// .resume unwind cleanup only frees heap-allocated frames.
+		g.entryBuf.WriteString("  %coro.is_heap = alloca i1\n")
+		g.fnBuf.WriteString("  store i1 %coro.need, ptr %coro.is_heap\n")
 		// Not suspended anywhere yet (a task before its first poll).
 		g.fnBuf.WriteString("  store { ptr, ptr } zeroinitializer, ptr %goc.prom\n")
 	}
@@ -1736,10 +1977,11 @@ func (g *Codegen) emitFunc(fid int, clID int) {
 		hdr.WriteString(" section \"" + g.sectionName(g.chk.Funcs[fid].Section, true) + "\"")
 		g.usedSyms = append(g.usedSyms, "@"+g.chk.Funcs[fid].LinkName)
 	}
+	var hdrTail strings.Builder
 	if spID >= 0 {
-		hdr.WriteString(" !dbg !" + strconv.Itoa(spID))
+		hdrTail.WriteString(" !dbg !" + strconv.Itoa(spID))
 	}
-	hdr.WriteString(" {\nentry:\n")
+	hdrTail.WriteString(" {\nentry:\n")
 
 	// Emit debug local declarations for parameters
 	if spID >= 0 {
@@ -1833,6 +2075,14 @@ func (g *Codegen) emitFunc(fid int, clID int) {
 		}
 	}
 
+	// Direct @export functions hide outer Catch frames so panics cannot
+	// unwind across C/C++ callers.
+	if g.unwindOn && g.chk.Funcs[fid].ExportSym != "" && !isAsync {
+		g.cBoundarySlot = "%cb.prev.slot"
+		g.entryBuf.WriteString("  %cb.prev.slot = alloca i64\n")
+		g.fnBuf.WriteString("  %cb.prev.v = call i64 @goc_c_boundary_enter()\n  store i64 %cb.prev.v, ptr %cb.prev.slot\n")
+	}
+
 	if isAsync {
 		// A task suspends before its body; cancelled there, it runs the
 		// root scope's cleanup (its owned parameters, 34 AO8).
@@ -1847,13 +2097,42 @@ func (g *Codegen) emitFunc(fid int, clID int) {
 		g.fnBuf.WriteString("coro.body:\n")
 	}
 
+	if g.unwindOn && !g.chk.Funcs[fid].IsInterrupt {
+		for i := 0; i < len(g.curBody.EhOrder); i++ {
+			ms := g.curBody.EhOrder[i]
+			if ms.Kind == MirRunDefer {
+				g.ehHasDeferOrPD = true
+				break
+			}
+			if ms.Kind == MirDropLocal && ms.SID >= 0 && ms.SID < len(sum.Locals) && !g.isBorrowView(ms.SID) {
+				if g.dropCanPanic(sum.Locals[ms.SID].Type) {
+					g.ehHasDeferOrPD = true
+					break
+				}
+			}
+		}
+		if isAsync || len(g.curBody.EhOrder) > 0 {
+			g.ehLabel = "eh.lpad"
+		} else {
+			g.ehLazy = true
+		}
+	}
+
 	// Code generation now consumes the explicit MIR CFG: labels, statements,
 	// branches and scope-exit cleanup all come from compiler/mir.goc.
 	g.emitMirBody()
 
+	g.ehLabel = ""
+	g.ehLazy = false
+	g.skipDropZero = false
 	if isAsync {
 		g.emitAsyncEpilogue()
 	}
+	if g.ehUsed {
+		g.emitEhCleanup(isAsync)
+		hdr.WriteString(" personality ptr @__gxx_personality_v0")
+	}
+	hdr.WriteString(hdrTail.String())
 
 	body := g.withFrameDrops(g.fnBuf.String())
 	g.buf.WriteString(hdr.String())
@@ -1919,6 +2198,161 @@ func (g *Codegen) emitAsyncEpilogue() {
 	g.fnBuf.WriteString("  ret ptr %coro.h\n")
 }
 
+// emitEhCleanup emits the shared unwind landing pad (eh.lpad -> eh.body)
+// for the current function. Every slot is entry-block zero-initialized and
+// every drop helper is zero-idempotent, so eh.body runs active RefCell/Mutex
+// guards, leaf slots, statement temporaries, locals/defers in reverse
+// declaration order, range/frame temporaries, and (for async) coroutine
+// teardown before resuming propagation.
+func (g *Codegen) emitEhCleanup(isAsync bool) {
+	ehSlot := g.ensureEhSlot()
+	g.ehLabel = ""
+	g.ehLazy = false
+	g.skipDropZero = true
+	g.blockClosed = false
+	if g.dbg.enabled && g.dbg.curSP >= 0 && g.dbg.curLoc < 0 {
+		line := 1
+		if g.chk.Funcs[g.curFunc].DeclID != NoNode {
+			line = g.chk.Prog.Tree.Decls[g.chk.Funcs[g.curFunc].DeclID].Span.Line
+			if line < 1 {
+				line = 1
+			}
+		}
+		g.dbg.curLoc = g.makeDebugLoc(line, 1)
+	}
+	g.fnBuf.WriteString("eh.lpad:\n")
+	g.fnBuf.WriteString("  %eh.val = landingpad { ptr, i32 }\n          cleanup\n")
+	g.fnBuf.WriteString("  store { ptr, i32 } %eh.val, ptr " + ehSlot + "\n")
+	g.fnBuf.WriteString("  br label %eh.body\n")
+	g.fnBuf.WriteString("eh.body:\n")
+
+	// 1. Release active RefCell.With / Mutex.With guards first so later
+	//    defers or drops can access them without deadlocking.
+	for i := len(g.ehGuards) - 1; i >= 0; i-- {
+		gs := g.ehGuards[i]
+		kind := g.ehGuardKind[i]
+		p := g.nextTmp()
+		nz := g.nextTmp()
+		relBB := g.nextLbl("eh.guard.rel")
+		doneBB := g.nextLbl("eh.guard.done")
+		g.emit(p + " = load ptr, ptr " + gs)
+		g.emit(nz + " = icmp ne ptr " + p + ", null")
+		g.emit("br i1 " + nz + ", label %" + relBB + ", label %" + doneBB)
+		g.blockClosed = true
+		g.emitLabel(relBB)
+		g.emit("store ptr null, ptr " + gs)
+		if kind == 1 {
+			g.emit("store i64 0, ptr " + p)
+		} else if kind == 2 {
+			g.emit("call void @goc_mutex_unlock(ptr " + p + ")")
+		} else {
+			n := g.nextTmp()
+			m := g.nextTmp()
+			g.emit(n + " = load i64, ptr " + p)
+			g.emit(m + " = sub i64 " + n + ", 1")
+			g.emit("store i64 " + m + ", ptr " + p)
+		}
+		g.emit("br label %" + doneBB)
+		g.blockClosed = true
+		g.emitLabel(doneBB)
+	}
+
+	// 2. Drop any active async leaf slot.
+	for i := len(g.ehLeafSlots) - 1; i >= 0; i-- {
+		g.emitDropSlot(g.ehLeafSlots[i], g.ehLeafTypes[i])
+	}
+
+	// 3. Drop any unflushed statement temporaries (flushed ones are zeroed).
+	for i := len(g.allStmtTemps) - 1; i >= 0; i-- {
+		t := g.allStmtTempTypes[i]
+		dropHelper := g.ensureDropHelper(t)
+		g.emit("call void " + dropHelper + "(ptr " + g.allStmtTemps[i] + ")")
+	}
+
+	// 4. Drop any prepared non-named return value if unwinding during defer.
+	if g.ehRetSlot != "" {
+		nR := len(g.chk.Funcs[g.curFunc].ResultTypes)
+		if nR == 1 {
+			rt0 := g.chk.Funcs[g.curFunc].ResultTypes[0]
+			if g.chk.TP.Types[rt0].NeedsDrop {
+				g.emitDropSlot(g.ehRetSlot, rt0)
+			}
+		} else {
+			for i := nR - 1; i >= 0; i-- {
+				rti := g.chk.Funcs[g.curFunc].ResultTypes[i]
+				if g.chk.TP.Types[rti].NeedsDrop {
+					fp := g.nextTmp()
+					g.emit(fp + " = getelementptr " + g.ehRetLL + ", ptr " + g.ehRetSlot + ", i32 0, i32 " + strconv.Itoa(i))
+					g.emitDropSlot(fp, rti)
+				}
+			}
+		}
+	}
+
+	// 5. Run registered defers and drop owned locals in reverse declaration order.
+	for i := len(g.curBody.EhOrder) - 1; i >= 0; i-- {
+		ms := g.curBody.EhOrder[i]
+		if ms.Kind == MirDropLocal {
+			g.emitDropLocal(ms.SID)
+		} else if ms.Kind == MirRunDefer {
+			g.emitRunDefer(ms.SID)
+		}
+	}
+
+	// 6. Drop any range-loop temporary container and frame temporaries.
+	for i := len(g.rangeStates) - 1; i >= 0; i-- {
+		rs := g.rangeStates[i]
+		if rs.XDrop != "" {
+			g.emitDropSlot(rs.XDrop, rs.XDropT)
+		}
+	}
+	g.dropFrameTemps()
+
+	// 7. For async functions, drop lazy owned parameter copies, free this
+	//    coroutine's own frame, and mark the unwind end of the coroutine.
+	if isAsync {
+		if len(g.asyncDrops) > 0 {
+			ehOwned := g.nextLbl("eh.coro.owned")
+			ehDealloc := g.nextLbl("eh.coro.dealloc")
+			g.emit("br i1 %arg.lazy, label %" + ehOwned + ", label %" + ehDealloc)
+			g.blockClosed = true
+			g.emitLabel(ehOwned)
+			for i := len(g.asyncDrops) - 1; i >= 0; i-- {
+				h := g.ensureDropHelper(g.asyncDropTypes[i])
+				g.emit("call void " + h + "(ptr " + g.asyncDrops[i] + ")")
+			}
+			g.emit("br label %" + ehDealloc)
+			g.blockClosed = true
+			g.emitLabel(ehDealloc)
+		}
+		isHeap := g.nextTmp()
+		ehFree := g.nextLbl("eh.coro.free")
+		ehEnd := g.nextLbl("eh.coro.end")
+		g.emit(isHeap + " = load i1, ptr %coro.is_heap")
+		g.emit("br i1 " + isHeap + ", label %" + ehFree + ", label %" + ehEnd)
+		g.blockClosed = true
+		g.emitLabel(ehFree)
+		fm := g.nextTmp()
+		g.emit(fm + " = call ptr @llvm.coro.free(token %coro.id, ptr %coro.h)")
+		g.emit("call void @goc_coro_free(ptr " + fm + ")")
+		g.emit("br label %" + ehEnd)
+		g.blockClosed = true
+		g.emitLabel(ehEnd)
+		g.emit("call void @llvm.coro.end(ptr %coro.h, i1 true, token none)")
+	}
+
+	if g.cBoundarySlot != "" {
+		prev := g.nextTmp()
+		g.emit(prev + " = load i64, ptr " + g.cBoundarySlot)
+		g.emit("call void @goc_c_boundary_leave(i64 " + prev + ")")
+	}
+
+	res := g.nextTmp()
+	g.emit(res + " = load { ptr, i32 }, ptr " + ehSlot)
+	g.emit("resume { ptr, i32 } " + res)
+	g.blockClosed = true
+}
+
 // cancelLabel is where an await in the current block goes when the task
 // is cancelled there (34 AO7). Without one (an await MIR gave no cancel
 // block) the frame is freed without running the cleanup: a leak, not an
@@ -1974,9 +2408,35 @@ func (g *Codegen) emitAwaitHandle(h string, onCancel Vec[string]) {
 	g.emit("switch i8 " + s + ", label %coro.ret [ i8 0, label %" + res + " i8 1, label %" + cnl + " ], !prof !999999001")
 	g.blockClosed = true
 	g.emitLabel(res)
-	g.emit("call void @llvm.coro.resume(ptr " + h + ")")
-	g.emit("br label %" + loop)
-	g.blockClosed = true
+	if g.ehLabel != "" {
+		g.ehUsed = true
+		ehSlot := g.ensureEhSlot()
+		awEh := g.nextLbl("aw.eh")
+		if g.dbg.enabled && g.dbg.curLoc >= 0 {
+			g.fnBuf.WriteString("  invoke void @goc_coro_resume(ptr " + h + ") to label %" + loop + " unwind label %" + awEh + ", !dbg !" + strconv.Itoa(g.dbg.curLoc) + "\n")
+		} else {
+			g.fnBuf.WriteString("  invoke void @goc_coro_resume(ptr " + h + ") to label %" + loop + " unwind label %" + awEh + "\n")
+		}
+		g.blockClosed = true
+		savedEh := g.ehLabel
+		g.ehLabel = ""
+		g.emitLabel(awEh)
+		ehv := g.nextTmp()
+		g.fnBuf.WriteString("  " + ehv + " = landingpad { ptr, i32 }\n          cleanup\n")
+		g.emit("store { ptr, i32 } " + ehv + ", ptr " + ehSlot)
+		// Child h already freed itself on unwind; run onCancel and frame cleanup.
+		for _, line := range onCancel {
+			g.emit(line)
+		}
+		g.emitCancelTemps()
+		g.emit("br label %eh.body")
+		g.blockClosed = true
+		g.ehLabel = savedEh
+	} else {
+		g.emit("call void @llvm.coro.resume(ptr " + h + ")")
+		g.emit("br label %" + loop)
+		g.blockClosed = true
+	}
 	g.emitLabel(cnl)
 	g.emit("call void @llvm.coro.destroy(ptr " + h + ")")
 	for _, line := range onCancel {
@@ -2001,6 +2461,12 @@ func (g *Codegen) emitAwaitLeaf(eid int) (string, int) {
 	lv := g.emitExpr(x, leafT)
 	leafLL := g.llvmType(leafT)
 	slot := g.newAlloca(leafLL)
+	if g.chk.TP.Types[leafT].NeedsDrop {
+		zs := g.zeroStore(leafT, slot)
+		g.entryBuf.WriteString("  " + zs + "\n")
+		g.ehLeafSlots = append(g.ehLeafSlots, slot)
+		g.ehLeafTypes = append(g.ehLeafTypes, leafT)
+	}
 	g.emit("store " + leafLL + " " + lv + ", ptr " + slot)
 	pollT := g.chk.Funcs[pollFn].ResultTypes[0]
 	pollLL := g.llvmType(pollT)
@@ -2034,6 +2500,8 @@ func (g *Codegen) emitAwaitLeaf(eid int) (string, int) {
 	if g.chk.TP.Types[leafT].NeedsDrop {
 		dropHelper2 := g.ensureDropHelper(leafT)
 		g.emit("call void " + dropHelper2 + "(ptr " + slot + ")")
+		zs := g.zeroStore(leafT, slot)
+		g.emit(zs)
 	}
 	g.emitCancelTemps()
 	g.emit("br label %" + g.cancelLabel())
@@ -2042,6 +2510,8 @@ func (g *Codegen) emitAwaitLeaf(eid int) (string, int) {
 	if g.chk.TP.Types[leafT].NeedsDrop {
 		dropHelper := g.ensureDropHelper(leafT)
 		g.emit("call void " + dropHelper + "(ptr " + slot + ")")
+		zs := g.zeroStore(leafT, slot)
+		g.emit(zs)
 	}
 	rLL := g.llvmType(rT)
 	if rLL == "void" || rT == TVoid {
@@ -2095,9 +2565,10 @@ func (g *const Codegen) deferArgs(eid int) Vec[int] {
 // pass keeps them unchanged until then.
 func (g *Codegen) snapshotDeferArgs(eid int) {
 	// The cleanup at scope exit runs this call only if the defer statement
-	// ran: a goto can jump past it (to a label later in the same block).
+	// ran: a goto can jump past it (to a label later in the same block), and
+	// arming happens after all argument expressions finish so a panic while
+	// evaluating an argument does not run a half-initialized defer.
 	deferArmedSlot := g.deferArmedSlot(eid)
-	g.emit("store i1 1, ptr " + deferArmedSlot)
 	for _, a := range g.deferArgs(eid) {
 		ak := g.chk.Prog.Tree.Exprs[a].Kind
 		if ak == ExIntLit || ak == ExFloatLit || ak == ExStringLit || ak == ExRuneLit || ak == ExFuncLit {
@@ -2124,9 +2595,12 @@ func (g *Codegen) snapshotDeferArgs(eid int) {
 		// which emitRunDefer drops after the call.
 		v := g.emitExpr(a, at)
 		slot := g.newAllocaForType(at)
+		zs := g.zeroStore(at, slot)
+		g.entryBuf.WriteString("  " + zs + "\n")
 		g.emit("store " + llT + " " + v + ", ptr " + slot)
 		g.deferSnap[a] = slot
 	}
+	g.emit("store i1 1, ptr " + deferArmedSlot)
 }
 
 // packageInitOrder lists the package IDs so that each comes after the
@@ -2337,7 +2811,7 @@ func (g *Codegen) dropEdges(tid int) Vec[int] {
 	var out Vec[int]
 	u := g.chk.TP.Underlying(tid)
 	k := g.chk.TP.Types[u].Kind
-	if k == TKVec || k == TKList || k == TKCell || k == TKRefCell || k == TKOpt || k == TKArray || k == TKRc {
+	if k == TKVec || k == TKCell || k == TKRefCell || k == TKOpt || k == TKArray || k == TKRc {
 		g.addDropEdge(&out, g.chk.TP.Types[u].Elem)
 	} else if k == TKMap {
 		g.addDropEdge(&out, g.chk.TP.Types[u].Key)
@@ -2406,18 +2880,22 @@ func (g *Codegen) dropDeep(tid int) bool {
 func (g *Codegen) emitDropHelper(tid int) {
 	u := g.chk.TP.Underlying(tid)
 	llT := g.llvmType(tid)
+	nw := ""
+	if !g.dropCanPanic(tid) {
+		nw = " nounwind"
+	}
 	name := "@goc_drop_" + strconv.Itoa(tid)
 	if g.dropDeep(tid) {
 		// The helper proper is name.b; name counts the depth around it and,
 		// past what the stack holds, leaves the value (its bytes) to the
 		// outermost drop of the thread (rt_core.cpp goc_drop_enter).
 		g.chk.TP.ComputeLayout(tid)
-		g.buf.WriteString("define internal void " + name + "(ptr %p) {\nentry:\n")
+		g.buf.WriteString("define internal void " + name + "(ptr %p)" + nw + " {\nentry:\n")
 		g.buf.WriteString("  %q = call i1 @goc_drop_enter(ptr %p, i64 " + strconv.Itoa(g.chk.TP.Types[tid].Size) + ", ptr " + name + ".b)\n")
 		g.buf.WriteString("  br i1 %q, label %done, label %run\nrun:\n  call void " + name + ".b(ptr %p)\n  call void @goc_drop_leave()\n  br label %done\ndone:\n  ret void\n}\n\n")
 		name = name + ".b"
 	}
-	g.buf.WriteString("define internal void " + name + "(ptr %p) {\nentry:\n")
+	g.buf.WriteString("define internal void " + name + "(ptr %p)" + nw + " {\nentry:\n")
 	if u == TString {
 		g.buf.WriteString("  call void @goc_str_release_i(ptr %p)\n  ret void\n}\n\n")
 		return
@@ -2466,16 +2944,6 @@ func (g *Codegen) emitDropHelper(tid int) {
 	}
 	if g.chk.TP.Types[u].Kind == TKWeak {
 		g.buf.WriteString("  %w = load ptr, ptr %p\n  call void @goc_weak_release(ptr %w)\n  ret void\n}\n\n")
-		return
-	}
-	if g.chk.TP.Types[u].Kind == TKList {
-		elemT := g.chk.TP.Types[u].Elem
-		g.chk.TP.ComputeLayout(elemT)
-		dropSym := "null"
-		if g.chk.TP.Types[elemT].NeedsDrop {
-			dropSym = g.ensureDropHelper(elemT)
-		}
-		g.buf.WriteString("  %l = load ptr, ptr %p\n  call void @goc_list_drop(ptr %l, " + g.iw() + " " + strconv.Itoa(g.chk.TP.Types[elemT].Size) + ", ptr " + dropSym + ")\n  ret void\n}\n\n")
 		return
 	}
 	if g.chk.TP.Types[u].Kind == TKBox {
@@ -2679,7 +3147,7 @@ func (g *Codegen) emitQueuedRetains() {
 func (g *Codegen) emitRetainHelper(tid int) {
 	u := g.chk.TP.Underlying(tid)
 	llT := g.llvmType(u)
-	g.buf.WriteString("define internal void @goc_retain_" + strconv.Itoa(tid) + "(ptr %p) {\nentry:\n")
+	g.buf.WriteString("define internal void @goc_retain_" + strconv.Itoa(tid) + "(ptr %p) nounwind {\nentry:\n")
 	if u == TString {
 		g.buf.WriteString("  call void @goc_str_retain_i(ptr %p)\n  ret void\n}\n\n")
 		return
@@ -3274,8 +3742,8 @@ func (g *Codegen) emitAssignStmt(sid int) {
 			g.emit(ok1 + " = icmp ne ptr " + vp + ", null")
 			ok8 := g.nextTmp()
 			g.emit(ok8 + " = zext i1 " + ok1 + " to i8")
-			lhs0 := g.chk.Prog.Tree.Stmts[sid].LHS[0]
-			if g.chk.Prog.Tree.Exprs[lhs0].Kind == ExIdent && g.chk.Prog.Tree.Exprs[lhs0].Text == "_" {
+			lhsID := g.chk.Prog.Tree.Stmts[sid].LHS[0]
+			if g.chk.Prog.Tree.Exprs[lhsID].Kind == ExIdent && g.chk.Prog.Tree.Exprs[lhsID].Text == "_" {
 				// `_, ok := m[k]` only tests: the value stays in the map.
 				g.storeToLHS(g.chk.Prog.Tree.Stmts[sid].LHS[1], ok8, TBool, op == TokDefine)
 				return
@@ -3284,6 +3752,14 @@ func (g *Codegen) emitAssignStmt(sid int) {
 			vslot := g.newAlloca(g.llvmType(vt))
 			zs := g.zeroStore(vt, vslot)
 			g.emit(zs)
+			if r := g.resOf(lhsID); op == TokDefine && r.Kind == ResLocal && g.isBorrowView(r.TargetID) {
+				// A view of the map's entry, or of a zero value.
+				ep := g.nextTmp()
+				g.emit(ep + " = select i1 " + ok1 + ", ptr " + vp + ", ptr " + vslot)
+				g.bindView(r.TargetID, ep)
+				g.storeToLHS(g.chk.Prog.Tree.Stmts[sid].LHS[1], ok8, TBool, true)
+				return
+			}
 			hitBB := g.nextLbl("mhit")
 			doneBB := g.nextLbl("mdone")
 			g.emit("br i1 " + ok1 + ", label %" + hitBB + ", label %" + doneBB)
@@ -3291,12 +3767,7 @@ func (g *Codegen) emitAssignStmt(sid int) {
 			g.emitLabel(hitBB)
 			lv := g.nextTmp()
 			g.emit(lv + " = load " + g.llvmType(vt) + ", ptr " + vp)
-			lhsRes := g.resOf(lhs0)
-			isView := lhsRes.Kind == ResLocal && g.isBorrowView(lhsRes.TargetID)
-			if isView {
-				// A view of the map's value (MirBody.BorrowViews): the entry
-				// keeps it, nothing is retained or zeroed.
-			} else if g.chk.TP.Types[vt].NeedsDrop && g.chk.TP.Types[vt].NeedsCopy {
+			if g.chk.TP.Types[vt].NeedsDrop && g.chk.TP.Types[vt].NeedsCopy {
 				g.emitCopyRetain(vp, vt)
 			} else if g.chk.TP.Types[vt].NeedsDrop && !g.chk.TP.Types[vt].NeedsCopy {
 				g.emitZeroMovedSlot(vp, vt)
@@ -3346,10 +3817,19 @@ func (g *Codegen) emitAssignStmt(sid int) {
 			g.emit("store " + llT + " " + nv + ", ptr " + addr)
 			return
 		}
+		// `t.s += t.change()`: the old value is held while the right side,
+		// which gives t.s another, runs.
+		held := ""
+		if g.chk.TP.Types[lt].NeedsCopy && (!g.isReadPlace(lhsID) || g.rivalsMayChange(lhsID, lt, []const int{rhsID})) {
+			held = g.newAllocaForType(lt)
+			g.emit("store " + llT + " " + cur + ", ptr " + held)
+			g.emitCopyRetain(held, lt)
+		}
 		rv, rDrop := g.emitReadOperand(rhsID, lt)
 		binOp := compoundToBinaryOp(op)
 		nv := g.emitBinaryOp(binOp, lt, cur, rv)
 		g.emitDropSlot(rDrop, lt)
+		g.emitDropSlot(held, lt)
 		if g.chk.TP.Underlying(lt) == TString {
 			g.emit("call void @goc_str_release_i(ptr " + addr + ")")
 		}
@@ -3718,7 +4198,6 @@ type RangeState struct {
 	XKind     int
 	XV        string
 	ElemT     int
-	ElemSz    int
 	DataPtr   string
 	LenVal    string
 	Cur       string
@@ -3799,10 +4278,51 @@ func (g *Codegen) emitMirBlock(blk MirBlock) {
 	if blk.Term.Cancel > 0 {
 		g.curCancel = g.mirLabel(blk.Term.Cancel - 1)
 	}
+	// If this block ends with a plain return (not an omitted-check panic),
+	// any trailing non-panicking drops cannot unwind into eh.body, so we
+	// skip dead zero-stores and invokes on that tail.
+	tailNoUnwind := len(blk.Stmts) + 1
+	if blk.Term.Kind == TermReturn && !g.chk.OmitCheck[blk.Term.SID] {
+		tailNoUnwind = len(blk.Stmts)
+		for i := len(blk.Stmts) - 1; i >= 0; i-- {
+			ms := blk.Stmts[i]
+			if ms.Kind == MirScopeEnd || ms.Kind == MirViewLitEnd {
+				tailNoUnwind = i
+				continue
+			}
+			if ms.Kind == MirDropLocal {
+				lid := ms.SID
+				if lid >= 0 && lid < len(g.mir.Funcs[g.curFunc].Locals) && !g.dropCanPanic(g.mir.Funcs[g.curFunc].Locals[lid].Type) {
+					tailNoUnwind = i
+					continue
+				}
+			}
+			break
+		}
+	}
+	enteredTail := false
+	savedEh := ""
+	savedSkip := g.skipDropZero
 	for i := 0; i < len(blk.Stmts); i++ {
+		if !enteredTail && i == tailNoUnwind {
+			enteredTail = true
+			savedEh = g.ehLabel
+			g.ehLabel = ""
+			g.skipDropZero = true
+		}
 		g.emitMirStmt(blk.Stmts[i])
 	}
+	if !enteredTail && tailNoUnwind == len(blk.Stmts) {
+		enteredTail = true
+		savedEh = g.ehLabel
+		g.ehLabel = ""
+		g.skipDropZero = true
+	}
 	g.emitMirTerm(blk.Term)
+	if enteredTail {
+		g.ehLabel = savedEh
+		g.skipDropZero = savedSkip
+	}
 }
 
 func (g *Codegen) emitMirStmt(ms MirStmt) {
@@ -3926,6 +4446,8 @@ func (g *Codegen) emitRunDefer(eid int) {
 			if g.chk.TP.Types[at].NeedsDrop {
 				dropHelper := g.ensureDropHelper(at)
 				g.emit("call void " + dropHelper + "(ptr " + slot + ")")
+				zs := g.zeroStore(at, slot)
+				g.emit(zs)
 			}
 		}
 	}
@@ -3959,6 +4481,10 @@ func (g *Codegen) emitDropLocal(lid int) {
 	if slot, ok := g.curLocalMap[lid]; ok {
 		dropHelper := g.ensureDropHelper(lt)
 		g.emit("call void " + dropHelper + "(ptr " + slot + ")")
+		if !g.blockClosed && !g.skipDropZero && g.unwindOn {
+			zs := g.zeroStore(lt, slot)
+			g.emit(zs)
+		}
 	}
 }
 
@@ -3999,10 +4525,13 @@ func (g *Codegen) emitReturnPrep(sid int) {
 			v = g.emitExprMove(g.chk.Prog.Tree.Stmts[sid].Exprs[0], g.chk.Funcs[fnID].ResultTypes[0])
 		}
 		g.retVal = v
+		g.saveEhRetVal(v)
 		return
 	}
 	if nE == 1 {
-		g.retVal = g.emitExpr(g.chk.Prog.Tree.Stmts[sid].Exprs[0], TInvalid)
+		v := g.emitExpr(g.chk.Prog.Tree.Stmts[sid].Exprs[0], TInvalid)
+		g.retVal = v
+		g.saveEhRetVal(v)
 		return
 	}
 	cur := "undef"
@@ -4017,6 +4546,29 @@ func (g *Codegen) emitReturnPrep(sid int) {
 		cur = nxt
 	}
 	g.retVal = cur
+	g.saveEhRetVal(cur)
+}
+
+func (g *Codegen) saveEhRetVal(v string) {
+	if !g.ehHasDeferOrPD || g.ehLabel == "" || v == "" || v == "zeroinitializer" {
+		return
+	}
+	need := false
+	for _, rt := range g.chk.Funcs[g.curFunc].ResultTypes {
+		if g.chk.TP.Types[rt].NeedsDrop {
+			need = true
+			break
+		}
+	}
+	if !need {
+		return
+	}
+	if g.ehRetSlot == "" {
+		g.ehRetLL = g.funcReturnLLVM(g.curFunc)
+		g.ehRetSlot = "%eh.ret.slot"
+		g.entryBuf.WriteString("  %eh.ret.slot = alloca " + g.ehRetLL + "\n  store " + g.ehRetLL + " zeroinitializer, ptr %eh.ret.slot\n")
+	}
+	g.emit("store " + g.ehRetLL + " " + v + ", ptr " + g.ehRetSlot)
 }
 
 func (g *Codegen) emitReturnTerm(sid int) {
@@ -4033,6 +4585,11 @@ func (g *Codegen) emitReturnTerm(sid int) {
 		return
 	}
 	v := g.retVal
+	if g.ehRetSlot != "" && sid != NoNode && v != "" {
+		v = g.nextTmp()
+		g.emit(v + " = load " + g.ehRetLL + ", ptr " + g.ehRetSlot)
+		g.emit("store " + g.ehRetLL + " zeroinitializer, ptr " + g.ehRetSlot)
+	}
 	if sid == NoNode || v == "" {
 		v = "zeroinitializer"
 	} else if g.chk.OmitCheck[sid] {
@@ -4073,10 +4630,20 @@ func (g *Codegen) emitRangeInit(ms MirStmt) {
 		g.emitEntryAllocaAlign(xDrop, llX, g.typeAlign(xt))
 		g.entryBuf.WriteString("  store " + llX + " zeroinitializer, ptr " + xDrop + "\n")
 		g.emit("store " + llX + " " + xv + ", ptr " + xDrop)
+		g.ehHasRangeDrop = true
+		g.activateEh()
 	}
 	xDropT := xt
 	xt = g.chk.TP.Underlying(xt)
 	vecPtr := ""
+	arrPtr := "" // where an array ranged over is
+	if g.chk.TP.Types[xt].Kind == TKArray {
+		if xDrop != "" {
+			arrPtr = xDrop
+		} else if g.isReadPlace(g.chk.Prog.Tree.Stmts[sid].X) {
+			arrPtr = g.emitLValue(g.chk.Prog.Tree.Stmts[sid].X)
+		}
+	}
 	if g.chk.TP.Types[xt].Kind == TKVec {
 		if xDrop != "" {
 			vecPtr = xDrop
@@ -4088,6 +4655,9 @@ func (g *Codegen) emitRangeInit(ms MirStmt) {
 		xt = g.chk.TP.Underlying(g.chk.TP.Types[xt].Elem)
 		if g.chk.TP.Types[xt].Kind == TKVec {
 			vecPtr = xv
+		}
+		if g.chk.TP.Types[xt].Kind == TKArray {
+			arrPtr = xv
 		}
 		lv := g.nextTmp()
 		g.emit(lv + " = load " + g.llvmType(xt) + ", ptr " + xv)
@@ -4105,14 +4675,6 @@ func (g *Codegen) emitRangeInit(ms MirStmt) {
 		g.emit("store i64 0, ptr " + rs.Cur)
 		rs.KPP = g.newAlloca("ptr")
 		rs.VPP = g.newAlloca("ptr")
-	} else if xk == TKList {
-		rs.ElemT = g.chk.TP.Types[xt].Elem
-		g.chk.TP.ComputeLayout(rs.ElemT)
-		rs.ElemSz = g.chk.TP.Types[rs.ElemT].Size
-		rs.LenVal = g.nextTmp()
-		g.emit(rs.LenVal + " = call " + rs.IT + " @goc_list_len(ptr " + xv + ")")
-		rs.IP = g.newAlloca(rs.IT)
-		g.emit("store " + rs.IT + " 0, ptr " + rs.IP)
 	} else {
 		if xk == TKVec {
 			rs.ElemT = g.chk.TP.Types[xt].Elem
@@ -4152,9 +4714,14 @@ func (g *Codegen) emitRangeInit(ms MirStmt) {
 			}
 		} else if xk == TKArray {
 			rs.ElemT = g.chk.TP.Types[xt].Elem
-			aslot := g.newAlloca(g.llvmType(xt))
-			g.emit("store " + g.llvmType(xt) + " " + xv + ", ptr " + aslot)
-			rs.DataPtr = aslot
+			if et := g.chk.TP.Underlying(rs.ElemT); arrPtr != "" && g.chk.TP.Types[et].NeedsDrop && !g.chk.TP.Types[et].NeedsCopy {
+				// Move-only elements are viewed where they are.
+				rs.DataPtr = arrPtr
+			} else {
+				aslot := g.newAlloca(g.llvmType(xt))
+				g.emit("store " + g.llvmType(xt) + " " + xv + ", ptr " + aslot)
+				rs.DataPtr = aslot
+			}
 			rs.LenVal = strconv.Itoa(g.chk.TP.Types[xt].ArrayLen)
 		}
 		rs.IP = g.newAlloca(rs.IT)
@@ -4213,6 +4780,10 @@ func (g *Codegen) emitRangeBind(ms MirStmt) {
 			}
 			ep := g.nextTmp()
 			g.emit(ep + " = load ptr, ptr " + pp)
+			if r := g.resOf(ex); rs.IsDef && r.Kind == ResLocal && g.isBorrowView(r.TargetID) {
+				g.bindView(r.TargetID, ep)
+				continue
+			}
 			ev := g.nextTmp()
 			g.emit(ev + " = load " + g.llvmType(et) + ", ptr " + ep)
 			g.rangeTakeElem(ep, et, rs.IsDef)
@@ -4225,25 +4796,7 @@ func (g *Codegen) emitRangeBind(ms MirStmt) {
 		}
 		return
 	}
-	if rs.XKind == TKList {
-		if rs.KeyEx != NoNode {
-			g.storeToLHS(rs.KeyEx, rs.IV, TInt, rs.IsDef)
-		}
-		if rs.ValEx != NoNode && !g.isBlank(rs.ValEx) {
-			ep := g.nextTmp()
-			g.emit(ep + " = call ptr @goc_list_at(ptr " + rs.XV + ", " + rs.IT + " " + rs.IV + ", " + rs.IT + " " + strconv.Itoa(rs.ElemSz) + ")")
-			ev := g.nextTmp()
-			g.emit(ev + " = load " + g.llvmType(rs.ElemT) + ", ptr " + ep)
-			g.rangeTakeElem(ep, rs.ElemT, rs.IsDef)
-			if rs.IsDef && g.resOf(rs.ValEx).Kind == ResLocal && g.chk.TP.Types[rs.ElemT].NeedsDrop && !g.chk.TP.Types[rs.ElemT].NeedsCopy {
-				lid := g.resOf(rs.ValEx).TargetID
-				g.emit("store " + g.llvmType(rs.ElemT) + " " + ev + ", ptr " + g.curLocalMap[lid])
-			} else {
-				g.storeToLHS(rs.ValEx, ev, rs.ElemT, rs.IsDef)
-			}
-		}
-		return
-	}
+
 	if rs.IsStr {
 		// Decode the rune at IP; its width advances IP in emitRangePost.
 		r := g.nextTmp()
@@ -4281,6 +4834,10 @@ func (g *Codegen) emitRangeBind(ms MirStmt) {
 		}
 		ep := g.nextTmp()
 		g.emit(ep + " = getelementptr " + g.llvmType(rs.ElemT) + ", ptr " + dataPtr + ", " + rs.IT + " " + rs.IV)
+		if r := g.resOf(rs.ValEx); rs.IsDef && r.Kind == ResLocal && g.isBorrowView(r.TargetID) {
+			g.bindView(r.TargetID, ep)
+			return
+		}
 		ev := g.nextTmp()
 		g.emit(ev + " = load " + g.llvmType(rs.ElemT) + ", ptr " + ep)
 		g.rangeTakeElem(ep, rs.ElemT, rs.IsDef)
@@ -4291,6 +4848,21 @@ func (g *Codegen) emitRangeBind(ms MirStmt) {
 			g.storeToLHS(rs.ValEx, ev, rs.ElemT, rs.IsDef)
 		}
 	}
+}
+
+// bindView makes local lid, a view of a move-only value (MirBody.
+// BorrowViews), name the value at ptr itself: a pointer to it or into it
+// (`return &x.f`) is good for as long as the value is, and what is changed
+// through interior mutability stays changed.
+func (g *Codegen) bindView(lid int, ptr string) {
+	if g.dbg.enabled && !g.dbg.linesOnly {
+		// The debugger looks at the variable's slot.
+		llT := g.llvmType(g.mir.Funcs[g.curFunc].Locals[lid].Type)
+		v := g.nextTmp()
+		g.emit(v + " = load " + llT + ", ptr " + ptr)
+		g.emit("store " + llT + " " + v + ", ptr %l." + strconv.Itoa(lid))
+	}
+	g.curLocalMap[lid] = ptr
 }
 
 // rangeTakeElem makes the element at ep, just loaded for a range variable,
@@ -4309,7 +4881,7 @@ func (g *Codegen) rangeTakeElem(ep string, et int, isDef bool) {
 
 func (g *Codegen) emitRangePost(ms MirStmt) {
 	rs := g.rangeStates[ms.Aux]
-	if rs.XKind == TKList || rs.XKind != TKMap {
+	if rs.XKind != TKMap {
 		iv2 := g.nextTmp()
 		g.emit(iv2 + " = load " + rs.IT + ", ptr " + rs.IP)
 		step := "1"
@@ -4352,6 +4924,11 @@ func (g *Codegen) emitSwitchInit(ms MirStmt) {
 		} else if g.chk.Prog.Tree.Exprs[g.chk.stripParens(tagID)].MoveExpr {
 			// `(move e).(type)` (06 J9): the binding takes the payload.
 			tagVal = g.emitExpr(tagID, tagT)
+		} else if tu := g.chk.TP.Underlying(tagT); g.isReadPlace(tagID) && g.chk.TP.Types[tu].Kind == TKEnum && g.chk.TP.Types[tu].NeedsDrop && !g.chk.TP.Types[tu].NeedsCopy {
+			// A move-only enum is looked at where it is: a payload bound
+			// is a view of it (`return &v.f`).
+			ownSlot = g.emitLValue(tagID)
+			tagVal = "zeroinitializer"
 		} else if g.isReadPlace(tagID) {
 			saved := g.viewNoOwn
 			g.viewNoOwn = true
@@ -4423,7 +5000,11 @@ func (g *Codegen) emitSwitchInit(ms MirStmt) {
 			// view (no reference taken, nothing to drop); a computed value
 			// lives until the function returns. (Taking a reference here
 			// and never dropping it leaked one string per switch.)
-			if g.isReadPlace(tagID) {
+			cases := Vec[int]{}
+			for _, cc := range g.chk.Prog.Tree.Stmts[ms.SID].Cases {
+				cases = append(cases, cc.Exprs...)
+			}
+			if g.isReadPlace(tagID) && !g.rivalsMayChange(tagID, ss.TagT, cases) {
 				saved := g.viewNoOwn
 				g.viewNoOwn = true
 				ss.TagVal = g.emitExpr(tagID, ss.TagT)
@@ -4624,6 +5205,10 @@ func (g *Codegen) emitSwitchBind(ms MirStmt) {
 			g.emit("store ptr " + pp + ", ptr " + g.curLocalMap[lid])
 			return
 		}
+		if g.isBorrowView(lid) {
+			g.bindView(lid, pp)
+			return
+		}
 		pv := g.nextTmp()
 		g.emit(pv + " = load " + g.llvmType(pt) + ", ptr " + pp)
 		if g.chk.ConsumingEnumSwitch(g.curFunc, ms.SID) && g.chk.TP.Types[pt].NeedsDrop {
@@ -4665,6 +5250,8 @@ func (g *Codegen) emitSwitchBind(ms MirStmt) {
 				tp := g.emitLValue(tagID)
 				g.emit("store %GocIface zeroinitializer, ptr " + tp)
 			}
+		} else if g.isBorrowView(lid) {
+			g.bindView(lid, ss.ObjPtr)
 		} else {
 			lv := g.nextTmp()
 			g.emit(lv + " = load " + g.llvmType(pt) + ", ptr " + ss.ObjPtr)

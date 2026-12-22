@@ -20,7 +20,7 @@ Here is the complete list. Safe code cannot trigger any of them; they can only a
    - an `enum` whose discriminant is not that of any variant;
    - a null, dangling, or unaligned `*T`, `*const T`, or `Box[T]`; a null function value or one pointing to something else;
    - a view, `Vec`, or `string` whose pointer and length do not match (the length elements do not all lie within a single live object);
-   - a `string`, `error`, `rc.Rc`, or `sync.Mutex` whose reference count does not match the actual number of handles;
+   - a `string`, `error`, `shared.Ptr`, or `sync.Mutex` whose reference count does not match the actual number of handles;
    - a value outside the invariants specified by a type's author, if safe methods of that type rely on those invariants (such invariants must satisfy 1.4).
 
    Any bit pattern is a valid value for integers, floating-point numbers, and `unsafe.Ptr[T]`. The contents of a `string` are not required to be valid UTF-8.
@@ -29,7 +29,7 @@ Here is the complete list. Safe code cannot trigger any of them; they can only a
 6. **Ownership errors.** Destroying a value twice; using a value after destruction; calling `unsafe.Adopt` on a pointer that did not come from `unsafe.Leak` or has already been adopted; bitwise-copying a move-only value and then using or destroying both copies.
 7. **Relocating a non-relocatable object** (`Spec11.1.6`).
 8. **Violating a contract.** Failing to satisfy the contract when calling an `unsafe func`, `@extern` function, C function pointer, or raw function value; a false guarantee in `unsafe @extern`, `unsafe @contract`, `unsafe @export`, `unsafe @assume`, `unsafe @relocatable`, `unsafe @trust`, `unsafe @implements`, `unsafe @section`, or `unsafe @interrupt` (`Spec3.1.4`); a C/C++ function allowed through by `unsafe @trust` failing to uphold its guarantees (`Spec32.2.3`).
-9. **Stack unwinding across a goc stack frame**: `longjmp`, or exception mechanisms of other languages (C++ exceptions are caught at the boundary by the compiler, `Spec32.2.11`).
+9. **Foreign stack unwinding across a goc stack frame**: `longjmp`, or exception mechanisms of other languages (C++ exceptions are intercepted at the boundary by the compiler, `Spec32.2.11`; goc's own controlled `Catch` unwinding never crosses C/C++ callback frames, `Spec22.1.4`).
 10. **Stack overflow past the guard page**: goc functions have stack probing and will not skip past it. C/C++ functions may not, and can skip past the guard page if they consume more stack space than the guard page size in one step.
     - Functions execute on the stack of the calling thread; calling C is an ordinary function call, and the runtime does not switch stacks (`Spec0.5.1`). The language has no stacks of its own (`Spec26.1.2`).
     - A thread's stack and guard page are provided by the platform (the main thread's by the OS, and library-created threads' by the creating library).
@@ -42,7 +42,7 @@ Here is the complete list. Safe code cannot trigger any of them; they can only a
 
 Memory pointed to by `*const T` does not change while that borrow is live. The sole exception is the `T` inside `unsafe.Cell[T]` (`Spec10.1.7`): writing to it through the raw pointer obtained from `c.Ptr()` is allowed, provided the writer guarantees no other borrow is pointing to the same `T` and no other thread is accessing it.
 
-- Interior-mutable types recognized by the language (`cell.Cell`, `cell.RefCell`, atomic types, `sync.Mutex`, the refcount of `rc.Rc`) are conceptually `unsafe.Cell` plus a layer of checks.
+- Interior-mutable types recognized by the language (`cell.Cell`, `cell.Var`, atomic types, `sync.Mutex`, the refcount of `shared.Ptr`) are conceptually `unsafe.Cell` plus a layer of checks.
 - A type containing `unsafe.Cell` does not satisfy `Shareable`; to allow concurrent access from multiple threads, the author adds `unsafe @assume(Shareable)` and guarantees that all accesses through `*const` are properly synchronized.
 
 ### 1.3 Obligations of Safe Interfaces
@@ -53,15 +53,15 @@ What callers **may** do, and therefore cannot be assumed not to happen:
 
 | What the caller may do… | Therefore |
 |---|---|
-| Prevent your value's `drop` from running (`mem.Forget`, `rc.Rc` cycles, process exit) | Memory safety cannot depend on destruction definitely occurring (`Spec16.2.2`). Borrowed resources must be reclaimed via borrow rules, not `drop` |
+| Prevent your value's `drop` from running (`mem.Forget`, `shared.Ptr` cycles, process exit) | Memory safety cannot depend on destruction definitely occurring (`Spec16.2.2`). Borrowed resources must be reclaimed via borrow rules, not `drop` |
 | Instantiate your generic with any type satisfying the constraints | `T` without `Owned` may contain borrows; without `Sendable` may not cross threads; without `Zero` has no zero value; without `Copy` cannot be bitwise-copied into a second instance |
 | Pass logically incorrect methods or callbacks (`Less` not a total order, `Hash` inconsistent with `==`, `Next` returning a value after returning `nil`) | Results may be wrong or panic, but must not cause memory errors |
-| Panic inside a passed callback | The process terminates (panic does not unwind, `Spec22.1.1`). State not visible to other threads in the meantime need not be restored (`Spec22.1.6`) |
+| Panic inside a passed callback | If an enclosing `runtime.Catch` / `future.Catch` is active, the stack unwinds and runs local `drop` and `defer` (`Spec22.1.5`). Data structures must be in a valid state before calling code that may panic, or restored during unwinding (`Spec22.1.6`) |
 | Cancel your `async` function while suspended (destroy its frame, `Spec27.3.7`) | Code between two suspension points is not interrupted, but code after an `await` may never run: invariants must be restored before `await`. Obligations for leaf, combinator, and executor authors are in `Spec27.3.8`, `Spec27.3.9`, and `Spec27.3.13` |
 | Call your safe methods in any valid order, including mid-iteration or re-entrantly from your callback | Borrow rules already block most of this (writable borrows are exclusive); methods callable through `*const` must guard against each other |
 | Cause a value you destroy (overwritten, removed, `Truncate`, `Clear`) to call back into your object via a shared handle during its `drop` | Destroying a value of a type parameter is equivalent to calling user code (`Spec16.2.4`). Before destroying it, the object must be in a valid state: unlink/remove the value from the structure first (update length, unlink nodes), then destroy it. If `drop` panics, `Spec22.1.6` applies |
 
-The last row constrains only containers mutable through `*const` (arenas written with `unsafe`, intrusive lists, interior-mutable containers). Predeclared `Vec` and `map` are mutated via `*Vec`, where writable borrows are exclusive; when placed in `cell.RefCell`, the outer writable borrow is still held so re-entering panics; `cell.Cell`'s `T` satisfies `Copy` and has no `drop`. The following `Truncate` has the wrong order:
+The last row constrains only containers mutable through `*const` (arenas written with `unsafe`, intrusive lists, interior-mutable containers). Predeclared `Vec` and `map` are mutated via `*Vec`, where writable borrows are exclusive; when placed in `cell.Var`, the outer writable borrow is still held so re-entering panics; `cell.Cell`'s `T` satisfies `Copy` and has no `drop`. The following `Truncate` has the wrong order:
 
 ```go
 func (a *const Pool[T]) Truncate(n int) {      // Pool is mutable via *const using unsafe internally
@@ -79,8 +79,8 @@ What callers **definitely** satisfy, and therefore can be relied upon:
 - Borrow rules: `*T` parameters are exclusive during the call, what `*const T` points to will not be modified by others (except per 1.2), and borrows remain valid for the duration of the call.
 - Values are valid (1.1 item 3) and initialized.
 - Any value of a type usable as a type argument can be bitwise-relocated (`Spec11.1.6`).
-- Panic terminates the entire process without stack unwinding (`Spec22.1.1`): after a panic, no more code runs on the panicking thread. Thus, before calling code that might panic, an object need not be restored to a valid state as long as other threads cannot observe it in the meantime (`Spec22.1.6`).
 - Methods in constraints are safe code (or their own `unsafe` is correct).
+- Uncaught panics terminate the process directly; caught panics unwind the stack, so code calling operations that may panic must uphold the unwind-safety obligation in `Spec22.1.6`.
 
 ### 1.4 The Safety Boundary Is the Package
 
@@ -210,21 +210,7 @@ Adopts the C++11 memory model (including C++20 revisions). No translation is nee
 
 ## 3. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Omit the list, "the author of unsafe code is responsible" | What one is responsible for is undefined; what assumptions compiler optimizations (noalias, readonly) rely on would also be undefined |
-| Add type-based aliasing rules (C's strict aliasing) | Limited optimization gain, and the most commonly triggered UB in C; borrow rules already give the compiler stronger non-aliasing information |
-| Reading uninitialized memory byte-by-byte yields an arbitrary but definite value | Designated UB in v0.1, can be relaxed to well-defined later; the reverse is not possible |
-| After converting a borrow to a raw pointer, the original borrow is no longer live, or its lifetime extends to the last use of the raw pointer | The former turns `unsafe.Of(&x)` into an off switch for borrow checking and prevents noalias optimizations; the latter requires the checker to track where raw pointers go, which fails once stored in structs or passed to C |
-| Allow safe interfaces to depend on `drop` running | Violates `Spec16.2.2` |
-| Switch stacks on every C call (Go's approach) | Violates `Spec0.5.1` and multiplies call overhead by dozens of times |
-| Unit of auditing is only functions containing `unsafe` | Functions in the same package without `unsafe` can directly corrupt field invariants (`Reset` in 1.4) |
-| Safety boundary is the type: only a type's own methods can write its fields | Inconsistent with Go's package-level visibility; same-package helpers and tests would all have to be rewritten |
-| Add `unsafe` fields in v0.1 (writing them is an unsafe operation) | Only narrows audit scope without affecting safety; can be added later without breaking existing code |
-| Access by name invalidates previously derived raw pointers (Rust's Stacked/Tree Borrows) | Complex rules that `unsafe` authors easily trip over; inconsistent with the C/C++ mental model, making mixed code harder to reason about |
-| Pointers created from integers can only access memory not belonging to any object (strict provenance) | Idioms like exchanging pointers with C or hashing by address and recovering the pointer would be undefined; "exposing" once allows them, with cost limited to exposed objects |
-| Custom memory model, or following Go's wording alone | Requires translation when sharing memory with C/C++; Go's model does not cover non-`seq_cst` atomics or C synchronization primitives |
-| Provide explicit memory orderings (`Relaxed`, `Acquire`, `Release`) in v0.1 | One of the easiest areas to misuse; can be added later without breaking existing code |
+See the section for Spec29 in [Spec35](35-rationale.md).
 
 ## 4. Forward Compatibility
 
@@ -238,7 +224,3 @@ Can be relaxed later (turning undefined behavior into well-defined behavior) wit
 - Volatile access on more types
 
 Fixed upon release: the list in 1.1 may only shrink, not grow (newly added unsafe operations may bring new entries, but existing operations will not acquire new undefined behaviors); the five items "that can be relied upon" in 1.3; the operations in 2.1 and their safety; the "address-exposed" model in 2.2; the memory model and happens-before relations in 2.5.
-
-## 5. Implementation Gaps
-
-There are currently no known implementation gaps. The main body of this specification defines obligations of `unsafe` code authors rather than compiler frontend checks. The compiler already uses noalias assumptions on parameters for optimization; all operations on `unsafe.Cell[T]` and `unsafe.Ptr` (2.1, including `LoadVolatile` and `StoreVolatile`, restricted to integers, floats, `bool`, and `unsafe.Ptr`, compiled to LLVM `load volatile` and `store volatile`) are implemented; `p.Add` compiles to `getelementptr` without `inbounds`; `sync/atomic` operations are all `seq_cst` (2.5); `goc audit` lists fields read in `unsafe(…)` within a package as well as all locations in the package that write, swap, mutate in place via methods or builtins, or take writable borrows of those fields (1.7); standard library types with `unsafe.Ptr` fields have been audited one by one against 1.5: those owning heap objects (`future.Task`, `future.Frame`) have `drop` declarations and are move-only, while the rest point into fields of the same handle (`rc`, `sync.Mutex`) or executor frames without owning them.

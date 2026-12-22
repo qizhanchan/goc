@@ -50,11 +50,7 @@ One of the core responsibilities of the standard library is to validate the comp
 ## 3. Converging the Language-Library Boundary (`Spec10.1.5`, `Spec10.1.8`, `Spec25.2.5`)
 
 - **Spec requirement**: `Spec10.1.8` explicitly states that standard library types outside the designated list must not receive any special compiler behavior; `Spec10.1.5` specifies that the language only needs to recognize the memory and concurrency properties of listed types, while their methods themselves should be ordinary library code.
-- **Current gaps**:
-  1. `container/list.List`, `arena.Arena`, and `arena.Handle` are still compiler built-in type kinds with hardcoded methods;
-  2. Methods of `rc.Rc`, `rc.Weak`, and `sync.Mutex` are still hardcoded in the compiler rather than defined in pure library code;
-  3. As a side effect, these types are currently classified as `meta.Foreign` rather than `meta.Struct` in compile-time reflection `meta.Kind[T]()` (`Spec25.2.5`), since `meta.Fields` cannot otherwise work consistently.
-- **Evolution feedback**: Now that struct `drop` (`Spec16.2.4`) and pull-style iterators `for range` (`Spec21.2.6`) are in place, `list.List`, `arena`, and `Rc`/`Mutex` methods should be migrated in batches back to pure library implementations so the compiler truly converges to `Spec10.1.5`'s minimal property table.
+- **State**: converged. `container/list.List`, `arena.Arena` and `arena.Handle` are ordinary generic library types; the compiler no longer has type kinds or runtime functions for them. The handles of package `shared` have no methods; their operations are the package functions `Same`, `ID`, `Count` and `WeakOf`. The compiler still generates the methods of `cell`, `shared.Var` and `sync.Mutex` in place, and they are `meta.Foreign` in `meta.Kind[T]()`.
 
 ## 4. Completing Struct Embedding and Compile-Time Reflection (`Spec9`, `Spec25`)
 

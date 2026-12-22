@@ -24,17 +24,8 @@ The Go specification only specifies the order among function calls, method calls
 
 ## 2. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Leave the Go version unspecified, or define the baseline as "the latest Go specification" | The baseline would shift with Go releases, silently changing the meaning of settled rules |
-| Set the baseline to Go 1.23 or newer | Go 1.23's main change is range-over-func, which this language rejects; newer versions offer nothing this language needs |
-| Adopt Go's omission of order for non-call operands | Through types with interior mutability, the same program could produce two different results; this language's checker does not track such mutations |
-| Defer evaluation order to a future version | It changes program results rather than syntax; implementations must pick one order now |
+See the section for Spec1 in [Spec35](35-rationale.md).
 
 ## 3. Forward Compatibility
 
 Fixed upon release: the baseline version in `1.1`; the left-to-right evaluation order and two-phase assignment in `1.2`.
-
-## 4. Implementation Gaps
-
-There are currently no known implementation gaps. Left-to-right evaluation in `1.2` (binary operations, indexing, slicing, call receivers and arguments, composite literals in written order) and two-phase assignment (evaluating left-hand index and pointer operands first, then the right-hand side, then writing) are all implemented and verified by `tests/goc/spec/S1_eval_order.goc`.

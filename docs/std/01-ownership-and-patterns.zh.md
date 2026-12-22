@@ -38,7 +38,7 @@
 依据 `Spec19.2.1`–`Spec19.2.3`，函数类型只能以回调参数（仅在本次调用期间生效、不可存储）或装箱函数 `Box[func(...)]`（拥有且须满足 `Owned`）两种形态出现；方法值（不带调用的 `x.M`）被禁止（`Spec19.2.6`），需要传递时应显式写闭包或方法表达式。
 
 - 仅在调用期间同步执行的高阶函数保持回调参数（如遍历、比较、锁内临界区 `m.With(func(v *T) { … })`），零堆分配且允许安全借用局部变量。
-- 需要跨调用存下或移交其他线程的函数（如 `time.AfterFunc`、`context.AfterFunc`、`sync.OnceFunc`、`thread.Spawn`、`http.Server` 回调字段）签名统一采用 `move f Box[func(…) & Owned …]`，调用方显式写 `new(f)` 或 `new(move func(){ … })`，令堆分配与捕获移动清晰可见。
+- 需要跨调用存下或移交其他线程的函数（如 `time.AfterFunc`、`context.AfterFunc`、`sync.OnceFunc`、`thread.Spawn`、`http.Server` 回调字段）签名统一采用 `move f Box[func(…) …]`，调用方显式写 `Box(f)` 或 `Box(move func(){ … })`，令堆分配与捕获移动清晰可见。
 - 当已有 `Box[func(…)]` 需要传给回调参数时，直接借出内部函数而不移动 `Box`（`Spec19.2.2`）。
 
 ### 2.2 共享函数值的三种工程策略
@@ -65,9 +65,9 @@ Go 1.23 的推送式迭代器 `func(yield func(E) bool)` 依赖闭包捕获与�
 
 ## 3. 动态接口 `Box[I]` 与 `Owned` 约束
 
-### 3.1 回调字段附加 `& Owned`
+### 3.1 存下来的回调
 
-依据 `Spec23.2.5`，将具体类型装箱为动态接口 `Box[I]` 时，具体类型必须满足 `Owned`（不携带任何借用）。因此，凡是需要被装箱进动态接口的结构体或函数类型，其回调字段和函数别名均显式附加 `& Owned`（如 `http.HandlerFunc`、`http.Transport` 回调、`http.Server` 的 `ConnState`/`BaseContext`/`ConnContext`/`ErrorLog`/`RegisterOnShutdown`、`slog.HandlerOptions.ReplaceAttr`、`image/color.ModelFunc`）；类似 `io/ioutil.NopCloser` 的包装器改为直接接收 `Box[io.Reader]`。
+装箱的函数一定满足 `Owned`（`Spec19.2.3`），所以回调字段直接写 `Box[func(…)]`，含它的结构体可以装进 `Box[I]`、`shared.Ptr`、`sync.Mutex`。只有把**回调参数**装箱留下的函数才要写 `& Owned`：`func (t *T) Cleanup(move f func() & Owned)`、`flag.FlagSet.Func`、`http.Server.RegisterOnShutdown`、`image/color.ModelFunc`。调用处相应写 `move func`，不能借用局部变量。类似 `io/ioutil.NopCloser` 的包装器直接接收 `Box[io.Reader]`。
 
 ### 3.2 自引用适配器改写为"拥有数据 + 偏移"
 
@@ -103,7 +103,7 @@ Go 1.23 的推送式迭代器 `func(yield func(E) bool)` 依赖闭包捕获与�
 ### 4.2 内部可变构造与安全置换
 
 对于无零值或只能移动的成员字段，标准库遵循以下所有权操作组合：
-- **内部可变构造**：当 `T` 无零值（例如带有 `drop`）时，不再尝试先声明零值再赋值，而是使用 `cell.NewCell[T](v)` 与 `cell.NewRefCell[T](v)` 直接带初始值构造（`Spec10.1.5`）。
+- **内部可变构造**：当 `T` 无零值（例如带有 `drop`）时，不再尝试先声明零值再赋值，而是使用 `cell.NewCell(v)` 与 `cell.NewVar(v)` 直接带初始值构造（`Spec10.1.5`）。
 - **字段取出与替换**：有零值且满足 `Owned` 的位置用 `mem.Take`（`Spec14.1.5`）；无零值位置用 `mem.Replace` 或置换赋值（`Spec14.1.3`）。
 - **防回调重入释放**：当结构体方法需要调用自身字段中保存的 `Box[func(…)]` 回调，且回调同时拿到了该结构体的可写指针（如 `net/http.ClientConn.maybeRunStateHook`、`text/scanner.Scanner.error`），先用置换赋值将回调换出到局部变量，执行完毕后再换回，防止回调内部替换该字段导致正在执行的闭包被提前释放。
 

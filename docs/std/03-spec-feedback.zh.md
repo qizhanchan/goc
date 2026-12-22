@@ -50,11 +50,7 @@
 ## 3. 语言与库边界的收敛（关联 `Spec10.1.5`、`Spec10.1.8`、`Spec25.2.5`）
 
 - **规范要求**：`Spec10.1.8` 明确清单之外的标准库类型不得享有任何专属编译器行为；`Spec10.1.5` 规定语言仅需认识清单内类型的内存与并发性质，其方法本身应是普通库代码。
-- **当前差距**：
-  1. `container/list.List`、`arena.Arena`、`arena.Handle` 仍是编译器内建的类型种类与硬编码方法；
-  2. `rc.Rc`、`rc.Weak`、`sync.Mutex` 的方法仍由编译器硬编码而非纯库定义；
-  3. 受此连带影响，这些类型在编译期反射 `meta.Kind[T]()`（`Spec25.2.5`）中目前暂被归类为 `meta.Foreign` 而非 `meta.Struct`，否则 `meta.Fields` 无法一致工作。
-- **演进反馈**：随着结构体 `drop`（`Spec16.2.4`）和拉取式迭代器 `for range`（`Spec21.2.6`）已经就绪，应分批将 `list.List`、`arena` 以及 `Rc`/`Mutex` 的方法迁回纯库实现，使编译器真正收敛到 `Spec10.1.5` 的最小性质表。
+- **现状**：已收敛。`container/list.List`、`arena.Arena`、`arena.Handle` 是普通的泛型库类型，编译器里不再有它们的类型种类和运行时函数；`shared` 的句柄没有自己的方法，操作是包函数 `Same`、`ID`、`Count`、`WeakOf`。编译器仍就地生成 `cell`、`shared.Var`、`sync.Mutex` 的方法，它们在 `meta.Kind[T]()` 里是 `meta.Foreign`。
 
 ## 4. 结构体嵌入与编译期反射补齐（关联 `Spec9`、`Spec25`）
 

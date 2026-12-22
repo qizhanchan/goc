@@ -21,7 +21,10 @@
 // never Sendable yet.
 package future
 
-import "rc"
+import (
+	"runtime"
+	"shared"
+)
 
 @runtime("goc_coro_resume")
 func resumeRaw(h unsafe.Ptr[byte])
@@ -59,19 +62,19 @@ func Pending[R any]() Poll[R] {
 // A Waker tells an executor that a task can make progress. It is a
 // handle: copies call the same function. It belongs to one thread.
 type Waker struct {
-	f rc.Rc[Box[func() & Owned]]
+	f shared.Ptr[Box[func()]]
 }
 
 // NewWaker returns a Waker that calls f.
-func NewWaker(move f Box[func() & Owned]) Waker {
-	return Waker{f: rc.New[Box[func() & Owned]](move f)}
+func NewWaker(move f Box[func()]) Waker {
+	return Waker{f: shared.NewPtr[Box[func()]](move f)}
 }
 
 // Wake calls the waker's function.
 func (w *const Waker) Wake() {
-	w.f.With(func(b *const Box[func() & Owned]) {
+	{ b := &w.f
 		(*b)()
-	})
+	}
 }
 
 // A Context is what polling passes down to the leaves: the waker of the
@@ -200,16 +203,32 @@ func (fr *Frame[R]) Poll(cx *Context) Poll[R] {
 		panic("future: Poll of a finished or cancelled task")
 	}
 	prev := cxSwap(unsafe(unsafe.Cast[byte](unsafe.Of(cx))))
-	resumeRaw(fr.h)
-	cxSwap(prev)
-	if doneRaw(fr.h) {
+	h := fr.h
+	fr.h = unsafe.FromAddr[byte](0)
+	panicked := true
+	defer func() {
+		cxSwap(prev)
+		if panicked {
+			// On unwind, the coroutine already freed its own frame; free
+			// the result slot and end its task registration.
+			slotFree(unsafe(unsafe.Cast[byte](fr.slot)))
+			fr.done = true
+			if !fr.reg.IsNil() {
+				unsafe(taskEnd(fr.reg))
+				fr.reg = unsafe.FromAddr[byte](0)
+			}
+		}
+	}()
+	resumeRaw(h)
+	panicked = false
+	if doneRaw(h) {
 		fr.done = true
 		r := unsafe(fr.slot.Load())
-		destroyRaw(fr.h)
+		destroyRaw(h)
 		slotFree(unsafe(unsafe.Cast[byte](fr.slot)))
-		fr.h = unsafe.FromAddr[byte](0)
 		return Poll[R].Ready(move r)
 	}
+	fr.h = h
 	return Poll[R].Pending
 }
 
@@ -262,9 +281,20 @@ func startChild[T Owned](move t Task[T]) child[T] {
 
 // step resumes the child if it is not finished, and reports whether it is.
 func (c *child[T]) step() bool {
-	if !doneRaw(c.h) {
-		resumeRaw(c.h)
+	if doneRaw(c.h) {
+		return true
 	}
+	h := c.h
+	c.h = unsafe.FromAddr[byte](0)
+	panicked := true
+	defer func() {
+		if panicked {
+			slotFree(unsafe(unsafe.Cast[byte](c.slot)))
+		}
+	}()
+	resumeRaw(h)
+	panicked = false
+	c.h = h
 	return doneRaw(c.h)
 }
 
@@ -314,9 +344,9 @@ func waitJoin2[A Owned, B Owned](s unsafe.Ptr[join2[A, B]]) join2Leaf[A, B] {
 func (l *join2Leaf[A, B]) Poll(cx *Context) Poll[bool] {
 	s := unsafe(l.s.Raw())
 	prev := cxSwap(unsafe(unsafe.Cast[byte](unsafe.Of(cx))))
+	defer cxSwap(prev)
 	da := s.a.step()
 	db := s.b.step()
-	cxSwap(prev)
 	if da && db {
 		return Poll[bool].Ready(true)
 	}
@@ -361,10 +391,10 @@ func waitJoin3[A Owned, B Owned, C Owned](s unsafe.Ptr[join3[A, B, C]]) join3Lea
 func (l *join3Leaf[A, B, C]) Poll(cx *Context) Poll[bool] {
 	s := unsafe(l.s.Raw())
 	prev := cxSwap(unsafe(unsafe.Cast[byte](unsafe.Of(cx))))
+	defer cxSwap(prev)
 	da := s.a.step()
 	db := s.b.step()
 	dc := s.c.step()
-	cxSwap(prev)
 	if da && db && dc {
 		return Poll[bool].Ready(true)
 	}
@@ -407,11 +437,11 @@ func waitJoin4[A Owned, B Owned, C Owned, D Owned](s unsafe.Ptr[join4[A, B, C, D
 func (l *join4Leaf[A, B, C, D]) Poll(cx *Context) Poll[bool] {
 	s := unsafe(l.s.Raw())
 	prev := cxSwap(unsafe(unsafe.Cast[byte](unsafe.Of(cx))))
+	defer cxSwap(prev)
 	da := s.a.step()
 	db := s.b.step()
 	dc := s.c.step()
 	dd := s.d.step()
-	cxSwap(prev)
 	if da && db && dc && dd {
 		return Poll[bool].Ready(true)
 	}
@@ -454,6 +484,7 @@ func waitRace[T Owned](s unsafe.Ptr[raceN[T]]) raceLeaf[T] {
 func (l *raceLeaf[T]) Poll(cx *Context) Poll[int] {
 	s := unsafe(l.s.Raw())
 	prev := cxSwap(unsafe(unsafe.Cast[byte](unsafe.Of(cx))))
+	defer cxSwap(prev)
 	n := len(s.cs)
 	w := -1
 	for k := 0; k < n && w < 0; k++ {
@@ -463,7 +494,6 @@ func (l *raceLeaf[T]) Poll(cx *Context) Poll[int] {
 		}
 	}
 	s.next = (s.next + 1) % n
-	cxSwap(prev)
 	if w >= 0 {
 		return Poll[int].Ready(w)
 	}
@@ -511,4 +541,69 @@ async func Race4[T Owned](a async func() T, b async func() T, c async func() T, 
 	s.cs.push(startChild(unsafe(New(c()))))
 	s.cs.push(startChild(unsafe(New(d()))))
 	return await race(&s)
+}
+
+// ---- Catch (panic recovery across async polls) ----
+
+type catchState[T Owned] struct {
+	c   child[T]
+	err error
+}
+
+func (s *catchState[T]) cancel() {
+	s.c.cancel()
+}
+
+type catchLeaf[T Owned] struct {
+	s unsafe.Ptr[catchState[T]]
+}
+
+func waitCatch[T Owned](s unsafe.Ptr[catchState[T]]) catchLeaf[T] {
+	return catchLeaf[T]{s: s}
+}
+
+func (l *catchLeaf[T]) Poll(cx *Context) Poll[bool] {
+	s := unsafe(l.s.Raw())
+	prev := cxSwap(unsafe(unsafe.Cast[byte](unsafe.Of(cx))))
+	defer cxSwap(prev)
+	done := false
+	err := runtime.Catch(func() {
+		done = s.c.step()
+	})
+	if err != nil {
+		s.err = err
+		return Poll[bool].Ready(true)
+	}
+	if done {
+		return Poll[bool].Ready(true)
+	}
+	return Poll[bool].Pending
+}
+
+// Catch runs f to completion on the current task, catching any panic across
+// all of its polls and returning it as an error carrying the message and
+// stack trace. If the caller is cancelled while f is suspended, f is
+// cancelled cleanly.
+async func Catch(f async func()) error {
+	s := catchState[struct{}]{c: startChild(unsafe(New(f())))}
+	defer s.cancel()
+	_ = await waitCatch[struct{}](unsafe.Of(&s))
+	if s.err != nil {
+		return s.err
+	}
+	_ = s.c.take()
+	return nil
+}
+
+// CatchValue is like Catch for an async function returning a value T.
+// On panic it returns (nil, err).
+async func CatchValue[T Owned](f async func() T) (?T, error) {
+	s := catchState[T]{c: startChild(unsafe(New(f())))}
+	defer s.cancel()
+	_ = await waitCatch[T](unsafe.Of(&s))
+	if s.err != nil {
+		return nil, s.err
+	}
+	r := s.c.take()
+	return move r, nil
 }

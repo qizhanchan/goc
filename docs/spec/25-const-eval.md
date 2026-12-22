@@ -111,9 +111,9 @@ The only compile-time expressions are:
 | `meta.Pointer`, `meta.Box` | `*T`, `*const T` (including pointers to interfaces); `Box[T]` (including `Box[I]`) |
 | `meta.Optional` | `?T` |
 | `meta.Func`, `meta.Error`, `meta.Interface` | Function types (only seen as the element type of `Box[func…]`); `error`; interfaces themselves (usable only as constraints or dynamic types) |
-| `meta.Foreign` | Imported C/C++ types, types under `unsafe` such as `unsafe.Ptr[T]` and `unsafe.Cell[T]`; compiler-builtin library types (`rc.Rc`, `rc.Weak`, `sync.Mutex`, `cell.Cell`, `cell.RefCell`, `list.List`, `arena.Arena`, etc., see `Spec10.1.5`, `Spec10.1.8`): they are opaque to `meta` and have no field descriptors |
+| `meta.Foreign` | Imported C/C++ types, types under `unsafe` such as `unsafe.Ptr[T]` and `unsafe.Cell[T]`; compiler-builtin library types (`shared.Ptr`, `shared.Weak`, `sync.Mutex`, `cell.Cell`, `cell.Var`, see `Spec10.1.5`): they are opaque to `meta` and have no field descriptors |
 
-Every type belongs to exactly one kind. New kinds may be added in the future, so a `const switch` on `meta.Kind[T]()` should include a `default` branch. Compiler-builtin library types not yet migrated to ordinary library structs tentatively report `meta.Foreign`; once converted to ordinary structs (`Spec10.1.8`), they may be relaxed to `meta.Struct`, which will only allow more code to work.
+Every type belongs to exactly one kind. New kinds may be added in the future, so a `const switch` on `meta.Kind[T]()` should include a `default` branch.
 
 **Type Queries** (type arguments are written in square brackets)
 
@@ -234,21 +234,7 @@ func decodeVariant[T any](dec *Decoder, dst *T, name string) error {
 
 ## 4. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Runtime reflection (Go's `reflect`) | Requires runtime type descriptor tables, unusable on bare metal; writing fields via reflection bypasses move, destruction, and borrow checking |
-| Support calling ordinary functions at compile time in v0.1 (with or without a `const func` marker) | Which functions are callable, compile-time allocation, step limits, and matching runtime floating-point results all require a whole separate rule set; omit for now, as adding it later does not break existing code |
-| Re-run borrow checking on the entire generic function body at each instantiation when it contains a `T`-dependent region | Code **outside** the region would also fail at instantiation, defeating `Spec24.2.5`'s goal (library bodies pass checking, downstream type arguments never cause errors outside); relaxing later is backwards-compatible, whereas tightening is not |
-| Forbid writable borrows of outer variables inside a region | Too strict: `w.Int(…)` in `encode` and `x.Set(dst)` in `decodeVariant` could not be written. What must be blocked are effects outliving the region, not borrowing itself |
-| Make a single variable in `const for` the element, or require two variables | Single variable as element has the same syntax as Go and `Spec21.2.2` with different semantics; requiring two variables unnecessarily introduces the element when only the index is needed |
-| Type-check unselected branches as well | Functions used in platform branches do not exist on other platforms; type-expanded branches are inherently invalid for other types |
-| Use representative types for `meta.Kind` comparison (`meta.Kind[int]()`) | There is no single place listing all kinds; `meta.Kind[struct{}]()` and `meta.Kind[*int]()` would have to be memorized |
-| Use `meta.Same[T, U]()` instead of comparing `meta.TypeID` | Cannot be used with `const switch`; stating that `meta.TypeID` is not a runtime type ID suffices |
-| Omit `meta.TypeName` in v0.1 and have users register names | `fmt`'s `%T` and debug diagnostics need static type names, and the compiler already has this information |
-| Keep only `Set` or only `Make` | Only `Set`: variants whose payload has no zero value could not be constructed reflectively. Only `Make`: decoding "switch first, then fill in" would require an extra local variable, which cannot even be declared if the payload has no zero value |
-| Have `v.Payload(p)` panic when the variant does not match | Adds another runtime failure; returning an optional lets one call answer both "is it this variant" and "where is the payload" |
-| Expose unexported variants outside the package | Unexported names would leak outside the package via reflection and could be constructed externally |
-| Macros or code generation tools | Generated code sits outside type checking and adds an extra build step outside the toolchain |
+See the section for Spec25 in [Spec35](35-rationale.md).
 
 ## 5. Forward Compatibility
 
@@ -261,7 +247,3 @@ Absent in v0.1, can be added later without breaking existing code:
 - Moving outer variables and storing borrow-containing values into outer places inside `T`-dependent regions (Rules 1 and 2 of 2.2), and preserving narrowing after them
 
 Frozen upon release: meanings of the three `const` statements; unselected branches are not checked; names and meanings of all members in the tables of 2.5.
-
-## 6. Implementation Gaps
-
-There are currently no known implementation gaps. `v.Payload(p)` returning `?*T` (`nil` when `*p` is not that variant), `v.Set(p)` yielding `*T` pointing to the new zero-valued payload when a payload is present and erroring when the payload type has no zero value (2.5), external `meta.Fields[T]()` and `meta.Variants[T]()` listing only exported fields and variants, and unselected `const if` / `const switch` branches skipping name resolution and type checking (2.1, 2.5) have all been verified.

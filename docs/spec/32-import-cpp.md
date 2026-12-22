@@ -120,14 +120,14 @@ When a method of an imported class returns a reference, the object is treated as
 | Incomplete types (opaque handles with forward declaration only) | Cannot be used by value, only behind pointers | — | — | No |
 
 - **Zero value**: `var x Cpp.T` without an initializer is allowed if and only if `T` has an accessible default constructor (C structs and trivially constructible classes always do, with all-zero value). This zero value may execute C++ code and may allocate: it is `T`'s default constructor. Classes without a default constructor must be constructed explicitly.
-- **Types with pointer members do not satisfy `Owned`**: they cannot be stored in package-level variables, shared handles (`rc.Rc`, `sync.Mutex`), or `Box[I]`. View-class constructors (under `@trust`) are safe and the new object borrows its arguments (2.2), so such values cannot escape. Reading and writing their pointer members are unsafe operations (2.2); an all-zero value is valid.
+- **Types with pointer members do not satisfy `Owned`**: they cannot be stored in package-level variables, shared handles (`shared.Ptr`, `sync.Mutex`), or `Box[I]`. View-class constructors (under `@trust`) are safe and the new object borrows its arguments (2.2), so such values cannot escape. Reading and writing their pointer members are unsafe operations (2.2); an all-zero value is valid.
 - C++ `const` maps to read-only: `const T&` and `const T*` are `*const T`, and `const` member functions are read-only methods. A class with `mutable` members is interior-mutable (`Spec10.1.7`): it does not satisfy `Shareable`, and the compiler does not assume `*const` pointing to it will not be modified.
 - Imported types are not comparable (`Spec11.1.1`); classes with `operator==` invoke it per 2.14.
 - Destroying a value of an imported class calls its destructor (`Spec16.2.1`).
 
 ### 2.7 Non-Trivial Copies Must Be Explicit
 
-In goc, the only "copy that runs code" is a reference-counted handle (`string`, `error`, `rc.Rc`, `sync.Mutex`, `Spec10.1.5`): no allocation, cannot fail, unobservable except for the count. C++ copy constructors are arbitrary code that can allocate and throw exceptions. For the reasons in `Spec16.2.7` and `Spec0.2.4`, they cannot hide behind `b := a`.
+In goc, the only "copy that runs code" is a reference-counted handle (`string`, `error`, `shared.Ptr`, `sync.Mutex`, `Spec10.1.5`): no allocation, cannot fail, unobservable except for the count. C++ copy constructors are arbitrary code that can allocate and throw exceptions. For the reasons in `Spec16.2.7` and `Spec0.2.4`, they cannot hide behind `b := a`.
 
 - Imported classes with a non-trivial copy constructor (user-provided, or having a member/base with a non-trivial copy constructor) are **move-only**. Trivially copyable classes continue to be bitwise-copied. goc structs containing such classes become move-only (`Spec13.1.1`: takes the strictest category among fields).
 - Consequently: `b := a` is a compile error; write `b := move a` or `b := a.Clone()` (`Spec14.1.1`). Value parameters of goc functions are read-only borrows, not copies (`Spec13.1.2`); `range` borrows elements (`Spec21`). C++ by-value parameters (`void f(std::string s)`) map to `move` parameters, written at call sites as `f(move s)` or `f(s.Clone())`. When the argument is a temporary constructed in place (such as `string` converted to `std::string`, 2.12), `move` is not needed.
@@ -163,10 +163,10 @@ goc assumes all values can be bitwise-relocated to another address (`Spec16.2.3`
 
 ### 2.11 Exceptions
 
-- goc stack frames do not participate in C++ stack unwinding. When a C++ exception leaves a C++ function called by goc and reaches a goc stack frame, the process terminates: the effect is the same as panic (`Spec20.2.7`), with `what()` included in the message. It is not converted to `error`, nor does it propagate further to outer C++ frames.
+- goc stack frames do not participate in C++ stack unwinding. When a C++ exception leaves a C++ function called by goc and reaches a goc stack frame, it is intercepted at the boundary and converted into a goc panic with `what()` in the message (`Spec22.1.4`). Without an enclosing goc `Catch`, the process terminates per `Spec22.1.2`; with an enclosing `runtime.Catch` / `future.Catch`, it unwinds through goc frames and is caught as an `error` like any other panic, never propagating into outer C++ frames.
 - Exceptions thrown and caught entirely within C++ are unaffected.
 - When C++ calls back into a goc function and that function calls a throwing C++ function: same as above, terminating at the innermost boundary.
-- Rationale: unwinding across goc stack frames would skip destructors and deferred calls. Skipping destruction itself is not a memory error (`Spec16.2.2`), but invariants upheld by library stack frames such as "wait for other threads to finish before returning" (`Spec26.1.3`) would be skipped; "panic never unwinds" is a language guarantee, and foreign unwinding is likewise not permitted to cross.
+- Rationale: letting C++ unwinding pass directly through goc stack frames would skip goc destructors, deferred calls, and scope guards, causing undefined behavior (`Spec29.1.1` item 9). Converting the exception to a goc panic at the boundary keeps C++ unwinding contained while allowing host-side `Catch` boundaries to recover cleanly.
 - `longjmp` across a goc stack frame is undefined behavior (`Spec29.1.1`).
 
 ### 2.12 Strings
@@ -234,27 +234,7 @@ If two packages import the same header with different macros, the same class cou
 
 ## 3. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Require `unsafe` on every C/C++ call (Rust's approach) | Makes the C++ ecosystem unusable directly; with signature classification, more than half of C++ APIs can be classified safe automatically |
-| Trust all C++ signatures (C++'s own approach) | Safety guarantees silently break down at the boundary |
-| Automatically classify by signature without any attribute | Automatic classification itself is a guarantee ("this library does not store parameters and has no preconditions beyond the signature"), so omitting `unsafe` violates `Spec3.1.2`; moreover, the second guarantee is widely false in C++ (`vector::operator[]`, `front()`, `optional::operator*`, `string_view(const char*)`, `toupper(int)`, etc.) |
-| Mark functions safe one by one (Rust 2024 `safe fn` inside `unsafe extern` blocks) | C++ libraries easily have thousands of functions; signature classification rules work fine—only the guarantee marker is missing. One marker per import, with exceptions excluded by contract |
-| Have `@trust` cover the standard library too, or classify the standard library like ordinary libraries | The standard library has the most narrow contracts and is pulled in transitively by every import: trusting a third-party library should not implicitly trust `std::vector::front` |
-| Disallow using classes with non-trivial special members by value in imports without `@trust` | Almost no classes would be usable; "no preconditions on implicit special members" is made an explicit premise (2.15 item 1) |
-| Import unannotated `T*` pointing to a complete type as `?*T` (single object) | Pointer-plus-length is pervasive in C: `int sum(const int* a, size_t n)` would be classified safe and passing `&x, 10` would read out of bounds |
-| Have references returned by C++ methods borrow the object read-only, or make all `const` methods returning references `unsafe func` | Read-only borrows cannot stop a `const` method from mutating a cache behind a pointer member and invalidating the reference (example in 2.5); making all of them unsafe is too strict, forcing `unsafe` even on immediate uses like `obj.Name().size()` |
-| Implicitly copy classes with non-trivial copy constructors (or use a free generic function `cxx.Clone(&x)`) | Implicit copying violates `Spec0.2.4` and `Spec16.2.7` (and copy constructors have observable effects so they cannot be elided per `Spec13.1.4`); a free function is inconsistent with the `Clone` method convention for user types and cannot satisfy constraints |
-| Classify classes with `mutable` members solely by whether they are trivially copyable without pointers | `mutable` members can be mutated through `*const`, causing data races when shared across threads |
-| Only trivially constructible types have a zero value; all others require explicit construction | Even `var s Cpp.std.string` could not be written |
-| Treat trivially copyable types with pointer members as `Owned` and their pointer members as raw pointers | Values returned from safe view-class constructors could enter `rc.Rc` or package-level variables, letting borrows escape |
-| Do not import union members (opaque only), or make both reading and writing unsafe | Any C API using unions would require `unsafe.Cast`; writing trivially copyable members is inherently safe |
-| Bitwise-relocate non-relocatable classes, or call move constructors on every move | Bitwise relocation is UB for libstdc++'s `std::string`, `std::list`, and `std::mutex`; running code on move breaks `Spec16.2.3`, forcing all containers and `mem.Swap` to handle throwing or code-executing moves |
-| Maintain a built-in relocatability list for the system standard library too | One mistake is a memory error in safe code, and it varies across system versions and cannot be guaranteed |
-| Convert C++ exceptions to `error`, or let them propagate across goc stack frames | Signatures do not say which functions throw or what they throw—exception safety belongs on the C++ side; propagating across goc frames breaks the no-unwinding guarantee |
-| Silently truncate when a `string` passed to `const char*` contains NUL, or forbid passing runtime `string`s directly | Silent truncation causes path/argument ambiguity vulnerabilities; forbidding direct passing makes common C string APIs overly tedious |
-| Guarantee C layout for all structs, or guarantee it for none and require an attribute (e.g. `@repr(C)`) | Structs containing `?T` or `enum` have no C counterpart anyway, gaining nothing while losing field reordering/packing; a separate attribute duplicates the inference in `Spec30.3.2` and adds boilerplate to every struct passed to C |
-| Let different packages import with different preprocessor options as distinct types; allow `//goc:cxxstdlib` only in the main package; allow dependency packages to change stdlib config macros | Distinct types prevent passing `Cpp.std.string` across packages without eliminating linker-merged ODR issues; restricting `cxxstdlib` to the main package leaves binding packages depending on system stdlib with no way to declare it; letting dependencies alter stdlib macros silently disables hardening checks relied upon by the toolchain allowlist |
+See the section for Spec32 in [Spec35](35-rationale.md).
 
 ## 4. Forward Compatibility
 

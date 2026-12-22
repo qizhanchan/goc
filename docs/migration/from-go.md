@@ -46,7 +46,7 @@ Go form on the left, goc's diagnostic (abridged) in the middle, the rewrite on t
 
 | Go | goc reports | Write |
 |---|---|---|
-| `return &T{...}` | `returned value borrows the temporary …, which ends with the function` | `return new(T{...})`, result type `Box[T]` (§3.2) |
+| `return &T{...}` | `returned value borrows the temporary …, which ends with the function` | `return Box(T{...})`, result type `Box[T]` (§3.2) |
 | `return nil, err` (pointer result) | `cannot use value of type untyped nil as *T value` | `return _, err` (§3.3) |
 | `p == nil`, `m == nil`, `s == nil` | `cannot compare … with nil: nil belongs only to ?T and error` | declare what may be absent as `?T`; for maps and slices `len(x) == 0` (§3.3) |
 | `var r io.Reader = …` | `interface Reader is not a value type: own it with Box[Reader], borrow it with *Reader or *const Reader` | `Box[io.Reader]` to own, `*io.Reader` / `*const io.Reader` to borrow (§3.6) |
@@ -54,13 +54,13 @@ Go form on the left, goc's diagnostic (abridged) in the middle, the rewrite on t
 | `v, ok := x.(T)` | `no comma-ok type assertion: write x.(?T)` | `if v := x.(?*T); v != nil { … }` (§3.6) |
 | `b := []byte(s)` | `cannot convert value of type string to type []uint8` | `Vec[byte](s)` (§3.5) |
 | `s := []int{1,2}; s = append(s, 3)` | `first argument to append must be a Vec, not []int: a view cannot grow` | `s := Vec[int]{1, 2}` (§3.5) |
-| struct field `cb func()` | `function type func is not a value type: own a function with Box[func]` | `cb Box[func()]`, assigned `new(func() {...})` (§3.8) |
-| returning a closure over locals | `returned value borrows n, which ends with the function: write move func …` | `new(move func() …)`; mutable state in `sync.Mutex[T]` or `cell.Cell` (§3.8) |
+| struct field `cb func()` | `function type func is not a value type: own a function with Box[func]` | `cb Box[func()]`, assigned `Box(func() {...})` (§3.8) |
+| returning a closure over locals | `returned value borrows n, which ends with the function: write move func …` | `Box(move func() …)`; mutable state in a `shared.Var[T]` (`sync.Mutex[T]` across threads) (§3.8) |
 | using a value after passing it on | `b is moved here: write move b to hand it over, or borrow it` | `move b` at the call; to keep using it, pass a borrow or a `Clone()` (§3.1) |
-| `go f()` | `go is a reserved word with no syntax … concurrency comes from libraries such as std/thread` | `thread.Spawn(new(move func() {...}))` (§3.9) |
+| `go f()` | `go is a reserved word with no syntax … concurrency comes from libraries such as std/thread` | `thread.Spawn(Box(move func() {...}))` (§3.9) |
 | `chan T`, `select` | same | `queue.Queue[T]` (§3.9) |
 | `defer` in a loop | `defer is allowed only directly in a function body` | wrap the loop body: `func() { …; defer …; … }()` (§3.11) |
-| `recover()` | `undefined identifier recover: a panic cannot be recovered, it ends the process` | panic is for bugs only; return an `error` for expected failures (§3.11) |
+| `recover()` | `undefined identifier recover: use runtime.Catch or future.Catch …` | panic is for bugs, expected failures return an `error`; to keep the process alive, `err := runtime.Catch(func() {…})` at a boundary (`future.Catch` in async code) (§3.11) |
 
 ---
 
@@ -98,11 +98,13 @@ goc's `*T` is a borrow and cannot outlive what it points at. The Go pointer that
 passed around" is a `Box[T]`:
 
 ```go
-func mk() Box[T] { return new(T{n: 1}) } // Go: return &T{n: 1}
+func mk() Box[T] { return Box(T{n: 1}) } // Go: return &T{n: 1}
 ```
 
 A `Box[T]` moves and does not copy; two boxes do not compare addresses with `==`; compare contents with
-`*a == *b`. For shared ownership use `rc.Rc[T]`.
+`*a == *b`. Where several places use one value, take
+`shared.Ptr[T]` to read it, or `shared.Var[T]` to change it (`Get`, `Set`, `With(func(x *T) {…})`); across threads, `sync.Mutex[T]`.
+`Spec10.1.4` has the choice in a table. A variable a Go closure captures and lets escape is `n := shared.NewVar(0)` here.
 
 → [Spec10](../spec/10-library-types.md), [Spec11](../spec/11-type-properties.md)
 
@@ -184,7 +186,7 @@ func readAll(r *io.Reader) string { … }
 
 sr := strings.NewReader("hello")
 readAll(&sr)
-var rb Box[io.Reader] = new(strings.NewReader("boxed"))
+var rb Box[io.Reader] = Box(strings.NewReader("boxed"))
 readAll(&rb)
 ```
 
@@ -197,7 +199,7 @@ Errors are read by concrete type:
 type MyErr struct{ code int }
 func (e *const MyErr) Error() string { … }
 
-return new(MyErr{code: 7})            // Go: return &MyErr{...}
+return Box(MyErr{code: 7})            // Go: return &MyErr{...}
 if e := errors.As[MyErr](err); e != nil { use(e.code) }
 errors.Is(err, io.EOF)                 // as in Go
 ```
@@ -247,18 +249,14 @@ storing are written on the type parameter: `[T Sendable & Owned]`.
 | Case | Write |
 |---|---|
 | a callback parameter `f func(int)` | as in Go: pass a literal or a function name; the closure may change outer variables |
-| keeping one (field, variable, container, result) | `Box[func(…)]`, made with `new(func(…) {…})` |
-| returning a closure over locals | `new(move func(…) {…})`: the captured values move into it |
-| a closure that changes what it captured | a `move func` only reads its captures; put mutable state in `sync.Mutex[T]` (across threads) or `cell.Cell` (one thread) |
+| keeping one (field, variable, container, result) | `Box[func(…)]`, made with `Box(func(…) {…})` |
+| returning a closure over locals | `Box(move func(…) {…})`: the captured values move into it |
+| a closure that changes what it captured | a `move func` only reads its captures; put mutable state in a `shared.Var[T]` (one thread) or `sync.Mutex[T]` (across threads) |
 
 ```go
 func counter() Box[func() int] {
-    n := sync.NewMutex[int](0)
-    return new(move func() int {
-        v := 0
-        n.With(func(x *int) { *x++; v = *x })
-        return v
-    })
+    n := shared.NewVar(0)
+    return Box(move func() int { n.Set(n.Get() + 1); return n.Get() })
 }
 ```
 
@@ -274,14 +272,14 @@ The language knows threads only; concurrency comes from libraries:
 
 | Go | goc |
 |---|---|
-| `go f()` | `th := thread.Spawn(new(move func() { … }))`, `th.Join()` |
+| `go f()` | `th := thread.Spawn(Box(move func() { … }))`, `th.Join()` |
 | `chan T` | `queue.New[T](n)`: `Send`, `TrySend`, `Recv` (a `?T`, nil once closed and drained), `Close` |
 | `sync.Mutex` beside the fields it guards | `sync.Mutex[T]` holds the data: `m.With(func(s *T) { … })`. It is a handle; copies share the data |
 | package variables read and written freely | only `Shareable` types can be read; writes go through `sync.Mutex[T]`, atomics or `unsafe` |
 
 ```go
 q := sync.NewMutex[int](0)
-th := thread.Spawn(new(move func() { q.With(func(x *int) { *x = 42 }) }))
+th := thread.Spawn(Box(move func() { q.With(func(x *int) { *x = 42 }) }))
 th.Join()
 ```
 
@@ -298,7 +296,7 @@ that to a worker thread with `exec.Offload` and `await` its result.
 
 ```go
 async func handle(rt *const exec.Rt, …) error {
-    res := await exec.Offload[Result](rt, new(move func() Result { return compute(…) }))
+    res := await exec.Offload[Result](rt, Box(move func() Result { return compute(…) }))
     …
 }
 ```
@@ -311,14 +309,26 @@ async func handle(rt *const exec.Rt, …) error {
 
 - `defer` is allowed only at the top level of a function body; for per-iteration cleanup, wrap the loop body
   in a function called on the spot.
-- A panic cannot be recovered and runs no deferred calls; the process exits. Return an `error` for every
-  expected failure.
+- There is no `recover`. A panic nobody catches ends the process without running `defer`. To isolate a piece of code (a request, a plugin), use `runtime.Catch(f)` or `future.Catch(f)`: the panic unwinds to it, running the deferred calls and destructors on the way, and becomes an `error` with the message and the stack. The `net/http` server wraps each request already. Not on WebAssembly or bare metal. Expected failures return an `error`.
 - Files, connections and the like close when their scope ends; `defer f.Close()` is still fine and means the
   same. Copying a file (`g := f`) is a compile error.
 
 → [Spec20](../spec/20-defer.md), [Spec22](../spec/22-panic.md), [Spec16](../spec/16-destruction.md)
 
-### 3.12 What stays as in Go
+### 3.12 Performance: large values, strings
+
+- **`?T`, `Vec`, enums and nested structs are stored inline**, where Go often has a pointer. Moving a value copies
+  all its bytes, and moving it out of a place (`mem.Take`, `move x.f`) also writes zeros there. A struct with dozens
+  of such fields can reach kilobytes; one that is pushed, popped or taken per token then spends its time in
+  `memmove`. A parser's value stack is the usual case: Go's `%union` with one field per kind should become an
+  `enum` whose large payloads are in a `Box`, or keep the value in place on the stack.
+- **A string that is kept costs an atomic increment, and one more when it is dropped.** Passing `s` or `s[i:]` to a
+  function that only reads it costs neither.
+- Freeing is part of the work here, not of a collector on another core: reuse a `Vec` (`Clear`) in a hot loop.
+
+→ [Spec14](../spec/14-moving-out.md), [Spec5](../spec/05-error-string-slices.md)
+
+### 3.13 What stays as in Go
 
 Struct embedding (field and method promotion as in Go; the outer struct does not convert to the embedded
 type), string operations and `range` over strings, `switch`/`for`/`if`, methods, variadics, constants and

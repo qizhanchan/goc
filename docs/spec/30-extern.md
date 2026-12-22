@@ -133,15 +133,7 @@ func use(b []const byte) {
 
 ## 5. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| `@extern` does not require `unsafe` | Any package could bypass the safety classification in `Spec32.2.2` with a single declaration, binding an arbitrary signature to an arbitrary symbol |
-| `@extern` allowed only in the standard library; users must always use `import Cpp` | Bare-metal linker-script symbols and assembly routines have no headers; every FFI site would have to pull in Clang |
-| Share `@extern` for internal runtime bindings | The type restrictions in 3.2 would need exceptions for hundreds of runtime bindings passing goc-internal types |
-| Do not require `unsafe func` on declarations containing `unsafe.Ptr`; implicitly require `unsafe` at call sites | It would not be visible from the signature that calling requires `unsafe` |
-| Require `unsafe` at every call to an `@extern` function (Rust 2021 approach) | Inconsistent with `@contract` rules; even well-encapsulated declarations would require `unsafe` at every call site, making `unsafe` lose its distinguishing power |
-| Provide only fixed-width integers without the five C integer types such as `unsafe.CInt` | Without headers to check against, C types whose width varies by platform like `long` cannot be written accurately |
-| Allow passing `string` and structs by value | Without headers there is no way to check struct passing conventions; whether `string` needs NUL termination and who frees it belong on the Clang-checked path |
+See the section for Spec30 in [Spec35](35-rationale.md).
 
 ## 6. Forward Compatibility
 
@@ -161,7 +153,3 @@ Fixed upon release:
 ## 7. Gaps Not Covered Here
 
 Calling back into goc functions from C requires three things: a type for C function pointers, an attribute to export functions to C, and ownership conventions for user data passed alongside callbacks. These are specified in `Spec31`: `unsafe.Ptr[func(A) R]`, `unsafe.FuncOf`, `unsafe @export`, and `unsafe.Leak`/`Adopt`/`Closure`.
-
-## 8. Implementation Gaps
-
-There are currently no known implementation gaps. The checks in 3.1–3.5 and 3.8 (`unsafe @extern` must carry `unsafe`, placement and signature type checks, unoriginated pointers must be `unsafe.Ptr`, `@extern` and `unsafe @contract` containing `unsafe.Ptr` must be declared `unsafe func`, separation of `goc_` symbols and `@runtime`), and the five C integer types `unsafe.CChar`, `unsafe.CInt`, `unsafe.CUInt`, `unsafe.CLong`, `unsafe.CULong` (with width and signedness following the target: `long` is 32-bit on Windows and 32-bit targets, `char` is unsigned on Linux arm64, arm, and riscv64, 3.2) are all implemented; the standard library no longer binds C variadic functions with padding arguments—`open`, `openat`, and `fcntl` are called through fixed-arity runtime entry points (3.1).

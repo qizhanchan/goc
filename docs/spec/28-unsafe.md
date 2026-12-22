@@ -81,23 +81,10 @@ When these places rely on field invariants of a type, the unit of auditing is th
 
 ## 3. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| `unsafe(f(…))` waives the aliasing check for that call, for any `f` | The callee is checked and compiled under the assumption that "parameters do not alias one another"; its author never promised to tolerate aliasing. With an ordinary safe function `extend(dst *Vec[string], src Vec[string])`, writing `unsafe(extend(&v, v))` could pass the same `Vec` as both writable and read-only, causing the loop in the body to go out of control; if the callee later changes its implementation, such a call would silently become a memory error |
-| Relax aliasing checks only for calls to `unsafe func` | `unsafe` would still have two meanings; whether an `unsafe func` tolerates aliasing would not be visible in its signature. Passing a raw pointer makes it explicit in the signature |
-| Keep `unsafe(a[i])` as unchecked indexing | `unsafe` would acquire a second meaning of "altering bounds checks"; unchecked access can simply go through a raw pointer |
-| Make the body of `unsafe func` automatically an unsafe context | It would no longer be visible which specific operations inside the body are unsafe |
-| Allow redundant `unsafe(…)` (flagged by `goc vet`) | The count of `unsafe` occurrences is the count of places to audit; redundant ones would dilute it |
-| Error on redundant `unsafe(…)` wrapping imported function calls too | A minor C/C++ library upgrade adding header annotations, or an expanded toolchain allowlist, would break previously valid goc code |
-| Wrap the right-hand side when assignment is an unsafe operation: `opts.comparator = unsafe(&cmp)` | `unsafe` is attached to the safe side, contradicting "error if there is no unsafe operation inside"; `hits++` has no right-hand side and could not be written |
-| Add a statement form `unsafe x = y` | Adds another syntactic form; `unsafe(place)` works with existing expression syntax and marks the exact unsafe place |
+See the section for Spec28 in [Spec35](35-rationale.md).
 
 ## 4. Forward Compatibility
 
 Prohibited in v0.1, can be relaxed later without breaking existing code: downgrading redundant `unsafe(…)` from an error to a warning; adding new items to the list of unsafe operations.
 
 Fixed upon release: `unsafe(…)` does not relax any checks; raw pointers do not participate in borrow checking; the body of an `unsafe func` is not an unsafe context.
-
-## 5. Implementation Gaps
-
-There are currently no known implementation gaps. The core rules of this specification (2.1–2.6, including `unsafe(place)` as an lvalue, erroring on redundant `unsafe(…)`, `unsafe(…)` not relaxing aliasing or bounds checks, and requiring `unsafe` when writing package-level variables inside `init`) are all implemented; reading members of imported C++ `union`s requires `unsafe` (writing does not, 2.2 item 7), reading and writing `volatile` members of imported classes requires `unsafe` and compiles to volatile accesses (2.2 item 8), and reading and writing raw-pointer members requires `unsafe` (2.2 item 4). Structs and `union`s in headers parsed as C do not import members; see `Spec32` for implementation gaps.

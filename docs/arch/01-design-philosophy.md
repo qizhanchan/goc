@@ -59,7 +59,7 @@ argue much harder.
 - **Values own, pointers borrow.** A `*T` is only ever a borrow: `*const T`
   reads, `*T` writes exclusively. Ownership lives in values and in library
   types: `Box[T]` (heap), `Vec[T]` (growable array), `map[K]V`, `string`
-  (immutable, reference-counted), `rc.Rc[T]`. A `[]T` is a view into someone
+  (immutable, reference-counted), `shared.Ptr[T]`. A `[]T` is a view into someone
   else's storage, not an owner (`Spec5`, `Spec10`).
 - **Borrows are checked without lifetime variables.** The checker works on the
   compiler's control-flow graph with non-lexical lifetimes. A function's result

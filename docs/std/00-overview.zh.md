@@ -9,7 +9,7 @@
 在 goc 的整体设计中，**语言规范（`docs/spec/`）优先级最高；标准库（`std/`）是用于验证规范严谨性与完备性的工程实践场，并持续向规范反馈问题与改进建议。**
 
 - **严守单向约束**：标准库遇到与规范冲突的 Go 习惯写法时，不以标准库现状倒逼放松语言规范（见 `Spec0.2.6`），而是在规范边界内重新设计更契合所有权、借用与线程模型的接口。
-- **最小化语言特权**：语言规范只把极少数离了专属语法或核心内存语义就写不出来的类型纳入视野——预声明的 `Vec[T]`、`Box[T]`（`Spec10.1.1`），以及少量语言认识的性质类型（`cell.Cell`、`cell.RefCell`、`sync/atomic`、`sync.Mutex`、`rc.Rc`/`rc.Weak`、`future` 协议类型，见 `Spec10.1.5`）。清单之外的全部标准库类型都是普通库代码（`Spec10.1.8`、`Spec26.1.5`），不享有任何用户代码无法获得的编译器特例。
+- **最小化语言特权**：语言规范只把极少数离了专属语法或核心内存语义就写不出来的类型纳入视野——预声明的 `Vec[T]`、`Box[T]`（`Spec10.1.1`），以及少量语言认识的性质类型（`cell.Cell`、`cell.Var`、`sync/atomic`、`sync.Mutex`、`shared.Ptr`/`shared.Weak`、`future` 协议类型，见 `Spec10.1.5`）。清单之外的全部标准库类型都是普通库代码（`Spec10.1.8`、`Spec26.1.5`），不享有任何用户代码无法获得的编译器特例。
 - **双向校验**：覆盖百余个 Go 标准库包的移植与重写过程，用来检验规范是否足以支撑真实系统与业务库，并将暴露出的规则摩擦、表达力缺口与实现债务系统沉淀到 [03-spec-feedback.md](03-spec-feedback.zh.md)。
 
 ## 2. 三层架构
@@ -18,8 +18,8 @@
 
 | 层级 | 运行时前提 | 典型内容 |
 |---|---|---|
-| 核心层 | 无堆分配、无 OS 线程、无系统调用，不依赖 C/C++ 标准库 | `cell`（`Cell`/`RefCell`，见 `Spec10.1.4`）、`mmio.Reg[T]`（volatile 访问）、`sync/atomic`、`cpu`、`semihost`、定长数组 `[N]T`、静态只读字符串视图与静态 `error` |
-| 分配层 | 依赖可替换堆分配器，无线程与系统调用 | `Vec[T]`、`Box[T]`、`map[K]V`、`string` 拼接与原子引用计数缓冲、堆上 `error` 对象、`rc.Rc`/`rc.Weak`、纯内存算法与编解码包（`bytes`、`strings`、`encoding/*`、`math/big`、`crypto/*` 等） |
+| 核心层 | 无堆分配、无 OS 线程、无系统调用，不依赖 C/C++ 标准库 | `cell`（`Cell`/`Var`，见 `Spec10.1.4`）、`mmio.Reg[T]`（volatile 访问）、`sync/atomic`、`cpu`、`semihost`、定长数组 `[N]T`、静态只读字符串视图与静态 `error` |
+| 分配层 | 依赖可替换堆分配器，无线程与系统调用 | `Vec[T]`、`Box[T]`、`map[K]V`、`string` 拼接与原子引用计数缓冲、堆上 `error` 对象、`shared.Ptr`/`shared.Weak`、纯内存算法与编解码包（`bytes`、`strings`、`encoding/*`、`math/big`、`crypto/*` 等） |
 | 系统层 | 依赖操作系统线程、I/O 多路复用与系统调用原语 | `thread`、`queue`、`sync`、`eventloop`、`exec`、`net`、`net/http`、`database/sql`、`os`、`os/exec`、`time`、`context`、`flag`、`prof` 等 |
 
 - 裸机目标（如无操作系统的 `//goc:target`）仅链接核心层，不引入分配器与系统层符号；核心层的静态 `error`（指针最低位为 1，跳过引用计数读写）和静态字符串字面量均落在只读段，确保零分配可用。

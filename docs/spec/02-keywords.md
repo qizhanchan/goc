@@ -47,10 +47,10 @@ They live in the universe scope and are not reserved keywords.
 | Library types | `Vec` `Box` (only these two; see `Spec10.1.1`) |
 | Constraints | `any` `comparable` `Copy` `Zero` `Owned` `Sendable` `Shareable` (see `Spec24.2.3` for meanings) |
 | Constants | `true` `false` `nil` `iota` |
-| Functions | `append` `cap` `copy` `delete` `len` `make` `max` `min` `new` `panic` |
+| Functions | `Box` `append` `cap` `copy` `delete` `len` `make` `max` `min` `panic` |
 | Package | `meta` (compile-time reflection, `Spec25.2.5`), no import needed |
 
-Predeclared identifiers in Go that do not exist here: `clear`, `close`, `complex`, `real`, `imag`, `print`, `println`, `recover`, and the types `complex64`, `complex128`. Using them yields "undefined identifier"; `recover` (`Spec22`) and `close` (no channels, `Spec26.1.1`) give dedicated hints. v0.1 has no complex types or imaginary literals.
+Predeclared identifiers in Go that do not exist here: `new`, `clear`, `close`, `complex`, `real`, `imag`, `print`, `println`, `recover`, and the types `complex64`, `complex128`. Using them yields "undefined identifier"; `new` (write `Box(x)`, `Spec10.1.1`), `recover` (`Spec22`) and `close` (no channels, `Spec26.1.1`) give dedicated hints. v0.1 has no complex types or imaginary literals.
 
 ### 1.4 Shadowing
 
@@ -75,18 +75,7 @@ Predeclared identifiers in Go that do not exist here: `clear`, `close`, `complex
 
 ## 2. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| `go`, `chan`, `select`, `<-` as concurrency syntax | Cannot be given semantics equivalent to Go; see `Spec26.4` |
-| `go` as a library function, `chan` as a library type, `select` and `<-` as syntax | Syntax semantics would be dictated by a library; `go` and `chan` would be ordinary names, and Go's `go f(x)` / `chan int` would produce baffling syntax errors |
-| Return `go`, `chan`, `select` to ordinary identifiers | Adding their syntax back later would break existing code (`Spec0.2.2`) |
-| Make `move` a contextual keyword | It appears at the start of expressions (`move x`) and before unnamed parameters (`func(move Vec[int])`), where the latter would be indistinguishable from "a parameter named `move`" |
-| Do not reserve `async`/`await`; make them contextual keywords later | `await x` appears at the start of expressions, indistinguishable from "a function or variable named `await`" (same as `move`); reserving them now allows enabling them later without breaking code |
-| Reserve `async`/`await` only, deferring syntax to a later version | v0.1's `net`, `net/http`, and `database/sql` would solidify around blocking APIs, forcing a second async API later. Rules are in `Spec27` |
-| Lowercase all predeclared constraints | `copy` is already a built-in function name; renaming to `copyable`, `zeroable`, etc. is inconsistent with Go conventions and existing terminology |
-| Prohibit shadowing of all predeclared identifiers | `min`, `max`, `len`, `new`, `copy` are very common parameter and variable names in Go code |
-| Allow shadowing `nil`, `true`, `false`, `iota` (same as Go) | Shadowing them is never intentional; prohibiting it is a stricter subset that can be relaxed later |
-| Allow shadowing `Vec`, `Box`, and the five uppercase constraint names as in Go | They are common user type names (`Vec`, `Box` in geometry), and once shadowed there is no other syntax to reach the predeclared ones. Prohibiting it now allows relaxing shadowing or adding a qualified syntax later without breaking existing code |
+See the section for Spec2 in [Spec35](35-rationale.md).
 
 ## 3. Forward Compatibility
 
@@ -103,7 +92,3 @@ Fixed upon release:
 - Positions of the four contextual keywords
 - `nil`, `true`, `false`, `iota` cannot be redeclared
 - Spelling of predeclared identifiers, including the five uppercase constraint names
-
-## 4. Implementation Gaps
-
-There are currently no known implementation gaps. `unsafe.CChar`, `unsafe.CInt`, `unsafe.CUInt`, `unsafe.CLong`, and `unsafe.CULong` (1.5) are implemented according to the target platform's C ABI (see `Spec30.3.2`).

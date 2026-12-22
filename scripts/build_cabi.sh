@@ -96,13 +96,15 @@ build_rt() {
   opt_flag="$3"
   echo "building $out_lib ..."
   objs=""
-  for f in rt_core rt_thread rt_prof rt_trace rt_json rt_evloop rt_async rt_wasi rt_wasi_sjlj; do
+  for f in rt_core rt_thread rt_prof rt_trace rt_json rt_evloop rt_async rt_wasi rt_wasi_sjlj rt_unwind; do
     obj="runtime/cabi/$f.o"
     # rt_async.cpp uses clang's coroutine builtins, which need C++20.
     std_flag=-std=c++17
     [ "$f" = rt_async ] && std_flag=-std=c++20
+    # Host runtime enables exceptions so panics can unwind through runtime frames
+    # (goc_panic, goc_bounds_fail, goc_coro_resume, etc.) back to runtime.Catch.
     # shellcheck disable=SC2086
-    "$CXX" "$std_flag" "$opt_flag" -fno-exceptions -Wall -Wextra \
+    "$CXX" "$std_flag" "$opt_flag" -fexceptions -Wall -Wextra \
       -fno-omit-frame-pointer $san_flags \
       -Iruntime/cabi \
       -c "runtime/cabi/$f.cpp" -o "$obj"
@@ -130,7 +132,7 @@ if [ -n "$wasi_sysroot" ]; then
   for w in wasip1 wasip2; do
     echo "building runtime/cabi/libgoc_rt_$w.a ..."
     objs=""
-    for f in rt_core rt_thread rt_prof rt_trace rt_json rt_evloop rt_async rt_wasi rt_wasi_sjlj; do
+    for f in rt_core rt_thread rt_prof rt_trace rt_json rt_evloop rt_async rt_wasi rt_wasi_sjlj rt_unwind; do
       obj="runtime/cabi/${f}_$w.o"
       std_flag=-std=c++17
       [ "$f" = rt_async ] && std_flag=-std=c++20

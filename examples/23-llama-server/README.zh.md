@@ -99,5 +99,5 @@ LLAMA_MODEL=Qwen3-0.6B-Q8_0.gguf examples/23-llama-server/run.sh
 - **一个模型上下文，一次一个生成**：handler 等前一个生成结束再开始。服务跑在一个事件循环上，
   每生成一段文字让出一次，所以生成期间别的连接（比如 `/health`）照常得到响应。
   要并发生成，可以每个核开一个进程，或者给每个核一个上下文（`http.ServePerCore`）。
-- **共享状态**：handler 是 `async func & Owned`，不能借用 `main` 的变量；模型放在 `rc.Rc[cell.RefCell[Model]]` 里，
+- **共享状态**：handler 是 `async func & Owned`，不能借用 `main` 的变量；模型放在 `shared.Var[Model]` 里，
   每次只在一次调用的范围内借出。

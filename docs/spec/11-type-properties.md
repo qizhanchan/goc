@@ -44,10 +44,10 @@ There is also a seventh property, "relocatable", which all of this language's ow
 | `future.Frame[R]` | Move-only | No | Not comparable | Yes | **No**: cannot change threads once started | No |
 | `future.Waker` | With code | No | Not comparable | Yes | No | No |
 | Function item (named function used as value) | Bitwise | — | Not comparable | Yes | Yes | Yes |
-| `cell.Cell[T]`, `cell.RefCell[T]` | Move-only | Follows `T` | Not comparable | Follows `T` | Follows `T` | No |
+| `cell.Cell[T]`, `cell.Var[T]` | Move-only | Follows `T` | Not comparable | Follows `T` | Follows `T` | No |
 | `sync/atomic` types | Move-only | Yes | Not comparable | Yes | Yes | Yes |
 | `sync.Mutex[T]` | With code | No | Not comparable | Yes | When `T` is `Sendable` | When `T` is `Sendable` |
-| `rc.Rc[T]`, `rc.Weak[T]` | With code | No | Not comparable | Yes | No | No |
+| `shared.Ptr[T]`, `shared.Weak[H]` | With code | No | Not comparable | Yes | No | No |
 | `unsafe.Cell[T]` (`Spec10.1.7`) | Move-only | Follows `T` | Not comparable | Follows `T` | Follows `T` | No |
 | `unsafe.Ptr[T]` (`T` not a function type) | Bitwise | Null pointer | Address | **Follows `T`** | No | No |
 | `unsafe.Ptr[func(A) R]` | Bitwise | Null pointer | Address | Yes | Yes | Yes |
@@ -65,7 +65,7 @@ so `List[*const X]` carries borrows. Therefore, `Owned` on `unsafe.Ptr[T]` follo
 To put a raw pointer in a type that is "independent of type arguments", write `unsafe.Ptr[byte]` and use `unsafe.Cast` when accessing it.
 
 For a type containing raw pointers to cross threads, use `unsafe @assume(Sendable, Shareable)`. When placed on a generic type, it asserts that
-"when all type arguments satisfy this property, this type satisfies it" (`Spec3.1.3`): `List[rc.Rc[X]]` does not become `Sendable` as a result.
+"when all type arguments satisfy this property, this type satisfies it" (`Spec3.1.3`): `List[shared.Ptr[X]]` does not become `Sendable` as a result.
 
 ### 1.2 Derivation for Structs, Enums, and Arrays
 
@@ -100,7 +100,7 @@ Allowed only for integers, floats, `string` (lexicographical by byte), and named
 
 ### 1.5 Shared Handles Can Only Hold Borrow-Free Values
 
-The type arguments `T` to `rc.Rc[T]`, `rc.Weak[T]`, and `sync.Mutex[T]` must satisfy `Owned`, or else it is a compile error.
+The type arguments `T` to `shared.Ptr[T]`, `shared.Weak[H]`, and `sync.Mutex[T]` must satisfy `Owned`, or else it is a compile error.
 Handle types written by users with `unsafe` (where multiple values point to the same object, such as library queues) have the same obligation, expressed by the author using the constraint `[T Owned]` (`Spec29.1.6`).
 
 Rationale: borrow checking relies on "a value has a single owner, and a borrow cannot outlive what it borrows", checked per variable.
@@ -115,10 +115,10 @@ Whichever properties the erased type has, the conversion requires the concrete t
 | Conversion target | Target properties | Requirements on concrete type |
 |---|---|---|
 | `Box[I]` | `Owned`; has `Sendable` / `Shareable` when `I` embeds them | `Owned`, plus whichever `I` embeds |
-| `Box[func(A) R]` | `Owned`; has `Sendable` / `Shareable` when suffixed | `Owned`, plus whichever the suffix specifies (`Spec24.2.8`) |
+| `Box[func(A) R]` | `Owned`; has `Sendable` / `Shareable` when suffixed | `Owned`, plus whichever the suffix specifies (`Spec24.2.8`). This holds for every way to make one, a boxed callback parameter included (`Spec19.2.3`) |
 | `error` | Has all of `Owned`, `Sendable`, `Shareable` | **All three**: an `error` can be sent to another thread and held by multiple threads concurrently |
 
-Thus an error type cannot contain `rc.Rc[T]`, `cell.Cell[T]`, or borrows.
+Thus an error type cannot contain `shared.Ptr[T]`, `cell.Cell[T]`, or borrows.
 
 Containers with a single owner are not subject to this restriction: `Vec[*const T]`, `map[K]*const V`, `Box[View]`, and structs with borrow fields are all allowed; they are checked along with their owning variable.
 
@@ -147,7 +147,7 @@ A value of a non-relocatable type `T` can only be produced at the location where
    Named places (variables, fields, `*p`, `v[i]`) are not construction expressions: using one as a value would be a relocation.
 2. **In-place construction positions**: construction expressions may appear only in the following positions, which may nest:
    - Initializer of a local variable: `x := e`, `var x T = e`.
-   - Argument to `new(e)`: constructed directly on the heap.
+   - Argument to `Box(e)`: constructed directly on the heap.
    - Operand of `return`: constructed at the result location provided by the caller; multiple results each have their own location.
    - Field or element of a composite literal, provided the literal itself is in an in-place construction position.
    - Argument passed to a value parameter: constructed at a statement-level temporary slot, passed by read-only borrow (`Spec13.1.2`), and destructed at the end of the statement (`Spec16.2.2`).
@@ -180,25 +180,13 @@ A value of a non-relocatable type `T` can only be produced at the location where
 
 ## 3. Rejected Alternatives
 
-| Alternative | Reason for rejection |
-|---|---|
-| `==` on `Box[T]` compares addresses | Two `Box`es always point to different objects, so the result would always be false and useless; code ported from Go's `*T` would mistakenly think it still compares identity |
-| `==` on `Box[T]` compares contents (Rust's approach) | The same syntax compares addresses in Go. Disallowed for now; opening it to compare contents later does not break existing code |
-| `==` on `rc.Rc[T]` compares whether it is the same object | Viable, but there is no consensus on whether `==` should mean "handle equality" or "content equality"; use library function `rc.Same(a, b)` for now; `r.ID()` (a `uintptr`, equal for handles to the same value while one lives) serves as a map key |
-| `==` on `error` compares contents, or disallow `==` entirely | The error object's concrete type is not visible in `error`, so field-by-field comparison is impossible; Go idiom already compares package-level error object identity or uses `errors.Is` |
-| Allow handle types to hold borrows, tracking each copy in borrow checking | Requires lifetime parameters in types (Rust's `Rc<&'a T>`), which this language explicitly avoids from the start |
-| Treat `unsafe.Ptr[T]` as `Owned` for any `T` | Under `Spec10.1.8`, `list.List` and `arena` are ordinary libraries whose fields are raw pointers. Treating all `unsafe.Ptr[T]` as `Owned` would make `list.List[*const X]` appear borrow-free, allowing `mem.Swap(&long, &short)` to swap a short-lived borrow into a long-lived list, and allowing it into `rc.Rc`, `Box[I]`, and package-level variables |
-| Require only `Owned` when converting to `error` | `error` satisfies `Sendable` and `Shareable`. Putting an `rc.Rc[X]` inside an error type, sending it to another thread, and copying it via `*const E` obtained from `errors.As` would cause a data race on the non-atomic reference count |
-| Require only that `I` embeds `Sendable` for `*const I` to be `Sendable` | A read-only pointer can be copied and sent to multiple threads; an object embedding only `Sendable` and not `Shareable` is unsafe for concurrent read-only access from multiple cores |
-| Have type authors declare properties explicitly (Rust's `derive(Copy)`) | Every small struct would need an extra line; people coming from Go expect `Point` to be directly assignable. The trade-off is that adding a field can silently change properties, which `@assert` and `goc vet` guard against |
-| Move non-relocatable C++ types bitwise, or invoke move constructors on every move | libstdc++'s `std::string` is self-referential, so bitwise moving is UB; invoking move constructors on every move would invalidate `Spec16.2.3` and break `unsafe` containers |
-| Allow whole-value assignment or `return x` for non-relocatable types | Destructing before constructing in whole-value assignment lets the RHS read a destructed object, and calling C++'s assignment operator has opaque semantics; `return x` relies on NRVO, which C++ does not guarantee |
+See the section for Spec11 in [Spec35](35-rationale.md).
 
 ## 4. Forward Compatibility
 
 Disallowed in v0.1, can be opened later without breaking existing code:
 
-- `==` on `Box[T]` and `rc.Rc[T]`
+- `==` on `Box[T]` and `shared.Ptr[T]`
 - `==` on slices, `Vec`, and `map`
 - Relaxing "No" cells in the table above (only changing "No" to "Yes")
 - Treating `unsafe.Ptr[T]` and `unsafe.Closure` as `Owned` in more cases; adding a "logically owns `T`" annotation on a type instead of deriving from fields
@@ -207,7 +195,3 @@ Disallowed in v0.1, can be opened later without breaking existing code:
 - Whole-value assignment to non-relocatable places (1.7 rule 4): either mapping to C++'s move-assignment operator, or defining it as "destruct then construct in place" while checking that the RHS does not read the LHS
 
 Fixed at release: all "Yes" cells in the 1.1 table and what `==` compares; the derivation rules in 1.2; 1.5; returning results via caller-provided addresses in 1.7.
-
-## 5. Implementation Gaps
-
-There are currently no known implementation gaps. Comparability checks (`Vec`/`map`/`Box`/`rc.Rc`/functions/interfaces/opaque types cannot use `==`; `map` keys require `comparable & Copy`), predeclared constraints such as `Copy` and `Zero`, `Owned` checks for `rc.Rc`/`rc.Weak`/`sync.Mutex`, `Owned`/`Sendable`/`Shareable` requirements when converting to `Box[I]` and `error`, `Owned` derivation for `unsafe.Ptr[T]`, disallowing non-relocatable types as type arguments, checking constraints at generic type use sites, checking type parameter properties at definitions, the v0.1 construction scope for non-relocatable types (1.7 rule 5) and disallowing whole-value assignment (1.7 rule 4), and imported type properties per `Spec32.2.6` (trivially copyable classes are copyable, types with pointer members do not satisfy `Owned`, and types with `mutable` members do not satisfy `Shareable`) are all implemented.

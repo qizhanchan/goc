@@ -221,22 +221,7 @@ or a method stores a borrow carried by a parameter into its receiver (add `move`
 
 ## 5. Rejected Alternatives
 
-| Alternative | Reason for rejection |
-|---|---|
-| Reuse `var` as the consumption marker and omit any marker at call sites | `var` means declaring a variable and reads poorly on parameters; on borrow types it would mean "the receiver may retain it", which is even harder to guess. Using `move` uses the same word at declaration and call site |
-| Make `move` on copyable, borrow-free types a compile error | Whether a type is copyable is derived. If an upstream package relaxes a type from move-only to copyable, every downstream `move x T` declaration and `move x` use would fail to compile, turning a relaxation into a breaking change. Downgraded to a `goc vet` warning |
-| Allow `move` on borrow-carrying copyable types in any function, with no effect in ordinary functions | It isn't always a no-op: in `func (w *Writer) Write(move p []const byte)` the author only wanted `p = p[n:]`, yet under 2.4 it means "`w` may retain `p`", forcing the caller's buffer to outlive `w`. Thus it has meaning on methods and is an error on ordinary functions |
-| Disallow storing a borrow back into the same parameter it came from (destination 5) | `slices.Reverse`, sorting, and other in-place operations on borrow-carrying elements could not be written |
-| Allow calls on the caller side when the receiver's pointed-to object has unknown lifetime, or carve out an exception for specific scoped concurrency libraries | Allowing it is unsound: `h.Run(func(s *Set) { s.Add(&x) })` would store a borrow of inner-block `x` into the longer-lived `h`; letting users own scope values would rely on `drop` always running, contradicting `Spec16.2.2`; and the language knows no specific concurrency library (`Spec26`) |
-| Track per-slot rather than whole root variable on the caller side | After `v[0].Keep(&x)`, `v.Remove(0)` would take the element and its borrow away while the checker still thought the borrow stayed in `v` |
-| Repurpose the marker on copyable types: value parameters are unassignable unless marked | Differs from Go (Go parameters are assignable) |
-| Estimate borrow destinations conservatively on the caller side: borrows from `move` arguments flow to the receiver and all `*T` arguments | Calling a function with two pointer parameters would tie their lifetimes together, causing many false positives |
-| Allow destinations 3 and 5 to write into objects pointed to by writable borrows stored inside a parameter | Unsound: see the `poison` and `Ctx.Emit` examples in 2.4 |
-| Allow writing through a second-level writable borrow by having the caller merge origin sets of borrowed places when constructing the borrow-holding value (invariance) | Complex bookkeeping and hard-to-read diagnostics (see `Spec12.3`); left to be opened later |
-| Add inter-parameter annotations (`move h Handler into s`) | Can be considered later when relaxing "can only be kept in the receiver", without breaking existing code |
-| Keep `[T any]` without checking as "may carry borrows", relying on conservative caller estimates | Generic libraries could not guarantee memory safety at their definition sites; constraints should explicitly state whether `Owned` is required |
-| Omit consumption markers from function types, or allow borrowing-only functions where consuming ones are expected by generating wrappers | Omitting consumption markers would corrupt argument state or read garbage after the call; borrow origins must also be part of the signature or calling through interfaces/callbacks could return dangling borrows |
-| Omit `move` receivers, or allow `move` receivers in interfaces in v0.1 | Consuming receivers prevent use-after-close via the type system without a runtime `closed` flag; `move` receivers in interfaces are left to be opened later |
+See the section for Spec15 in [Spec35](35-rationale.md).
 
 ## 6. Forward Compatibility
 
@@ -252,7 +237,3 @@ Disallowed in v0.1, can be opened later without breaking existing code:
 
 Fixed at release: `move` parameters move on move-only types with `move` written at call sites; `move` is part of function types and interface method signatures;
 borrows may only be kept in the receiver's own storage via `move` parameters; methods with `move` receivers consume the receiver with `(move x).M()` at call sites.
-
-## 7. Implementation Gaps
-
-There are currently no known implementation gaps. The syntax and ownership semantics of `move` parameters and `move` receivers (1, 2.1, 2.3, 2.6), disallowing `move p ...T`, erroring on `move` with borrow-carrying copyable types or exclusive borrows in ordinary functions, function literals, and function types (2.2), unnamed `func(move Vec[int])` and `move` as part of function types and interface satisfaction (2.5), result borrow origins participating in function type and interface comparison (2.5, `Spec12.2.7`), definition-site generic checking (2.4), and callee-side borrow destination checking together with caller-side lifetime checking when calling `move`-parameter methods through pointers as storing into the pointed-to object (2.4) are all implemented.

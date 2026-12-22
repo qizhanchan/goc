@@ -5,6 +5,7 @@ package main
 import (
 	"mem"
 	"os"
+	"shared"
 	"strconv"
 	"strings"
 )
@@ -112,7 +113,7 @@ type FuncInfo struct {
 	ParamTypes   Vec[int]
 	ParamIsVar   Vec[int] // 1 = var param
 	ParamCStr    Vec[int] // 1 = C `const char*` parameter
-	// HandleShim: a method of rc.Rc, rc.Weak or sync.Mutex is this
+	// HandleShim: a method of sync.Mutex is this
 	// instance of the library's shim, called by its LinkName (10 1.5); 0
 	// for every other function.
 	HandleShim int
@@ -130,7 +131,6 @@ type FuncInfo struct {
 	ParamLenBits Vec[int] // for TKSlice in @contract: 32 or 64 (0 = 64)
 	ResultCStr   bool     // C function returns `const char*`
 	FromParams   Vec[string] // explicit borrow sources
-	ShortParams  Vec[string] // parameters written as an interface shorthand `s I` (23 2.3)
 	FromDeref    Vec[string] // `from *p`: the result carries what *p carries, not *p (12 2.7); p is in FromParams too
 	ResultTypes  Vec[int]
 	ResultNames  Vec[string] // named results (Go), "" when unnamed
@@ -334,9 +334,14 @@ type Checker struct {
 	curFunc      int
 	// The current function body's outermost block, and the places its
 	// `defer` statements so far will use when they run (05 H1, H4).
-	funcTopBlock int
-	deferPaths   Vec[string]
-	deferBase    int // deferPaths from here on are the current function's
+	funcTopBlock   int
+	deferPaths     Vec[string]
+	deferBase      int         // deferPaths from here on are the current function's
+	// retSelf: the named result a `return` gives back as itself, or NoNode:
+	// `return move c, nil` leaves it in c for the deferred calls.
+	retSelf        int
+	deferCapNoMove Vec[string] // by-ref captures of active `defer func()` (cannot be moved out before unwind)
+	deferCapBase   int
 	// What each deferred call of the current function needs at a return
 	// point (20 2.5 rules 4 and 5): from deferReqBase on.
 	deferReqs    Vec[DeferReq]
@@ -372,6 +377,16 @@ type Checker struct {
 	// noPtrNarrow: operands that are not read as a narrowed pointer's
 	// value (`&p`, `*p`, the `*p` the checker wrote for one, 10 1.9).
 	noPtrNarrow map[int]bool
+	// ampStar: the node `*b` a checked `&b` borrows instead of b (ampPayload)
+	// -> b; sharedVarArg: the cell node of shared.NewVar(x) -> x. Checked
+	// again with another type wanted, the expression starts from the source.
+	ampStar      map[int]int
+	// ampInner: the `&x` (by position) whose x the definition of a generic
+	// function shows to be a Box or shared.Ptr. In an instance only these
+	// point to the value inside: with x a T, `&x` is a *T whatever T is.
+	ampInner     map[string]bool
+	inInstance   bool // the body being checked is a generic function's instance
+	sharedVarArg map[int]int
 	brkSeen    bool             // some "=brk:" fact was set (17 Z10)
 	exitingScope bool           // the scope being popped always exits
 	condLocals map[int]Vec[int] // fn -> pairs (conditional result local, its error local) (17 Z10)
@@ -654,7 +669,7 @@ func (c *Checker) checkCppNoMoveContainers() {
 	}
 	for tid := 0; tid < len(c.TP.Types); tid++ {
 		k := c.TP.Types[tid].Kind
-		if k != TKVec && k != TKMap && k != TKList && k != TKArena && k != TKMutex {
+		if k != TKVec && k != TKMap && k != TKMutex {
 			continue
 		}
 		why := c.CppNoMoveIn(c.TP.Types[tid].Elem)
@@ -693,7 +708,7 @@ func (c *Checker) checkFieldMethodNames() {
 	}
 }
 
-// checkOwnedHandles: a shared handle (rc.Rc, rc.Weak, sync.Mutex, a
+// checkOwnedHandles: a shared handle (shared.Ptr, shared.Weak, sync.Mutex, a
 // channel) holds only values without borrows (24 AE5): its copies have
 // lifetimes the borrow checker does not follow.
 func (c *Checker) checkOwnedHandles() {
@@ -714,7 +729,7 @@ func (c *Checker) checkOwnedHandles() {
 			if fu := c.TP.Underlying(c.TP.Types[eu].Elem); c.TP.Types[fu].Kind == TKFunc && !c.TP.Types[fu].FuncOwned {
 				// 19 2.3: a boxed move callback parameter may still borrow,
 				// so only a function type marked & Owned is known not to.
-				hint = ": write the function type with & Owned (Box[func(…) & Owned]), the boxes that borrow nothing"
+				hint = ": write the function type with & Owned (Box[func(…)]), the boxes that borrow nothing"
 			}
 		}
 		c.errorAt(c.cppUseSpan(tid), "cannot use "+c.TP.TypeName(tid)+": a shared handle holds only values without borrows, and "+c.TP.TypeName(el)+" holds one"+hint+" (24 AE5)")
@@ -947,7 +962,7 @@ func (c *const Checker) isCLayout(t int, depth int) bool {
 	return false
 }
 
-// noteHandleUse records where a handle type built by a call (`rc.New[T]`)
+// noteHandleUse records where a handle type built by a call (`shared.NewPtr[T]`)
 // is first used, for checkOwnedHandles.
 func (c *Checker) noteHandleUse(t int, sp Span) {
 	if _, seen := c.typeUseSpan[t]; !seen {
@@ -976,7 +991,7 @@ func (c *const Checker) notOwnedWhy(t int) string {
 		}
 	case TKFunc:
 		return "a function value without & Owned"
-	case TKOpt, TKArray, TKVec, TKBox, TKCell, TKRefCell, TKList, TKUnsafePtr:
+	case TKOpt, TKArray, TKVec, TKBox, TKCell, TKRefCell, TKUnsafePtr:
 		return c.notOwnedWhy(ti.Elem)
 	case TKMap:
 		if !c.isOwnedType(ti.Key) {
@@ -1029,7 +1044,7 @@ func (c *const Checker) ownedWalk(t int, visited *map[int]bool) bool {
 		// A C++ class with a pointer or reference member is a view: it
 		// may borrow (32 2.6).
 		return ti.CppClass == 0 || !strings.Contains(c.CppClasses[ti.CppClass-1].Flags, "P")
-	case TKOpt, TKArray, TKCell, TKRefCell, TKVec, TKList, TKArena:
+	case TKOpt, TKArray, TKCell, TKRefCell, TKVec:
 		return c.ownedWalk(ti.Elem, visited)
 	case TKMap:
 		return c.ownedWalk(ti.Key, visited) && c.ownedWalk(ti.Elem, visited)
@@ -1200,6 +1215,7 @@ func CheckProgram(prog *Program) Checker {
 		Prog:          prog,
 		calleeExpr:    NoNode,
 		selInner:      NoNode,
+		retSelf:       NoNode,
 		cIntTypes:     map[string]int{},
 		deepReported:  map[string]bool{},
 		TP:            move tp,
@@ -1244,6 +1260,9 @@ func CheckProgram(prog *Program) Checker {
 		constErrSeen:    map[int]bool{},
 		errSeen:         map[string]bool{},
 		noPtrNarrow:     map[int]bool{},
+		ampStar:         map[int]int{},
+		ampInner:        map[string]bool{},
+		sharedVarArg:    map[int]int{},
 		curPkg:          -1,
 		curFile:       -1,
 		curFunc:       -1,
@@ -2070,7 +2089,7 @@ func (c *Checker) sendableInner(tid int, depth int) bool {
 		return c.sendableDepth(c.TP.Types[u].Elem, depth+1)
 	case TKMap:
 		return c.sendableDepth(c.TP.Types[u].Key, depth+1) && c.sendableDepth(c.TP.Types[u].Elem, depth+1)
-	case TKVec, TKBox, TKList, TKMutex, TKArena:
+	case TKVec, TKBox, TKMutex:
 		return c.sendableDepth(c.TP.Types[u].Elem, depth+1)
 	case TKFunc:
 		return c.TP.Types[u].FuncSendable
@@ -2080,7 +2099,7 @@ func (c *Checker) sendableInner(tid int, depth int) bool {
 		return c.TP.Types[u].IfaceSendable
 	case TKTypeParam:
 		return c.TP.Types[u].TPSendable
-	case TKRc, TKWeak, TKHandle:
+	case TKRc, TKWeak:
 		return false
 	case TKOpaque:
 		return c.cppPlainData(u)
@@ -2132,14 +2151,14 @@ func (c *const Checker) threadUnsafePart(t int, depth int) string {
 		return "a reference-counted handle (" + c.TP.TypeName(t) + ")"
 	case TKCell, TKRefCell:
 		return "interior mutability (" + c.TP.TypeName(t) + ")"
-	case TKUnsafePtr, TKHandle:
+	case TKUnsafePtr:
 		return "a raw pointer (" + c.TP.TypeName(t) + ")"
 	case TKPtr, TKSlice:
 		if !ti.IsConst {
 			return "a writable borrow (" + c.TP.TypeName(t) + ")"
 		}
 		return c.threadUnsafePart(ti.Elem, depth+1)
-	case TKOpt, TKArray, TKVec, TKBox, TKList, TKArena:
+	case TKOpt, TKArray, TKVec, TKBox:
 		return c.threadUnsafePart(ti.Elem, depth+1)
 	case TKMap:
 		if r := c.threadUnsafePart(ti.Key, depth+1); r != "" {
@@ -2236,7 +2255,7 @@ func (c *Checker) shareableInner(tid int, depth int) bool {
 		return true
 	case TKPtr, TKSlice:
 		return c.TP.Types[u].IsConst && c.shareableDepth(c.TP.Types[u].Elem, depth+1)
-	case TKOpt, TKArray, TKVec, TKBox, TKList, TKArena:
+	case TKOpt, TKArray, TKVec, TKBox:
 		return c.shareableDepth(c.TP.Types[u].Elem, depth+1)
 	case TKMap:
 		return c.shareableDepth(c.TP.Types[u].Key, depth+1) && c.shareableDepth(c.TP.Types[u].Elem, depth+1)
@@ -3085,7 +3104,7 @@ func (c *Checker) resolveTypeNode(tnID int) int {
 	if t > TInvalid && tnID != NoNode {
 		if _, seen := c.typeUseSpan[t]; !seen {
 			k := c.TP.Types[t].Kind
-			if k == TKVec || k == TKMap || k == TKList || k == TKArena || k == TKMutex || k == TKRc || k == TKWeak {
+			if k == TKVec || k == TKMap || k == TKMutex || k == TKRc || k == TKWeak {
 				c.typeUseSpan[t] = c.Prog.Tree.Types[tnID].Span
 				if c.curInstTID > 0 {
 					c.typeInstOwner[t] = c.curInstTID
@@ -3447,10 +3466,10 @@ func (c *Checker) resolveTypeNodeInner(tnID int) int {
 			an := c.Prog.Tree.Types[tnID].TypeArgs[i]
 			if (baseKind == TyIdent && baseName == "Box") || (baseKind == TyQual && basePkg == "unsafe" && (baseName == "Closure" || baseName == "Ptr")) {
 				args = append(args, c.resolveTypeNode(an)) // Box[I] owns an interface (02 C1); Box[func(…)] (20 AB3)
-			} else if baseKind == TyQual && basePkg == "rc" && (baseName == "Rc" || baseName == "Weak") && c.isDynIface(c.resolveTypeNode(an)) {
+			} else if baseKind == TyQual && basePkg == "shared" && (baseName == "Ptr" || baseName == "Var") && c.isDynIface(c.resolveTypeNode(an)) {
 				// 23 2.1: an interface is held as *const I, *I or Box[I] only.
 				n := c.TP.TypeName(c.resolveTypeNode(an))
-				c.errorAt(c.Prog.Tree.Types[tnID].Span, "rc."+baseName+"["+n+"]: an interface is held only as *const "+n+", *"+n+" or Box["+n+"]; share a concrete type, rc."+baseName+"[T] (23 2.1)")
+				c.errorAt(c.Prog.Tree.Types[tnID].Span, basePkg+"."+baseName+"["+n+"]: an interface is held only as *const "+n+", *"+n+" or Box["+n+"]; share a concrete type, "+basePkg+"."+baseName+"[T], or "+basePkg+"."+baseName+"[Box["+n+"]] (23 2.1)")
 				return TInvalid
 			} else {
 				args = append(args, c.resolveValueTypeNode(an))
@@ -3460,11 +3479,10 @@ func (c *Checker) resolveTypeNodeInner(tnID int) int {
 			// The packages that hold the language-known handles name them
 			// unqualified (10 1.5): their method shims are written there.
 			ip := c.Prog.Packages[c.curPkg].ImportPath
-			if ip == "rc" && baseName == "Rc" {
-				return c.TP.GenUnary(TKRc, "rc.Rc", args[0])
-			}
-			if ip == "rc" && baseName == "Weak" {
-				return c.TP.GenUnary(TKWeak, "rc.Weak", args[0])
+			if ip == "shared" {
+				if st := c.sharedType(baseName, args[0], tnID); st > TInvalid {
+					return st
+				}
 			}
 			if ip == "sync" && baseName == "Mutex" {
 				return c.TP.GenUnary(TKMutex, "sync.Mutex", args[0])
@@ -3483,6 +3501,11 @@ func (c *Checker) resolveTypeNodeInner(tnID int) int {
 			}
 		}
 		if baseKind == TyQual && len(args) == 1 {
+			if basePkg == "shared" {
+				if st := c.sharedType(baseName, args[0], tnID); st > TInvalid {
+					return st
+				}
+			}
 			if basePkg == "sync" && baseName == "Mutex" {
 				return c.TP.GenUnary(TKMutex, "sync.Mutex", args[0])
 			}
@@ -3490,14 +3513,8 @@ func (c *Checker) resolveTypeNodeInner(tnID int) int {
 			if basePkg == "cell" && baseName == "Cell" {
 				return c.TP.GenUnary(TKCell, "cell.Cell", args[0])
 			}
-			if basePkg == "cell" && baseName == "RefCell" {
+			if basePkg == "cell" && baseName == "Var" {
 				return c.TP.GenUnary(TKRefCell, "cell.RefCell", args[0])
-			}
-			if basePkg == "rc" && baseName == "Rc" {
-				return c.TP.GenUnary(TKRc, "rc.Rc", args[0])
-			}
-			if basePkg == "rc" && baseName == "Weak" {
-				return c.TP.GenUnary(TKWeak, "rc.Weak", args[0])
 			}
 			if basePkg == "unsafe" && baseName == "Ptr" {
 				return c.TP.GenUnary(TKUnsafePtr, "unsafe.Ptr", args[0])
@@ -4166,11 +4183,6 @@ func (c *Checker) populateFuncSig(fi *FuncInfo, did int) {
 			}
 		}
 		pt := c.paramType(ptNode, c.Prog.Tree.Decls[did].Params[i].IsVar)
-		if c.Prog.Tree.Types[ptNode].Kind != TyEllipsis && !c.Prog.Tree.Decls[did].Params[i].IsVar && pt > TInvalid && c.TP.Types[c.TP.Underlying(pt)].Kind == TKPtr && c.isDynIface(c.TP.Types[c.TP.Underlying(pt)].Elem) && c.Prog.Tree.Types[ptNode].Kind != TyPtr && c.Prog.Tree.Types[ptNode].Kind != TyConstPtr {
-			for _, pn := range c.Prog.Tree.Decls[did].Params[i].Names {
-				fi.ShortParams = append(fi.ShortParams, pn)
-			}
-		}
 		isV := 0
 		if c.Prog.Tree.Decls[did].Params[i].IsVar {
 			isV = 1
@@ -4589,7 +4601,7 @@ func (c *const Checker) isConstPlace(eid int) bool {
 // changing it is an error; other parameters become the callee's copy.
 // placeReadOnly reports whether place eid is reached read-only: writing
 // it is one of the errors markWritten gives for that (through a *const or
-// a read-only view, the value in an rc.Rc, a payload a type switch bound
+// a read-only view, the value in a shared.Ptr, a payload a type switch bound
 // read-only, a parameter that borrows its argument). It changes nothing.
 func (c *Checker) placeReadOnly(eid int) bool {
 	viaBox := false
@@ -4693,7 +4705,7 @@ func (c *Checker) markWritten(eid int) {
 						c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot assign through read-only pointer "+c.TP.TypeName(pt))
 					}
 					if c.TP.Types[pu].Kind == TKRc {
-						c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot change the value inside "+c.TP.TypeName(pt)+": it is shared and read-only; hold a Cell or RefCell in it (14 W3b)")
+						c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot change the value inside "+c.TP.TypeName(pt)+": it is shared and read-only; share it with a shared.Var to change it (10 1.6)")
 						return
 					}
 					if c.TP.Types[pu].Kind == TKBox {
@@ -5001,11 +5013,15 @@ func (c *Checker) checkFuncBody(fnID int) {
 	if bid := c.Funcs[fnID].Body; bid != NoNode && c.Prog.Tree.Stmts[bid].Kind == StBlock {
 		c.Prog.Tree.Stmts[bid].NoScope = true
 	}
+	savedInst := c.inInstance
+	c.inInstance = c.Funcs[fnID].IsMono
 	savedTop, savedBase := c.funcTopBlock, c.deferBase
+	savedCapBase := c.deferCapBase
 	savedReqBase := c.deferReqBase
 	savedLog := mem.Take(&c.narrowLog)
 	c.funcTopBlock = c.Funcs[fnID].Body
 	c.deferBase = len(c.deferPaths)
+	c.deferCapBase = len(c.deferCapNoMove)
 	c.deferReqBase = len(c.deferReqs)
 	c.checkStmt(c.Funcs[fnID].Body)
 	if bid := c.Funcs[fnID].Body; bid != NoNode && !c.isTerminating(bid) {
@@ -5013,7 +5029,10 @@ func (c *Checker) checkFuncBody(fnID int) {
 	}
 	c.deferReqs = truncateDeferReqs(mem.Take(&c.deferReqs), c.deferReqBase)
 	c.deferPaths = truncateStrings(c.deferPaths[:], c.deferBase)
+	c.deferCapNoMove = truncateStrings(c.deferCapNoMove[:], c.deferCapBase)
+	c.inInstance = savedInst
 	c.funcTopBlock, c.deferBase = savedTop, savedBase
+	c.deferCapBase = savedCapBase
 	c.deferReqBase = savedReqBase
 	c.narrowLog = move savedLog
 	c.copyUnchangedParamCaptures(fnID)
@@ -5027,6 +5046,27 @@ func (c *Checker) checkFuncBody(fnID int) {
 	c.curFile = savedFile
 	c.curFunc = savedFunc
 	c.curScope = savedCurScope
+}
+
+// returnsItself reports whether result i of the return statement sid is the
+// function's named result i, and nothing evaluated after it can panic: the
+// value goes back where it was before a deferred call can see it gone.
+func (c *const Checker) returnsItself(sid int, i int) bool {
+	if i >= len(c.Funcs[c.curFunc].ResultLocals) {
+		return false
+	}
+	var st *const StmtNode = &c.Prog.Tree.Stmts[sid]
+	x := c.unparenExpr(st.Exprs[i])
+	if c.Prog.Tree.Exprs[x].Kind != ExIdent || c.lookupLocal(c.Prog.Tree.Exprs[x].Text) != c.Funcs[c.curFunc].ResultLocals[i] {
+		return false
+	}
+	for j := i + 1; j < len(st.Exprs); j++ {
+		k := c.Prog.Tree.Exprs[c.unparenExpr(st.Exprs[j])].Kind
+		if k != ExIdent && k != ExIntLit && k != ExFloatLit && k != ExRuneLit && k != ExStringLit {
+			return false
+		}
+	}
+	return true
 }
 
 // bindResultLocals declares a function's named results as locals, zero at
@@ -5148,7 +5188,11 @@ func (c *Checker) checkStmt(sid int) {
 						c.blankOK = true
 					}
 				}
+				if nE == nR && c.returnsItself(sid, i) {
+					c.retSelf = c.unparenExpr(rx)
+				}
 				c.checkExpr(rx, expT)
+				c.retSelf = NoNode
 				c.blankOK = false
 			}
 			if omitted && nE == nR {
@@ -6160,7 +6204,7 @@ func (c *Checker) checkForRangeStmt(sid int) {
 	keyT := TInt
 	valT := TInvalid
 	xk := c.TP.Types[xt].Kind
-	if xk == TKSlice || xk == TKVec || xk == TKArray || xk == TKList {
+	if xk == TKSlice || xk == TKVec || xk == TKArray {
 		keyT = TInt
 		valT = c.TP.Types[xt].Elem
 	} else if xt == TString || xt == TUntypedString {
@@ -6523,7 +6567,9 @@ func (c *Checker) checkExpr(eid int, expected int) int {
 	t := c.checkExprKind(eid, expected)
 	if c.Prog.Tree.Exprs[eid].MoveExpr {
 		c.checkMoveOperand(eid, eid)
-		c.checkDeferReplace(eid, "move")
+		if c.unparenExpr(eid) != c.retSelf {
+			c.checkDeferReplace(eid, "move")
+		}
 	}
 	return t
 }
@@ -6565,7 +6611,7 @@ func (c *Checker) checkMoveOperand(at int, eid int) {
 	case ExUnary:
 		if e.Op == TokStar {
 			if xt := c.getRes(e.X).Type; xt > TInvalid && c.TP.Types[c.TP.Underlying(xt)].Kind == TKRc {
-				c.errorAt(c.Prog.Tree.Exprs[at].Span, "cannot move out of an rc.Rc's shared value (14 W3b): borrow it (&r, or r.f) or copy a copyable value")
+				c.errorAt(c.Prog.Tree.Exprs[at].Span, "cannot move out of a shared value (10 1.6): borrow it (&r, or r.f) or copy a copyable value")
 			}
 			return
 		}
@@ -6850,7 +6896,7 @@ func (c *Checker) checkIdentExpr(eid int, expected int) int {
 		c.setRes(eid, ExprResolution{Kind: ResTypeRef, Type: bt, Name: name})
 		return bt
 	}
-	if name == "len" || name == "cap" || name == "make" || name == "append" || name == "copy" || name == "delete" || name == "new" || name == "panic" || name == "min" || name == "max" {
+	if name == "len" || name == "cap" || name == "make" || name == "append" || name == "copy" || name == "delete" || name == "Box" || name == "panic" || name == "min" || name == "max" {
 		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TVoid, Name: name})
 		return TVoid
 	}
@@ -6867,11 +6913,15 @@ func (c *Checker) checkIdentExpr(eid int, expected int) int {
 		// 09 M3: Go's predeclared names that are not here get a hint.
 		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "undefined identifier close: there are no channels to close (23 AN1)")
 	case "recover":
-		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "undefined identifier recover: a panic cannot be recovered, it ends the process (32 AL5)")
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "undefined identifier recover: use runtime.Catch or future.Catch to catch a panic as an error (Spec22.1.5)")
 	case "clear":
 		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "undefined identifier clear: write m.Clear() for a map, v.Clear() for a Vec, or a loop that zeroes a slice (02 3)")
 	default:
-		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "undefined identifier "+name)
+		if name == "new" {
+			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "undefined identifier new: Box(x) puts the value x on the heap (10 1.1)")
+		} else {
+			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "undefined identifier "+name)
+		}
 	}
 	return TInvalid
 }
@@ -6911,7 +6961,9 @@ func (c *Checker) checkTrackCaller() {
 			}
 		}
 		if c.Funcs[fid].Body == NoNode {
-			std := c.Funcs[fid].PkgID >= 0 && c.Funcs[fid].PkgID < len(c.Prog.Packages) && c.Prog.Packages[c.Funcs[fid].PkgID].IsStd
+			std := c.Funcs[fid].PkgID >= 0 && c.Funcs[fid].PkgID < len(c.Prog.Packages) && (c.Prog.Packages[c.Funcs[fid].PkgID].IsStd ||
+				// The tests of a standard library package: the main package.
+				c.Prog.rootStd && c.Funcs[fid].PkgID == c.Prog.MainPkg)
 			if !(std && c.declHasAttr(did, "runtime")) {
 				c.errorAt(sp, "@track_caller needs a function body (or a standard library @runtime function) (Spec34.7.1)")
 			}
@@ -7029,9 +7081,7 @@ func (c *Checker) checkFromNames(did int) {
 
 // checkElision: a result that holds a borrow names where the borrow
 // comes from, by `from` or by the elision rules (12 2.7): the receiver
-// when it holds a borrow, else the one parameter that does. A parameter
-// written as an interface shorthand (`s Shape`) counts as a candidate but
-// cannot be the source (23 2.3).
+// when it holds a borrow, else the one parameter that does.
 func (c *Checker) checkElision(fid int) {
 	did := c.Funcs[fid].DeclID
 	if did < 0 || did >= len(c.Prog.Tree.Decls) {
@@ -7061,14 +7111,6 @@ func (c *const Checker) elisionProblems(fid int) Vec[string] {
 	if fn.IsPackTmpl || c.declHasPack(did) {
 		nP-- // a type pack is not a source (01 B5)
 	}
-	for fi := 0; fi < len(fn.FromParams); fi++ {
-		for pi := 0; pi < nP && pi < len(fn.ParamNames); pi++ {
-			if fn.ParamNames[pi] == fn.FromParams[fi] && strInVec(&fn.ShortParams, fn.ParamNames[pi]) {
-				n := c.TP.TypeName(c.TP.Types[c.TP.Underlying(fn.ParamTypes[pi])].Elem)
-				out = append(out, "`from "+fn.FromParams[fi]+"`: a parameter written as the interface shorthand "+n+" cannot be a borrow source: write *const "+n+" (23 2.3)")
-			}
-		}
-	}
 	if !borrowing || len(fn.FromParams) > 0 {
 		return out
 	}
@@ -7076,22 +7118,14 @@ func (c *const Checker) elisionProblems(fid int) Vec[string] {
 		return out // rule 2: the receiver
 	}
 	cands := Vec[string]{}
-	short := ""
 	for pi := 0; pi < nP && pi < len(fn.ParamNames); pi++ {
 		if c.isOwnedType(fn.ParamTypes[pi]) || c.TP.Types[c.TP.Underlying(fn.ParamTypes[pi])].Kind == TKFunc {
 			continue // a callback cannot be kept (19 AB1)
 		}
 		cands = append(cands, fn.ParamNames[pi])
-		if strInVec(&fn.ShortParams, fn.ParamNames[pi]) {
-			short = c.TP.TypeName(c.TP.Types[c.TP.Underlying(fn.ParamTypes[pi])].Elem)
-		}
-	}
-	if len(cands) == 1 && short == "" {
-		return out // rule 3
 	}
 	if len(cands) == 1 {
-		out = append(out, "the result of "+fn.Name+" holds a borrow, and its only candidate source "+cands[0]+" is written as the interface shorthand "+short+", which cannot be a borrow source: write "+cands[0]+" *const "+short+" (12 2.7, 23 2.3)")
-		return out
+		return out // rule 3
 	}
 	if len(cands) == 0 {
 		// Nothing to borrow from: the result may only carry borrows that
@@ -7104,7 +7138,7 @@ func (c *const Checker) elisionProblems(fid int) Vec[string] {
 	return out
 }
 
-// checkBoxedFunc: `new(e)` of a function value (19 2.3): a callback
+// checkBoxedFunc: `Box(e)` of a function value (19 2.3): a callback
 // parameter cannot be boxed (it is a borrow, 2.2); a literal-bound local is
 // handed over with `move f`; the closure must be Owned: a plain literal
 // with captures borrows them, and a `move func` holds its captures, which
@@ -7134,10 +7168,13 @@ func (c *Checker) checkBoxedFunc(ax int) {
 		if liClosure == 0 && liParam && liVar {
 			// A move callback parameter: the receiver keeps it (19 2.2).
 			if !moved {
-				c.errorAt(sp, "boxing takes the callback "+n+": write new(move "+n+") (19 2.2)")
+				c.errorAt(sp, "boxing takes the callback "+n+": write Box(move "+n+") (19 2.2)")
 			}
-			// Without `& Owned` the box is not Owned either: what the
-			// callback borrows stays borrowed while the receiver keeps it.
+			// What the callback borrows would leave with the box, whose
+			// type does not show it: the callback must be Owned (19 2.3).
+			if lt := c.TP.Underlying(c.Funcs[c.curFunc].Locals[r.TargetID].Type); c.TP.Types[lt].Kind == TKFunc && !c.TP.Types[lt].FuncOwned {
+				c.errorAt(sp, "a boxed function must be Owned, but the callback "+n+" may borrow what its caller holds: declare it func(…) & Owned (19 2.3)")
+			}
 			return
 		}
 		if liClosure == 0 && liParam {
@@ -7149,7 +7186,7 @@ func (c *Checker) checkBoxedFunc(ax int) {
 		}
 		clID = liClosure - 1
 		if !moved {
-			c.errorAt(sp, "boxing takes the closure bound to "+n+": write new(move "+n+") (19 2.3)")
+			c.errorAt(sp, "boxing takes the closure bound to "+n+": write Box(move "+n+") (19 2.3)")
 		}
 	}
 	if clID < 0 || clID >= len(c.Closures) {
@@ -7651,33 +7688,12 @@ func (c *Checker) checkSelectorExpr0(eid int, expected int) int {
 	}
 
 	// 3. Method or field on value / pointer / Box / Cell / RefCell / Vec / UnsafePtr / Error / Interface
-	if c.TP.Types[baseT].Kind == TKBox && (sel == "Get" || sel == "Ptr") && !c.typeHasMethod(c.TP.Types[baseT].Elem, sel) {
-		elem := c.TP.Types[baseT].Elem
-		if sel == "Get" {
-			ft := c.TP.FuncOf([]int{}, []int{}, []int{elem}, false)
-			c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ft, Name: "Box.Get", ExtraID: elem})
-			return ft
-		}
-		// Ptr follows the Box's place: a *T where the Box is writable
-		// (a use that changes it), a *const T where it is read-only
-		// (through a *const, a parameter that borrows its argument),
-		// as 10 1.3 does. It once gave a *T through a *const Box.
-		ro := c.placeReadOnly(baseID)
-		if !ro && c.isPlaceExpr(baseID) {
-			c.checkMutRecv(eid, baseID, baseT, false, sel)
-		}
-		pt := c.TP.Ptr(elem, ro)
-		ft := c.TP.FuncOf([]int{}, []int{}, []int{pt}, false)
-		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ft, Name: "Box.Ptr", ExtraID: elem})
-		return ft
-	}
 	if rcT, viaPtr := c.rcSelectorBase(baseT); rcT > TInvalid && !c.ownMethodOnHandle(baseT, sel) {
-		// 10 1.6: `r.f`, `r.M()` on an rc.Rc[T] (or through a pointer to
-		// one) are `(*r).f`, `(*r).M()`: the shared value, read-only. T's
-		// own members come first; the handle's methods (Get, With, ID,
-		// Same, Downgrade, StrongCount) answer only names T lacks.
-		elem := c.TP.Types[rcT].Elem
-		if !rcHandleMethod(sel) || c.typeHasMember(elem, sel) {
+		// 10 1.6: `r.f`, `r.M()` on an shared.Ptr[T] (or through a pointer to
+		// one) are `(*r).f`, `(*r).M()`: the shared value, read-only. The
+		// handle has no members of its own; package shared's functions
+		// (Same, ID, Count, WeakOf) use the operations below.
+		if !rcHandleMethod(sel) || !c.inHandlePkg() {
 			sp := c.Prog.Tree.Exprs[eid].Span
 			x := baseID
 			if viaPtr {
@@ -7773,11 +7789,11 @@ func (c *Checker) checkSelectorExpr0(eid int, expected int) int {
 			c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ft, Name: "RefCell.Set", ExtraID: elem, AutoDeref: autoDeref})
 			return ft
 		}
-		if sel == "With" {
-			ptrT5 := c.TP.Ptr(elem, false)
+		if sel == "With" || sel == "WithRO" {
+			ptrT5 := c.TP.Ptr(elem, sel == "WithRO")
 			cbT := c.TP.FuncOf([]int{ptrT5}, []int{0}, []int{}, false)
 			ft := c.TP.FuncOf([]int{cbT}, []int{0}, []int{}, false)
-			c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ft, Name: "RefCell.With", ExtraID: elem, AutoDeref: autoDeref})
+			c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ft, Name: "RefCell." + sel, ExtraID: elem, AutoDeref: autoDeref})
 			return ft
 		}
 		if sel == "Borrow" {
@@ -7793,20 +7809,16 @@ func (c *Checker) checkSelectorExpr0(eid int, expected int) int {
 			return ft
 		}
 	}
-	// Builtin `RefGuard[T]` / `RefMutGuard[T]` methods: `Get()`, `Set(v)`, `Ptr()`
+	// `g.f`, `g.M()` on a guard reach the value it guards (10 1.4).
+	if gk := c.TP.Types[recvBase].Kind; (gk == TKRefGuard || gk == TKRefMutGuard) && sel != "$Ptr" {
+		callN := c.guardPtrCall(baseID)
+		c.Prog.Tree.Exprs[eid].X = c.Prog.Tree.AddExpr(move callN)
+		return c.checkSelectorExpr(eid, expected)
+	}
+	// A guard's one operation, the pointer to its value (guardPtrCall).
 	if c.TP.Types[recvBase].Kind == TKRefGuard || c.TP.Types[recvBase].Kind == TKRefMutGuard {
 		elem := c.TP.Types[recvBase].Elem
-		if sel == "Get" {
-			ft := c.TP.FuncOf([]int{}, []int{}, []int{elem}, false)
-			c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ft, Name: "RefGuard.Get", ExtraID: elem, AutoDeref: autoDeref})
-			return ft
-		}
-		if sel == "Set" && c.TP.Types[recvBase].Kind == TKRefMutGuard {
-			ft := c.TP.FuncOf([]int{elem}, []int{0}, []int{}, false)
-			c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ft, Name: "RefMutGuard.Set", ExtraID: elem, AutoDeref: autoDeref})
-			return ft
-		}
-		if sel == "Ptr" {
+		if sel == "$Ptr" {
 			isConst := c.TP.Types[recvBase].Kind == TKRefGuard
 			pt := c.TP.Ptr(elem, isConst)
 			ft := c.TP.FuncOf([]int{}, []int{}, []int{pt}, false)
@@ -7894,27 +7906,12 @@ func (c *Checker) checkSelectorExpr0(eid int, expected int) int {
 	// A method value of a handle (`f := r.Get`) is the library's method
 	// (10 1.5, handleMethod); a call compiles the operation in place.
 	handleAsMethod := false
-	if hk := c.TP.Types[recvBase].Kind; (hk == TKRc || hk == TKWeak || hk == TKMutex) && eid != c.calleeExpr {
+	if hk := c.TP.Types[recvBase].Kind; hk == TKMutex && eid != c.calleeExpr {
 		handleAsMethod = c.handleMethod(recvBase, sel) >= 0
 	}
-	// Builtin `rc.Rc[T]` & `rc.Weak[T]` methods
+	// Builtin `shared.Ptr[T]` & `shared.Weak[shared.Ptr[T]]` methods
 	if c.TP.Types[recvBase].Kind == TKRc && !handleAsMethod {
 		elem := c.TP.Types[recvBase].Elem
-		if sel == "Get" {
-			ft := c.TP.FuncOf([]int{}, []int{}, []int{elem}, false)
-			c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ft, Name: "Rc.Get", ExtraID: elem})
-			return ft
-		}
-		if sel == "With" {
-			// A read-only borrow of the shared value for the callback's
-			// duration: the way to use a move-only T (a RefCell, a boxed
-			// function) that Get cannot copy.
-			ptrT2 := c.TP.Ptr(elem, true)
-			cbT := c.TP.FuncOf([]int{ptrT2}, []int{0}, []int{}, false)
-			ft := c.TP.FuncOf([]int{cbT}, []int{0}, []int{}, false)
-			c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ft, Name: "Rc.With", ExtraID: elem})
-			return ft
-		}
 		if sel == "StrongCount" {
 			ft := c.TP.FuncOf([]int{}, []int{}, []int{TInt}, false)
 			c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ft, Name: "Rc.StrongCount", ExtraID: elem})
@@ -7931,14 +7928,6 @@ func (c *Checker) checkSelectorExpr0(eid int, expected int) int {
 		if sel == "Same" {
 			ft := c.TP.FuncOf([]int{recvBase}, []int{0}, []int{TBool}, false)
 			c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ft, Name: "Rc.Same", ExtraID: elem})
-			return ft
-		}
-		if sel == "Ptr" {
-			// 10 1.6: the shared value's pointer, as `&r` gives where a
-			// *const T is wanted; for a type argument to infer, an identity.
-			pt := c.TP.Ptr(elem, true)
-			ft := c.TP.FuncOf([]int{}, []int{}, []int{pt}, false)
-			c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ft, Name: "Rc.Ptr", ExtraID: elem})
 			return ft
 		}
 		if sel == "Downgrade" {
@@ -8581,20 +8570,132 @@ func (c *Checker) narrowedPtrRead(eid int, lid int, lt int, expected int) int {
 	return eid
 }
 
-// ampPayload: for `&x` with x a Box[T] or rc.Rc[T] place, where the type
+// sharedType is package shared's Ptr[T], Var[T] or Weak[H] (10 1.5):
+// Ptr is the counted handle, Var that handle to a value in a RefCell,
+// Weak[H] the weak handle of H, a Ptr or a Var. TInvalid for other names.
+func (c *Checker) sharedType(name string, arg int, tnID int) int {
+	switch name {
+	case "Ptr":
+		return c.TP.GenUnary(TKRc, "rc.Rc", arg)
+	case "Var":
+		cellT := c.TP.GenUnary(TKRefCell, "cell.RefCell", arg)
+		return c.TP.GenUnary(TKRc, "rc.Rc", cellT)
+	case "Weak":
+		if arg <= TInvalid {
+			return arg
+		}
+		if u := c.TP.Underlying(arg); c.TP.Types[u].Kind == TKRc {
+			return c.TP.GenUnary(TKWeak, "rc.Weak", c.TP.Types[u].Elem)
+		}
+		if tnID != NoNode {
+			c.errorAt(c.Prog.Tree.Types[tnID].Span, "shared.Weak takes the handle type it is weak for, a shared.Ptr or shared.Var: not "+c.TP.TypeName(arg)+" (10 1.5)")
+		}
+	}
+	return TInvalid
+}
+
+// cellElemFor checks the value ax given to cell.NewVar(x) and the like,
+// where the wanted type may be the one it makes (kind k): the element type.
+func (c *Checker) cellElemFor(ax int, k int, expected int) int {
+	if expected > TInvalid {
+		eu := c.TP.Underlying(expected)
+		if c.TP.Types[eu].Kind == TKOpt {
+			eu = c.TP.Underlying(c.TP.Types[eu].Elem)
+		}
+		if c.TP.Types[eu].Kind == k {
+			elemT := c.TP.Types[eu].Elem
+			c.checkExprAssign(ax, elemT, "argument")
+			return elemT
+		}
+	}
+	elemT := c.checkExpr(ax, TInvalid)
+	if elemT > TInvalid && c.TP.IsUntyped(elemT) {
+		elemT = c.defaultTypeFor(ax, elemT)
+		c.checkExprAssign(ax, elemT, "argument")
+	}
+	return elemT
+}
+
+// checkSharedNew checks shared.NewPtr(x) and shared.NewVar(x), with the
+// type argument written (shared.NewVar[float64](0)), taken from the type
+// wanted, or x's own.
+func (c *Checker) checkSharedNew(eid int, isVar bool, expected int) int {
+	fname := "NewPtr"
+	if isVar {
+		fname = "NewVar"
+	}
+	if len(c.Prog.Tree.Exprs[eid].Args) != 1 {
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "shared."+fname+" takes one value: shared."+fname+"(x)")
+		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TInvalid, Name: "rc.New"})
+		return TInvalid
+	}
+	ax := c.Prog.Tree.Exprs[eid].Args[0]
+	if orig, ok := c.sharedVarArg[ax]; ok {
+		ax = orig // checked before with another type wanted
+	}
+	elemT := TInvalid
+	if len(c.Prog.Tree.Exprs[eid].TypeArgs) == 1 {
+		elemT = c.resolveValueTypeNode(c.Prog.Tree.Exprs[eid].TypeArgs[0])
+	} else if expected > TInvalid {
+		eu := c.TP.Underlying(expected)
+		if c.TP.Types[eu].Kind == TKOpt {
+			eu = c.TP.Underlying(c.TP.Types[eu].Elem)
+		}
+		if c.TP.Types[eu].Kind == TKRc {
+			elemT = c.TP.Types[eu].Elem
+			if isVar {
+				if cu := c.TP.Underlying(elemT); c.TP.Types[cu].Kind == TKRefCell {
+					elemT = c.TP.Types[cu].Elem
+				} else {
+					elemT = TInvalid
+				}
+			}
+		}
+	}
+	if elemT > TInvalid {
+		c.checkExprAssign(ax, elemT, "argument")
+	} else {
+		elemT = c.checkExpr(ax, TInvalid)
+		if elemT > TInvalid && c.TP.IsUntyped(elemT) {
+			elemT = c.defaultTypeFor(ax, elemT)
+			c.checkExprAssign(ax, elemT, "argument")
+		}
+	}
+	if elemT <= TInvalid {
+		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TInvalid, Name: "rc.New"})
+		return TInvalid
+	}
+	if isVar {
+		cellT := c.TP.GenUnary(TKRefCell, "cell.RefCell", elemT)
+		callN := ExprNode{Kind: ExCall, Span: c.Prog.Tree.Exprs[eid].Span, X: c.Prog.Tree.Exprs[eid].X, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode, Args: Vec[int]{ax}}
+		wrap := c.Prog.Tree.AddExpr(move callN)
+		c.setRes(wrap, ExprResolution{Kind: ResBuiltin, Type: cellT, Name: "cell.NewRefCell", ExtraID: elemT})
+		c.sharedVarArg[wrap] = ax
+		ax = wrap
+		elemT = cellT
+	}
+	c.Prog.Tree.Exprs[eid].Args[0] = ax
+	rt := c.TP.GenUnary(TKRc, "rc.Rc", elemT)
+	c.noteHandleUse(rt, c.Prog.Tree.Exprs[eid].Span)
+	c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: rt, Name: "rc.New", ExtraID: elemT})
+	return rt
+}
+
+// ampPayload: for `&x` with x a Box[T] or shared.Ptr[T] place, where the type
 // wanted is a pointer to T (or to an interface T satisfies) rather than to
-// the handle, the node `*x` to borrow instead, and T. NoNode otherwise:
-// with no type wanted (`p := &b`, a type argument to infer), `&b` is a
-// *Box[T] as before.
+// the handle, the node `*x` to borrow instead, and T. With no type wanted
+// (`p := &b`) it is the value inside too (10 1.9), in an instance of a
+// generic function only where its definition says so (ampInner). NoNode
+// otherwise.
 func (c *Checker) ampPayload(eid int, xid int, xt int, expected int) (int, int) {
-	if xt <= TInvalid || expected <= TInvalid {
+	if xt <= TInvalid {
 		return NoNode, TInvalid
 	}
 	xu := c.TP.Underlying(xt)
 	k := c.TP.Types[xu].Kind
 	narrowedOpt := false
 	if k == TKOpt {
-		// `&o` with o a ?Box[T] (?rc.Rc[T]) narrowed non-nil: the value
+		// `&o` with o a ?Box[T] (?shared.Ptr[T]) narrowed non-nil: the value
 		// the Box inside holds, as `&*o` gave.
 		if pk := c.exprPathKey(xid); pk == "" || !c.isNarrowed(pk) {
 			return NoNode, TInvalid
@@ -8606,28 +8707,43 @@ func (c *Checker) ampPayload(eid int, xid int, xt int, expected int) (int, int) 
 	if k != TKBox && k != TKRc {
 		return NoNode, TInvalid
 	}
-	exp := expected
-	if c.TP.Types[exp].Kind == TKOpt {
-		exp = c.TP.Types[exp].Elem
-	}
-	eu := c.TP.Underlying(exp)
-	if c.TP.Types[eu].Kind != TKPtr || c.sameType(c.TP.Types[eu].Elem, xt) {
-		return NoNode, TInvalid
-	}
-	isConst := c.TP.Types[eu].IsConst
-	if k == TKRc && (!isConst || !c.isPlaceExpr(xid)) {
-		return NoNode, TInvalid
-	}
 	elem := c.TP.Types[xu].Elem
-	pt := c.TP.Ptr(elem, isConst)
-	if !c.assignableTo(xid, pt, exp) {
-		return NoNode, TInvalid
+	if expected <= TInvalid {
+		// No type wanted: the value inside, which a Box[I] or a boxed
+		// function has no pointer type of its own to show.
+		if !c.isPlaceExpr(xid) || c.TP.Types[c.TP.Underlying(elem)].Kind == TKFunc {
+			return NoNode, TInvalid
+		}
+		key := c.spanKey(c.Prog.Tree.Exprs[xid].Span)
+		if c.inDefCheck {
+			c.ampInner[key] = true
+		} else if c.inInstance && !c.ampInner[key] {
+			return NoNode, TInvalid
+		}
+	} else {
+		exp := expected
+		if c.TP.Types[exp].Kind == TKOpt {
+			exp = c.TP.Types[exp].Elem
+		}
+		eu := c.TP.Underlying(exp)
+		if c.TP.Types[eu].Kind != TKPtr || c.sameType(c.TP.Types[eu].Elem, xt) {
+			return NoNode, TInvalid
+		}
+		isConst := c.TP.Types[eu].IsConst
+		if k == TKRc && (!isConst || !c.isPlaceExpr(xid)) {
+			return NoNode, TInvalid
+		}
+		pt := c.TP.Ptr(elem, isConst)
+		if !c.assignableTo(xid, pt, exp) {
+			return NoNode, TInvalid
+		}
 	}
 	sp := c.Prog.Tree.Exprs[xid].Span
 	star := c.Prog.Tree.AddExpr(ExprNode{Kind: ExUnary, Op: TokStar, Span: sp, X: xid, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode})
+	c.noPtrNarrow[star] = true
+	c.ampStar[star] = xid
 	if narrowedOpt {
 		// Checked again as `*o`, where o reads as the narrowed handle.
-		c.noPtrNarrow[star] = true
 		return star, c.checkExpr(star, TInvalid)
 	}
 	c.setRes(star, ExprResolution{Kind: ResNone, Type: elem})
@@ -8661,7 +8777,7 @@ func (c *Checker) checkAmpDeref(eid int, inner int) {
 	why := "write the pointer itself"
 	switch kind {
 	case "Box":
-		why = "write &" + x + " where a pointer to its value is wanted (" + x + " for a *const argument), " + x + ".f or " + x + ".M() for its members, " + x + ".Ptr() with no type to go by"
+		why = "write &" + x + " where a pointer to its value is wanted (" + x + " for a *const argument), " + x + ".f or " + x + ".M() for its members"
 	case "Rc":
 		why = "write &" + x + " (a *const), " + x + " for a *const argument, " + x + ".f or " + x + ".M() for the shared value's members"
 	case "PtrMut", "PtrConst":
@@ -8672,11 +8788,31 @@ func (c *Checker) checkAmpDeref(eid int, inner int) {
 	c.errorAt(c.Prog.Tree.Exprs[eid].Span, "&* is not a form of the language (10 1.9): "+why)
 }
 
+// isGuardType: t is a guard of a shared.Var (Borrow, BorrowMut).
+func (c *const Checker) isGuardType(t int) bool {
+	if t <= TInvalid {
+		return false
+	}
+	k := c.TP.Types[c.TP.Underlying(t)].Kind
+	return k == TKRefGuard || k == TKRefMutGuard
+}
+
+// guardPtrCall is `g.Ptr()`, the pointer to the value guard g guards.
+func (c *Checker) guardPtrCall(g int) ExprNode {
+	return c.cppOpCallNode(c.Prog.Tree.Exprs[g].Span, g, "$Ptr", Vec[int]{})
+}
+
 func (c *Checker) checkUnaryExpr(eid int, expected int) int {
 	op := c.Prog.Tree.Exprs[eid].Op
 	xid := c.Prog.Tree.Exprs[eid].X
 	switch op {
 	case TokAmp:
+		if orig, ok := c.ampStar[xid]; ok {
+			// Checked before with another type wanted (a type argument to
+			// infer): `&b` as written.
+			c.Prog.Tree.Exprs[eid].X = orig
+			xid = orig
+		}
 		// `&*x` as written, seen before C++ rewrites make `a[i]` a
 		// `*call`: not allowed (10 1.9), reported once x is checked.
 		ampDeref := NoNode
@@ -8720,13 +8856,28 @@ func (c *Checker) checkUnaryExpr(eid int, expected int) int {
 				return resT
 			}
 		}
-		xt := c.checkExpr(xid, TInvalid)
+		wantOpt := TInvalid // a *?T wanted: the optional itself, narrowed or not
+		if expected > TInvalid {
+			ep := expected
+			if c.TP.Types[ep].Kind == TKOpt {
+				ep = c.TP.Types[ep].Elem
+			}
+			if c.TP.Types[ep].Kind == TKPtr && c.TP.Types[c.TP.Types[ep].Elem].Kind == TKOpt {
+				wantOpt = c.TP.Types[ep].Elem
+			}
+		}
+		xt := c.checkExpr(xid, wantOpt)
+		if c.isGuardType(xt) {
+			// `&g` of a guard is the pointer to the value it guards.
+			c.Prog.Tree.Exprs[eid] = c.guardPtrCall(xid)
+			return c.checkExpr(eid, expected)
+		}
 		if ampDeref != NoNode {
 			c.checkAmpDeref(eid, ampDeref)
 		}
 		if ampDeref == NoNode {
 			// 10 1.9: `&b` (`&r`) where a pointer to the value a Box (an
-			// rc.Rc) holds is wanted borrows that value, as `&*b` did:
+			// shared.Ptr) holds is wanted borrows that value, as `&*b` did:
 			// through the handle, not the variable's storage.
 			if nx, nt := c.ampPayload(eid, xid, xt, expected); nx != NoNode {
 				c.Prog.Tree.Exprs[eid].X = nx
@@ -8745,7 +8896,7 @@ func (c *Checker) checkUnaryExpr(eid int, expected int) int {
 		}
 		if expPtr == TInvalid && xt > TInvalid && c.TP.Types[c.TP.Underlying(xt)].Kind == TKRc {
 			// 10 1.6: `h := &r` borrows the shared value, which is read-only
-			// anyway: a *const rc.Rc[T], used as a *const T. A writable
+			// anyway: a *const shared.Ptr[T], used as a *const T. A writable
 			// borrow of the handle is asked for by the type wanted.
 			isConst = true
 		}
@@ -8771,6 +8922,13 @@ func (c *Checker) checkUnaryExpr(eid int, expected int) int {
 	case TokStar:
 		c.noPtrNarrow[c.unparenExpr(xid)] = true // `*p` reads through p
 		xt := c.checkExpr(xid, TInvalid)
+		if c.isGuardType(xt) {
+			// `*g` of a guard is the value it guards (10 1.4).
+			callN := c.guardPtrCall(xid)
+			nx := c.Prog.Tree.AddExpr(move callN)
+			c.Prog.Tree.Exprs[eid].X = nx
+			return c.checkExpr(eid, expected)
+		}
 		if xt > TInvalid && c.TP.Types[c.TP.Underlying(xt)].CppClass > 0 && c.cppOperator(c.TP.Underlying(xt), "operator*") >= 0 {
 			// `*p` on a C++ class (a unique_ptr) is *p.operator*() (32 2.14).
 			callN := c.cppOpCallNode(c.Prog.Tree.Exprs[eid].Span, xid, "operator*", Vec[int]{})
@@ -8785,7 +8943,7 @@ func (c *Checker) checkUnaryExpr(eid int, expected int) int {
 			// 14 W3b: `*r` is the shared value, a read-only place inside r.
 			resT = c.TP.Types[c.TP.Underlying(xt)].Elem
 			if !c.isPlaceExpr(xid) {
-				c.errorAt(c.Prog.Tree.Exprs[eid].Span, "*r needs r to be a variable or field holding the rc.Rc (14 W3b): store the handle first")
+				c.errorAt(c.Prog.Tree.Exprs[eid].Span, "a shared handle is used through a variable or field that holds it (10 1.6): store it first")
 			}
 		} else if xt > TInvalid && c.TP.Types[c.TP.Underlying(xt)].Kind == TKPtr {
 			resT = c.TP.Types[c.TP.Underlying(xt)].Elem // a named pointer type
@@ -9216,9 +9374,9 @@ func (c *Checker) checkCompLitExpr(eid int, expected int) int {
 	tk := c.TP.Types[ut].Kind
 	nA := len(c.Prog.Tree.Exprs[eid].Args)
 	if tk == TKBox {
-		// A Box is made only by new(x) (14 W1): there is no literal.
+		// A Box is made only by Box(x) (14 W1): there is no literal.
 		inner := c.TP.TypeName(c.TP.Types[ut].Elem)
-		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "no composite literal of type "+c.TP.TypeName(tid)+"; make the Box with new("+inner+"{…}) (14 W1)")
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "no composite literal of type "+c.TP.TypeName(tid)+"; make the Box with Box("+inner+"{…}) (14 W1)")
 		return tid
 	}
 	if tk == TKStruct {
@@ -9397,6 +9555,11 @@ func (c *Checker) checkCallExpr(eid int, expected int) int {
 		c.setRes(eid, ExprResolution{Kind: ResTypeConv, Type: vecT, ExtraID: vecT})
 		return vecT
 	}
+	if c.Prog.Tree.Exprs[funID].Kind == ExIdent && c.Prog.Tree.Exprs[funID].Text == "Box" && nTArgs > 0 {
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "Box takes no type argument in a call: write Box(x), and give the type where the box goes (var b Box[I] = Box(x)) (10 1.1)")
+		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TInvalid, Name: "new"})
+		return TInvalid
+	}
 	// C++: overloads, constructors (`Cpp.T.T(...)`), function templates
 	// (`Cpp.f[int32](...)`), and `Cpp.goc.cstrs(names)`.
 	if cpath, isCpp := c.cppPath(funID); isCpp {
@@ -9430,26 +9593,20 @@ func (c *Checker) checkCallExpr(eid int, expected int) int {
 			return tid
 		}
 	}
-	// Special: `list.New[T]()`, `rc.New[T](v)`, `sync.NewMutex[T](v)`
+	// Special: `list.New[T]()`, `shared.NewPtr[T](v)`, `sync.NewMutex[T](v)`
 	if c.Prog.Tree.Exprs[funID].Kind == ExSelector && nTArgs == 1 {
 		bx := c.Prog.Tree.Exprs[funID].X
 		fname := c.Prog.Tree.Exprs[funID].Text
 		if c.Prog.Tree.Exprs[bx].Kind == ExIdent {
 			pkgNm := c.Prog.Tree.Exprs[bx].Text
-			if pkgNm == "rc" && fname == "New" {
-				elemT := c.resolveValueTypeNode(c.Prog.Tree.Exprs[eid].TypeArgs[0])
-				rt := c.TP.GenUnary(TKRc, "rc.Rc", elemT)
-				c.noteHandleUse(rt, c.Prog.Tree.Exprs[eid].Span)
-				if nArgs == 1 {
-					c.checkExpr(c.Prog.Tree.Exprs[eid].Args[0], elemT)
-				}
-				c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: rt, Name: "rc.New", ExtraID: elemT})
-				return rt
-			}
-			if pkgNm == "cell" && (fname == "NewCell" || fname == "NewRefCell") && c.lookupLocal("cell") < 0 {
-				// `cell.NewRefCell[T](v)`: a cell made from a value, for a T
+			if pkgNm == "cell" && (fname == "NewCell" || fname == "NewVar") && c.lookupLocal("cell") < 0 {
+				// `cell.NewVar[T](v)`: a cell made from a value, for a T
 				// without a zero value (a type with drop, 22 AD5).
 				elemT := c.resolveValueTypeNode(c.Prog.Tree.Exprs[eid].TypeArgs[0])
+				bn := "cell.NewRefCell"
+				if fname == "NewCell" {
+					bn = "cell.NewCell"
+				}
 				k, nm := TKRefCell, "cell.RefCell"
 				if fname == "NewCell" {
 					k, nm = TKCell, "cell.Cell"
@@ -9460,7 +9617,7 @@ func (c *Checker) checkCallExpr(eid int, expected int) int {
 				} else {
 					c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cell."+fname+" takes the value: cell."+fname+"[T](v)")
 				}
-				c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ct, Name: "cell." + fname, ExtraID: elemT})
+				c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ct, Name: bn, ExtraID: elemT})
 				return ct
 			}
 			if pkgNm == "sync" && fname == "NewMutex" {
@@ -9475,6 +9632,52 @@ func (c *Checker) checkCallExpr(eid int, expected int) int {
 				}
 				c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: mt, Name: "sync.NewMutex", ExtraID: elemT})
 				return mt
+			}
+		}
+	}
+	if c.Prog.Tree.Exprs[funID].Kind == ExSelector && nTArgs == 0 && nArgs == 1 {
+		// `cell.NewCell(x)`, `cell.NewVar(x)`, `sync.NewMutex(x)`: T is
+		// the type wanted's, or x's own.
+		fname := c.Prog.Tree.Exprs[funID].Text
+		if bx := c.Prog.Tree.Exprs[funID].X; c.Prog.Tree.Exprs[bx].Kind == ExIdent && c.lookupLocal(c.Prog.Tree.Exprs[bx].Text) < 0 {
+			pkgNm := c.Prog.Tree.Exprs[bx].Text
+			k := 0
+			switch {
+			case pkgNm == "cell" && fname == "NewCell":
+				k = TKCell
+			case pkgNm == "cell" && fname == "NewVar":
+				k = TKRefCell
+			case pkgNm == "sync" && fname == "NewMutex":
+				k = TKMutex
+			}
+			if k != 0 {
+				elemT := c.cellElemFor(c.Prog.Tree.Exprs[eid].Args[0], k, expected)
+				bn, tn := "cell.NewCell", "cell.Cell"
+				if k == TKRefCell {
+					bn, tn = "cell.NewRefCell", "cell.RefCell"
+				} else if k == TKMutex {
+					bn, tn = "sync.NewMutex", "sync.Mutex"
+				}
+				if elemT <= TInvalid {
+					c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TInvalid, Name: bn})
+					return TInvalid
+				}
+				if k == TKMutex && !c.isSendableType(elemT) {
+					c.softErrorAt(c.Prog.Tree.Exprs[eid].Span, "sync.Mutex element type `"+c.TP.TypeName(elemT)+"` is not Sendable")
+				}
+				ct := c.TP.GenUnary(k, tn, elemT)
+				if k == TKMutex {
+					c.noteHandleUse(ct, c.Prog.Tree.Exprs[eid].Span)
+				}
+				c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: ct, Name: bn, ExtraID: elemT})
+				return ct
+			}
+		}
+	}
+	if c.Prog.Tree.Exprs[funID].Kind == ExSelector && nTArgs <= 1 {
+		if fname := c.Prog.Tree.Exprs[funID].Text; fname == "NewPtr" || fname == "NewVar" {
+			if bx := c.Prog.Tree.Exprs[funID].X; c.Prog.Tree.Exprs[bx].Kind == ExIdent && c.Prog.Tree.Exprs[bx].Text == "shared" && c.lookupLocal("shared") < 0 {
+				return c.checkSharedNew(eid, fname == "NewVar", expected)
 			}
 		}
 	}
@@ -9581,6 +9784,10 @@ func (c *Checker) checkCallExpr(eid int, expected int) int {
 				resT := c.TP.GenUnary(TKUnsafePtr, "unsafe.Ptr", targetT)
 				c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: resT, Name: "unsafe.Cast", ExtraID: targetT})
 				return resT
+			}
+			if (uname == "Sizeof" || uname == "Alignof") && (nArgs != 1 || nTArgs != 0) {
+				c.errorAt(c.Prog.Tree.Exprs[eid].Span, "unsafe."+uname+" takes one value, as in Go: unsafe."+uname+"(x)")
+				return TInvalid
 			}
 			if uname == "Sizeof" && nArgs == 1 {
 				at := c.checkExpr(c.Prog.Tree.Exprs[eid].Args[0], TInvalid)
@@ -10137,7 +10344,7 @@ func (c *const Checker) metaTypeName(t int) string {
 	case TKOpt:
 		return "?" + c.metaTypeName(elem)
 	case TKVec, TKBox, TKCell, TKRefCell, TKMutex, TKRc, TKWeak, TKUnsafePtr:
-		// `Vec[E]`, `rc.Rc[E]`, …: TypeName's spelling around the element.
+		// `Vec[E]`, `shared.Ptr[E]`, …: TypeName's spelling around the element.
 		full := c.TP.TypeName(t)
 		open := strings.Index(full, "[")
 		return full[:open+1] + c.metaTypeName(elem) + "]"
@@ -10241,7 +10448,26 @@ type DeferReq struct {
 // deferred call dx uses where it runs: captured by its function literal,
 // or the root of its receiver or of an `&place` argument (20 2.5 rule 3).
 func (c *Checker) deferResultUses(dx int, req *DeferReq) {
-	if c.curFunc < 0 || len(c.Funcs[c.curFunc].ResultLocals) == 0 {
+	if c.curFunc < 0 {
+		return
+	}
+	fx := c.unparenExpr(c.Prog.Tree.Exprs[dx].X)
+	if c.Prog.Tree.Exprs[fx].Kind == ExFuncLit {
+		for ci := 0; ci < len(c.Closures); ci++ {
+			if c.Closures[ci].ExprID != fx {
+				continue
+			}
+			for k := 0; k < len(c.Closures[ci].Captures); k++ {
+				cap := c.Closures[ci].Captures[k]
+				if cap.ByRef && cap.OuterID >= 0 && cap.OuterID < len(c.Funcs[c.curFunc].Locals) {
+					if nm := c.Funcs[c.curFunc].Locals[cap.OuterID].Name; nm != "" {
+						c.deferCapNoMove = append(c.deferCapNoMove, nm)
+					}
+				}
+			}
+		}
+	}
+	if len(c.Funcs[c.curFunc].ResultLocals) == 0 {
 		return
 	}
 	isResult := func(lid int) bool {
@@ -10252,7 +10478,6 @@ func (c *Checker) deferResultUses(dx int, req *DeferReq) {
 		}
 		return false
 	}
-	fx := c.unparenExpr(c.Prog.Tree.Exprs[dx].X)
 	if c.Prog.Tree.Exprs[fx].Kind == ExFuncLit {
 		for ci := 0; ci < len(c.Closures); ci++ {
 			if c.Closures[ci].ExprID != fx {
@@ -10523,9 +10748,6 @@ func (c *Checker) noteDeferPlace(sp Span, eid int, what string) {
 // checkDeferReplace: after `defer`, a place it will use is not replaced
 // or moved, nor any prefix of its path (05 H4).
 func (c *Checker) checkDeferReplace(eid int, what string) {
-	if len(c.deferPaths) <= c.deferBase {
-		return
-	}
 	k := c.textPath(eid)
 	if k == "" {
 		return
@@ -10535,6 +10757,15 @@ func (c *Checker) checkDeferReplace(eid int, what string) {
 		if d == k || strings.HasPrefix(d, k+".") {
 			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot "+what+" "+k+": a deferred call uses "+d+" when the function returns (05 H4)")
 			return
+		}
+	}
+	if what == "move" {
+		for di := c.deferCapBase; di < len(c.deferCapNoMove); di++ {
+			d := c.deferCapNoMove[di]
+			if d == k || strings.HasPrefix(d, k+".") {
+				c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot move "+k+": a deferred call captures "+d+" by reference and may run on unwind (Spec20.2.5)")
+				return
+			}
 		}
 	}
 }
@@ -10742,16 +10973,110 @@ func (c *Checker) checkDirectCallArgs(eid int, fnID int, callKind int) int {
 	return resT
 }
 
+// checkBoxCall checks Box(x): x moved to the heap. want is the element
+// type the context asks for.
+func (c *Checker) checkBoxCall(eid int, ax int, want int, expected int) int {
+	var valT int
+	if gt := c.genericTypeFromIndex(ax); gt > TInvalid {
+		// `Box(G[int])`: an instantiated generic type, parsed as an
+		// index expression, like `Box(S)` (goc-ui anim).
+		c.setRes(ax, ExprResolution{Kind: ResTypeRef, Type: gt})
+		valT = gt
+	} else {
+		valT = c.checkExpr(ax, want)
+	}
+	if valT > TInvalid && c.getRes(ax).Kind == ResTypeRef {
+		// Box takes a value: the zero value is written out (10 1.1).
+		msg := "Box takes a value, not the type " + c.TP.TypeName(valT) + ": " + c.boxZeroHint(valT) + " (10 1.1)"
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, msg)
+		bt := c.TP.BoxOf(valT)
+		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: bt, Name: "new", ExtraID: valT})
+		return bt
+	}
+	if c.TP.IsUntyped(valT) {
+		// `Box(1)`: the constant takes the wanted element type, else
+		// its default type.
+		if want > TInvalid && c.TP.IsNumeric(c.TP.Underlying(want)) {
+			valT = c.checkExpr(ax, want)
+			c.checkAssign(ax, valT, want, "argument")
+			valT = want
+		} else {
+			dt := c.defaultTypeFor(ax, valT)
+			valT = c.checkExpr(ax, dt)
+			if c.TP.IsUntyped(valT) {
+				valT = c.defaultTypeFor(ax, valT)
+			}
+		}
+	}
+	// `Box(E{...})` where an error is wanted and E has `Error() string`
+	// makes the error object directly (05 1.2).
+	wantErr := expected > TInvalid && c.TP.Underlying(expected) == TError
+	if errFn, hasErr := c.Methods[strconv.Itoa(valT)+":Error"]; hasErr && c.isErrorMethod(errFn) && wantErr {
+		// An error crosses threads freely (atomic count): what it
+		// holds must be Sendable and Shareable.
+		// Converting to error erases the type: it must be Owned,
+		// Sendable and Shareable (05 1.2, 11 1.5).
+		if bad := c.threadUnsafePart(valT, 0); bad != "" {
+			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "error type "+c.TP.TypeName(valT)+" holds "+bad+", and an error may cross threads (D17)")
+		} else if !c.isOwnedType(valT) {
+			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "error type "+c.TP.TypeName(valT)+" is not Owned: an error cannot hold a borrow (05 1.2, 11 1.5)")
+		} else if !c.isSendableType(valT) || !c.isShareableType(valT) {
+			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "error type "+c.TP.TypeName(valT)+" is not Sendable and Shareable, and an error may cross threads (05 1.2, 11 1.5)")
+		}
+		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TError, Name: "new_error", ExtraID: valT})
+		return TError
+	}
+	if c.isFuncValueType(valT) {
+		c.checkBoxedFunc(ax)
+	}
+	resT := c.TP.BoxOf(valT)
+	if expected != TInvalid && c.TP.Types[expected].Kind == TKBox {
+		de := c.TP.Underlying(c.TP.Types[expected].Elem)
+		if expected == resT || (c.TP.Types[de].Kind == TKIface && c.implements(valT, de) && c.isOwnedType(valT)) {
+			// (Box[T] -> Box[I] needs an Owned T, 02 C5: otherwise
+			// Box[T] stays and the assignment reports it.)
+			resT = expected
+		}
+	}
+	c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: resT, Name: "new", ExtraID: valT})
+	return resT
+}
+
+// boxZeroHint says how to write Box of t's zero value.
+func (c *const Checker) boxZeroHint(t int) string {
+	n := c.TP.TypeName(t)
+	u := c.TP.Underlying(t)
+	switch {
+	case c.TP.Types[t].Kind == TKTypeParam:
+		return "declare var z " + n + " and write Box(move z)"
+	case c.TP.IsNumeric(u):
+		return "write Box(T(0)) for a zero T"
+	case u == TString:
+		return "write Box(T(\"\")) for a zero T"
+	case u == TBool:
+		return "write Box(T(false)) for a zero T"
+	}
+	switch c.TP.Types[u].Kind {
+	case TKStruct, TKVec, TKMap, TKArray:
+		return "write Box(T{}) for a zero T"
+	}
+	return "write Box(x) with a value x of type " + n
+}
+
 func (c *Checker) checkBuiltinCall(eid int, name string, extra int, expected int) int {
 	nArgs := len(c.Prog.Tree.Exprs[eid].Args)
 	switch name {
-	case "Cell.Get", "RefCell.Get", "RefGuard.Get", "Rc.Get", "Mutex.Get", "Box.Get":
+	case "Cell.Get", "RefCell.Get", "Mutex.Get":
 		// These return a copy of the value inside: a move-only value would
 		// then have two owners, each freeing it (02 P0-11).
 		if extra > TInvalid {
 			c.TP.ComputeLayout(extra)
 			if c.TP.Types[extra].NeedsDrop && !c.TP.Types[extra].NeedsCopy {
-				c.errorAt(c.Prog.Tree.Exprs[eid].Span, name+" would copy a value of move-only type "+c.TP.TypeName(extra)+": borrow it instead (With, Ptr, a view)")
+				shown := name
+				if name == "RefCell.Get" {
+					shown = "Var.Get"
+				}
+				c.errorAt(c.Prog.Tree.Exprs[eid].Span, shown+" would copy a value of move-only type "+c.TP.TypeName(extra)+": borrow it instead (With, WithRO)")
 			}
 		}
 	}
@@ -10889,77 +11214,18 @@ func (c *Checker) checkBuiltinCall(eid int, name string, extra int, expected int
 		return c.checkMetaOfCall(eid, extra)
 	case "meta.Is", "meta.Payload", "meta.Set", "meta.Make":
 		return c.checkMetaVariantCall(eid, extra, name[5:], expected)
-	case "new":
+	case "Box":
 		if nArgs == 1 {
 			ax := c.Prog.Tree.Exprs[eid].Args[0]
 			want := TInvalid
 			if expected != TInvalid && c.TP.Types[expected].Kind == TKBox {
 				want = c.TP.Types[expected].Elem
 			}
-			var valT int
-			if gt := c.genericTypeFromIndex(ax); gt > TInvalid {
-				// `new(G[int])`: an instantiated generic type, parsed as an
-				// index expression, like `new(S)` (goc-ui anim).
-				c.setRes(ax, ExprResolution{Kind: ResTypeRef, Type: gt})
-				valT = gt
-			} else {
-				valT = c.checkExpr(ax, want)
-			}
-			if c.TP.IsUntyped(valT) {
-				// `new(1)`: the constant takes the wanted element type, else
-				// its default type.
-				if want > TInvalid && c.TP.IsNumeric(c.TP.Underlying(want)) {
-					valT = c.checkExpr(ax, want)
-					c.checkAssign(ax, valT, want, "argument")
-					valT = want
-				} else {
-					dt := c.defaultTypeFor(ax, valT)
-					valT = c.checkExpr(ax, dt)
-					if c.TP.IsUntyped(valT) {
-						valT = c.defaultTypeFor(ax, valT)
-					}
-				}
-			}
-			// `new(E{...})` where E has `Error() string` returns `error`,
-			// unless a Box[E] (or ?Box[E]) is wanted: it is one (05 1.1).
-			wantBox := false
-			if expected > TInvalid {
-				et := expected
-				if c.TP.Types[et].Kind == TKOpt {
-					et = c.TP.Types[et].Elem
-				}
-				wantBox = c.TP.Types[et].Kind == TKBox && c.TP.Types[et].Elem == valT
-			}
-			if errFn, hasErr := c.Methods[strconv.Itoa(valT)+":Error"]; hasErr && c.isErrorMethod(errFn) && !wantBox {
-				// An error crosses threads freely (atomic count): what it
-				// holds must be Sendable and Shareable.
-				// Converting to error erases the type: it must be Owned,
-				// Sendable and Shareable (05 1.2, 11 1.5).
-				if bad := c.threadUnsafePart(valT, 0); bad != "" {
-					c.errorAt(c.Prog.Tree.Exprs[eid].Span, "error type "+c.TP.TypeName(valT)+" holds "+bad+", and an error may cross threads (D17)")
-				} else if !c.isOwnedType(valT) {
-					c.errorAt(c.Prog.Tree.Exprs[eid].Span, "error type "+c.TP.TypeName(valT)+" is not Owned: an error cannot hold a borrow (05 1.2, 11 1.5)")
-				} else if !c.isSendableType(valT) || !c.isShareableType(valT) {
-					c.errorAt(c.Prog.Tree.Exprs[eid].Span, "error type "+c.TP.TypeName(valT)+" is not Sendable and Shareable, and an error may cross threads (05 1.2, 11 1.5)")
-				}
-				c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TError, Name: "new_error", ExtraID: valT})
-				return TError
-			}
-			if c.isFuncValueType(valT) {
-				c.checkBoxedFunc(ax)
-			}
-			resT := c.TP.BoxOf(valT)
-			if expected != TInvalid && c.TP.Types[expected].Kind == TKBox {
-				de := c.TP.Underlying(c.TP.Types[expected].Elem)
-				if expected == resT || (c.TP.Types[de].Kind == TKIface && c.implements(valT, de) && c.isOwnedType(valT)) {
-					// (Box[T] -> Box[I] needs an Owned T, 02 C5: otherwise
-					// Box[T] stays and the assignment reports it.)
-					resT = expected
-				}
-			}
-			c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: resT, Name: "new", ExtraID: valT})
-			return resT
+			return c.checkBoxCall(eid, ax, want, expected)
 		}
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "Box takes one value: Box(x) puts x on the heap (10 1.1)")
+		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TInvalid, Name: "new"})
+		return TInvalid
 	case "min", "max":
 		// Go's min/max: the operands share one ordered type; untyped
 		// constants take the type of a typed operand, else the context's,
@@ -11101,30 +11367,6 @@ func (c *Checker) checkBuiltinCall(eid int, name string, extra int, expected int
 		}
 		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: rt, Name: name, ExtraID: extra})
 		return rt
-	case "Box.Get":
-		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: extra, Name: "Box.Get", ExtraID: extra})
-		return extra
-	case "Rc.Ptr":
-		// `r.Ptr()` is the borrow `&*r` (through a pointer to the handle,
-		// `&**p`): everything after the checker sees that.
-		recv := c.Prog.Tree.Exprs[c.Prog.Tree.Exprs[eid].X].X
-		sp := c.Prog.Tree.Exprs[eid].Span
-		if rt := c.getRes(recv).Type; rt > TInvalid && c.TP.Types[c.TP.Underlying(rt)].Kind == TKPtr {
-			recv = c.Prog.Tree.AddExpr(ExprNode{Kind: ExUnary, Op: TokStar, Span: sp, X: recv, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode})
-		}
-		star := c.Prog.Tree.AddExpr(ExprNode{Kind: ExUnary, Op: TokStar, Span: sp, X: recv, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode})
-		c.noPtrNarrow[star] = true
-		c.Prog.Tree.Exprs[eid] = ExprNode{Kind: ExUnary, Op: TokAmp, Span: sp, X: star, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode}
-		want := c.TP.Ptr(extra, true)
-		return c.checkExpr(eid, want)
-	case "Box.Ptr":
-		// *T or *const T, as the selector decided from the Box's place.
-		pt := c.TP.Ptr(extra, false)
-		if ft := c.getRes(c.Prog.Tree.Exprs[eid].X).Type; ft > TInvalid && c.TP.Types[ft].Kind == TKFunc && len(c.TP.Types[ft].Results) == 1 {
-			pt = c.TP.Types[ft].Results[0]
-		}
-		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: pt, Name: "Box.Ptr", ExtraID: extra})
-		return pt
 	case "RefCell.Get":
 		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: extra, Name: "RefCell.Get", ExtraID: extra})
 		return extra
@@ -11134,13 +11376,13 @@ func (c *Checker) checkBuiltinCall(eid int, name string, extra int, expected int
 		}
 		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TVoid, Name: "RefCell.Set", ExtraID: extra})
 		return TVoid
-	case "RefCell.With":
+	case "RefCell.With", "RefCell.WithRO":
 		if nArgs == 1 {
-			ptrT5 := c.TP.Ptr(extra, false)
+			ptrT5 := c.TP.Ptr(extra, name == "RefCell.WithRO")
 			cbT := c.TP.FuncOf([]int{ptrT5}, []int{0}, []int{}, false)
 			c.checkExprAssign(c.Prog.Tree.Exprs[eid].Args[0], cbT, "argument")
 		}
-		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TVoid, Name: "RefCell.With", ExtraID: extra})
+		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TVoid, Name: name, ExtraID: extra})
 		return TVoid
 	case "RefCell.Borrow":
 		gt := c.TP.GenUnary(TKRefGuard, "RefGuard", extra)
@@ -11150,15 +11392,6 @@ func (c *Checker) checkBuiltinCall(eid int, name string, extra int, expected int
 		gt := c.TP.GenUnary(TKRefMutGuard, "RefMutGuard", extra)
 		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: gt, Name: "RefCell.BorrowMut", ExtraID: extra})
 		return gt
-	case "RefGuard.Get":
-		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: extra, Name: "RefGuard.Get", ExtraID: extra})
-		return extra
-	case "RefMutGuard.Set":
-		if nArgs == 1 {
-			c.checkExprAssign(c.Prog.Tree.Exprs[eid].Args[0], extra, "argument")
-		}
-		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TVoid, Name: "RefMutGuard.Set", ExtraID: extra})
-		return TVoid
 	case "RefGuard.Ptr":
 		pt := c.TP.Ptr(extra, true)
 		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: pt, Name: "RefGuard.Ptr", ExtraID: extra})
@@ -11205,9 +11438,6 @@ func (c *Checker) checkBuiltinCall(eid int, name string, extra int, expected int
 		rt := c.TP.Ptr(extra, false)
 		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: rt, Name: "UnsafePtr.Raw", ExtraID: extra})
 		return rt
-	case "Rc.Get":
-		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: extra, Name: "Rc.Get", ExtraID: extra})
-		return extra
 	case "Rc.StrongCount":
 		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TInt, Name: "Rc.StrongCount", ExtraID: extra})
 		return TInt
@@ -11230,14 +11460,6 @@ func (c *Checker) checkBuiltinCall(eid int, name string, extra int, expected int
 		rt := c.TP.OptOf(genUnaryT)
 		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: rt, Name: "Weak.Upgrade", ExtraID: extra})
 		return rt
-	case "Rc.With":
-		if nArgs == 1 {
-			ptrT2 := c.TP.Ptr(extra, true)
-			cbT := c.TP.FuncOf([]int{ptrT2}, []int{0}, []int{}, false)
-			c.checkExprAssign(c.Prog.Tree.Exprs[eid].Args[0], cbT, "argument")
-		}
-		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TVoid, Name: "Rc.With", ExtraID: extra})
-		return TVoid
 	case "Mutex.With":
 		if nArgs == 1 {
 			ptrT := c.TP.Ptr(extra, false)
@@ -11439,10 +11661,16 @@ func (c *Checker) instantiateGenericFunc(tmplID int, callEID int) int {
 			// broken type would only add errors inside the generic body.
 			return -1
 		}
-		// Phase 1: unify typed (non-untyped) arguments.
-		for i := 0; i < len(rawTypes); i++ {
-			if !c.TP.IsUntyped(rawTypes[i]) {
-				c.unifyTypeArg(argPats[i], rawTypes[i], &inferred)
+		// Phase 1: unify typed (non-untyped) arguments. `&b` of a Box or
+		// another handle points to the value inside unless the type wanted
+		// says otherwise (10 1.9), so it is unified last: in
+		// `mem.Replace(&b, move v)`, v's type decides.
+		for pass := 0; pass < 2; pass++ {
+			for i := 0; i < len(rawTypes); i++ {
+				_, inside := c.ampStar[c.Prog.Tree.Exprs[c.unparenExpr(c.Prog.Tree.Exprs[callEID].Args[i])].X]
+				if !c.TP.IsUntyped(rawTypes[i]) && inside == (pass == 1) {
+					c.unifyTypeArg(argPats[i], rawTypes[i], &inferred)
+				}
 			}
 		}
 		// Phase 2: unify untyped constant arguments (promoting int < rune < float).
@@ -12066,7 +12294,7 @@ func (c *const Checker) typeContainsTypeParam(tid int, depth int) bool {
 			}
 		}
 		return c.typeContainsTypeParam(ti.Underlying, depth+1)
-	case TKPtr, TKSlice, TKArray, TKVec, TKOpt, TKBox, TKCell, TKRefCell, TKMutex, TKRc, TKWeak, TKArena, TKHandle, TKList, TKUnsafePtr, TKRefGuard, TKRefMutGuard:
+	case TKPtr, TKSlice, TKArray, TKVec, TKOpt, TKBox, TKCell, TKRefCell, TKMutex, TKRc, TKWeak, TKUnsafePtr, TKRefGuard, TKRefMutGuard:
 		return c.typeContainsTypeParam(ti.Elem, depth+1)
 	case TKMap:
 		return c.typeContainsTypeParam(ti.Key, depth+1) || c.typeContainsTypeParam(ti.Elem, depth+1)
@@ -12453,13 +12681,33 @@ func (c *const Checker) unifyTypeArg(patNode int, actual int, out *map[string]in
 		nTA := len(c.Prog.Tree.Types[patNode].TypeArgs)
 		ak := c.TP.Types[actual].Kind
 		// The built-in generic types (02 P1-9: only Vec was).
-		builtinKind := map[string]int{"Vec": TKVec, "Box": TKBox, "Cell": TKCell, "RefCell": TKRefCell, "Rc": TKRc, "Weak": TKWeak, "Mutex": TKMutex}
+		builtinKind := map[string]int{"Vec": TKVec, "Box": TKBox, "Cell": TKCell, "Var": TKRefCell, "Mutex": TKMutex}
 		if c.Prog.Tree.Types[baseID].Kind == TyQual && c.Prog.Tree.Types[baseID].Pkg == "unsafe" && bn == "Ptr" {
 			// `unsafe.Ptr[G[T]]` (27 3.4: the combinators' state pointers).
 			if ak == TKUnsafePtr && nTA == 1 {
 				c.unifyTypeArg(c.Prog.Tree.Types[patNode].TypeArgs[0], c.TP.Types[actual].Elem, out)
 			}
 			return
+		}
+		if nTA == 1 && (c.Prog.Tree.Types[baseID].Kind == TyIdent || c.Prog.Tree.Types[baseID].Pkg == "shared") {
+			// shared.Ptr[T], shared.Var[T], shared.Weak[H] (10 1.5).
+			tan := c.Prog.Tree.Types[patNode].TypeArgs[0]
+			if bn == "Ptr" && ak == TKRc {
+				c.unifyTypeArg(tan, c.TP.Types[actual].Elem, out)
+				return
+			}
+			if bn == "Var" && ak == TKRc {
+				if ce := c.TP.Types[actual].Elem; c.TP.Types[ce].Kind == TKRefCell {
+					c.unifyTypeArg(tan, c.TP.Types[ce].Elem, out)
+				}
+				return
+			}
+			if bn == "Weak" && ak == TKWeak {
+				if strong, ok := c.TP.GenCache[strconv.Itoa(TKRc)+":"+strconv.Itoa(c.TP.Types[actual].Elem)]; ok {
+					c.unifyTypeArg(tan, strong, out)
+				}
+				return
+			}
 		}
 		if bk, isB := builtinKind[bn]; isB {
 			if ak == bk && nTA == 1 {
@@ -12923,12 +13171,14 @@ func (c *Checker) checkClosureBody(clID int, fnID int, enclFn int, bodyStmt int)
 	savedBase := c.branchBase
 	c.branchBase = len(c.branchTargets)
 	savedTop, savedDeferBase := c.funcTopBlock, c.deferBase
+	savedDeferCapBase := c.deferCapBase
 	savedReqBase := c.deferReqBase
 	savedDeferLit := c.deferLit
 	savedLitConds := mem.Take(&c.deferLitConds)
 	c.deferLit = NoNode
 	c.funcTopBlock = bodyStmt
 	c.deferBase = len(c.deferPaths)
+	c.deferCapBase = len(c.deferCapNoMove)
 	c.deferReqBase = len(c.deferReqs)
 	c.checkStmt(bodyStmt)
 	if bodyStmt != NoNode && !c.isTerminating(bodyStmt) {
@@ -12940,7 +13190,9 @@ func (c *Checker) checkClosureBody(clID int, fnID int, enclFn int, bodyStmt int)
 	c.deferLit = savedDeferLit
 	c.deferLitConds = move savedLitConds
 	c.deferPaths = truncateStrings(c.deferPaths[:], c.deferBase)
+	c.deferCapNoMove = truncateStrings(c.deferCapNoMove[:], c.deferCapBase)
 	c.funcTopBlock, c.deferBase = savedTop, savedDeferBase
+	c.deferCapBase = savedDeferCapBase
 	c.branchBase = savedBase
 	c.checkMissingReturn(fnID)
 	c.copyUnchangedParamCaptures(fnID)
@@ -13259,7 +13511,7 @@ func (c *Checker) collectIdentRefsInExpr(eid int, out *Vec[string], seen *map[st
 // a callback argument, 31 1.2): the instance of the generic function f of
 // this package with one type argument.
 // handleMethod is the method name of a handle type the language knows
-// (rc.Rc[T], rc.Weak[T], sync.Mutex[T], 10 1.5) as a FuncInfo, so that
+// (shared.Ptr[T], shared.Weak[shared.Ptr[T]], sync.Mutex[T], 10 1.5) as a FuncInfo, so that
 // the handle has a method set (interfaces, method values): a method view
 // of the library's shim (rc.rcGet[T], ...) instantiated at T, sharing its
 // code. -1 if the type has no such method.
@@ -13324,27 +13576,6 @@ func (c *Checker) handleMethod(ct int, name string) int {
 	pkgPath := ""
 	shim := ""
 	switch c.TP.Types[ct].Kind {
-	case TKRc:
-		pkgPath = "rc"
-		switch name {
-		case "Get":
-			shim = "rcGet"
-		case "With":
-			shim = "rcWith"
-		case "StrongCount":
-			shim = "rcStrongCount"
-		case "Same":
-			shim = "rcSame"
-		case "ID":
-			shim = "rcID"
-		case "Downgrade":
-			shim = "rcDowngrade"
-		}
-	case TKWeak:
-		pkgPath = "rc"
-		if name == "Upgrade" {
-			shim = "weakUpgrade"
-		}
 	case TKMutex:
 		pkgPath = "sync"
 		if name == "Get" {
@@ -13695,7 +13926,7 @@ func (c *const Checker) importDeclares(alias string, name string) bool {
 
 // typeHasMethod reports whether t (a concrete type or an interface) has a
 // method named name: it wins over Box's builtin Get/Ptr of the same name.
-// rcSelectorBase: the rc.Rc type a selector on a value of type t reaches
+// rcSelectorBase: the shared.Ptr type a selector on a value of type t reaches
 // (t itself, or what a pointer t points to), and whether through a pointer.
 func (c *const Checker) rcSelectorBase(t int) (int, bool) {
 	if t <= TInvalid {
@@ -13713,7 +13944,7 @@ func (c *const Checker) rcSelectorBase(t int) (int, bool) {
 	return TInvalid, false
 }
 
-// ownMethodOnHandle: a defined type over an rc.Rc (`type H rc.Rc[S]`, or
+// ownMethodOnHandle: a defined type over a shared.Ptr (`type H shared.Ptr[S]`, or
 // a pointer to one) declares a method name: that method, not the value's.
 func (c *const Checker) ownMethodOnHandle(t int, name string) bool {
 	if c.typeHasMethod(t, name) {
@@ -13725,10 +13956,20 @@ func (c *const Checker) ownMethodOnHandle(t int, name string) bool {
 	return false
 }
 
-// rcHandleMethod: name is a method of the rc.Rc handle itself.
+// inHandlePkg: the code is package shared's own, whose functions
+// use the handle's operations whatever members T has.
+func (c *const Checker) inHandlePkg() bool {
+	if c.curPkg < 0 || c.curPkg >= len(c.Prog.Packages) {
+		return false
+	}
+	ip := c.Prog.Packages[c.curPkg].ImportPath
+	return ip == "shared"
+}
+
+// rcHandleMethod: name is a method of the shared.Ptr handle itself.
 func rcHandleMethod(name string) bool {
 	switch name {
-	case "Get", "With", "StrongCount", "ID", "Same", "Downgrade", "Ptr":
+	case "StrongCount", "ID", "Same", "Downgrade":
 		return true
 	}
 	return false
@@ -13760,7 +14001,7 @@ func (c *const Checker) typeHasMemberDepth(t int, name string, depth int) bool {
 			}
 		}
 	case TKRefCell:
-		return name == "Get" || name == "Set" || name == "With" || name == "Borrow" || name == "BorrowMut"
+		return name == "Get" || name == "Set" || name == "With" || name == "WithRO" || name == "Borrow" || name == "BorrowMut"
 	case TKCell:
 		if c.TP.Types[u].UnsafeCell {
 			return name == "Ptr"
@@ -13769,9 +14010,9 @@ func (c *const Checker) typeHasMemberDepth(t int, name string, depth int) bool {
 	case TKMutex:
 		return name == "With" || name == "Get" || name == "Set"
 	case TKBox:
-		return name == "Get" || name == "Ptr" || c.typeHasMemberDepth(c.TP.Types[u].Elem, name, depth+1)
+		return c.typeHasMemberDepth(c.TP.Types[u].Elem, name, depth+1)
 	case TKRc:
-		return rcHandleMethod(name) || c.typeHasMemberDepth(c.TP.Types[u].Elem, name, depth+1)
+		return c.typeHasMemberDepth(c.TP.Types[u].Elem, name, depth+1)
 	case TKVec:
 		return name == "Insert" || name == "Pop" || name == "Remove" || name == "Truncate" || name == "Clear"
 	case TKMap:
@@ -14079,10 +14320,10 @@ func (c *const Checker) assertSourceReadOnly(xt int) bool {
 	return false
 }
 
-// assertThroughHandle: `x.(T)` with x an rc.Rc or a pointer to a Box or
-// an rc.Rc that leads to a Box[I] (10 1.9: once written `(&**x).(T)`)
+// assertThroughHandle: `x.(T)` with x a shared.Ptr or a pointer to a Box or
+// a shared.Ptr that leads to a Box[I] (10 1.9: once written `(&**x).(T)`)
 // asserts on the interface value inside, through a *const I when a
-// *const or an rc.Rc is on the way (read-only), a *I otherwise. The
+// *const or a shared.Ptr is on the way (read-only), a *I otherwise. The
 // operand is rewritten to that pointer; its type, or TInvalid.
 func (c *Checker) assertThroughHandle(eid int, xt int) int {
 	x := c.Prog.Tree.Exprs[eid].X

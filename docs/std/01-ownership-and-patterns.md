@@ -38,7 +38,7 @@ For the three implementations that genuinely need to touch internal state inside
 Per `Spec19.2.1`–`Spec19.2.3`, function types can only appear as callback parameters (valid only for the duration of the call, non-storable) or boxed functions `Box[func(...)]` (owned and required to satisfy `Owned`). Method values (`x.M` without a call) are prohibited (`Spec19.2.6`); when passing a method, an explicit closure or method expression must be written.
 
 - Higher-order functions that execute synchronously within the call retain callback parameters (e.g., iteration, comparison, critical sections like `m.With(func(v *T) { … })`), incurring zero heap allocation and safely allowing borrows of local variables.
-- Functions that must be stored across calls or transferred to other threads (e.g., `time.AfterFunc`, `context.AfterFunc`, `sync.OnceFunc`, `thread.Spawn`, `http.Server` callback fields) uniformly take `move f Box[func(…) & Owned …]`, requiring callers to explicitly write `new(f)` or `new(move func(){ … })` so heap allocation and capture moves are explicit.
+- Functions that must be stored across calls or transferred to other threads (e.g., `time.AfterFunc`, `context.AfterFunc`, `sync.OnceFunc`, `thread.Spawn`, `http.Server` callback fields) uniformly take `move f Box[func(…) …]`, requiring callers to explicitly write `Box(f)` or `Box(move func(){ … })` so heap allocation and capture moves are explicit.
 - When an existing `Box[func(…)]` needs to be passed to a callback parameter, the inner function is borrowed directly without moving the `Box` (`Spec19.2.2`).
 
 ### 2.2 Three Engineering Strategies for Sharing Function Values
@@ -65,9 +65,9 @@ Go 1.23's push-style iterators `func(yield func(E) bool)` rely on closure captur
 
 ## 3. Dynamic Interfaces `Box[I]` and the `Owned` Constraint
 
-### 3.1 Attaching `& Owned` to Callback Fields
+### 3.1 Callbacks That Are Kept
 
-Per `Spec23.2.5`, boxing a concrete type into a dynamic interface `Box[I]` requires the concrete type to satisfy `Owned` (carrying no borrows). Therefore, any struct or function type that needs to be boxed into a dynamic interface explicitly attaches `& Owned` to its callback fields and function aliases (such as `http.HandlerFunc`, `http.Transport` callbacks, `http.Server`'s `ConnState`/`BaseContext`/`ConnContext`/`ErrorLog`/`RegisterOnShutdown`, `slog.HandlerOptions.ReplaceAttr`, and `image/color.ModelFunc`); wrappers like `io/ioutil.NopCloser` are updated to take `Box[io.Reader]` directly.
+A boxed function is always `Owned` (`Spec19.2.3`), so a callback field is just `Box[func(…)]`, and a struct holding one can go into a `Box[I]`, a `shared.Ptr` or a `sync.Mutex`. Only a function that boxes a **callback parameter** to keep it writes `& Owned`: `func (t *T) Cleanup(move f func() & Owned)`, `flag.FlagSet.Func`, `http.Server.RegisterOnShutdown`, `image/color.ModelFunc`. Its callers write `move func` and cannot borrow locals. Wrappers like `io/ioutil.NopCloser` take a `Box[io.Reader]` directly.
 
 ### 3.2 Rewriting Self-Referential Adapters as "Owned Data + Offset"
 
@@ -103,7 +103,7 @@ Per `Spec7.1.10`, error return paths now uniformly write `return _, err` (the ca
 ### 4.2 Interior-Mutable Construction and Safe Swapping
 
 For member fields that have no zero value or are move-only, the standard library uses the following ownership operations:
-- **Interior-mutable construction**: When `T` has no zero value (e.g., it has `drop`), rather than declaring a zero value and then assigning, `cell.NewCell[T](v)` and `cell.NewRefCell[T](v)` are used to construct directly with an initial value (`Spec10.1.5`).
+- **Interior-mutable construction**: When `T` has no zero value (e.g., it has `drop`), rather than declaring a zero value and then assigning, `cell.NewCell(v)` and `cell.NewVar(v)` are used to construct directly with an initial value (`Spec10.1.5`).
 - **Field extraction and replacement**: Positions with a zero value satisfying `Owned` use `mem.Take` (`Spec14.1.5`); positions without a zero value use `mem.Replace` or swap assignment (`Spec14.1.3`).
 - **Preventing callback re-entrancy freeing**: When a struct method needs to invoke a `Box[func(…)]` callback stored in one of its own fields, and the callback also receives a mutable pointer to that struct (e.g., `net/http.ClientConn.maybeRunStateHook`, `text/scanner.Scanner.error`), the callback is first swapped out into a local variable via swap assignment and swapped back after execution, preventing the callback from overwriting the field and prematurely freeing the currently executing closure.
 

@@ -1,0 +1,156 @@
+//goc:build !wasm
+
+package http_test
+
+import (
+	"exec"
+	"fmt"
+	"io"
+	"mem"
+	"net/http"
+	"net/netip"
+	"strings"
+	"sync"
+	"testing"
+	"thread"
+	"time"
+)
+
+func TestServerPanicRecovery(t *testing.T) {
+	rt, err := exec.New()
+	if err != nil {
+		t.Fatalf("exec.New: %v", err)
+		return
+	}
+	defer rt.Close()
+
+	ln, err := rt.ListenTCP(netip.MustParseAddrPort("127.0.0.1:0"))
+	if err != nil {
+		t.Fatalf("ListenTCP: %v", err)
+		return
+	}
+	addr := "http://" + ln.Addr().String()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ok", async func(w *http.ResponseWriter, r *http.Request) {
+		w.Write([]const byte("ok"))
+	})
+	mux.HandleFunc("/slow-ok", async func(w *http.ResponseWriter, r *http.Request) {
+		if cur := await exec.Current(); cur != nil {
+			await cur.Sleep(30 * time.Millisecond)
+		}
+		w.Write([]const byte("slow-ok"))
+	})
+	mux.HandleFunc("/panic-sync", async func(w *http.ResponseWriter, r *http.Request) {
+		panic("sync-boom")
+	})
+	mux.HandleFunc("/panic-async", async func(w *http.ResponseWriter, r *http.Request) {
+		if cur := await exec.Current(); cur != nil {
+			await cur.Sleep(5 * time.Millisecond)
+		}
+		panic("async-boom")
+	})
+
+	srv := http.Server{
+		Handler:  http.HandlerOf(move mux),
+		ErrorLog: Box(move func(msg string) {}),
+	}
+	stopper := srv.Stopper()
+	var hold ?exec.Listener = move ln
+
+	fail := sync.NewMutex[string]("")
+	failClient := fail
+	clientThread := thread.Spawn(Box(move func() {
+		defer stopper.Stop()
+		record := func(msg string) {
+			failClient.With(func(s *string) {
+				if *s == "" {
+					*s = msg
+				}
+			})
+		}
+
+		// 1. Synchronous panic -> 500
+		resp1, err1 := http.Get(addr + "/panic-sync")
+		if err1 != nil {
+			record("GET /panic-sync: " + err1.Error())
+			return
+		}
+		if resp1.Body != nil {
+			resp1.Body.Close()
+		}
+		if resp1.StatusCode != 500 {
+			record(fmt.Sprintf("/panic-sync status=%d want 500", resp1.StatusCode))
+			return
+		}
+
+		// 2. Concurrent /slow-ok + /panic-async on same event loop
+		u := addr
+		failSlow := failClient
+		hSlow := thread.Spawn(Box(move func() {
+			rs, es := http.Get(u + "/slow-ok")
+			if es != nil {
+				failSlow.With(func(s *string) {
+					if *s == "" {
+						*s = "GET /slow-ok: " + es.Error()
+					}
+				})
+				return
+			}
+			body := ""
+			if rs.Body != nil {
+				b, _ := io.ReadAll(&rs.Body)
+				body = string(b)
+				rs.Body.Close()
+			}
+			if rs.StatusCode != 200 || body != "slow-ok" {
+				failSlow.With(func(s *string) {
+					if *s == "" {
+						*s = fmt.Sprintf("/slow-ok status=%d body=%q", rs.StatusCode, body)
+					}
+				})
+			}
+		}))
+		resp2, err2 := http.Get(addr + "/panic-async")
+		if err2 != nil {
+			record("GET /panic-async: " + err2.Error())
+		} else {
+			if resp2.Body != nil {
+				resp2.Body.Close()
+			}
+			if resp2.StatusCode != 500 {
+				record(fmt.Sprintf("/panic-async status=%d want 500", resp2.StatusCode))
+			}
+		}
+		hSlow.Join()
+
+		// 3. Subsequent healthy request -> 200
+		resp3, err3 := http.Get(addr + "/ok")
+		if err3 != nil {
+			record("GET /ok: " + err3.Error())
+			return
+		}
+		body3 := ""
+		if resp3.Body != nil {
+			b, _ := io.ReadAll(&resp3.Body)
+			body3 = string(b)
+			resp3.Body.Close()
+		}
+		if resp3.StatusCode != 200 || strings.TrimSpace(body3) != "ok" {
+			record(fmt.Sprintf("/ok status=%d body=%q", resp3.StatusCode, body3))
+		}
+	}))
+
+	_ = rt.Block(async func() {
+		if l := mem.Take(&hold); l != nil {
+			_ = await srv.ServeOn(rt, move l)
+		}
+	})
+	clientThread.Join()
+
+	errMsg := ""
+	fail.With(func(s *string) { errMsg = *s })
+	if errMsg != "" {
+		t.Fatalf("%s", errMsg)
+	}
+}

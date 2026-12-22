@@ -179,23 +179,23 @@ thread 1 "main" panicked:
 - 每一处检查的失败调用是独立的：编译器不把几处检查的失败调用合并成一处（合并后的位置会退化成它们的公共作用域）。
 - 在 `@track_caller` 函数里，位置报在调用点（7.1）。
 
-### 4.6 `RefCell` 冲突
+### 4.6 `Var` 冲突
 
 借用冲突的报告给出这个 cell，以及冲突的两次调用：
 
 ```
-panic: RefCell: already mutably borrowed: Cache.keys
+panic: Var: already mutably borrowed: Cache.keys
   this:  With       main.goc:20:9   in main.(*Cache).has
   held:  With       main.goc:32:9   in main.(*Cache).put
 ```
 
-- 第一行是 `RefCell: already mutably borrowed`（cell 被独占借出）或 `RefCell: already borrowed`（cell 被借出，这一次要独占），后面是 cell 的名字：
+- 第一行是 `Var: already mutably borrowed`（cell 被独占借出）或 `Var: already borrowed`（cell 被借出，这一次要独占），后面是 cell 的名字：
   从持有它的结构体起的字段路径（`Cache.keys`、`Cache.inner.keys`）；不是字段时是变量名；都不是时省略。
 - `this` 行是这一次调用：方法（`Get`、`Set`、`With`、`Borrow`、`BorrowMut`）、位置（方法名所在的位置）和所在的函数。
 - `held` 行是仍持有这个 cell 的那次借用，写法同 `this` 行。
 - cell 记录持有它的借用：`With`、`BorrowMut` 记下自己；`Borrow` 在 cell 没有被借出时记下自己。cell 已有共享借用时再 `Borrow`，记录改为"不止一个"，
   这时 `held` 行只写共享借用的个数，并写明位置没有记录（1.1：记录不能指向一个已经结束的借用）。
-- 记录是指向静态只读数据的指针：每个 `RefCell` 多一个指针的大小，每次 `With`、`Borrow`、`BorrowMut` 多一次存储。`Get`、`Set` 不持有 cell，不记录。
+- 记录是指向静态只读数据的指针：每个 `Var` 多一个指针的大小，每次 `With`、`Borrow`、`BorrowMut` 多一次存储。`Get`、`Set` 不持有 cell，不记录。
 
 ### 4.7 几个线程同时 panic
 
@@ -327,7 +327,7 @@ func Caller() Location
 
 ### 7.4 `error` 的位置
 
-- `errors.New`、`fmt.Errorf` 是 `@track_caller`。它们构造的错误记录调用点：运行时错误对象里多一个指针，错误值本身的大小不变。`new(E{…})` 构造的错误记录这个表达式的位置。
+- `errors.New`、`fmt.Errorf` 是 `@track_caller`。它们构造的错误记录调用点：运行时错误对象里多一个指针，错误值本身的大小不变。`Box(E{…})` 构造的错误记录这个表达式的位置。
 - `%v` 的输出不变。`%+v` 在消息下面逐层写出错误链上每一层的位置，从最里面的一层（产生）到最外面的一层（最后一次包装）：
 
 ```
@@ -345,7 +345,7 @@ load config: open config.json: no such file or directory
 ### 7.5 标准库
 
 - 下列函数是 `@track_caller`：`errors.New`、`fmt.Errorf`、`thread.Spawn`、`thread.SpawnStack`、`thread.Go`。
-- 编译器内建的方法（`Vec.Remove`、`Vec.Insert`、`Vec.Truncate`、`cell.RefCell` 的方法等）失败时，调用栈最上面的帧就是调用它的那一处，不需要这个属性。
+- 编译器内建的方法（`Vec.Remove`、`Vec.Insert`、`Vec.Truncate`、`cell.Var` 的方法等）失败时，调用栈最上面的帧就是调用它的那一处，不需要这个属性。
 
 ## 8. 线程、任务与锁
 
@@ -533,8 +533,8 @@ async func (a *const App) Serve(req *web.Request, w *web.Response) {
 ### 9.9 内存问题
 
 - `GOCDEBUG` 是逗号分开的设置，不认识的在标准错误上写一行 `GOCDEBUG: …`。
-- `GOCDEBUG=rccycles`：记下每个 `rc.Rc` 的内容和创建它的调用栈，并把堆采样率设为 1（9.4），让 `heap` 的在用表里有每一个堆块和它的大小。进程正常结束时，从每个仍然存活的值的内容出发按字寻找（保守）：等于另一个存活值的地址的字是一条引用；等于一个堆块起始地址的字（`Vec` 的缓冲区、`map` 的槽、`Box`）就接着找这个堆块的字，直到遇到另一个值（每个值最多找 16 MiB）。找出互相可达的组，在标准错误上按值的创建顺序逐组写出值的个数、字节数和创建位置（前两个有位置的帧：`函数  文件:行:列, called from 函数  文件:行:列`，相同的合并计数）。没有环时也写一行。
-  - `rc.Weak` 和 `rc.Rc` 存的是同一个地址，按字分不出强弱：指向还有 `rc.Weak` 引用的值的字不算引用（否则会把弱引用的父指针报成环，违反 1.1）。遇到过这样的字时，报告末尾写一行说明经它们的环不报。
+- `GOCDEBUG=rccycles`：记下每个 `shared.Ptr` 的内容和创建它的调用栈，并把堆采样率设为 1（9.4），让 `heap` 的在用表里有每一个堆块和它的大小。进程正常结束时，从每个仍然存活的值的内容出发按字寻找（保守）：等于另一个存活值的地址的字是一条引用；等于一个堆块起始地址的字（`Vec` 的缓冲区、`map` 的槽、`Box`）就接着找这个堆块的字，直到遇到另一个值（每个值最多找 16 MiB）。找出互相可达的组，在标准错误上按值的创建顺序逐组写出值的个数、字节数和创建位置（前两个有位置的帧：`函数  文件:行:列, called from 函数  文件:行:列`，相同的合并计数）。没有环时也写一行。
+  - `shared.Weak` 和 `shared.Ptr` 存的是同一个地址，按字分不出强弱：指向还有 `shared.Weak` 引用的值的字不算引用（否则会把弱引用的父指针报成环，违反 1.1）。遇到过这样的字时，报告末尾写一行说明经它们的环不报。
   - 只在设置时记录，不设置没有开销；设置时每次分配都记一个样本，分配密集的程序明显变慢。
 - `GOCDEBUG=peakheap=<文件>`（不写文件名时是 `heap-peak.pb`）：按 9.4 的采样估计在用的字节数，每超过上一个峰值的 1/16 就记下各分配点此刻的在用值；进程正常结束时把最后一次记下的写成 heap profile（`inuse_objects`、`inuse_space`），并在标准错误上写一行峰值大小、时刻和文件名。峰值是采样估计，最多低估 1/16。
 - `GOC_SMALLALLOC=0`（启动时读一次）：堆块改由 C 库 `malloc` 分配，不用运行时的小对象分配器（4 KiB 以内、对齐不超过 16 的块：每线程按尺寸档分页，其他线程的释放交还所属线程，空闲页超过 32 MiB 的部分还给系统）。用于两者对比，以及观察 `malloc` 的工具（`malloc_size`、堆检查器）。AddressSanitizer 构建（`-sanitize=address`）总是用 `malloc`。
@@ -573,24 +573,7 @@ async func (a *const App) Serve(req *web.Request, w *web.Response) {
 
 ## 11. 被否决的方案
 
-| 方案 | 否决理由 |
-|---|---|
-| panic 时展开栈来打印调用栈（`libunwind`、`_Unwind_Backtrace`） | 展开器要分配、要取锁（`dl_iterate_phdr`），违反 `Spec22.1.2`；帧指针已全部保留，走帧指针就够 |
-| panic 时在进程里解析 DWARF | 要分配内存，违反 1.3；macOS 上 DWARF 不在可执行文件里，部署时通常没有 dSYM |
-| 崩溃时调外部的 `llvm-symbolizer` | 用户的机器上没有；panic 中途 `fork`、`exec` 不安全 |
-| 只用符号表 | 没有行号和内联的帧，`strip` 之后全没了；只作为没有位置表时的退路（2.6） |
-| 每个检查点把位置作为参数传给运行时 | 只能定位出错的那一帧，调用链上其他帧仍没有位置；只用来传值（4.5） |
-| 列出 Go 那样的十六进制参数 | 优化后的代码里参数早已不在原位，列出的值常常是错的（违反 1.1）；需要的值由 4.5 在检查点显式传出 |
-| 默认只报出事的函数，调用栈要设环境变量才有（Rust 的 `RUST_BACKTRACE`） | 线上第一次崩溃时通常没设，最需要的信息丢了，只能等复现 |
-| 先写报告，再不阻塞地尝试刷新标准输出 | 程序自己的输出出现在报告之后，读起来像是 panic 之后程序还在运行；别的线程只是正在写一行时也整段丢弃，而且不说（`Spec22.2`） |
-| 报告里打源码片段，从磁盘读源文件 | 部署的机器上通常没有源码，有也可能已经改过；位置表只有显示路径，找不到构建时的文件。见 12 |
-| `RefCell` 只在 `-debug` 构建里记录借出点 | 冲突多出现在线上才走到的路径上（重入、同一线程上任务的交错），发布构建里没有"仍持有的那次借用"，报告就只剩一半（4.6） |
-| `RefCell` 记录所有仍持有它的共享借用的位置 | 要按借用分配记录、释放时找到并删掉自己，每次 `Borrow` 和释放都变贵；冲突时最常见的是一个独占借用或一个共享借用，这两种情形已经精确（4.6） |
-| 经函数值、接口调用 `@track_caller` 函数时，经线程局部变量传这次调用的位置 | 每一次间接调用都要多写一次线程局部变量，macOS 上这是一次函数调用；只为少数函数，让所有间接调用变慢 |
-| 自带 profile 查看器 | pprof 的工具已经完整；格式兼容更有用（1.5） |
-| 挂起位置用"状态号 → 位置"表还原：位置表为每个挂起点记一条，读协程帧里 LLVM 存的挂起点编号 | 编号在帧里的偏移、编号和挂起点的对应都是 LLVM 协程降级的内部细节，随 LLVM 版本和优化变化，读错就给出错的位置（违反 1.1）；`await` 下一层的协程是哪个，表里也没有。每次挂起两次存储的代价可以忽略 |
-| 快照时由打快照的线程直接读别的线程的任务表 | 那个线程可能正在释放刚结束的任务的协程帧；在它自己的信号处理函数里读，就不会和它自己的修改同时发生 |
-| 执行轨迹写成 Perfetto 的 protobuf | 要自带 TrackEvent 的编码，换来的只是文件小一些；JSON 两种查看器都能打开，也能直接读。以后可以加（12） |
+见 [Spec35](35-rationale.zh.md) 的 Spec34 一节。
 
 ## 12. 前向兼容
 
@@ -612,7 +595,3 @@ async func (a *const App) Serve(req *web.Request, w *web.Response) {
 - `@track_caller` 的语义（7.1、7.3），`errors.Is` 不看位置（7.4）；
 - profile 是 pprof protobuf（1.5），`SetHeapProfileRate` 的含义（9.4）；
 - 3.1 的函数名写法（工具和日志规则按它匹配）。
-
-## 13. 实现差距
-
-目前没有。

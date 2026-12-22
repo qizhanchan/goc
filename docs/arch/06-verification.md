@@ -47,7 +47,7 @@ point. Only then is the seed updated, and only if needed.
   sessions and lldb output.
 - **`tests/diag/`**: the diagnostics evaluation set (`Spec34`). It has seven
   small programs, each with one bug: a bad index, a division by zero, an error
-  chain, a stack overflow, a thread, a `RefCell` conflict, a CPU hot spot.
+  chain, a stack overflow, a thread, a `Var` conflict, a CPU hot spot.
   `tests/diag/run.sh` builds each at `-O2`, runs it and collects what a
   maintainer would see: the panic report, the traceback, the profile. Those
   are judged on whether they lead to the bug.

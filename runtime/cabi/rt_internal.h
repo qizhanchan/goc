@@ -193,7 +193,7 @@ void prof_mutex_record(int64_t ns);
 // The block profile (9.3): a wait of ns at the calling stack.
 bool prof_block_on();
 void prof_block_record(int64_t ns);
-// GOCDEBUG=rccycles (Spec34.9.9): live rc.Rc blocks, their payloads and
+// GOCDEBUG=rccycles (Spec34.9.9): live shared.Ptr blocks, their payloads and
 // where they were made; at exit the ones that reach each other in a cycle.
 extern std::atomic<bool> g_rc_track;
 void rc_track_new(const void* block, const void* payload, int64_t size, void* frame);
@@ -211,6 +211,13 @@ void trace_set_spawn_site(const goc_caller_loc* site);
 // Ends the process for a panic (spec 22 1.2): standard output, the report
 // (message and stack, GOCTRACEBACK), _exit(2).
 [[noreturn]] void die_panic(const uint8_t* msg, int64_t len);
+// Formats the current thread's stack trace starting from fp into out.
+void trace_write_stack(std::string* out, uintptr_t fp);
+// If a runtime.Catch boundary is active on this thread, raises a panic
+// exception carrying msg, wrapped error, and the stack trace; otherwise
+// returns so the caller proceeds to die_panic. Double panic during unwind
+// always terminates via die_panic.
+void unwind_try_raise(const uint8_t* msg, int64_t len, GocError wrapped, uintptr_t fp);
 // A thread the runtime runs goc code on: its alternate signal stack.
 void trace_thread_started();
 

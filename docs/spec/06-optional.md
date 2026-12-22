@@ -89,7 +89,7 @@ Deferred calls are type-checked at `defer` using the narrowing active there, and
   | `*const ?T`, `*const T` | Read-only borrow | Preserved |
 
 - Calling a `*T`-receiver method on a narrowed `π`, or passing it to a `*T` parameter, borrows the inner value, so narrowing is preserved.
-- Thus `if n.Next != nil { old := mem.Take(&n.Next) … }` works: `mem.Take` takes `*?Box[Node]`, receiving the nullable place itself, after which `n.Next` is no longer considered narrowed.
+- `mem.Take(&n.Next)` therefore takes the nullable place when nothing is narrowed (its type is `*?Box[Node]`). Where `n.Next` is narrowed, say the type to get it: `mem.Take[?Box[Node]](&n.Next)`; `n.Next` is no longer narrowed afterwards.
 - **A narrowed pointer**: when `p` is a local variable or parameter of type `*const ?T` and `*p` is narrowed, reading `p` as a value (an argument, an initializer, a `return`, a type argument to infer) gives a `*const T` to the value inside (`Spec10.1.9`).
   Where the `*const ?T` itself is wanted (the target type is that), it is `p` itself. `*p`, `p.f`, `&p`, `move p` and assigning `p` are unaffected.
 
@@ -127,7 +127,7 @@ Both `a` and `b` are "handed-over values", governed by the value-reading rules o
 
 | Type Category (`Spec13.1.1`) | Examples | Syntax at `??` |
 |---|---|---|
-| Copyable (bitwise copy / copy-with-code) | `?int`, `?string`, `?rc.Rc[T]` | Write `a ?? b` directly; read by copy, original variable remains usable |
+| Copyable (bitwise copy / copy-with-code) | `?int`, `?string`, `?shared.Ptr[T]` | Write `a ?? b` directly; read by copy, original variable remains usable |
 | Reborrowable exclusive borrow | `?*T`, `?[]T` | Write `a ?? b` directly; handled as reborrow, `move` not required |
 | Other move-only places | `?Vec[T]`, `?Box[T]`, structs with move-only fields | Must write `move` explicitly: `move a ?? b`, `a ?? move b`, `move a ?? move b` |
 | Temporaries | `find(k) ?? Vec[int]{}` | Temporaries do not require `move` |
@@ -199,7 +199,7 @@ Let the type of the final field `f` be `F`:
 
 #### 2.7.4 Copy Restriction, Read-Onlyness, and Unsupported Forms
 
-- **The final field must be copyable** (bitwise copy or copy-with-code per `Spec13.1.1`, such as numbers, `bool`, `string`, `*const T`, `[]const T`, `rc.Rc[T]`). If the final field has a move-only type (such as `Vec[T]`, `Box[T]`, or aggregates containing them), `a?.f` is a compile error—`?.` does not express partial move-out; narrow first and then borrow or explicitly `move` (e.g., `if a != nil { use(&a.items) }`).
+- **The final field must be copyable** (bitwise copy or copy-with-code per `Spec13.1.1`, such as numbers, `bool`, `string`, `*const T`, `[]const T`, `shared.Ptr[T]`). If the final field has a move-only type (such as `Vec[T]`, `Box[T]`, or aggregates containing them), `a?.f` is a compile error—`?.` does not express partial move-out; narrow first and then borrow or explicitly `move` (e.g., `if a != nil { use(&a.items) }`).
 - **Borrowing and read-onlyness**: `a?.f` is a read-only value expression and does not produce a writable place. If the final field `f` itself has a read-only borrow type (such as `*const T` or `[]const T`), the result `?*const T` / `?[]const T` borrows from `a` (or the object `a` points to), following `Spec12.2.4`.
 - **Forms explicitly unsupported in v0.1**:
   - Method calls: `a?.M()` (narrow first: `if a != nil { a.M() }`);
@@ -270,16 +270,7 @@ boss := cache.Get(id) ?? panic("no such user")
 
 ## 4. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Narrow purely syntactically without tracking subsequent mutations | After `wipe(&u)`, `u.Next` would still be treated as non-nil and crash at runtime |
-| Always have `&π` on narrowed `π` yield `*T` and invalidate narrowing | Worst of both worlds: the pointer cannot change presence, yet narrowing is lost; and `*?T` (for `mem.Take`) would be unobtainable |
-| Allow only "bind new variable" narrowing (`if v := e; v != nil`) | Simplest rules, but natural idioms like `if u.Age != nil { … u.Age … }` would be unusable |
-| Allow `?T` to compare only with `nil`, requiring narrowing before equality with `T` | Common checks like `if u.Age == 18` would become overly verbose |
-| Auto-propagate `nil` on arithmetic over unnarrowed `?T` (`o + 1` yielding `?int`) | Implicit propagation hides where `nil` can occur; `?.` and `??` already provide explicit forms |
-| Add a force-unwrap operator `x!` | Carries no failure message; `?? panic(…)` can attach a message |
-| Have `a?.b` yield `??B` when `b` is nullable | Chained access only cares whether a value was obtained; two layers of `nil` are useless; Swift, Kotlin, C#, and TypeScript all flatten |
-| Remove `??` and `?.` from the language in favor of narrowing and library functions `opt.Or(x, d)` / `opt.Must(x, msg)` | Defaulting is very common and multi-level optional structures are ubiquitous in application code; keeping both is worthwhile |
+See the section for Spec6 in [Spec35](35-rationale.md).
 
 ## 5. Forward Compatibility
 
@@ -297,7 +288,3 @@ Fixed upon release:
 - Narrowing unwraps one layer and is established/invalidated by dataflow
 - Precedence, associativity, and lazy evaluation of `??`
 - Single-layer flattening of `?.`
-
-## 6. Implementation Gaps
-
-There are currently no known implementation gaps. `??T` in type position (1), narrowing in both polarities for `!`, `&&`, and `||` (including the right operand of `||` and after early exits, 2.4), `case` branches of conditionless `switch`, loop bodies of `for` and narrowing after exiting solely via the loop condition, invalidating narrowing beneath a handed-out writable pointer (arguments, copies, storing into fields), not retaining narrowing invalidated during evaluation of the condition itself, re-checking narrowing of deferred calls at each return point (`Spec20.2.5` rule 4), and reporting an error on `a?.f` at already-narrowed places (2.7.1) are all implemented.

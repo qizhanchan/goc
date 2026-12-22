@@ -10,12 +10,12 @@ A value parameter only means "I want its value": if the result needs to point in
 
 Types fall into four copy categories (see `Spec11.1.1`): bitwise copy, copy with code (together called **copyable**), move-only, and exclusive borrow. A struct takes the strictest category among its fields.
 
-**Types with interior mutability are not copyable and are classified as move-only.** This includes `cell.Cell[T]`, `cell.RefCell[T]`, `sync/atomic` types, `unsafe.Cell[T]`,
+**Types with interior mutability are not copyable and are classified as move-only.** This includes `cell.Cell[T]`, `cell.Var[T]`, `sync/atomic` types, `unsafe.Cell[T]`,
 and structs, arrays, and enums containing them.
 
 - Rationale: copying a counter or the state of a lock is almost always a bug (Go relies on `go vet`'s copylocks check), and it would pit "value parameters are copies" against
   "mutating through a read-only path".
-- Shared handles are unaffected: copies of `sync.Mutex[T]` and `rc.Rc[T]` point to the same object and remain copyable.
+- Shared handles are unaffected: copies of `sync.Mutex[T]` and `shared.Ptr[T]` point to the same object and remain copyable.
 
 ### 1.2 Four Ways to Write a Parameter
 
@@ -75,7 +75,7 @@ Implicit in all assignable contexts:
 | a | `[]T` | `[]const T` | |
 | c | `*Box[T]` | `*T` | Unbox `Box` |
 | c | `*const Box[T]` | `*const T` | Unbox `Box` |
-| c | `*rc.Rc[T]`, `*const rc.Rc[T]` | `*const T` | The shared value is read-only (`Spec10.1.6`) |
+| c | `*shared.Ptr[T]`, `*const shared.Ptr[T]` | `*const T` | The shared value is read-only (`Spec10.1.6`) |
 | d | Pointer or `Box` of concrete type | Pointer or `Box` of dynamic interface | `Spec23.2.5` |
 | e | `T`, `nil` | `?T` | `Spec6` |
 
@@ -104,13 +104,13 @@ Never implicit; must be written out:
 | Read-only view of `[N]T` | `a[:]` |
 | Read-only view of `Vec[T]` outside argument position | `v[:]` |
 | Value pointed to by a pointer or `Box` | `*p`, `*b` |
-| Writable borrow inside `Box[T]` | `&b` (then unbox `Box` via c) |
+| Writable borrow inside `Box[T]` | `&b` |
 
 - When using `Vec`, `map`, or an array through a pointer, indexing, slicing, `len`, `cap`, `range`, and `delete` auto-dereference (`Spec10.1.3`):
   `p[i]` and `len(p)` do not need `(*p)[i]` or `len(*p)`. This is not a conversion, but a rule of those forms themselves.
 - Chaining: a single conversion may apply at most one step from each of g or b, a or c, d, and e in that order (at most one of g and b).
   Example: `b` has type `Box[T]` and the parameter is `*const I`; the steps are g (`*const Box[T]`), c (`*const T`), d (`*const I`).
-- `&b` (where `b` is `Box[T]`) has type `*Box[T]`; when the target is `*T` or `*I` it unboxes `Box` via c, when the target is `*Box[T]` it stays unchanged, and when there is no target type (`p := &b`) it is `*Box[T]`.
+- `&b` (`b` a `Box[T]`) points to the value inside, `*T` or `*const T`; it is a `*Box[T]` only where that type is wanted (`Spec10.1.9`).
 - Passing a pointer to a value parameter `x T` is written `f(*p)`: for a copyable type it copies; for a move-only type it borrows the pointed-to object, rather than moving out.
 
 ### 1.6 Which Kind of Borrow `&x` Produces
@@ -161,7 +161,7 @@ total(o)            // g: implicit read-only borrow, no &o needed
 discount(&o, 10)    // writable must write &
 archive(move o)     // move; o cannot be used afterward
 
-var b Box[Order] = new(Order{})
+var b Box[Order] = Box(Order{})
 show(*b)            // borrows the object b points to
 total(b)            // g + c
 discount(&b, 10)    // &b unboxes Box
@@ -169,19 +169,7 @@ discount(&b, 10)    // &b unboxes Box
 
 ## 3. Rejected Alternatives
 
-| Alternative | Reason for rejection |
-|---|---|
-| Make all value parameters read-only borrows | Copyable parameters couldn't be assigned to inside the function; `f(p, &p)` would become an error, differing from Go |
-| Make all value parameters copies or moves, with all borrows explicit (Rust's approach) | Every read-only `Vec` or struct parameter would have to write `*const` and `&` |
-| Make writable borrows implicit too (`discount(o, 10)`) | Call sites wouldn't show that `o` can be modified |
-| Auto-dereference pointers to values in argument position (`show(p)`) | Go also requires `*p`; implicit dereference plus implicit copy hides copies from the reader |
-| Do not allow implicit read-only borrows in argument position, requiring `&x` | "Passing a value to an interface parameter" in `Spec23.2.3` would become an isolated exception |
-| Make `Vec[T]` to `[]const T` implicit in all assignable contexts | `Req{body: buf}` would silently leave a long-lived borrow, while `var p *const Vec[byte] = buf` still requires `&buf` |
-| Keep internally mutable types copyable | `func bump(n atomic.Int64) { n.Add(1) }` would mutate a copy with no error |
-| Do not provide `*Box[T]` -> `*T` unboxing, leaving only `&*b` | Redundant syntax; `&*` is no longer a form of the language (`Spec10.1.9`) |
-| Disallow results from borrowing from copyable value parameters while allowing them to borrow from move-only value parameters | Rules would vary by type, and signatures wouldn't show where borrows come from |
-| Write consuming parameters as `var x T` with no marker at the call site | `var` is the wrong word, and the call site wouldn't show that the argument is taken away |
-| Have `&x` take a writable borrow first and downgrade when the target is `*const T` | False conflict on `Pair{a: &x, b: &x}` |
+See the section for Spec13 in [Spec35](35-rationale.md).
 
 ## 4. Forward Compatibility
 
@@ -198,7 +186,3 @@ Fixed at release:
 - Writable borrows must write `&` or `[:]` (except method receivers), and moves must write `move` (`Spec14.1.1`)
 - Internally mutable types are not copyable
 - Borrows of temporaries live until the end of the full statement
-
-## 5. Implementation Gaps
-
-There are currently no known implementation gaps. Internally mutable types being non-copyable (1.1), disallowing assignment to value parameters (1.2, checked at the definition site in generic functions), disallowing results from borrowing from value parameters and value receivers (1.3), aliasing checks during calls (1.4), implicit read-only borrows in argument position and `Box` unboxing conversions (1.5), `&x` choosing borrow kind from target (1.6), and disallowing `*T` method calls on temporaries (1.8) are all implemented.

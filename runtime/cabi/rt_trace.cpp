@@ -2963,6 +2963,13 @@ void trace_write_threads(std::string* out) {
   write_threads(o, t_slot, 0, reinterpret_cast<uintptr_t>(__builtin_frame_address(0)), -1);
 }
 
+// Formats the current thread's stack trace starting from fp into out,
+// used by runtime.Catch to attach a traceback to the recovered error.
+void trace_write_stack(std::string* out, uintptr_t fp) {
+  Out o(out);
+  write_stack(o, 0, fp, false);
+}
+
 // A task being polled: its stack is its thread's (the threads profile).
 const goc_caller_loc k_task_running{"", "(task being polled)", 0, 0};
 const goc_caller_loc* const k_running_chain[1] = {&k_task_running};

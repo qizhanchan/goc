@@ -45,6 +45,7 @@ For arrays, slices, `Vec`, and maps, the nature of the element (or value) variab
 | Move-only | A read-only borrow of that element; the borrow ends at the end of that iteration |
 
 - When iterating over an array **value** (not a pointer or slice) with an element variable and a copyable element type, iteration ranges over a copy of the entire array taken upon entering the loop (same as Go).
+- A move-only `x` is the element itself, not a copy: `&x.f` points into the container and may outlive the loop (its origin is the container, `Spec12.2.4`), and `x.hits.Set(…)` on a `cell.Cell` field changes the element.
 - To modify elements, use the index-only form: `for i := range v { v[i].n++ }`.
 
 ### 2.4 Container Structure Cannot Be Altered During Iteration
@@ -172,14 +173,7 @@ for e := range maps.IterMut(&m) {     // iterator yields {Key K; Val *V}, values
 
 ## 4. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Follow Go: allow `append` and `delete` during iteration (or have the runtime retain the old buffer) | Without garbage collection, after `append` reallocates, the loop would read a freed buffer (heap use-after-free); retaining the old buffer in the runtime would introduce implicit reference-counting overhead |
-| Have every form of `range` read-only borrow the whole container, forbidding even `v[i] = x` in the loop body | Shortest rule, but `for i := range v { v[i] = … }` is one of the most common patterns, and the index-only form does not need a borrow at all |
-| Callback-based iteration: iterator function calls `yield` (Go 1.23's range-over-func) | High mental overhead—the loop body becomes a closure, `break` and `return` must be translated into `yield`'s return value, and the iterator function must obey "do not call again after `false`". It also requires function values to accept callback parameters; removing it greatly simplifies `Spec19` as well |
-| Defer non-lending iterators (`from *it`) until later | Standard library and user containers would solidify around lending iterators, forcing workarounds with indices or handles |
-| Have the compiler recognize standard library container types | User-written containers would not benefit; the boundary between language and library would be blurred |
-| Allow `E` without `Owned` in generic functions to survive past the next `Next()` | Generic bodies are checked once at definition. Instantiating with an iterator that reuses an internal buffer on each `Next()` and returns a view into it would leave all collected views dangling |
+See the section for Spec21 in [Spec35](35-rationale.md).
 
 ## 5. Forward Compatibility
 
@@ -196,7 +190,3 @@ Frozen upon release:
 - Copyable element variables are copies; move-only ones are read-only borrows
 - The index-only form does not borrow the container
 - The `Next() ?E` shape of iterators; without `from`, its result borrows from the iterator
-
-## 6. Implementation Gaps
-
-There are currently no known implementation gaps. `container/list`'s `List` is an ordinary library type (`Spec10.1.8`) iterated via its iterator `l.All()` (2.6), and the compiler no longer special-cases it.

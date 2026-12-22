@@ -60,7 +60,7 @@ It cannot be: assigned to a variable or field, put in a container, returned, box
 - Calling it or passing it to another callback parameter is a reborrow: the current function cannot use it during that call, and regains it afterward.
 - The same callback cannot be passed to two parameters in the same call: `g(f, f)` is a compile error.
 - Handing it to a `move` callback parameter (see below) must write `move f`, after which `f` is unusable.
-- Local variables bound to function literals (see 2.4) behave the same way: passing as a callback argument is a reborrow; handing to a `move` parameter or `new` writes `move f`.
+- Local variables bound to function literals (see 2.4) behave the same way: passing as a callback argument is a reborrow; handing to a `move` parameter or `Box(…)` writes `move f`.
 
 Rationale: a closure capturing by reference can mutate outer variables, so it is effectively a writable borrow. Being callable from two places at once would mean two writable borrows.
 
@@ -98,23 +98,23 @@ func twice(f func()) {
 
 `Box[func(A) R]` owns a function value and is an ordinary move-only value (`Spec10.1.1`).
 
-- Obtaining one: `new(e)`, where `e` is a function literal, a local variable bound to a literal (write `move f`), a named function or method expression,
-  or a method's `move` callback parameter (write `new(move f)`: the receiver is retaining it, 2.2). When the last of these lacks `& Owned` on its type,
-  the boxed result also does not satisfy `Owned`: whatever the callback borrows remains borrowed along with the receiver (`Spec15.2.4`).
+- Obtaining one: `Box(e)`, where `e` is a function literal, a local variable bound to a literal (write `move f`), a named function or method expression,
+  or a `move` callback parameter declared `& Owned` (write `Box(move f)`). A callback parameter without `& Owned` may borrow what its caller holds,
+  and the box's type would not show it: boxing it is a compile error. So a boxed function is always `Owned`, and `Box[func(A) R & Owned]` is the same type as `Box[func(A) R]`.
   The resulting `Box[closure type]` converts implicitly to `Box[func(A) R]` in assignable contexts (same as `Spec23.2.5`), provided that:
   the closure type satisfies `Owned` (it borrows nothing) and the signatures match. Boxing a named function does not allocate.
 - Calling: `b(args)`, allowed along any path (including read-only paths).
 - `Box[func() & Sendable]` with constraint suffixes is additionally checked per `Spec24.2.8`.
-- v0.1 does not support shared-ownership function values (`rc.Rc[func()]`), same as `Spec23.2.1`.
+- v0.1 does not support shared-ownership function values (`shared.Ptr[func()]`), same as `Spec23.2.1`.
 
 ### 2.4 Function Literals and Captures
 
 Each function literal has a unique, unnameable type (its closure type), whose value is its captures. A literal may appear in only three places:
 
-1. Directly as a callback argument or as the argument to `new(…)`;
+1. Directly as a callback argument or as the argument to `Box(…)`;
 2. Immediately invoked: `func() {…}()`, `defer func() {…}()`, `move func() {…}()`;
 3. Initializing a local variable: `f := func(x int) int {…}`. This variable can only be called, passed as a callback argument (reborrowed),
-   or handed to `new` or a `move` callback parameter via `move f`. It cannot be reassigned or copied.
+   or handed to `Box(…)` or a `move` callback parameter via `move f`. It cannot be reassigned or copied.
 
 Literals may be `async` (`async func(…) {…}`, `move async func(…) {…}`, `Spec27.3.4`), with the same capture rules below.
 
@@ -128,7 +128,7 @@ Literals may be `async` (`async func(…) {…}`, `move async func(…) {…}`, 
 | Whether `Owned` | No when it has captures | Yes when all captured values satisfy `Owned` |
 | Uses | Callbacks, immediate invocation | Boxing; can also serve as a callback |
 
-- When a `move func` needs mutable state, capture an internally mutable type (`cell.Cell`, `cell.RefCell`, atomic types, `sync.Mutex`); mutating through them does not count as mutating the capture.
+- When a `move func` needs mutable state, capture an internally mutable type (`cell.Cell`, `cell.Var`, atomic types, `sync.Mutex`); mutating through them does not count as mutating the capture.
 - **Immediately invoked literals** (item 2 above) are exempt from the "read-only" restriction: they execute only once and have no other entry point.
   `move func() { serve(move conn) }()` can move captured `conn` into `serve`.
 - By-reference capture operates at the granularity of **field paths**: if the body only uses `x.f.g` (paths as in `Spec14.1.1`: no indexing; auto-dereferencing through pointers and `Box`),
@@ -155,7 +155,7 @@ Together, the following four rules ensure that a closure cannot obtain a handle 
    (those variables are borrowed by the retaining object). When a library calls a callback on another thread, constraint suffixes govern the captures (`Spec24.2.8`, `Spec26.1.3`).
 
 Boxed functions can be stored and called from multiple places, so they cannot have mutable captures ("read-only" in 2.4):
-reentering a read-only closure is harmless, and reentering while mutating through `cell.RefCell` panics at runtime rather than causing a memory error.
+reentering a read-only closure is harmless, and reentering while mutating through `cell.Var` panics at runtime rather than causing a memory error.
 
 ### 2.6 Method Values
 
@@ -176,20 +176,20 @@ type Server struct {
 	routes map[string]Box[func(Req) Resp]          // boxed function
 }
 
-srv.routes["/"] = new(home)                        // named function, does not allocate
+srv.routes["/"] = Box(home)                        // named function, does not allocate
 limit := cfg.Limit
-srv.routes["/list"] = new(move func(r Req) Resp { return list(r, limit) })
+srv.routes["/list"] = Box(move func(r Req) Resp { return list(r, limit) })
 
 func counter() Box[func() int] {
-	n := cell.NewCell[int](0)                      // mutable state placed in Cell
-	return new(move func() int { n.Set(n.Get() + 1); return n.Get() })
+	n := cell.NewCell(0)                      // mutable state placed in Cell
+	return Box(move func() int { n.Set(n.Get() + 1); return n.Get() })
 }
 
 conn := accept()
 move func() { serve(move conn) }()                 // immediate invocation: can move captures out
 
 func (s *Server) Handle(path string, h func(Req) Resp) {
-	s.routes[path] = new(h)                        // Error: callbacks cannot be stored; write parameter as move h Box[func(Req) Resp]
+	s.routes[path] = Box(h)                        // Error: callbacks cannot be stored; write parameter as move h Box[func(Req) Resp]
 }
 ```
 
@@ -201,7 +201,7 @@ func (s *Server) Handle(path string, h func(Req) Resp) {
 | Closure mutating outer variable `func() { n++ }` | Allowed | Same (capture by reference) |
 | Type of field, variable, result, or container element is `func(…)` | Allowed | Compile error; write `Box[func(…)]` |
 | Storing a function from a parameter | Allowed | Compile error; change parameter type to `Box[func(…)]` |
-| Returning a closure that captures local variables | Variables escape to the heap | Compile error; write `new(move func…)`, put state in `cell.Cell` |
+| Returning a closure that captures local variables | Variables escape to the heap | Compile error; write `Box(move func…)`, put state in `cell.Cell` |
 | Function types taking callbacks like `func(yield func(T) bool)` | Allowed | Compile error (2.1); see `Spec21.2.6` for iteration |
 | Recursive closures, method values `x.M`, `f == nil` | Allowed | Compile error |
 
@@ -209,15 +209,7 @@ Every difference is a compile error. The first two rows are the most common patt
 
 ## 5. Rejected Alternatives
 
-| Alternative | Reason for rejection |
-|---|---|
-| Three function types `func`, `func*`, `move func` corresponding to read-only, exclusive, and once-only calls (Rust's `Fn`/`FnMut`/`FnOnce`) | Designed for "callbacks can be freely passed and stored", whose heaviest use case was callback-based iteration. Once callback-based iteration is removed, function types taking callbacks are no longer needed, reentrancy can be blocked by the simple rules above, and we avoid splitting calling modes into three types, four literal forms, a ten-row conversion table, and extra markers on common code (`func*(x int) { total += x }`) |
-| Reference-counted handle function values that can be copied and share captures (like Go's semantics) | Unsound: a closure iterating over `v` could reenter itself via another copy stored in a `Cell`, appending to `v` and leaving the outer call reading freed memory; a capture-consuming closure could be called twice and segfault |
-| Allow storing callbacks in fields (`*const func(A) R`) | Anything storable can be passed out, breaking item 1 of 2.5. Algorithms that temporarily carry a callback along pass it as a parameter |
-| Allow `move func` to mutate its own captures (even if such closures are forbidden from being boxed) | Boxed functions can be called from multiple places, so mutable captures plus reentrancy would be a memory error; making them safe would require exclusive calling, bringing back the three types |
-| Allow method values | `s.handle` hides a borrow of `s`; writing it as a literal makes the capture visible |
-| Allow callbacks to be copied and held in multiple places concurrently like `*const T` | `q.Later(f); f()`: `q`'s `f` and the directly called `f` would be two copies of the same writable borrow. While `q` is mid-execution (iterating over `v`), another path could invoke the other copy to append to `v`; if the library runs it on another thread, it is a data race. The argument in 2.5 rests on "callbacks cannot be stored", and `move` callback parameters are the exception to it |
-| Capture by reference at whole-variable granularity | Iterating or sorting one field while using another field of the same object in the callback is the most common callback pattern, and whole-variable capture would make them all conflict; `Spec9.2.3` already borrows by field path |
+See the section for Spec19 in [Spec35](35-rationale.md).
 
 ## 6. Forward Compatibility
 
@@ -232,7 +224,3 @@ Disallowed in v0.1, can be opened later without breaking existing code:
 
 Fixed at release: function types have only two ownership forms—callback parameters and `Box`; capture modes are only by-reference and `move`;
 by-reference closures may mutate outer variables while `move func` captures are read-only; by-reference capture is at field-path granularity.
-
-## 7. Implementation Gaps
-
-There are currently no known implementation gaps. Positions where function types can appear (2.1: erroring on declaring methods on named function types or using function types as constraints), exclusivity of callbacks (`g(f, f)`, requiring `move f` when handing to a `move` callback parameter and disallowing use afterward, 2.2), disallowing boxing callback parameters or capturing them in `move func` (2.2), requiring closures to satisfy `Owned` when boxing (erroring on non-`move` literals with captures, requiring `move func` captures to satisfy `Owned`, requiring `move f` when boxing a local variable bound to a literal, 2.3), disallowing copying local variables bound to literals (2.4), field-path granularity for by-reference captures (2.4), read-only captures in `move func` (except immediately invoked ones), disallowing moving move-only value parameters into `move func`, and disallowing recursive closures (the name is not visible in its own initializer) are all implemented. A function value is an (environment pointer, code pointer) pair: boxing a named function does not allocate, and boxing a closure allocates once only for its captures (or does not allocate when there are no captures, 2.3); the reference count on the environment block is merely an implementation detail—closures cannot be copied, so the count is always 1.

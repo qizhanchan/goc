@@ -41,7 +41,7 @@ Go 里这样写，goc 报什么错，改成什么样。每一节末尾链到规�
 
 | Go 写法 | goc 报错 | 改成 |
 |---|---|---|
-| `return &T{...}` | `returned value borrows the temporary …, which ends with the function` | `return new(T{...})`，返回类型 `Box[T]`（§3.2） |
+| `return &T{...}` | `returned value borrows the temporary …, which ends with the function` | `return Box(T{...})`，返回类型 `Box[T]`（§3.2） |
 | `return nil, err`（结果是指针） | `cannot use value of type untyped nil as *T value` | `return _, err`（§3.3） |
 | `p == nil`、`m == nil`、`s == nil` | `cannot compare … with nil: nil belongs only to ?T and error` | 可能为空就声明成 `?T`；map/切片用 `len(x) == 0`（§3.3） |
 | `var r io.Reader = …` | `interface Reader is not a value type: own it with Box[Reader], borrow it with *Reader or *const Reader` | `Box[io.Reader]` 拥有，`*io.Reader` / `*const io.Reader` 借用（§3.6） |
@@ -49,13 +49,13 @@ Go 里这样写，goc 报什么错，改成什么样。每一节末尾链到规�
 | `v, ok := x.(T)` | `no comma-ok type assertion: write x.(?T)` | `if v := x.(?*T); v != nil { … }`（§3.6） |
 | `b := []byte(s)` | `cannot convert value of type string to type []uint8` | `Vec[byte](s)`（§3.5） |
 | `s := []int{1,2}; s = append(s, 3)` | `first argument to append must be a Vec, not []int: a view cannot grow` | `s := Vec[int]{1, 2}`（§3.5） |
-| 结构体字段 `cb func()` | `function type func is not a value type: own a function with Box[func]` | `cb Box[func()]`，赋值 `new(func() {...})`（§3.8） |
-| 返回捕获了局部变量的闭包 | `returned value borrows n, which ends with the function: write move func …` | `new(move func() …)`，可变状态放进 `sync.Mutex[T]` 或 `cell.Cell`（§3.8） |
+| 结构体字段 `cb func()` | `function type func is not a value type: own a function with Box[func]` | `cb Box[func()]`，赋值 `Box(func() {...})`（§3.8） |
+| 返回捕获了局部变量的闭包 | `returned value borrows n, which ends with the function: write move func …` | `Box(move func() …)`，可变状态放进 `shared.Var[T]`（跨线程用 `sync.Mutex[T]`）（§3.8） |
 | 把值传走后接着用 | `b is moved here: write move b to hand it over, or borrow it` | 调用处写 `move b`；还要用就传借用或 `Clone()`（§3.1） |
-| `go f()` | `go is a reserved word with no syntax … concurrency comes from libraries such as std/thread` | `thread.Spawn(new(move func() {...}))`（§3.9） |
+| `go f()` | `go is a reserved word with no syntax … concurrency comes from libraries such as std/thread` | `thread.Spawn(Box(move func() {...}))`（§3.9） |
 | `chan T`、`select` | 同上 | `queue.Queue[T]`（§3.9） |
 | 循环里 `defer` | `defer is allowed only directly in a function body` | 把循环体包成 `func() { …; defer …; … }()`（§3.11） |
-| `recover()` | `undefined identifier recover: a panic cannot be recovered, it ends the process` | panic 只用于 bug；可预期的失败返回 `error`（§3.11） |
+| `recover()` | `undefined identifier recover: use runtime.Catch or future.Catch …` | panic 只用于 bug，可预期的失败返回 `error`；要让进程活下来，在边界上写 `err := runtime.Catch(func() {…})`（异步用 `future.Catch`）（§3.11） |
 
 ---
 
@@ -91,11 +91,13 @@ Go 里没有 `move`，所以移植时编译器会在三种地方要你补：函�
 goc 的 `*T` 只是借用，不能活得比它指向的东西久。Go 里「`&T{}` 放到堆上、到处传」的指针，对应的是 `Box[T]`：
 
 ```go
-func mk() Box[T] { return new(T{n: 1}) } // Go: return &T{n: 1}
+func mk() Box[T] { return Box(T{n: 1}) } // Go: return &T{n: 1}
 ```
 
 `Box[T]` 只能移动，不能复制；两个 `Box` 不能用 `==` 比地址，要比内容写 `*a == *b`。
-需要共享所有权时用 `rc.Rc[T]`。
+几处共用同一个值时，只读用 `shared.Ptr[T]`，要改用 `shared.Var[T]`（`Get`、`Set`、`With(func(x *T) {…})`）；跨线程用 `sync.Mutex[T]`。选哪个见 `Spec10.1.4`。
+
+Go 里被闭包捕获、逃逸到堆上的变量，这里写成 `n := shared.NewVar(0)`。
 
 → [Spec10](../spec/10-library-types.zh.md)、[Spec11](../spec/11-type-properties.zh.md)
 
@@ -173,7 +175,7 @@ func readAll(r *io.Reader) string { … }
 
 sr := strings.NewReader("hello")
 readAll(&sr)
-var rb Box[io.Reader] = new(strings.NewReader("boxed"))
+var rb Box[io.Reader] = Box(strings.NewReader("boxed"))
 readAll(&rb)
 ```
 
@@ -185,7 +187,7 @@ readAll(&rb)
 type MyErr struct{ code int }
 func (e *const MyErr) Error() string { … }
 
-return new(MyErr{code: 7})           // Go: return &MyErr{...}
+return Box(MyErr{code: 7})           // Go: return &MyErr{...}
 if e := errors.As[MyErr](err); e != nil { use(e.code) }
 errors.Is(err, io.EOF)                // 同 Go
 ```
@@ -233,18 +235,14 @@ shapes = append(shapes, Shape.Circle(1), Shape.Empty)
 | 场景 | 写法 |
 |---|---|
 | 参数里的回调 `f func(int)` | 同 Go，传字面量或函数名；闭包可以改外层变量 |
-| 存起来（字段、变量、容器、结果） | `Box[func(…)]`，值用 `new(func(…) {…})` |
-| 返回捕获局部变量的闭包 | `new(move func(…) {…})`：把捕获的值移进闭包 |
-| 闭包需要改它捕获的东西 | `move func` 只读它捕获的值；把可变状态放进 `sync.Mutex[T]`（跨线程）或 `cell.Cell`（单线程） |
+| 存起来（字段、变量、容器、结果） | `Box[func(…)]`，值用 `Box(func(…) {…})` |
+| 返回捕获局部变量的闭包 | `Box(move func(…) {…})`：把捕获的值移进闭包 |
+| 闭包需要改它捕获的东西 | `move func` 只读它捕获的值；把可变状态放进 `shared.Var[T]`（单线程）或 `sync.Mutex[T]`（跨线程） |
 
 ```go
 func counter() Box[func() int] {
-    n := sync.NewMutex[int](0)
-    return new(move func() int {
-        v := 0
-        n.With(func(x *int) { *x++; v = *x })
-        return v
-    })
+    n := shared.NewVar(0)
+    return Box(move func() int { n.Set(n.Get() + 1); return n.Get() })
 }
 ```
 
@@ -259,14 +257,14 @@ func counter() Box[func() int] {
 
 | Go | goc |
 |---|---|
-| `go f()` | `th := thread.Spawn(new(move func() { … }))`，`th.Join()` |
+| `go f()` | `th := thread.Spawn(Box(move func() { … }))`，`th.Join()` |
 | `chan T` | `queue.New[T](n)`：`Send`、`TrySend`、`Recv`（返回 `?T`，关闭且取完后为 nil）、`Close` |
 | `sync.Mutex` + 它保护的字段 | `sync.Mutex[T]` 直接包住数据：`m.With(func(s *T) { … })`。它是句柄，复制后指向同一份数据 |
 | 包级变量随意读写 | 只有 `Shareable` 的类型能读；写要用 `sync.Mutex[T]`、原子类型或 `unsafe` |
 
 ```go
 q := sync.NewMutex[int](0)
-th := thread.Spawn(new(move func() { q.With(func(x *int) { *x = 42 }) }))
+th := thread.Spawn(Box(move func() { q.With(func(x *int) { *x = 42 }) }))
 th.Join()
 ```
 
@@ -281,7 +279,7 @@ Go 靠「goroutine + 阻塞调用」写服务；goc 用每核一个事件循环�
 
 ```go
 async func handle(rt *const exec.Rt, …) error {
-    res := await exec.Offload[Result](rt, new(move func() Result { return compute(…) }))
+    res := await exec.Offload[Result](rt, Box(move func() Result { return compute(…) }))
     …
 }
 ```
@@ -293,12 +291,20 @@ async func handle(rt *const exec.Rt, …) error {
 ### 3.11 defer、panic、资源释放
 
 - `defer` 只能写在函数体最外层；循环里要每轮执行，就把循环体包成立即调用的函数。
-- panic 不能 recover，也不执行 defer，进程直接退出。可预期的失败一律返回 `error`。
+- 没有 `recover`。没人接的 panic 直接结束进程，不执行 `defer`。要隔离一段代码（一次请求、一个插件），用 `runtime.Catch(f)`、`future.Catch(f)`：panic 展开到这里，沿途执行 `defer` 和析构，变成一个 `error`（带消息和调用栈）。`net/http` 的服务端已经给每个请求包了一层。WebAssembly 和裸机上不支持。可预期的失败一律返回 `error`。
 - 文件、连接等在离开作用域时自动关闭；`defer f.Close()` 仍然可写，意思相同。`g := f` 复制文件是编译错误。
 
 → [Spec20](../spec/20-defer.zh.md)、[Spec22](../spec/22-panic.zh.md)、[Spec16](../spec/16-destruction.zh.md)
 
-### 3.12 和 Go 一样的部分
+### 3.12 性能：大的值与字符串
+
+- **`?T`、`Vec`、enum 和嵌套结构体都直接存在里面**，而 Go 往往只放一个指针。移动一个值要拷贝它的全部字节，从某处移走（`mem.Take`、`move x.f`）还要把原处清零。几十个这样的字段就可能有几 KB；如果每个 token 都要压栈、出栈、取走一次，时间就全花在 `memmove` 上。最常见的是语法分析器的值栈：Go 里每种值一个字段的 `%union`，应改成 `enum`，大的载荷放进 `Box`；或者让值留在栈上原处不动。
+- **保存一个字符串要做一次原子加，销毁时再做一次原子减。** 把 `s` 或 `s[i:]` 传给只读它的函数，两样都不用。
+- 释放内存算在自己的工作里，没有另一个核上的回收器代劳：热循环里复用 `Vec`（`Clear`）。
+
+→ [Spec14](../spec/14-moving-out.zh.md)、[Spec5](../spec/05-error-string-slices.zh.md)
+
+### 3.13 和 Go 一样的部分
 
 结构体嵌入（字段/方法提升，规则同 Go；不能把外层结构体当成嵌入类型传）、字符串操作和 `range` 字符串、
 `switch`/`for`/`if`、方法、可变参数、常量与 iota、struct tag（`encoding/json` 认 `json:"…,omitempty"`，

@@ -120,7 +120,7 @@ This is the explicit escape hatch for library authors (`fmt`, `json`, deep equal
   not `Shareable`); a by-reference literal carries borrows, which are computed by the rules for `*T` and `*const T` (`Spec11.1.1`).
   Package-level functions have no captures and satisfy all three.
 - A function type with more suffixes can implicitly convert to one with fewer; the reverse is not allowed.
-- Only these three names may be used as suffixes. Boxing a literal or named function already requires it to satisfy `Owned` (`Spec19.2.3`), but boxing a `move` callback parameter that lacks `& Owned` gives a box that may still borrow. So `Box[func(A) R]` without the suffix does not satisfy `Owned`; write `Box[func(A) R & Owned]` where an `Owned` box is needed (an element of `rc.Rc`, `sync.Mutex`, a queue).
+- Only these three names may be used as suffixes. In `Box[…]`, `& Owned` says nothing new: a boxed function is always `Owned` (`Spec19.2.3`).
 - A type parameter cannot have a function type as its constraint (`Spec19.2.1`).
 
 ### 2.9 Properties on Dynamic Interfaces
@@ -195,14 +195,7 @@ func Encode[T any](w *Writer, v *const T) {
 
 ## 4. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Check function bodies only at instantiation (C++ templates approach) | Calling nonexistent methods inside an uninstantiated generic body would compile; constraints would be mere comments; changing a library's body could break downstream calls that previously compiled. Moreover, switching to definition-site checking later breaks existing code, whereas the reverse does not |
-| Check methods and operators at definition site, but check properties like copyability, zero value, and `Owned` at instantiation | `[T any]` Go code could be ported verbatim, but `any` would no longer mean "assumes nothing" and function signatures would not tell the whole truth; likewise impossible to tighten later |
-| Have `any` implicitly include `Copy` and `Zero` (like Go) | The most common type arguments such as `Vec[T]`, `Box[T]`, and `?Box[T]` could not be passed, forcing generic containers everywhere to write "opt-out of default" markers |
-| Conjunction of constraints only via interface embedding, no `&` (or keep `&` only after function types) | One-off combinations like `[T Copy & Zero]` or `func() & Sendable` are not worth declaring a separate interface for |
-| Allow mixing `\|` and `&` with `\|` binding tighter | Opposite of boolean algebra and other languages (where AND binds tighter than OR), causing readers to misread; mixing is rarely needed, so forbid it for now and decide precedence later if opened up |
-| Defer borrow checking until instantiation | Same problem as checking properties at instantiation: a library body passes, and a downstream caller passing a different type argument gets an error inside the library |
+See the section for Spec24 in [Spec35](35-rationale.md).
 
 ## 5. Forward Compatibility
 
@@ -221,7 +214,3 @@ Frozen upon release:
 - `any` does not assume copyability, a zero value, or comparability
 - Meanings of the seven predeclared constraints
 - `|` and `&` are not mixed within a single constraint
-
-## 6. Implementation Gaps
-
-All rules of this specification have been implemented; there are currently no known implementation gaps.

@@ -51,11 +51,18 @@ sizes, alignments and function pointers that the compiler passes in.
   allocation is visible in a type, so a reader can find them all.
 - Ownership decides when memory is freed: at the end of scope, in reverse
   order of declaration, or when the owner is moved somewhere that drops it.
-  `rc.Rc[T]` adds reference counting and `rc.Weak[T]` breaks cycles. Plain
+  `shared.Ptr[T]` adds reference counting and `shared.Weak[H]` breaks cycles. Plain
   values and borrows cost nothing at run time.
 - **Heap sampling is always on**, as in Go: about one allocation per sampling
   interval of bytes records its stack. That makes `goc` heap profiles
   available in production without a special build.
+
+- **Reads do not count references where they need not.** An operand or argument
+  is read in place, and a substring borrows the buffer of the string it is cut
+  from, unless something evaluated beside it, or the callee, could assign the
+  place it was read from (`t.set(t.s)`, `f(&x, x)`): then a reference is taken
+  for the duration. `rivalsMayChange` in `compiler/codegen_expr.goc` decides;
+  `tests/goc/spec/S05_read_beside_change.goc` holds the cases.
 
 ## 4. Concurrency
 

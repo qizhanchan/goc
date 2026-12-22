@@ -510,8 +510,8 @@ fi
 # the c->d chain; in the order the values were made.
 if "$GOC" build -o "$out/labels/rcc" tests/goc/rccycles >"$out/labels/rccbuild" 2>&1; then
   (GOCDEBUG=rccycles && export GOCDEBUG && guarded "$out/labels/rcc" >"$out/labels/rcc.out" 2>&1)
-  RC='  main\.node  tests/goc/rccycles/main\.goc:22:12, called from main\.main  tests/goc/rccycles/main\.goc'
-  tr '\n' '|' <"$out/labels/rcc.out" | grep -q "GOCDEBUG=rccycles: 3 cycles of rc\.Rc values still alive at exit (never freed):||cycle 1: 2 values, [0-9]* bytes; made at:|$RC:47:7|$RC:48:7||cycle 2: 2 values, [0-9]* bytes; made at:|$RC:54:7|$RC:55:7||cycle 3: 2 values, [0-9]* bytes; made at:|$RC:58:7|$RC:59:7|\$" || { lb_ok=0; lb_why="$lb_why rccycles"; }
+  RC='  main\.node  tests/goc/rccycles/main\.goc:21:16, called from main\.main  tests/goc/rccycles/main\.goc'
+  tr '\n' '|' <"$out/labels/rcc.out" | grep -q "GOCDEBUG=rccycles: 3 cycles of shared values still alive at exit (never freed):||cycle 1: 2 values, [0-9]* bytes; made at:|$RC:40:7|$RC:41:7||cycle 2: 2 values, [0-9]* bytes; made at:|$RC:47:7|$RC:48:7||cycle 3: 2 values, [0-9]* bytes; made at:|$RC:51:7|$RC:52:7|\$" || { lb_ok=0; lb_why="$lb_why rccycles"; }
 else
   lb_ok=0; lb_why="$lb_why rccycles-build"
 fi

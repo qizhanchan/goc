@@ -157,7 +157,3 @@ Fixed at release:
 - `len(args)` is a constant
 - `...T` is `[]const T` inside the function body
 - `any` is static and has no runtime representation
-
-## 7. Implementation Gaps
-
-There are currently no known implementation gaps. Functions with type packs are checked at the definition site (except the body of `const for`, 3.7), `len(args)` is a constant determined only per instantiation at the definition site, and bounds checking for `[len(args)]T` is deferred to instantiation.

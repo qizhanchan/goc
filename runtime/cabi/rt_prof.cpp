@@ -1195,7 +1195,7 @@ std::string heap_peak_profile(double* total, int64_t* when_ns) {
 
 // ---- GOCDEBUG=rccycles (Spec34.9.9) ----------------------------------
 //
-// While on, every rc.Rc block is recorded with its payload and the stack
+// While on, every shared block is recorded with its payload and the stack
 // that made it. At a normal exit the payloads of the live blocks are
 // scanned word by word for the addresses of other live blocks (a pointer
 // held in a field, conservatively), and the strongly connected groups are
@@ -1263,7 +1263,7 @@ void rc_report_cycles() {
   // A value's references: the words of its payload and, through pointers
   // to heap blocks (a Vec's buffer, a map's slots, a Box), the words of
   // those blocks, until another value. A reference to a value that also
-  // has rc.Weak references may be weak: it is not followed (1.1).
+  // has shared.Weak references may be weak: it is not followed (1.1).
   std::vector<std::vector<int>> edges(n);
   int64_t weak_skipped = 0;
   for (int i = 0; i < n; ++i) {
@@ -1340,11 +1340,11 @@ void rc_report_cycles() {
   std::sort(comps.begin(), comps.end(),
             [&](const std::vector<int>& x, const std::vector<int>& y) { return live[ids[x[0]]].seq < live[ids[y[0]]].seq; });
   const char* weak_note =
-      weak_skipped > 0 ? "(references to values that also have rc.Weak references were not followed: a cycle through them is not reported)\n" : "";
+      weak_skipped > 0 ? "(references to values that also have shared.Weak references were not followed: a cycle through them is not reported)\n" : "";
   if (comps.empty()) {
-    std::fprintf(stderr, "GOCDEBUG=rccycles: no rc.Rc cycles among the %d values still alive at exit\n%s", n, weak_note);
+    std::fprintf(stderr, "GOCDEBUG=rccycles: no shared cycles among the %d values still alive at exit\n%s", n, weak_note);
   } else {
-    std::fprintf(stderr, "GOCDEBUG=rccycles: %zu cycle%s of rc.Rc values still alive at exit (never freed):\n",
+    std::fprintf(stderr, "GOCDEBUG=rccycles: %zu cycle%s of shared values still alive at exit (never freed):\n",
                  comps.size(), comps.size() == 1 ? "" : "s");
     for (size_t ci = 0; ci < comps.size() && ci < 20; ++ci) {
       int64_t bytes = 0;

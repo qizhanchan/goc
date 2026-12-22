@@ -422,24 +422,7 @@ func asmAdd(a, b int64) int64
 
 ## 5. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Make `int` pointer-width (32-bit) on `wasm32` | Integer arithmetic and constant overflow in the same program would vary by target: assigning `1 << 40` or `math.MaxInt64` to `int` would fail to compile on `wasm32`, requiring Go code and stdlib rewrites and separate expected test outputs. 64-bit `int` matches Go's `wasm` port; the cost is 4 extra bytes per length and conversion at the C boundary (3.4) |
-| Default target WASI 0.3 | Not finalized until June 2026 and requires LLVM 23, while the toolchain is pinned to LLVM 22; runtimes (wasmtime 46+) are not yet widespread |
-| Support only `wasm32-unknown-unknown` and let non-browser hosts write their own glue | Files, clocks, random numbers, and stdout would have to be reimplemented for every host; WASI is already the common interface for server and edge runtimes |
-| Error at compile time for syscalls missing on WASI | Portable packages (`os`, `net`) would have to split files by target even though most programs never call the missing ones; returning errors at runtime matches Go's wasip1 port |
-| Use a new attribute `@import("m", "f")` for two-argument imports | Its guarantees, signature rules, and call safety are identical to `@extern`, differing only in symbol naming; one attribute with two forms means `goc audit` only has one place to check |
-| Allow arbitrary characters in imported module and function names | Names enter link symbols; restricting characters ensures no C identifier can collide with them and diagnostics need no escaping |
-| Include inline assembly in v0.1 | Register constraints, clobber lists, and interaction with borrow checking would require a whole separate rule set; separate assembly files with `@extern` keep the guarantee scoped to that declaration |
-| Follow Go: bodyless declarations are assembly-implemented without an attribute | It would not be visible that there is an uncheckable guarantee (the signature), and `unsafe`/auditing could not find it; `@asm`, like `@extern`, carries `unsafe` |
-| Have `@asm` use goc's internal calling convention so `string`, slices, and structs pass by value | The internal calling convention is not part of the language and can change (`Spec30.3.8`); the C calling convention already handles slices (pointer plus length) and is familiar to assembly authors on every architecture |
-| Require `@asm` functions to have definitions only when called | Missing definitions would go unnoticed until actually called on some target; declarations and assembly files are selected together by target, and checking all of them costs only one symbol-table scan |
-| Reuse `@extern` symbol names without `@asm` | Symbols are global: two packages each defining `asm_add` would collide at link time, and the name gives no hint of ownership; the compiler wouldn't know which symbols assembly should define, turning missing ones into link errors |
-| Name symbols `goc.asm.P.f` (with dots, like WebAssembly imports) | `.S` macros need `##` token pasting to form symbols, which cannot paste names containing `.` |
-| Reuse the compiler's internal package-path encoding (replacing non-alphanumerics with `_`) | Not injective: `a_b/c` and `a/b_c` produce the same name |
-| Allow `//goc:build` inside assembly files | Would require parsing directives inside assembly comment syntax, which differs by architecture (`#`, `;`, `//`); filename suffixes are sufficient |
-| Let `-target` override `//goc:target` | A target fixed in source (bare-metal linker scripts, host imports) makes little sense on another target; silent overriding would only yield a binary that links but cannot run |
-| Report panics on `wasm32-unknown-unknown` by calling a host-imported function | Every module would gain an extra import and fail to instantiate if the host omits it; writing to a buffer and trapping lets the host read it on demand |
+See the section for Spec33 in [Spec35](35-rationale.md).
 
 ## 6. Forward Compatibility
 

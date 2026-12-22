@@ -44,9 +44,9 @@ A type has a zero value if `var x T` can be used without an initializer. Not eve
 | `*I`, `*const I`, `Box[I]` | No |
 | Function types | No |
 | `unsafe.Ptr[T]` | Yes: null pointer |
-| `cell.Cell[T]`, `cell.RefCell[T]`, `unsafe.Cell[T]` | Yes iff `T` has one |
+| `cell.Cell[T]`, `cell.Var[T]`, `unsafe.Cell[T]` | Yes iff `T` has one |
 | Types in `sync/atomic` | Yes |
-| `sync.Mutex[T]`, `rc.Rc[T]`, `rc.Weak[T]` | No (`Spec10.1.5`) |
+| `sync.Mutex[T]`, `shared.Ptr[T]`, `shared.Weak[H]` | No (`Spec10.1.5`) |
 | Named type `type N U` | Follows `U` |
 | Type parameter `T` | Yes iff constrained by `Zero` (`Spec24.2.3`) |
 
@@ -213,7 +213,7 @@ n := len(groups[k])                 // Read: borrows, or borrows temporary empty
 g := groups[k]                      // Error: moving out of map element; use &groups[k]
 
 nodes := map[string]Box[Node]{}
-nodes[k] = new(Node{})              // Whole-element assignment: any V
+nodes[k] = Box(Node{})              // Whole-element assignment: any V
 if n := &nodes[k]; n != nil {       // Lookup: ?*Box[Node], mutable after narrowing
 	n.visits++
 }
@@ -250,20 +250,7 @@ Every difference is either a compile error, or a case that panics in Go and runs
 
 ## 4. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Have all `m[k]` reads yield `?V` (Swift's approach) | `m[k]++`, `m[k] = append(m[k], x)`, and using `map[K]bool` as a set (`if seen[k]`) are Go's most common map idioms and would all break |
-| Remove map comma-ok to match type assertions | Type-assertion comma-ok was removed because `v` has no value on failure; map comma-ok has no such problem when `V` is copyable with a zero value, has identical semantics to Go, and is one of the most common idioms in ported Go code |
-| Allow comma-ok for any `V`, using an "invalid value" when `V` has no zero value | `v, ok := m[k]` (with `V = Box[int]`) would yield a null `Box` when absent, segfaulting on dereference |
-| Panic on reading an absent key when `V` has no zero value (Rust indexing) | Defers a compile-time-catchable bug to runtime; prohibiting it now allows relaxing it later without breaking existing code |
-| Treat `&m[k].f` as a write: insert zero value first, yielding `*F` | `&m[k]` does not insert and yields a nullable borrow; adding `.f` would flip it to inserting and yielding a non-nullable borrow—opposite semantics differing by one field |
-| Panic instead of inserting when writing to an absent key | Same form, different meaning from Go's `m[k]++` and `m[k] = v` |
-| Treat `m[k].M()` (`M` has pointer receiver) as a write that inserts a zero value | `Spec13.1.8` defines such calls as implicit `&`, whereas explicit `&m[k]` is a non-inserting lookup: one would insert and the other wouldn't, differing only by an implicit sigil, and the call site wouldn't show `len(m)` changing. Go already disallows this, so prohibiting it has zero porting cost |
-| Require only `comparable` on map keys, not `Copy` | With move-only keys, routine lookup and iteration patterns frequently trigger move conflicts |
-| Fabricate a dummy value on the error path: `return File{fd: -1}, err` | `Spec16.2.5` denies zero values to types with `drop` specifically so "unconstructed values" cannot exist; dummy values would bring them back and force `drop` to recognize them |
-| Write all results without zero values as `(?T, error)` | Callers would have to narrow `v` after already checking `err`, checking the exact same condition twice |
-| Replace `(T, error)` with an enum like `Result[T]` | See `Spec8.4` |
-| Allow using conditional results without checking the error, panicking if absent | Defers a compile-time-catchable bug to runtime and adds a runtime check to every use |
+See the section for Spec7 in [Spec35](35-rationale.md).
 
 ## 5. Forward Compatibility
 
@@ -284,7 +271,3 @@ Fixed upon release:
 - Reads do not insert, writes insert; `&m[k]` does not insert and yields a nullable borrow
 - Meaning of `v, ok := m[k]` when `V` is copyable and has a zero value
 - Meaning of `_` in `return`; conditional results cannot be used before confirmation
-
-## 6. Implementation Gaps
-
-There are currently no known implementation gaps. `var v, ok = m[k]` and `var v, err = f()` (any number of names) declaring all-new variables and erroring on redeclaration (1.8), operandless `return` treating uninitialized zero-less named results across all paths as `_` and checking `error != nil` on return while erroring on partial-path initialization (1.10), prohibiting deferred calls from using named results left empty by `return _, err` or reading unconfirmed conditional results at return points (1.10, `Spec20.2.5`), prohibiting closures from capturing unconfirmed conditional results, confirmation facts from `switch` branches and `for` conditions, and checking conditional results in generic functions at definition site for type parameters without a `Zero` constraint are all implemented. Imported C/C++ pointers are `unsafe.Ptr` (`Spec32.2.2`), only `?T` and `error` can be compared with `nil` (1.1), and raw pointers use `p.IsNil()`.

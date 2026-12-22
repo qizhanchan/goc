@@ -44,7 +44,7 @@ A place expression is formed from variable names, field selections `x.f`, derefe
 - For a variable storing a borrow whose type has a `drop` declaration, the moment it is destroyed also counts as a use (the body of `drop` can see the borrow).
   For types without a `drop` declaration, destruction does not count as a use.
 - When a borrow is used again in a later iteration of a loop, it stays alive across the back-edge.
-- A borrow of a temporary value lives until the end of the enclosing full statement (`Spec13.1.5`). Taking the address of a temporary (`&T{…}`, `&mk()`) borrows a temporary slot in the current function that becomes invalid when the function ends, so it cannot be returned or stored somewhere longer-lived (heap-allocated objects are written `new(T{…})`).
+- A borrow of a temporary value lives until the end of the enclosing full statement (`Spec13.1.5`). Taking the address of a temporary (`&T{…}`, `&mk()`) borrows a temporary slot in the current function that becomes invalid when the function ends, so it cannot be returned or stored somewhere longer-lived (heap-allocated objects are written `Box(T{…})`).
 - **Reborrowing**: obtaining another borrow from a writable borrow `p` (using `p` without `move`: `q := p`, passing `p` to a `*T` parameter; `&p.f`, `p[lo:hi]`) makes `p` unusable while the new borrow is alive, and restores `p` once it ends. Read-only borrows can be copied freely, with all copies usable concurrently.
 
 ### 2.4 Origins of a Borrow
@@ -108,8 +108,7 @@ This rule applies only to call operands. A borrow in `p := &x` takes effect imme
 When a function's result carries borrows (its result type does not satisfy `Owned`), the signature must specify which parameters those borrows come from. This set of parameters is the result's **borrow origins**.
 
 - Written explicitly: `func pick(a, b []const byte) Request from a`. Each name after `from` must be a borrow-carrying parameter or receiver
-  (its type is a pointer, a view, a borrow-carrying type, or a type parameter without an `Owned` constraint); it cannot be a type pack (`Spec18.3.5`),
-  nor a parameter written in interface shorthand (`s Shape`, `Spec23.2.3`; it must be written `s *const Shape` to serve as an origin).
+  (its type is a pointer, a view, a borrow-carrying type, or a type parameter without an `Owned` constraint); it cannot be a type pack (`Spec18.3.5`).
   An `error` parameter may also appear after `from`: the result points to its error object (`errors.As`, `Spec5.1.3`), and the caller's argument remains read-only borrowed while the result is alive.
   `error` satisfies `Owned` and is not a candidate for the elision rules, so a result borrowing from it must write `from`.
 - Meaning: for pointer and view parameters, the result borrows from the object they point to (reborrowing); for value parameters and value receivers, the result borrows from the borrows they **carry**,
@@ -127,8 +126,7 @@ When a function's result carries borrows (its result type does not satisfy `Owne
 - When `from` is omitted, the elision rules apply, taking the first rule that fits:
   1. The result type satisfies `Owned`: no borrow origins.
   2. It is a method, and the receiver carries borrows (a pointer receiver, or a value receiver whose type carries borrows): borrows from the receiver.
-  3. There is exactly one borrow-carrying parameter: borrows from it. Callback parameters (parameters of function type, `Spec19.2.2`) cannot be retained and are not candidates. Interface shorthand parameters (`Spec23.2.3`) count among "borrow-carrying parameters" but cannot be selected as an origin:
-     if it is the only one, it is a compile error suggesting `*const I`; if it coexists with other borrow-carrying parameters, it triggers "multiple candidates" requiring `from`.
+  3. There is exactly one borrow-carrying parameter: borrows from it. Callback parameters (parameters of function type, `Spec19.2.2`) cannot be retained and are not candidates.
   4. Multiple candidates exist: compile error requiring `from`.
   5. No borrow-carrying parameters exist: the result can only carry borrows that live until process exit—read-only borrows of package-level variables and static tables (`Spec17.2.1`, `Spec17.2.3`).
      Every `return` in the function body is checked accordingly (borrowing anything else is a borrow escape). An `@extern` with such a result has no body to check and is written with `unsafe.Ptr[T]` (`Spec30.3.4`).
@@ -219,24 +217,7 @@ func (it *ListIter[T]) Next() ?*const T from *it   // Non-lending iterator (Spec
 
 ## 3. Rejected Alternatives
 
-| Alternative | Reason for rejection |
-|---|---|
-| Lifetime parameters (Rust's `'a`) | Annotations spread from functions into structs, interfaces, and generic constraints, violating the goal of a simpler mental model |
-| Borrows live until the end of the enclosing block (lexical lifetimes) | Even the most ordinary sequence `p := &v[0]; use(p); v = append(v, x)` could not be written |
-| Track origins per field in borrow-carrying structs | Would require either much more complex inference rules or annotations on declarations |
-| Borrows of call arguments take effect immediately upon evaluation | `s.Add(s.Count())` and `v.Insert(len(v), x)` are ubiquitous in Go code and would all have to be split into two statements |
-| Defer only the receiver's implicit borrow, making explicit `&x` take effect immediately | Adds a fork in the rules; `add(&s, s.Count())` would have to be split into two statements |
-| Have `&x` always take a writable borrow first and downgrade to read-only based on target type | False conflict on `Pair{a: &x, b: &x}` (`Spec13.1.6`) |
-| Exclude borrow origins from signatures | Calling through an interface or callback could have the caller check one set of origins while the callee returns another, causing dangling results |
-| Merge only into the variable on the LHS on write | `p.ref = &x` stores the borrow into the object `p` points to; recording it on `p` would lose track of the borrow as soon as `p` ends |
-| When a value holds multiple writable borrows and the borrowed places carry borrows, merge their origin sets at construction and keep them equal thereafter (invariance, like Rust's `&mut T<'a>`) | Allows more programs (such as the `Ctx.Emit` example in `Spec15.2.4`), but bookkeeping requires merging, diagnostics are hard to read, and merging the borrowed place itself needs extra checks to avoid false "borrows itself" errors. v0.1 uses the stricter rule in `Spec15.2.4`, which can be relaxed later without breaking code |
-| Defer checking borrow relationships of type parameters to instantiation | A library function body passes checking, then fails inside the library when a downstream caller passes a different type argument (`Spec24.2.5`) |
-| Reject conditional return of borrows in v0.1 (like `getOrAdd`) | Would require adding a dedicated rule just to reject valid code |
-| Forbid types with `drop` declarations from containing borrows | Guard/RAII objects with borrows (such as a buffered writer that flushes on destruction) could not be written |
-| Always borrow methods from the receiver (requiring `from` if the receiver carries no borrows) | When a value receiver carries no borrows, falling through to the sole borrow-carrying parameter is more natural |
-| Default to borrowing from all candidates when multiple exist | Forgetting `from` to narrow it wouldn't error, silently giving callers extra borrow conflicts |
-| Special-case only `Pop`/`Remove`/`Take`, default pointer receivers to borrow from `*p`, or invent a keyword (like `from p.carried`) | Special-casing excludes user containers and iterators; defaulting to `*p` would force reborrowing methods (like `RowMut`) to write `from`; `*p` is already clear enough |
-| Forbid function literals from storing any borrows into captured variables in v0.1 | Short rule, but common patterns like "remembering the best element while iterating" would have to use indices instead |
+See the section for Spec12 in [Spec35](35-rationale.md).
 
 ## 4. Forward Compatibility
 
@@ -251,7 +232,3 @@ Disallowed in v0.1, can be opened later without breaking existing code:
 
 Fixed at release: the exclusivity rules in 2.1; borrows living until last use; call operand borrows taking effect at call start; the meaning of `from` and the elision rules;
 borrow origins being part of signatures; the meaning of `from *p`; transitivity of origins through borrows; merging into the pointed-to place when writing through a borrow.
-
-## 5. Implementation Gaps
-
-There are currently no known implementation gaps. Ending borrows at last use (2.3), ending local variables when leaving blocks, preventing address-of-temporary from escaping (2.3, 2.4), distinguishing slot borrows from pointed-to object borrows (2.1), transitivity of read-only borrows carried by parameters (2.4), reserving call operands and checking aliases by signature (2.6), inner-variable escape checking for function literals (2.8), conditional return of borrows (2.10), elision rules (2.7: requiring `from` for multiple candidates, disallowing interface shorthand parameters as origins, allowing only process-lifetime borrows when no candidates exist, requiring `from` for `error` parameters), `from *p` on user functions and iterators (caller side carries only borrows carried by `*p`; body side may only return what `*p` carries via read-only borrows), definition-site generic borrow checking (2.11), borrow origins on function types (erroring when elision cannot determine them, requiring matching origins when named functions are used as function values), origin matching in interface satisfaction (`Spec23.2.4`), and lifetime checking when inserting borrows into containers through pointers (`push`, `Insert`, `append`, map assignment) are all implemented.

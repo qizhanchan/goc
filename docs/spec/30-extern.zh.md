@@ -133,15 +133,7 @@ func use(b []const byte) {
 
 ## 5. 被否决的方案
 
-| 方案 | 否决理由 |
-|---|---|
-| `@extern` 不需要 `unsafe` | 任何包都能凭一句声明绕过 `Spec32.2.2` 的安全分级，把任意签名绑定到任意符号 |
-| `@extern` 只许标准库用，用户一律走 `import Cpp` | 裸机上链接脚本的符号、汇编例程没有头文件；每一处 FFI 都要带上 Clang |
-| 运行时的内部绑定共用 `@extern` | 3.2 的类型限制要为数百处传 goc 内部类型的运行时绑定开例外 |
-| 含 `unsafe.Ptr` 的声明不强制写 `unsafe func`，隐式要求调用处写 `unsafe` | 签名上看不出调用要 `unsafe` |
-| 每次调用 `@extern` 函数都要 `unsafe`（Rust 2021 的做法） | 和 `@contract` 的规则不一致；封装得好的声明也得在每个调用处写 `unsafe`，`unsafe` 失去区分度 |
-| 只提供定宽整数，不加 `unsafe.CInt` 等五个 C 整数类型 | 没有头文件核对时，`long` 等宽度随平台变化的 C 类型写不对 |
-| 允许 `string`、结构体按值传递 | 没有头文件就无从核对结构体的传参方式；`string` 要不要补 NUL、谁释放，放到有 Clang 核对的路径上做 |
+见 [Spec35](35-rationale.zh.md) 的 Spec30 一节。
 
 ## 6. 前向兼容
 
@@ -161,7 +153,3 @@ v0.1 禁止、以后放开不破坏已有代码：
 ## 7. 本项不覆盖的缺口
 
 C 回调本语言的函数需要三样东西：C 函数指针的类型、把函数导出给 C 的属性、随回调传递的用户数据的所有权约定。它们在 `Spec31` 规定：`unsafe.Ptr[func(A) R]`、`unsafe.FuncOf`、`unsafe @export`、`unsafe.Leak`/`Adopt`/`Closure`。
-
-## 8. 实现差距
-
-目前无已知的实现差距。3.1–3.5 与 3.8 的检查（`unsafe @extern` 必带 `unsafe`、位置与签名类型检查、无来源指针须为 `unsafe.Ptr`、含 `unsafe.Ptr` 的 `@extern` 与 `unsafe @contract` 须声明为 `unsafe func`、`goc_` 符号与 `@runtime` 分离）、五个 C 整数类型 `unsafe.CChar`、`unsafe.CInt`、`unsafe.CUInt`、`unsafe.CLong`、`unsafe.CULong`（宽度与符号随目标：Windows 与 32 位目标上 `long` 是 32 位，Linux 的 arm64、arm、riscv64 上 `char` 无符号，3.2）均已实现；标准库不再用填充参数绑定 C 变参函数，`open`、`openat`、`fcntl` 经运行时的定参入口调用（3.1）。

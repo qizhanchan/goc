@@ -4,7 +4,7 @@
 
 The language is named **goc** (full name: goc-lang), with source file extension `.goc`. The name comes from Go and C: it inherits Go's core syntax and bridges the C/C++ ecosystem.
 
-This document is the overview and index of the goc language specification (`docs/spec/`), bringing together language goals, core design principles, numbering and citation conventions, and runtime and toolchain conventions outside the specification body. All concrete syntax and semantic rules are governed by `Spec1`–`Spec32`.
+This document is the overview and index of the goc language specification (`docs/spec/`), bringing together language goals, core design principles, numbering and citation conventions, and runtime and toolchain conventions outside the specification body. All concrete syntax and semantic rules are governed by `Spec1`–`Spec35`.
 
 ---
 
@@ -74,7 +74,7 @@ The language specification has the highest priority. Engineering practice in the
 
 ### 3.1 Numbering and Cross-References
 
-- Each specification file is named by sequence number: `NN-<topic>.md` corresponds to **`SpecN`** (this document is `Spec0`; the main body is `Spec1`–`Spec32`).
+- Each specification file is named by sequence number: `NN-<topic>.md` corresponds to **`SpecN`** (this document is `Spec0`; the main body is `Spec1`–`Spec35`).
 - Within a document, hierarchical numeric numbering is used: `1`, `1.1`, `1.1.1`.
 - **Intra-document references** cite the section number directly (e.g., "see 2.4"); **cross-document references** uniformly use `SpecN`, `SpecN.X`, `SpecN.X.Y` (e.g., `Spec12.2.7` refers to Section 2.7 of `12-borrow-checking.md`).
 
@@ -82,7 +82,7 @@ The language specification has the highest priority. Engineering practice in the
 
 - Grammar productions follow the EBNF notation of the Go specification.
 - Language details not otherwise specified here use the **Go 1.22 specification** as the baseline (see Spec1.1.1).
-- The `Implementation Gaps` section at the end of each document records gaps where the current self-hosted compiler (`bin/goc`) does not yet fully implement the specification, for iterative compiler fixes; it is not part of the language semantics.
+- Where there are gaps, an `Implementation Gaps` section at the end of a document records where the current self-hosted compiler (`bin/goc`) does not yet fully implement the specification, for iterative compiler fixes; it is not part of the language semantics.
 
 ### 3.3 Completeness Requirements for the Official Specification
 
@@ -174,6 +174,12 @@ When finalized for an official release, the specification should meet three acce
 | Number | Document | Topic |
 |---|---|---|
 | Spec34 | [34-diagnostics.md](34-diagnostics.md) | (Proposal) Panic reports and call stacks, location table `goc.pcln`, `@track_caller`, crashes and snapshots, and profiling |
+
+### 4.10 Rationale
+
+| No. | Document | Topic |
+|---|---|---|
+| Spec35 | [35-rationale.md](35-rationale.md) | The alternatives each document rejected, and why |
 
 ---
 

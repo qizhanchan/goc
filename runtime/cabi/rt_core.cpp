@@ -754,18 +754,20 @@ void goc_vec_make(GocVec* out, goc_int elem_size, goc_int elem_align,
 // output's buffer first, then the message and the stack on standard error,
 // then _exit(2), with no atexit handlers or static destructors.
 __attribute__((noreturn)) void goc_panic(const uint8_t* msg, goc_int len) {
+  goc_rt::unwind_try_raise(msg, static_cast<int64_t>(len), 0,
+                           reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
   goc_rt::die_panic(msg, static_cast<int64_t>(len));
 }
 
-// A RefCell borrow conflict (Spec34.4.6): the message names the cell, then
+// A cell.Var or shared.Var borrow conflict (Spec34.4.6): the message names the cell, then
 // one line for this call and one for the borrow that holds the cell. The
 // holder is exact for a mutable borrow and for a single shared one; after
 // a second shared borrow the compiler stops recording sites (1), and the
 // line says so instead of naming a borrow that may have ended.
 __attribute__((noreturn, cold)) void goc_refcell_fail(const goc_borrow_site* here, const void* cell) {
-  static const char* const kKind[] = {"Get", "Set", "With", "Borrow", "BorrowMut"};
+  static const char* const kKind[] = {"Get", "Set", "With", "Borrow", "BorrowMut", "WithRO"};
   auto kind = [](const goc_borrow_site* s) {
-    return s->kind >= 0 && s->kind < 5 ? kKind[s->kind] : "?";
+    return s->kind >= 0 && s->kind < 6 ? kKind[s->kind] : "?";
   };
   int64_t state;
   const void* holder;
@@ -783,7 +785,7 @@ __attribute__((noreturn, cold)) void goc_refcell_fail(const goc_borrow_site* her
 
   // Never freed: the process ends in goc_panic, which does not return.
   char buf[1536];
-  int n = std::snprintf(buf, sizeof buf, "RefCell: %s%s%s\n  this:  %-9s  %-*s  in %s",
+  int n = std::snprintf(buf, sizeof buf, "Var: %s%s%s\n  this:  %-9s  %-*s  in %s",
                         state < 0 ? "already mutably borrowed" : "already borrowed",
                         here->path[0] ? ": " : "", here->path, kind(here), w, loc_here, here->func);
   if (n < 0) n = 0;
@@ -1331,9 +1333,13 @@ __attribute__((noreturn)) void goc_panic_err(GocError e) {
     text += "\n";
     text.append(reinterpret_cast<const char*>(locs.data), static_cast<size_t>(locs.len));
   }
-  // Never freed: goc_panic does not return.
-  auto* keep = new std::string(std::move(text));
-  goc_panic(reinterpret_cast<const uint8_t*>(keep->data()), static_cast<goc_int>(keep->size()));
+  goc_str_release(&msg);
+  goc_str_release(&locs);
+  goc_rt::unwind_try_raise(reinterpret_cast<const uint8_t*>(text.data()),
+                           static_cast<int64_t>(text.size()), e,
+                           reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
+  goc_rt::die_panic(reinterpret_cast<const uint8_t*>(text.data()),
+                    static_cast<int64_t>(text.size()));
 }
 
 GocError goc_err_new_custom(int64_t type_id, const GocString* msg, void* payload,
@@ -2911,7 +2917,7 @@ struct GocRcBlock {
 
 extern "C++" {
 namespace goc_rt {
-// GOCDEBUG=rccycles: whether rc.Weak references to the block exist (a
+// GOCDEBUG=rccycles: whether shared.Weak references to the block exist (a
 // word holding its address may then be weak).
 bool rc_has_weak(const void* block) { return static_cast<const GocRcBlock*>(block)->weak > 1; }
 }  // namespace goc_rt
@@ -3008,6 +3014,13 @@ extern "C" void goc_drop_leave() {
     g_drop_depth = 0;
     goc_free(d);
   }
+}
+
+int goc_drop_depth(void) { return g_drop_depth; }
+
+void goc_drop_depth_restore(int d) {
+  g_drop_depth = d + 1;
+  goc_drop_leave();
 }
 
 void* goc_rc_data(GocRcBlock* b) { return b ? b->payload : nullptr; }

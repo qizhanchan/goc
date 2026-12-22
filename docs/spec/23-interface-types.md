@@ -23,7 +23,7 @@ TypeAssertion = "." "(" Type ")" .      // Type may be ?P
 
 - None of the three has a zero value (`Spec7.1.1`, `Spec7.1.2`); their optional forms are `?*const I`, `?*I`, and `?Box[I]`.
 - They are ordinary types and may appear in any type position (fields, results, local variables, container elements, enum payloads, type arguments).
-- v0.1 does not support other holding forms: `rc.Rc[I]` and `rc.Weak[I]` are compile-time errors.
+- v0.1 does not support other holding forms: `shared.Ptr[I]` and `shared.Weak[H]` are compile-time errors.
 
 ### 2.2 Where Bare `I` May Appear
 
@@ -49,11 +49,7 @@ When the type of a `ParameterDecl` is exactly an interface type `I` (not part of
 - `var s I` is an error, with a diagnostic suggesting `var s Box[I]`.
 - The two forms are the same type: `func(I)` and `func(*const I)` are identical. `goc fmt` does not rewrite one to the other.
 - It is a read-only borrow, so the same place may be passed to multiple such parameters in a single call: `eq(x, x)`.
-- **A shorthand parameter cannot be a borrow source for a result** (`Spec12.2.7`): it cannot appear after `from` (neither `from s` nor `from *s`), and the elision rules do not select it.
-  To return something borrowed from it, write the parameter as `*const I`. That way `s Shape` in a signature behaves like `t Table`: a reader does not need to know `Shape` is an interface to know whether a result can borrow from it (`Spec13.1.3`).
-  - When checking whether the elision rules are ambiguous, it still counts as a parameter carrying a borrow: `func f(s Shape, p *const X) *const Y` must write `from p`;
-    `func describe(s Shape) *const Name` is a compile-time error, with a diagnostic suggesting `s *const Shape`. Allowing shorthand parameters as sources in the future will only make previously rejected signatures valid.
-  - A method's result still borrows from its receiver by the elision rules, unaffected.
+- The shorthand is a borrow source like the full form: `func f(s Shape) *const Name` borrows from `s`, and `from s` may name it (`Spec12.2.7`).
 
 ### 2.4 Satisfaction
 
@@ -98,7 +94,7 @@ Conversions introduce no new borrowing mechanisms:
 - **Value to writable borrow.** Must write `&x`. `x` cannot implicitly become `*I`.
 - **Temporaries.** A temporary can only borrow as `*const I` in a call argument position, where it lives until the end of the enclosing full statement (same as `Spec18.2.3`).
   Borrowing a temporary as `*const I` or `*I` in initialization, assignment, `return`, or composite literals is a compile-time error,
-  with a diagnostic: "assign to a variable first, or write `new(...)` to obtain `Box[I]`".
+  with a diagnostic: "assign to a variable first, or write `Box(...)` to obtain `Box[I]`".
 
 ### 2.6 Method Calls
 
@@ -162,7 +158,7 @@ type View struct {
 x := Sq{1}
 describe(x)          // argument position, implicit read-only borrow
 double(&x)           // writable, write &
-var b Box[Shape] = new(Sq{2})
+var b Box[Shape] = Box(Sq{2})
 double(&b)           // borrow writable *Shape from Box (Spec13.1.5)
 if sq := b.(?*Sq); sq != nil {
 	sq.S = 3
@@ -171,27 +167,18 @@ if sq := b.(?*Sq); sq != nil {
 
 ## 4. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Bare `I` means `*const I` in all positions | Borrows would be invisible in field and result types, leaving readers unable to tell when combined with `Spec12.2.9`'s "borrow inferred from fields" |
-| Bare `I` means an owned existential type (inline storage) | Size is not fixed; would either allocate (which is `Box[I]`) or cap the size of implementing types |
-| Remove parameter shorthand and keep only `*const I` | Go signatures using read-only interfaces (`color.Color`, `image.Image`, `fmt.Stringer`) could not be ported verbatim |
-| Allow shorthand parameters as result borrow sources; or exclude shorthand parameters from elision-rule candidate counting | Allowing them as sources makes `s Shape` borrowable while `t Table` is not—identical-looking signatures with different semantics; excluding them from candidate counting makes `f(s Shape, p *const X)` auto-borrow from `p`, and opening it up later would create two candidates and break existing code |
-| Keep comma-ok assertions (`v, ok := x.(P)`) | Pointers have no zero value, leaving nothing to assign to `v` on failure (or forcing extra flow-analysis rules tying `ok` to `v` in the checker) |
-| Allow `Box[T]` to `Box[I]` without `Owned` | Borrows inside `T` would escape their lifetime through `Box[I]` |
-| Allow `==` on dynamic interfaces (with Go semantics or address-only comparison) | Go semantics are inconsistent with `*T`'s `==` comparing addresses and hard to define for implementations; address-only comparison has the same syntax as Go with different semantics |
+See the section for Spec23 in [Spec35](35-rationale.md).
 
 ## 5. Forward Compatibility
 
 Forbidden in v0.1, can be relaxed later without breaking existing code:
 
 - Bare `I` as a value type (if inline-stored existentials are ever wanted)
-- `rc.Rc[I]`, `rc.Weak[I]`
+- `shared.Ptr[I]`, `shared.Weak[H]`
 - `==`, `!=`, and use as map keys
 - Assertions without a pointer target `x.(T)` (copying out a value)
 - Declaring `Sendable` or `Shareable` on a dynamic interface at the use site (such as `Box[I & Sendable]`, see `Spec24.5`)
 - Borrowing temporaries outside call argument positions (if temporary lifetime extension is added later)
-- Shorthand parameters as result borrow sources (2.3)
 
 Frozen upon release:
 
@@ -200,7 +187,3 @@ Frozen upon release:
 - Satisfaction: structural, plus read-only compatibility
 - `Box[I]` requires the implementing type to be `Owned`
 - Failed assertion panics; `x.(?P)` yields `?P`
-
-## 6. Implementation Gaps
-
-There are currently no known implementation gaps. Dedicated diagnostics exist for `rc.Rc[I]` and `rc.Weak[I]` (2.1); shorthand parameter `I` cannot be a result borrow source (errors when it is the sole candidate with a hint to write `*const I`, and `from s` errors, 2.3); satisfaction checks result borrow sources (an implementation borrowing from a parameter when the interface borrows from the receiver fails with a diagnostic explaining why, 2.4); temporaries only borrow into interface pointers in call argument positions (erroring in initialization, assignment, `return`, and composite literals, 2.5); and impossible or duplicate targets in type switches error (2.8).

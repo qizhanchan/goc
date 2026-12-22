@@ -114,18 +114,7 @@ Every difference is a compile error.
 
 ## 5. Rejected Alternatives
 
-| Alternative | Reason for rejection |
-|---|---|
-| Make writing package-level variables in `init` safe | See the example above: `init` passing `&reg` to a function that reads `reg` would be use-after-free in safe code. Spawning threads in `init` would also still race |
-| Make package-level variables thread-local by default | Differs from Go's meaning (in Go all threads see the same variable), and single-thread aliasing issues would still exist |
-| Forbid mutable package-level variables altogether | Global state on bare metal and global tables exposed to C libraries need them; `unsafe` is their escape hatch |
-| Follow Go's dependency analysis without inspecting methods of types converted to interfaces | A variable without a zero value could be read via dynamic dispatch before it is initialized |
-| Include methods of all types mentioned in expressions in dependency analysis | Whenever a type's method uses a package-level variable of the same type with an initializer (like `net.IPv4bcast`, `time.UTC`), it would always form a cycle, and zero-value plus `init` assignment would require `unsafe`, leaving no safe way to write it |
-| Follow Go's dependency analysis and forbid dynamic dispatch in initializers | Hard to state cleanly and hard to check |
-| Allow only constant initializers for variables without zero values | `var m = sync.NewMutex(…)` and `var b Box[T] = new(…)` could not be written |
-| Check "is it initialized?" before every read of a package-level variable without a zero value | Adds runtime overhead to every access just for a case that can be ruled out at compile time |
-| Allow package-level variables to hold read-only borrows of other package-level variables | Adds an exception to the meaning of `Owned`, and dependency analysis would also have to track address-taking |
-| Run threads spawned during initialization immediately (same as Go) | New threads could run before subsequent package-level variables finish initializing |
+See the section for Spec17 in [Spec35](35-rationale.md).
 
 ## 6. Forward Compatibility
 

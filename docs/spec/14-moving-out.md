@@ -174,28 +174,13 @@ so a library function would only work for `T Owned`; methods take the "kept in t
 
 ## 2. Rejected Alternatives
 
-| Alternative | Reason for rejection |
-|---|---|
-| Make `mem.Swap`, etc. compiler built-ins, or implement them with `unsafe` in the library | Swap assignment is already Go syntax; once defined clearly, all three functions can be written in safe code and the language avoids a set of special cases |
-| Constrain the three `mem` functions with `[T any]` | Instantiating with a borrow type would allow swapping a short-lived borrow into a long-lived object |
-| Leave a zero value behind on every move | `x := p.a` would silently clear `p.a` |
-| Drop the zero-value requirement from take-and-write-back immediately | While sound, keeping the zero-value requirement lets the semantics be stated in one sentence ("taking is `mem.Take`"), and relaxing it later does not break existing code |
-| Allow moving out from behind a borrow as long as it is written back later in the same function (across statements) | Every intermediate call and return point would have to prove that the empty slot is never observed; the two single-statement forms already cover common patterns and can be relaxed later |
-| Consume the entire container when moving out an element | Having `v` become unusable after `last := v[len(v)-1]` is not what anyone wants |
-| Make writing `move` on a copyable type a compile error | If an upstream package relaxes a type from move-only to copyable, all downstream code would fail to compile; in generics `move x` is already a copy on copyable instantiations, yet the same syntax would be an error on concrete types |
-| Require only "syntactically identical token-for-token" in 1.3 and 1.4 | Side-effecting indices evaluated twice would refer to two different places; overlapping LHS places would let the first write destroy a value already taken |
-| Provide container element removal via library functions or built-in syntax (e.g., `v = v[:n]` for in-place truncation) | Library functions conflict with `Spec15.2.4` (only work for `T Owned`); `v[:n]` is already view slicing |
-| Omit markers on moves: let `b := a` and `f(a)` decide between copy and move by type | Looks identical to copying, forcing readers to know `a`'s type and `f`'s signature to tell whether `a` is still usable; use-after-move errors would be reported on a later line while the cause is on this earlier line. Explicit syntax is a strict subset that can be made optional later, whereas the reverse cannot be tightened |
-| Parse `move func(){…}()` greedily as "`move` applied to the call result" | Immediately invoked by-value-capturing literals from `Spec19.2.4` could not be written |
-| Make `MoveExpr` a kind of `UnaryExpr` | `*move b`, `move move x`, and `(move x).f` would all need separate definitions |
+See the section for Spec14 in [Spec35](35-rationale.md).
 
 ## 3. Forward Compatibility
 
 Disallowed in v0.1, can be opened later without breaking existing code:
 
-- Dropping the zero-value requirement in 1.4. Panics never unwind the stack (`Spec16.2.2`), so no code can observe the gap between taking and writing back, making the requirement unnecessary for safety;
-  v0.1 keeps it so the semantics can be explained in one sentence ("taking is `mem.Take`") without a separate "temporarily empty place" rule.
-  Once relaxed, `t.left = rotate(t.left)` (`Box` fields) can be written directly.
+- Keeping the zero-value requirement in 1.4 (leaving a zero value in place) ensures take-and-write-back remains unwind-safe under `Catch` (`Spec22.1.6`); fields without a zero value continue to use `mem.Replace`.
 - More general indices in place expressions of 1.3 and 1.4 (those the compiler can prove evaluate identically twice).
 - Cross-statement take-and-write-back.
 - Map elements participating in swaps.
@@ -203,7 +188,3 @@ Disallowed in v0.1, can be opened later without breaking existing code:
 - Forms like `(move x).f`: partially moving out and discarding the rest (1.2 rule 3).
 
 Fixed at release: the move-out rules and meaning of `move` in 1.1 (including "`x` is unusable after `move x` regardless of type"); 1.2 rule 1 (`move func` is always a function literal); evaluation order of swap assignments; meanings of the three `mem` functions.
-
-## 4. Implementation Gaps
-
-There are currently no known implementation gaps. `move x` expressions and place rules (1.1, 1.2, checked at the definition site in generic functions), disallowing implicit view bindings after borrows, swap assignment (including repeatability, disjoint LHS checks, and `i == j` handling, 1.3), take-and-write-back (1.4, with diagnostics explaining the reason and pointing to `mem.Replace` when there is no zero value), the `mem` package (1.5), and predeclared methods on `Vec`/`map` (1.6) are all implemented.

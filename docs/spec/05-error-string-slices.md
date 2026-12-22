@@ -18,11 +18,11 @@ This document specifies the four built-in composite value types of the language:
 |---|---|
 | `errors.New("msg")` in a package-level variable initializer with a string constant argument | Static error object, no allocation, usable in bare-metal |
 | `errors.New(s)` or `fmt.Errorf(…)` elsewhere | Heap-allocated error object; each evaluation produces a new object (same as Go: two `errors.New("x")` are not equal) |
-| A value of type `Box[E]` | Implicitly converts to `error` (in assignable contexts), taking ownership of the `Box`. Go's `return &NotFound{k}` is written `return new(NotFound{k})` |
+| A value of type `Box[E]` | Implicitly converts to `error` (in assignable contexts), taking ownership of the `Box`. Go's `return &NotFound{k}` is written `return Box(NotFound{k})` |
 | `nil` | No error |
 
-- Conditions for `E` to convert to `error`: `E` has a read-only method `Error() string`; **`E` satisfies `Owned`, `Sendable`, and `Shareable`** (`Spec11.1.5`). Because an `error` may be sent to another thread or held concurrently by multiple threads, an error object cannot contain borrows, `rc.Rc`, or `cell.Cell`.
-- Only `Box[E]` converts. Values `E`, `*E`, and `*const E` cannot be used directly as `error`: allocation must be visible (write `new`), and borrows cannot be hidden inside `error`.
+- Conditions for `E` to convert to `error`: `E` has a read-only method `Error() string`; **`E` satisfies `Owned`, `Sendable`, and `Shareable`** (`Spec11.1.5`). Because an `error` may be sent to another thread or held concurrently by multiple threads, an error object cannot contain borrows, `shared.Ptr`, or `cell.Cell`.
+- Only `Box[E]` converts. Values `E`, `*E`, and `*const E` cannot be used directly as `error`: allocation must be visible (write `Box(x)`), and borrows cannot be hidden inside `error`.
 
 ### 1.3 Recovering the Concrete Type
 
@@ -40,6 +40,7 @@ This document specifies the four built-in composite value types of the language:
 - It is copied-with-code: copies share the same buffer with atomic reference counting. String literals live in the read-only segment and are not reference-counted. For properties, see `Spec11.1.1`.
 - `len(s)` is the byte count. `s[i]` is the `i`-th `byte`, panicking if out of bounds; `s[i]` cannot be assigned to or have its address taken.
 - `s[lo:hi]` is a `string` sharing the buffer with `s` without copying; indices must satisfy `0 <= lo <= hi <= len(s)`, otherwise panicking. While a substring is alive it retains the entire buffer; use `strings.Clone` to detach.
+- A string read as an operand or argument keeps the value it had when it was read (`Spec1` 1.2), even if a later operand or the callee changes the variable it came from: in `t.set(t.s)` the parameter stays the old string while the method assigns `t.s`. An implementation may skip the reference count only where nothing can change the source during the use; `f(s[i:])` then costs no counting.
 - `s + t` concatenates, allocating a new buffer; similarly for `+=`. Belongs to the alloc layer (see `docs/std/00-overview.md`).
 - `==`, `!=`, `<`, `<=`, `>`, `>=` compare lexicographically by byte (`Spec11.1.3`, `Spec11.1.4`).
 - `range` decodes UTF-8 (`Spec21.2.2`).
@@ -102,7 +103,7 @@ This document specifies the four built-in composite value types of the language:
 
 | Form | Go | Here |
 |---|---|---|
-| `return &MyErr{…}` (result is `error`) | Allowed | Compile error; write `return new(MyErr{…})` |
+| `return &MyErr{…}` (result is `error`) | Allowed | Compile error; write `return Box(MyErr{…})` |
 | `err.(*MyErr)`, `switch err.(type)` | Allowed | Compile error; write `errors.As[MyErr](err)` |
 | `err == io.EOF` | Allowed | Identical |
 | `[]byte(s)`, `make([]byte, n)` | Allocates | Compile error; write `Vec[byte](s)`, `make(Vec[byte], n)` |
@@ -116,18 +117,7 @@ Every difference is a compile error.
 
 ## 6. Rejected Alternatives
 
-| Alternative | Reason for Rejection |
-|---|---|
-| Make `error` an ordinary dynamic interface (`Box[Error]`) | Then it would be move-only and could not be copied, stored as package-level sentinel values, or compared in multiple places like Go; `error` is defined as a built-in single-word type |
-| Require only `Owned` when converting to `error` | `Spec11.1.5`: `error` can cross threads; an `rc.Rc` inside an error object would have its count modified simultaneously by two threads |
-| Implicitly box a value `E` into `error` | Allocation would be invisible (`Spec0.2.4`, `Spec0.5.1`) |
-| Also make `errors.New` with a constant argument inside function bodies a static object | Would turn `mk() == mk()` from false to true—same form, different meaning from Go |
-| Allow type assertions or type switches on `error` | The result would either be a borrow (which is `errors.As`) or take ownership (impossible since error objects are shared); coexisting with `errors.As` would also introduce ambiguity over whether to walk the wrapping chain; one form is enough |
-| Allow `string(i)` (integer other than `rune`) to compile and only warn in `goc vet` | Almost always a bug; prohibit outright |
-| Make `[]T` both a view and `append`-able (Go's slice) | Without GC, "who owns the backing array" must be visible in the type (`Spec10.1.1`) |
-| Set `cap(s)` of a view equal to `len(s)` | Same form, different meaning from Go |
-| Keep the array of a view literal alive until the end of the function | A literal inside a loop needs a fresh instance each iteration; living until block end matches local variable rules |
-| Prohibit view literals in package-level variable initializers and write read-only tables as arrays | Would require writing `[:]` everywhere when passing to functions taking views |
+See the section for Spec5 in [Spec35](35-rationale.md).
 
 ## 7. Forward Compatibility
 
@@ -139,7 +129,3 @@ Prohibited in v0.1, can be relaxed later without breaking existing code:
 - `==` on views
 
 Fixed upon release: `error` is a copyable single-word type with identity `==`; `string` is immutable and substrings share buffers; views have no capacity and cannot be `append`-ed; view literals do not allocate and live until block end; arrays are values.
-
-## 8. Implementation Gaps
-
-There are currently no known implementation gaps. The `Owned`, `Sendable`, and `Shareable` requirements when converting `Box[E]` to `error` (1.2) are implemented, and checked at definition site against constraints in generic functions.
