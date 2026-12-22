@@ -66,6 +66,11 @@ type BorrowSource struct {
 	// that object (`from *p`, 12 2.7): the loans held by each place Local
 	// borrows; for a parameter, a stand-in Carried loan on it.
 	DerefCarry bool
+	// View: what the view stored at Path borrows (`w.rs[1:]`), not Local's
+	// own storage.
+	View bool
+	// Storage: see BorrowLoan.Storage.
+	Storage bool
 }
 
 type BorrowLoan struct {
@@ -91,7 +96,23 @@ type BorrowLoan struct {
 	// replacing the field conflicts (26 AF1; G-slot-rebind), unlike a
 	// loan on what the field points to.
 	Slot bool
+	// Stored tells a borrow of Place's own storage from one that Place
+	// carries where the path does not (12 2.9): storedHeld, read out of
+	// Place's pointee (`s[j]` of a []*T); storedOwn, the address of a field
+	// that itself holds a borrow, taken through a pointer to Place.
+	Stored int
+	// Put: stored into what Holder points to (`w.p = q`), not where Holder
+	// itself points.
+	Put bool
+	// Storage: on the storage of a container whose elements borrow
+	// (`w.ps[:]`): an element copied out does not carry it.
+	Storage bool
 }
+
+const (
+	storedHeld = 1
+	storedOwn  = 2
+)
 
 type BorrowMoved struct {
 	Place  int
@@ -129,8 +150,13 @@ type BorrowFlow struct {
 type BorrowInfo struct {
 	Direct    Vec[BorrowSource]
 	From      Vec[int]
-	Downgrade Vec[int]
+	Downgrade Vec[int] // for each of From: fromReadOnly, fromHeld
 }
+
+const (
+	fromReadOnly = 1 // lent read-only
+	fromHeld     = 2 // a borrow read out of what the local points to, not one of that object itself
+)
 
 type BorrowLocal struct {
 	ID             int
@@ -163,6 +189,12 @@ type BorrowFunc struct {
 	// slot per expression until the function returns and replaced each
 	// time the expression runs: a pseudo-local per expression.
 	tempLocals map[int]int
+	// stmtGuards: the guards among them that the statement being collected
+	// made: they are dropped at its end.
+	stmtGuards Vec[int]
+	// rangeCarry: for a range statement over an expression that is no place,
+	// the pseudo-local that holds what its elements carry.
+	rangeCarry map[int]int
 	rangeHolders map[int]int // range statement -> its holder pseudo-local (13 V4)
 	resultHolder int         // pseudo-local holding unnamed results across deferred calls, or -1
 	events  Vec[Vec[BorrowEvent]]
@@ -233,7 +265,15 @@ func putBorrowOut(chk *Checker, move out BorrowOut) {
 }
 
 func cloneBorrowSource(s BorrowSource) BorrowSource {
-	return BorrowSource{Local: s.Local, Path: cloneBorrowPath(s.Path), IsMut: s.IsMut, Behind: s.Behind, Carried: s.Carried, Slot: s.Slot, DerefCarry: s.DerefCarry}
+	return BorrowSource{Local: s.Local, Path: cloneBorrowPath(s.Path), IsMut: s.IsMut, Behind: s.Behind, Carried: s.Carried, Slot: s.Slot, DerefCarry: s.DerefCarry, View: s.View, Storage: s.Storage}
+}
+
+func cloneBorrowInfo(bi *const BorrowInfo) BorrowInfo {
+	out := BorrowInfo{From: cloneInts(bi.From), Downgrade: cloneInts(bi.Downgrade)}
+	for i := 0; i < len(bi.Direct); i++ {
+		out.Direct = append(out.Direct, cloneBorrowSource(bi.Direct[i]))
+	}
+	return out
 }
 
 func cloneBorrowEvent(ev BorrowEvent) BorrowEvent {
@@ -401,7 +441,7 @@ func sameSpan(a Span, b Span) bool {
 }
 
 func loanEqual(a BorrowLoan, b BorrowLoan) bool {
-	if a.Holder != b.Holder || a.Place != b.Place || a.IsMut != b.IsMut || a.IsParamView != b.IsParamView || a.Via != b.Via || a.Slot != b.Slot || !sameSpan(a.Origin, b.Origin) {
+	if a.Holder != b.Holder || a.Place != b.Place || a.IsMut != b.IsMut || a.IsParamView != b.IsParamView || a.Via != b.Via || a.Slot != b.Slot || a.Stored != b.Stored || a.Put != b.Put || a.Storage != b.Storage || !sameSpan(a.Origin, b.Origin) {
 		return false
 	}
 	if len(a.Path.Steps) != len(b.Path.Steps) {
@@ -422,7 +462,7 @@ func addLoan(v Vec[BorrowLoan], l BorrowLoan) Vec[BorrowLoan] {
 		}
 	}
 	out := cloneLoans(v)
-	out = append(out, BorrowLoan{Holder: l.Holder, Place: l.Place, Path: cloneBorrowPath(l.Path), IsMut: l.IsMut, IsParamView: l.IsParamView, Origin: l.Origin, Via: l.Via, Pointee: l.Pointee, Carried: l.Carried, Slot: l.Slot})
+	out = append(out, BorrowLoan{Holder: l.Holder, Place: l.Place, Path: cloneBorrowPath(l.Path), IsMut: l.IsMut, IsParamView: l.IsParamView, Origin: l.Origin, Via: l.Via, Pointee: l.Pointee, Carried: l.Carried, Slot: l.Slot, Stored: l.Stored, Put: l.Put, Storage: l.Storage})
 	return out
 }
 
@@ -839,7 +879,7 @@ func (b *const BorrowFunc) placeType(t int, path *const BorrowPath) int {
 	for i := 0; i < len(path.Steps) && t > TInvalid; i++ {
 		u := b.underlying(t)
 		k := b.chk.TP.Types[u].Kind
-		if k == TKPtr || k == TKBox {
+		for k == TKPtr || k == TKBox {
 			t = b.chk.TP.Types[u].Elem
 			u = b.underlying(t)
 			k = b.chk.TP.Types[u].Kind
@@ -1123,7 +1163,7 @@ func (b *BorrowFunc) resolveBorrows(ev BorrowEvent, st BorrowFlow, holder int) V
 						continue
 					}
 					held = true
-					nl := BorrowLoan{Holder: holder, Place: st.Loans[k].Place, Path: cloneBorrowPath(st.Loans[k].Path), IsMut: st.Loans[k].IsMut && src.IsMut, IsParamView: st.Loans[k].IsParamView, Origin: ev.At, Via: pl + 1, Pointee: st.Loans[k].Pointee, Carried: st.Loans[k].Carried, Slot: st.Loans[k].Slot}
+					nl := BorrowLoan{Holder: holder, Place: st.Loans[k].Place, Path: cloneBorrowPath(st.Loans[k].Path), IsMut: st.Loans[k].IsMut && src.IsMut, IsParamView: st.Loans[k].IsParamView, Origin: ev.At, Via: pl + 1, Pointee: st.Loans[k].Pointee, Carried: st.Loans[k].Carried, Slot: st.Loans[k].Slot, Stored: st.Loans[k].Stored, Put: st.Loans[k].Put, Storage: st.Loans[k].Storage}
 					added = addLoan(added, nl)
 				}
 				if !held && pl >= 0 && pl < len(b.locals) && b.locals[pl].IsParam {
@@ -1164,6 +1204,14 @@ func (b *BorrowFunc) resolveBorrows(ev BorrowEvent, st BorrowFlow, holder int) V
 						Pointee:     st.Loans[j].Pointee,
 						Carried:     st.Loans[j].Carried,
 						Slot:        st.Loans[j].Slot,
+						Stored:      st.Loans[j].Stored,
+						Put:         st.Loans[j].Put,
+						Storage:     st.Loans[j].Storage || src.Storage,
+					}
+					if src.View {
+						nl.Stored = storedHeld
+					} else if src.Slot {
+						nl.Stored = storedOwn
 					}
 					added = addLoan(added, nl)
 					found = true
@@ -1177,7 +1225,10 @@ func (b *BorrowFunc) resolveBorrows(ev BorrowEvent, st BorrowFlow, holder int) V
 					b.checkPackedBorrow(ev.At, b.locals[src.Local].Type, &src.Path)
 				}
 				isParamView := intInVec(b.body.BorrowViews, holder) && len(src.Path.Steps) > 0 && src.Path.Steps[0] >= 0
-				l := BorrowLoan{Holder: holder, Place: src.Local, Path: cloneBorrowPath(src.Path), IsMut: src.IsMut, IsParamView: isParamView, Origin: ev.At, Pointee: true, Slot: src.Slot}
+				l := BorrowLoan{Holder: holder, Place: src.Local, Path: cloneBorrowPath(src.Path), IsMut: src.IsMut, IsParamView: isParamView, Origin: ev.At, Pointee: !b.ownsPlace(src), Slot: src.Slot, Storage: src.Storage}
+				if src.View {
+					l.Stored = storedHeld
+				}
 				l.Carried = !src.IsMut && (src.Carried || b.crossesReadOnlyBorrow(src.Local, &src.Path))
 				added = addLoan(added, l)
 			}
@@ -1186,30 +1237,38 @@ func (b *BorrowFunc) resolveBorrows(ev BorrowEvent, st BorrowFlow, holder int) V
 		if src.Local < len(b.locals) {
 			b.checkPackedBorrow(ev.At, b.locals[src.Local].Type, &src.Path)
 		}
-		l := BorrowLoan{Holder: holder, Place: src.Local, Path: cloneBorrowPath(src.Path), IsMut: src.IsMut, Origin: ev.At}
+		l := BorrowLoan{Holder: holder, Place: src.Local, Path: cloneBorrowPath(src.Path), IsMut: src.IsMut, Origin: ev.At, Stored: storedOwn, Storage: src.Storage}
+		if src.View {
+			l.Stored = storedHeld
+		}
 		added = addLoan(added, l)
 	}
 	for i := 0; i < len(ev.From); i++ {
 		from := ev.From[i]
 		downgrade := false
+		held := false
 		if i < len(ev.Downgrade) {
-			downgrade = ev.Downgrade[i] != 0
+			downgrade = ev.Downgrade[i]&fromReadOnly != 0
+			held = ev.Downgrade[i]&fromHeld != 0
 		}
 		foundFrom := false
 		for j := 0; j < len(st.Loans); j++ {
 			var l *const BorrowLoan = &st.Loans[j]
-			if l.Holder != from || l.Place == holder {
+			if l.Holder != from || l.Place == holder || held && l.Storage {
 				continue
 			}
 			// `a = a[n:]` reborrows from what a already held: keep that
 			// chain (Via to a itself would hide the borrow a came from).
 			via := reborrowVia(from, holder, l.Via)
-			nl := BorrowLoan{Holder: holder, Place: l.Place, Path: cloneBorrowPath(l.Path), IsMut: l.IsMut && !downgrade, IsParamView: l.IsParamView, Origin: ev.At, Via: via, Pointee: l.Pointee, Carried: l.Carried, Slot: l.Slot}
+			nl := BorrowLoan{Holder: holder, Place: l.Place, Path: cloneBorrowPath(l.Path), IsMut: l.IsMut && !downgrade, IsParamView: l.IsParamView, Origin: ev.At, Via: via, Pointee: l.Pointee, Carried: l.Carried, Slot: l.Slot, Stored: l.Stored, Put: l.Put, Storage: l.Storage}
 			added = addLoan(added, nl)
 			foundFrom = true
 		}
 		if !foundFrom && from >= 0 && from < len(b.locals) && b.locals[from].IsParam && b.isBorrowType(b.locals[from].Type) && from != holder {
 			nl := BorrowLoan{Holder: holder, Place: from, Path: BorrowPath{}, IsMut: !downgrade && b.lendsWritable(from), Origin: ev.At, Pointee: true}
+			if held {
+				nl.Stored = storedHeld
+			}
 			added = addLoan(added, nl)
 		}
 	}
@@ -1222,6 +1281,60 @@ func (b *BorrowFunc) resolveBorrows(ev BorrowEvent, st BorrowFlow, holder int) V
 func (b *BorrowFunc) lendsWritable(local int) bool {
 	t := b.locals[local].Type
 	return !b.isReadOnlyBorrowType(t) && b.chk.TP.Types[b.underlying(t)].Kind != TKFunc
+}
+
+// ownsPlace: the place src names behind a deref is part of what its local
+// owns: the way there goes through Boxes only (`&a` of a Box a, `&x.b.f`),
+// never through a pointer or a view. A borrow of it is one of the local
+// itself: it ends with it.
+func (b *const BorrowFunc) ownsPlace(src *const BorrowSource) bool {
+	if src.View || src.Carried || src.DerefCarry || pathHasDeref(src.Path) {
+		return false
+	}
+	t := b.locals[src.Local].Type
+	for i := 0; ; i++ {
+		boxed := false
+		u := b.underlying(t)
+		if i == len(src.Path.Steps) && src.Slot {
+			return true
+		}
+		for t > TInvalid && (b.chk.TP.Types[u].Kind == TKOpt || b.chk.TP.Types[u].Kind == TKBox) {
+			boxed = b.chk.TP.Types[u].Kind == TKBox
+			t = b.chk.TP.Types[u].Elem
+			u = b.underlying(t)
+		}
+		if t <= TInvalid {
+			return false
+		}
+		k := b.chk.TP.Types[u].Kind
+		if k == TKPtr || k == TKSlice || k == TKFunc && !boxed || k == TKIface && !boxed {
+			return false
+		}
+		if i == len(src.Path.Steps) {
+			return true
+		}
+		step := src.Path.Steps[i]
+		if step >= 0 && k == TKStruct && step < len(b.chk.TP.Types[u].Fields) {
+			t = b.chk.TP.Types[u].Fields[step].Type
+		} else if step < 0 && (k == TKArray || k == TKVec || k == TKMap) {
+			t = b.chk.TP.Types[u].Elem
+		} else {
+			return false
+		}
+	}
+}
+
+// reachesMap: path from a t leads to a map.
+func (b *const BorrowFunc) reachesMap(t int, path *const BorrowPath) bool {
+	pt := b.placeType(t, path)
+	if pt <= TInvalid {
+		return true
+	}
+	u := b.underlying(pt)
+	if k := b.chk.TP.Types[u].Kind; k == TKPtr || k == TKBox {
+		u = b.underlying(b.chk.TP.Types[u].Elem)
+	}
+	return b.chk.TP.Types[u].Kind == TKMap
 }
 
 // loanOwnsPointee: the stand-in loan l hangs from a Box (the variable or
@@ -1276,7 +1389,11 @@ func (b *BorrowFunc) checkUse(at Span, entity int, path BorrowPath, kind int, re
 			if l.Origin.Line > 0 {
 				where = l.Origin
 			}
-			b.reportOnce(where, "kill:"+strconv.Itoa(l.Holder)+":"+strconv.Itoa(entity), b.localName(entity)+" does not live long enough: it is dropped at the end of its block while "+b.localName(l.Holder)+", which borrows it here, is still used")
+			scope := "block"
+			if entity < len(b.locals) && b.locals[entity].ID == -1 && b.isGuardLocal(entity) {
+				scope = "statement"
+			}
+			b.reportOnce(where, "kill:"+strconv.Itoa(l.Holder)+":"+strconv.Itoa(entity), b.localName(entity)+" does not live long enough: it is dropped at the end of its "+scope+" while "+b.localName(l.Holder)+", which borrows it here, is still used")
 			continue
 		}
 		if l.IsMut || modifies {
@@ -1299,6 +1416,8 @@ func (b *BorrowFunc) checkUse(at Span, entity int, path BorrowPath, kind int, re
 			if l.Holder < len(b.locals) && b.locals[l.Holder].IsRangeHolder {
 				if len(l.Path.Steps) > 0 && l.Path.Steps[len(l.Path.Steps)-1] == borrowStructStep {
 					msg += " (13 V4: while a Vec is looped over with an element variable its length cannot change; collect the changes and make them after the loop, or loop over the indexes only)"
+				} else if l.Place >= 0 && l.Place < len(b.locals) && !b.reachesMap(b.locals[l.Place].Type, &l.Path) {
+					msg += " (13 V4: what is looped over cannot be changed until the loop ends; collect the changes and make them after it)"
 				} else {
 					msg += " (13 V4: a map cannot be changed while it is looped over; collect the keys and change it after the loop, or use maps.DeleteFunc)"
 				}
@@ -1345,7 +1464,7 @@ func (b *BorrowFunc) checkUse(at Span, entity int, path BorrowPath, kind int, re
 				if l.Place != own.Place || l.Holder == entity || l.Holder == ignoredHolder || l.Holder == own.Place || !borrowPathOverlaps(changed, l.Path) || loanSetAside(&st, entity, own.Via, own.Place, l.Holder, l.Via) {
 					continue
 				}
-				if !(l.Holder >= borrowPinnedHolder || intInVec(liveAfter, l.Holder)) {
+				if !(l.Holder >= borrowPinnedHolder || intInVec(liveAfter, l.Holder)) || b.copiedElement(entity, l) {
 					continue
 				}
 				verb := "change "
@@ -1360,6 +1479,28 @@ func (b *BorrowFunc) checkUse(at Span, entity int, path BorrowPath, kind int, re
 			}
 		}
 	}
+}
+
+// copiedElement: loan l keeps the length of a container (a range loop's),
+// and entity is a copy of one of its elements, a pointer or a view (`for _,
+// w := range ws` with ws []*Writer): what is changed through it is behind
+// that pointer, never the container's length.
+func (b *const BorrowFunc) copiedElement(entity int, l *const BorrowLoan) bool {
+	n := len(l.Path.Steps)
+	if n == 0 || l.Path.Steps[n-1] != borrowStructStep || l.Place < 0 || l.Place >= len(b.locals) {
+		return false
+	}
+	at := BorrowPath{Steps: append(Vec[int]{}, l.Path.Steps[:n-1]...)}
+	t := b.placeType(b.locals[l.Place].Type, &at)
+	if t <= TInvalid {
+		return false
+	}
+	u := b.underlying(t)
+	if b.chk.TP.Types[u].Kind == TKPtr {
+		u = b.underlying(b.chk.TP.Types[u].Elem)
+	}
+	k := b.chk.TP.Types[u].Kind
+	return (k == TKSlice || k == TKVec || k == TKMap) && b.chk.TP.Types[u].Elem == b.locals[entity].Type
 }
 
 // loanChain lists the borrows a loan on place was reborrowed from,
@@ -1447,13 +1588,14 @@ func (b *BorrowFunc) transfer(ev BorrowEvent, st *BorrowFlow) {
 				nl := Vec[BorrowLoan]{}
 				for i := 0; i < len(st.Loans); i++ {
 					if st.Loans[i].Holder != ev.Local {
-						nl = append(nl, BorrowLoan{Holder: st.Loans[i].Holder, Place: st.Loans[i].Place, Path: cloneBorrowPath(st.Loans[i].Path), IsMut: st.Loans[i].IsMut, IsParamView: st.Loans[i].IsParamView, Origin: st.Loans[i].Origin, Via: st.Loans[i].Via, Pointee: st.Loans[i].Pointee, Carried: st.Loans[i].Carried, Slot: st.Loans[i].Slot})
+						nl = append(nl, BorrowLoan{Holder: st.Loans[i].Holder, Place: st.Loans[i].Place, Path: cloneBorrowPath(st.Loans[i].Path), IsMut: st.Loans[i].IsMut, IsParamView: st.Loans[i].IsParamView, Origin: st.Loans[i].Origin, Via: st.Loans[i].Via, Pointee: st.Loans[i].Pointee, Carried: st.Loans[i].Carried, Slot: st.Loans[i].Slot, Stored: st.Loans[i].Stored, Put: st.Loans[i].Put, Storage: st.Loans[i].Storage})
 					}
 				}
 				st.Loans = move nl
 			}
 		}
 		for i := 0; i < len(added); i++ {
+			added[i].Put = ev.Behind
 			st.Loans = addLoan(st.Loans, added[i])
 		}
 		// Setting one field or element (`a[0] = &x`) leaves the others
@@ -1507,7 +1649,7 @@ func (b *BorrowFunc) transfer(ev BorrowEvent, st *BorrowFlow) {
 			nl := Vec[BorrowLoan]{}
 			for i := 0; i < len(st.Loans); i++ {
 				if st.Loans[i].Holder != ev.Local {
-					nl = append(nl, BorrowLoan{Holder: st.Loans[i].Holder, Place: st.Loans[i].Place, Path: cloneBorrowPath(st.Loans[i].Path), IsMut: st.Loans[i].IsMut, IsParamView: st.Loans[i].IsParamView, Origin: st.Loans[i].Origin, Via: st.Loans[i].Via, Pointee: st.Loans[i].Pointee, Carried: st.Loans[i].Carried, Slot: st.Loans[i].Slot})
+					nl = append(nl, BorrowLoan{Holder: st.Loans[i].Holder, Place: st.Loans[i].Place, Path: cloneBorrowPath(st.Loans[i].Path), IsMut: st.Loans[i].IsMut, IsParamView: st.Loans[i].IsParamView, Origin: st.Loans[i].Origin, Via: st.Loans[i].Via, Pointee: st.Loans[i].Pointee, Carried: st.Loans[i].Carried, Slot: st.Loans[i].Slot, Stored: st.Loans[i].Stored, Put: st.Loans[i].Put, Storage: st.Loans[i].Storage})
 				}
 			}
 			st.Loans = move nl
@@ -1628,13 +1770,16 @@ func (b *BorrowFunc) check(ev BorrowEvent, st *BorrowFlow, liveAfter Vec[int]) {
 		b.reportOnce(ev.At, "moveborrow:"+strconv.Itoa(ev.Local), "cannot move out of "+b.localName(ev.Local)+", which is borrowed")
 		return
 	}
-	if ev.Kind == BvDef && len(ev.Path.Steps) > 0 && !ev.Behind {
-		// `s.p = &s.val`: a value holding a borrow of itself dangles as soon
-		// as it moves (and hides a change through s.p from s).
-		for i := 0; i < len(ev.Direct); i++ {
-			if ev.Direct[i].Local == ev.Local && !ev.Direct[i].Behind {
-				b.reportOnce(ev.At, "selfref:"+strconv.Itoa(ev.Local), b.localName(ev.Local)+" cannot borrow from itself: the borrow would dangle when it moves")
-				break
+	if ev.Kind == BvDef && (len(ev.Direct) > 0 || len(ev.From) > 0) {
+		if len(ev.Path.Steps) > 0 || ev.Behind {
+			b.checkSelfBorrow(&ev, st)
+		} else if ev.Replaces {
+			// `n = Node{next: &n.first}`
+			for i := 0; i < len(ev.Direct); i++ {
+				if d := &ev.Direct[i]; d.Local == ev.Local && !d.Behind && !d.View && !d.DerefCarry {
+					b.reportSelfBorrow(&ev, ev.Local)
+					break
+				}
 			}
 		}
 	}
@@ -1662,6 +1807,135 @@ func (b *BorrowFunc) check(ev BorrowEvent, st *BorrowFlow, liveAfter Vec[int]) {
 			b.checkUse(ev.At, l.Place, l.Path, k, false, *st, liveAfter, ev.Local, false)
 		}
 	}
+}
+
+// checkSelfBorrow: the store ev puts a borrow of an object into that object
+// (`s.p = &s.val`, `w.it = iterate(&w.text)`, w a pointer or not): it
+// dangles as soon as the object moves, and hides a change through s.p from
+// s (12 2.9). What the object owns through a Box, a Vec or a map is part of
+// it: that ends or moves with it too.
+func (b *BorrowFunc) checkSelfBorrow(ev *const BorrowEvent, st *const BorrowFlow) {
+	if ev.Local < 0 || ev.Local >= len(b.locals) {
+		return
+	}
+	// The objects the store may go into: where the path leads, and, when it
+	// is written through a pointer this function made, what that borrows.
+	into := Vec[BorrowLoan]{}
+	own := b.objectOf(ev.Local, false, &ev.Path)
+	if own < 0 {
+		return
+	}
+	into = append(into, BorrowLoan{Place: ev.Local, Path: pathPrefix(&ev.Path, own)})
+	if ev.Behind && own == 0 {
+		for i := 0; i < len(st.Loans); i++ {
+			l := &st.Loans[i]
+			if l.Holder != ev.Local || l.Put {
+				continue
+			}
+			if n := b.loanObject(l); n >= 0 {
+				into = append(into, BorrowLoan{Place: l.Place, Path: pathPrefix(&l.Path, n)})
+			}
+		}
+	}
+	src := BorrowEvent{Kind: ev.Kind, Local: ev.Local, At: ev.At, From: cloneInts(ev.From), Downgrade: cloneInts(ev.Downgrade)}
+	for i := 0; i < len(ev.Direct); i++ {
+		d := cloneBorrowSource(ev.Direct[i])
+		if d.Behind && !d.DerefCarry && !d.View && d.Local == ev.Local {
+			// Through the same pointer: no need to know where it leads.
+			if n := b.objectOf(d.Local, !d.Slot, &d.Path); n == own && borrowPathSame(pathPrefix(&d.Path, n), into[0].Path) {
+				b.reportSelfBorrow(ev, d.Local)
+				return
+			}
+		}
+		src.Direct = append(src.Direct, move d)
+	}
+	loans := b.resolveBorrows(src, cloneFlow(*st), -1)
+	for i := 0; i < len(loans); i++ {
+		l := &loans[i]
+		n := b.loanObject(l)
+		if n < 0 {
+			continue
+		}
+		for k := 0; k < len(into); k++ {
+			if into[k].Place == l.Place && borrowPathSame(pathPrefix(&l.Path, n), into[k].Path) {
+				b.reportSelfBorrow(ev, l.Place)
+				return
+			}
+		}
+	}
+}
+
+func (b *BorrowFunc) reportSelfBorrow(ev *const BorrowEvent, local int) {
+	b.reportOnce(ev.At, "selfref:"+strconv.Itoa(local), b.localName(local)+" cannot borrow from itself: the borrow stored here is of its own storage and would dangle when it moves; keep an index or a position instead, or borrow where it is used (12 2.9)")
+}
+
+// loanObject is objectOf for what loan l borrows; -1 also for what its
+// Place merely carries.
+func (b *const BorrowFunc) loanObject(l *const BorrowLoan) int {
+	if l.Carried || l.Stored == storedHeld {
+		return -1
+	}
+	return b.objectOf(l.Place, !l.Slot && l.Stored != storedOwn, &l.Path)
+}
+
+func pathPrefix(p *const BorrowPath, n int) BorrowPath {
+	return BorrowPath{Steps: append(Vec[int]{}, p.Steps[:n]...)}
+}
+
+// objectOf: which object path, from local (through it, when it is a pointer
+// or a view), leads into: the number of steps up to the last pointer or view
+// stored on the way, 0 for the object local is or points to; -1 when that
+// is not known. value: the place at the end is read, so a pointer there
+// leads on to what it points to.
+func (b *const BorrowFunc) objectOf(local int, value bool, path *const BorrowPath) int {
+	if local < 0 || local >= len(b.locals) {
+		return -1
+	}
+	at := 0
+	t := b.locals[local].Type
+	for i := 0; i < len(path.Steps); i++ {
+		u := b.underlying(t)
+		k := b.chk.TP.Types[u].Kind
+		if (k == TKPtr || k == TKSlice) && i > 0 {
+			at = i
+		}
+		for k == TKPtr || k == TKBox {
+			t = b.chk.TP.Types[u].Elem
+			u = b.underlying(t)
+			k = b.chk.TP.Types[u].Kind
+		}
+		st := path.Steps[i]
+		if st >= 0 && k == TKStruct && st < len(b.chk.TP.Types[u].Fields) {
+			t = b.chk.TP.Types[u].Fields[st].Type
+		} else if st < 0 && (k == TKArray || k == TKVec || k == TKSlice || k == TKMap) {
+			t = b.chk.TP.Types[u].Elem
+		} else {
+			return -1
+		}
+	}
+	if value && len(path.Steps) > 0 {
+		visited := map[int]bool{}
+		if k := b.chk.TP.Types[b.underlying(t)].Kind; k == TKPtr || k == TKSlice {
+			at = len(path.Steps)
+		} else if b.borrowWalk(t, &visited) {
+			return -1
+		}
+	}
+	for i := 0; i < at; i++ {
+		if path.Steps[i] < 0 {
+			return -1 // some element's: which one is not known
+		}
+	}
+	return at
+}
+
+// isContainer: a t, or what a *t points to, is a Vec or an array.
+func (b *const BorrowFunc) isContainer(t int) bool {
+	u := b.underlying(t)
+	if b.chk.TP.Types[u].Kind == TKPtr {
+		u = b.underlying(b.chk.TP.Types[u].Elem)
+	}
+	return b.chk.TP.Types[u].Kind == TKVec || b.chk.TP.Types[u].Kind == TKArray
 }
 
 // recordHover notes what a variable borrows from this assignment on, with
@@ -1731,6 +2005,36 @@ func (b *const BorrowFunc) borrowInfoFromLocal(local int, downgrade bool) Borrow
 
 // downgradeBorrowInfo makes every borrow in bi read-only (a conversion to
 // `*const T` or `[]const T`).
+// readOut is what a value read out of place p borrows, when that is known
+// only as what p's local borrows: a borrow stored in what the local points
+// to (`s[j]` of a []*T), not one of that object.
+func (b *const BorrowFunc) readOut(p *const BorrowPlace, readOnly bool) BorrowInfo {
+	bi := b.borrowInfoFromLocal(p.Local, readOnly)
+	if p.Behind || len(p.Path.Steps) > 0 {
+		bi.Downgrade[0] |= fromHeld
+	}
+	return bi
+}
+
+// copiedElements is what the elements copied out of a view that borrows bi
+// (`append(v, s...)`) borrow: not the storage they are copied from.
+func copiedElements(bi BorrowInfo) BorrowInfo {
+	out := BorrowInfo{From: cloneInts(bi.From)}
+	for i := 0; i < len(bi.From); i++ {
+		dg := fromHeld
+		if i < len(bi.Downgrade) {
+			dg |= bi.Downgrade[i]
+		}
+		out.Downgrade = append(out.Downgrade, dg)
+	}
+	for i := 0; i < len(bi.Direct); i++ {
+		if !bi.Direct[i].Storage {
+			out.Direct = append(out.Direct, cloneBorrowSource(bi.Direct[i]))
+		}
+	}
+	return out
+}
+
 func downgradeBorrowInfo(move bi BorrowInfo) BorrowInfo {
 	for i := 0; i < len(bi.Direct); i++ {
 		bi.Direct[i].IsMut = false
@@ -1739,7 +2043,7 @@ func downgradeBorrowInfo(move bi BorrowInfo) BorrowInfo {
 		bi.Downgrade = append(bi.Downgrade, 0)
 	}
 	for i := 0; i < len(bi.Downgrade); i++ {
-		bi.Downgrade[i] = 1
+		bi.Downgrade[i] |= fromReadOnly
 	}
 	return bi
 }
@@ -1760,9 +2064,7 @@ func mergeBorrowInfo(move a BorrowInfo, c BorrowInfo) BorrowInfo {
 		for j := 0; j < len(a.From); j++ {
 			if a.From[j] == c.From[i] {
 				found = true
-				if dg == 0 {
-					a.Downgrade[j] = 0 // one side borrows mutably: the merge does
-				}
+				a.Downgrade[j] &= dg // one side borrows mutably: the merge does
 				break
 			}
 		}
@@ -1953,6 +2255,53 @@ func (b *BorrowFunc) addrRootValue(eid int) int {
 func (b *BorrowFunc) addrRootBorrows(eid int) bool {
 	r := b.addrRootValue(eid)
 	return r != NoNode && b.isBorrowType(b.resOf(r).Type)
+}
+
+// tempValue: eid makes a value, not a pointer, a view or a callback, which
+// nothing but the statement owns (ownedTemp, borrows in it or not).
+func (b *const BorrowFunc) tempValue(eid int) bool {
+	switch b.chk.Prog.Tree.Exprs[eid].Kind {
+	case ExCompLit:
+		return b.chk.TP.Types[b.underlying(b.resOf(eid).Type)].Kind != TKSlice
+	case ExCall, ExAwait:
+	default:
+		return false
+	}
+	t := b.resOf(eid).Type
+	if t <= TInvalid || t == TVoid {
+		return false
+	}
+	u := b.underlying(t)
+	for b.chk.TP.Types[u].Kind == TKOpt {
+		u = b.underlying(b.chk.TP.Types[u].Elem)
+	}
+	k := b.chk.TP.Types[u].Kind
+	return k != TKPtr && k != TKSlice && k != TKFunc && k != TKIface && k != TKUnsafePtr
+}
+
+// collectTempAddr is what a borrow of eid, an expression that is no place
+// but leads into one (`f().v`, `(*f()).n`, `mk()`, a receiver such as
+// `v.Borrow()`), borrows: the temporary its root makes, or what the pointer
+// or view its root gives borrows.
+func (b *BorrowFunc) collectTempAddr(eid int, isMut bool, at Span) BorrowInfo {
+	root := b.addrRootValue(eid)
+	bi := b.collectAddrRoot(eid)
+	if root == NoNode {
+		return bi
+	}
+	if !b.tempValue(root) {
+		if !isMut {
+			bi = downgradeBorrowInfo(bi)
+		}
+		return bi
+	}
+	tl := b.tempLocal(root, b.resOf(root).Type)
+	b.addDef(tl, BorrowPath{}, at, bi, true, false)
+	if b.isGuardLocal(tl) {
+		// The guard is released at the end of the statement (10 1.4).
+		b.stmtGuards = append(b.stmtGuards, tl)
+	}
+	return borrowInfoDirect(BorrowSource{Local: tl, IsMut: isMut})
 }
 
 // collectAddrRoot collects the operands of the place expression eid as
@@ -2164,8 +2513,14 @@ func (b *BorrowFunc) collectValueKind(eid int, mv bool) BorrowInfo {
 	case ExUnsafe:
 		// `unsafe(e)` changes no check (16 Y3).
 		return b.collectValue(e.X, mv)
-	case ExParen, ExAwait:
+	case ExAwait:
 		// await f(x) (34 AO2): the call's borrows, held for the whole await.
+		bi := b.collectValue(e.X, mv)
+		if n := len(b.stmtGuards); n > 0 {
+			b.reportOnce(at, "ao6temp:"+strconv.Itoa(eid), b.localName(b.stmtGuards[n-1])+" is a guard, alive across await until the statement ends: another task on this thread could use the Var meanwhile; read what is needed from it in a statement before (34 AO6)")
+		}
+		return bi
+	case ExParen:
 		return b.collectValue(e.X, mv)
 	case ExIntLit, ExFloatLit, ExStringLit, ExRuneLit, ExTypeExpr:
 		return info
@@ -2194,27 +2549,16 @@ func (b *BorrowFunc) collectValueKind(eid int, mv bool) BorrowInfo {
 	case ExUnary:
 		if e.Op == TokAmp {
 			p := b.placeOf(e.X)
-			if !p.Ok && !b.ownedTemp(e.X) && b.addrRootBorrows(e.X) {
+			if !p.Ok && b.addrRootValue(e.X) != NoNode {
 				// `&*f()` (`&a[i]` on a C++ class, 32 2.14), `&(*f()).n`,
-				// `&(*g.Ptr())[0]`, `&f()[i]`: a part of what a pointer or
-				// a view that is not a place points to. The address carries
-				// that value's borrows (it used to carry none, so it outlived
-				// what the call borrowed).
-				bi := b.collectAddrRoot(e.X)
-				if b.isReadOnlyBorrowType(res.Type) {
-					bi = downgradeBorrowInfo(bi)
-				}
-				return bi
-			}
-			if !p.Ok && b.ownedTemp(e.X) {
-				// `&T{…}`, `&mk()`: the address of a temporary, which lives
-				// in a slot of this function that the next run of the
-				// expression replaces (as a view of a temporary does), so
-				// the pointer cannot be returned or kept past it (26).
-				bi := b.collectValue(e.X, false)
-				tl := b.tempLocal(e.X, b.resOf(e.X).Type)
-				b.addDef(tl, BorrowPath{}, at, bi, true, false)
-				return borrowInfoDirect(BorrowSource{Local: tl, IsMut: !b.isReadOnlyBorrowType(res.Type)})
+				// `&f()[i]`: a part of what a pointer or a view that is not
+				// a place points to. `&T{…}`, `&mk()`, `&mk().v[0]`: the
+				// address of a temporary, which lives in a slot of this
+				// function that the next run of the expression replaces (as
+				// a view of a temporary does), so the pointer cannot be
+				// returned or kept past it (26).
+				isMut := !b.isReadOnlyBorrowType(res.Type)
+				return b.collectTempAddr(e.X, isMut, at)
 			}
 			b.collectAddrOperands(e.X)
 			if p.Ok {
@@ -2252,7 +2596,7 @@ func (b *BorrowFunc) collectValueKind(eid int, mv bool) BorrowInfo {
 			}
 			b.collectValue(e.X, false)
 			if p.Ok && b.isBorrowType(res.Type) {
-				return b.borrowInfoFromLocal(p.Local, b.isReadOnlyBorrowType(res.Type))
+				return b.readOut(&p, b.isReadOnlyBorrowType(res.Type))
 			}
 			return info
 		}
@@ -2286,7 +2630,7 @@ func (b *BorrowFunc) collectValueKind(eid int, mv bool) BorrowInfo {
 					ro := b.isReadOnlyBorrowType(res.Type)
 					return borrowInfoDirect(BorrowSource{Local: base.Local, Path: cloneBorrowPath(base.Path), IsMut: !ro, Behind: true, Carried: ro})
 				}
-				return b.borrowInfoFromLocal(base.Local, b.isReadOnlyBorrowType(res.Type))
+				return b.readOut(&base, b.isReadOnlyBorrowType(res.Type))
 			}
 			return info
 		}
@@ -2310,7 +2654,7 @@ func (b *BorrowFunc) collectValueKind(eid int, mv bool) BorrowInfo {
 		bi := b.collectValue(e.X, false)
 		b.collectValue(e.Y, false)
 		if p.Ok && b.isBorrowType(res.Type) {
-			return b.borrowInfoFromLocal(p.Local, b.isReadOnlyBorrowType(res.Type))
+			return b.readOut(&p, b.isReadOnlyBorrowType(res.Type))
 		}
 		if !b.isBorrowType(res.Type) {
 			return info // an element copied out borrows nothing
@@ -2336,6 +2680,18 @@ func (b *BorrowFunc) collectValueKind(eid int, mv bool) BorrowInfo {
 		}
 		if p.Ok {
 			isMut := !b.chk.TP.Types[b.underlying(res.Type)].IsConst
+			if b.isBorrowType(baseType) && b.isContainer(baseType) {
+				// A Vec or an array whose elements borrow: the view is of
+				// that storage, and reaches what the elements carry.
+				if isMut {
+					b.addMutBorrow(p.Local, p.Path, at)
+				} else {
+					b.addRead(p.Local, p.Path, at)
+				}
+				slot := len(p.Path.Steps) > 0
+				own := borrowInfoDirect(BorrowSource{Local: p.Local, Path: cloneBorrowPath(p.Path), IsMut: isMut, Behind: p.Behind, Slot: slot, Storage: true})
+				return mergeBorrowInfo(own, b.readOut(&p, b.isReadOnlyBorrowType(res.Type)))
+			}
 			if b.isBorrowType(baseType) {
 				// Slicing a view reborrows what the view borrows, it
 				// does not borrow the view variable itself.
@@ -2347,9 +2703,9 @@ func (b *BorrowFunc) collectValueKind(eid int, mv bool) BorrowInfo {
 				if b.paramFieldView(&p) {
 					// A view field of a parameter (`b.b[:n]`): what that
 					// field points to.
-					return borrowInfoDirect(BorrowSource{Local: p.Local, Path: cloneBorrowPath(p.Path), IsMut: !b.isReadOnlyBorrowType(res.Type), Behind: true})
+					return borrowInfoDirect(BorrowSource{Local: p.Local, Path: cloneBorrowPath(p.Path), IsMut: !b.isReadOnlyBorrowType(res.Type), Behind: true, View: true})
 				}
-				return b.borrowInfoFromLocal(p.Local, b.isReadOnlyBorrowType(res.Type))
+				return b.readOut(&p, b.isReadOnlyBorrowType(res.Type))
 			}
 			if isMut {
 				b.addMutBorrow(p.Local, p.Path, at)
@@ -2358,15 +2714,13 @@ func (b *BorrowFunc) collectValueKind(eid int, mv bool) BorrowInfo {
 			}
 			return borrowInfoDirect(BorrowSource{Local: p.Local, Path: cloneBorrowPath(p.Path), IsMut: isMut, Behind: p.Behind})
 		}
-		if bk := b.chk.TP.Types[b.underlying(baseType)].Kind; (bk == TKVec || bk == TKArray) && !b.isBorrowType(baseType) && b.ownedTemp(e.X) {
+		if bk := b.chk.TP.Types[b.underlying(baseType)].Kind; (bk == TKVec || bk == TKArray) && b.addrRootValue(e.X) != NoNode {
 			// A view of a temporary (`mk()[1:]`): it lives in a slot the
 			// next run of this expression replaces, so a view still used
-			// then would see the new value, or a freed one.
-			bi := b.collectValue(e.X, false)
-			tl := b.tempLocal(e.X, baseType)
-			b.addDef(tl, BorrowPath{}, at, bi, true, false)
+			// then would see the new value, or a freed one. Or a view of
+			// what a pointer that is not a place points to (`f().v[:]`).
 			isMut := !b.chk.TP.Types[b.underlying(res.Type)].IsConst
-			return borrowInfoDirect(BorrowSource{Local: tl, IsMut: isMut})
+			return b.collectTempAddr(e.X, isMut, at)
 		}
 		return b.collectValue(e.X, false)
 	case ExCall:
@@ -2459,7 +2813,8 @@ func (b *BorrowFunc) collectCompLit(eid int) BorrowInfo {
 		tl := b.tempLocal(eid, b.chk.TP.LookupArrayOf(b.chk.TP.Types[tid].Elem, len(e.Args)))
 		b.locals[tl].Name = "the array of the view literal on line " + strconv.Itoa(e.Span.Line)
 		b.addDef(tl, BorrowPath{}, e.Span, info, true, false)
-		return borrowInfoDirect(BorrowSource{Local: tl, IsMut: !b.chk.TP.Types[tid].IsConst})
+		// (An element copied out carries what the array holds, not the array.)
+		return borrowInfoDirect(BorrowSource{Local: tl, IsMut: !b.chk.TP.Types[tid].IsConst, Storage: b.isBorrowType(b.chk.TP.Types[tid].Elem)})
 	}
 	return info
 }
@@ -2706,7 +3061,7 @@ func (b *BorrowFunc) checkArgAlias(ac *borrowCallAlias, arg int, pt int, isVar b
 			// cannot be written through, whatever the parameter.
 			// (Nor what a move-only value parameter carries: the
 			// parameter is a read-only borrow.)
-			mut := !b.isReadOnlyBorrowType(pt) && (isVar || !b.isMoveOnlyType(pt)) && !(fi < len(bi.Downgrade) && bi.Downgrade[fi] != 0) && !b.isReadOnlyBorrowType(b.locals[fl].Type)
+			mut := !b.isReadOnlyBorrowType(pt) && (isVar || !b.isMoveOnlyType(pt)) && !(fi < len(bi.Downgrade) && bi.Downgrade[fi]&fromReadOnly != 0) && !b.isReadOnlyBorrowType(b.locals[fl].Type)
 			touched = append(touched, BorrowSource{Local: fl, Path: move tp, IsMut: mut, Behind: false})
 		}
 	}
@@ -2842,6 +3197,11 @@ func (b *BorrowFunc) collectCall(eid int) BorrowInfo {
 			// A *T from RefMutGuard.Ptr or Box.Ptr borrows its receiver
 			// mutably, so two of them cannot alias.
 			isMut := name == "RefMutGuard.Ptr"
+			if recvEx := b.chk.Prog.Tree.Exprs[funID].X; name == "RefMutGuard.Ptr" || name == "RefGuard.Ptr" {
+				if !b.placeOf(recvEx).Ok && b.addrRootValue(recvEx) != NoNode {
+					return b.collectTempAddr(recvEx, isMut, at)
+				}
+			}
 			return b.builtinRecvBorrow(b.chk.Prog.Tree.Exprs[funID].X, isMut, at)
 		}
 		if name == "errors.As" && nArgs == 1 {
@@ -2857,7 +3217,7 @@ func (b *BorrowFunc) collectCall(eid int) BorrowInfo {
 				// An error reached through a borrow (`j.errs[i]`): what
 				// that borrow borrows keeps it.
 				b.addRead(p.Local, p.Path, at)
-				return b.borrowInfoFromLocal(p.Local, true)
+				return b.readOut(&p, true)
 			}
 			if !p.Ok && b.ownedTemp(e.Args[0]) {
 				bi := b.collectValue(e.Args[0], false)
@@ -2919,7 +3279,7 @@ func (b *BorrowFunc) collectCall(eid int) BorrowInfo {
 				return borrowInfoDirect(BorrowSource{Local: p.Local, IsMut: !b.isReadOnlyBorrowType(res.Type), DerefCarry: true})
 			}
 			if p.Ok && b.isBorrowType(res.Type) {
-				return b.borrowInfoFromLocal(p.Local, b.isReadOnlyBorrowType(res.Type))
+				return b.readOut(&p, b.isReadOnlyBorrowType(res.Type))
 			}
 			return info
 		}
@@ -2939,6 +3299,9 @@ func (b *BorrowFunc) collectCall(eid int) BorrowInfo {
 					eb = b.collectValueForTarget(e.Args[i], elemT, b.isMoveOnlyType(elemT))
 				}
 				if b.isBorrowType(elemT) {
+					if e.IsEllipsis {
+						eb = copiedElements(eb)
+					}
 					b.takeBorrow(&taken, e.Args[i], elemT, &eb, at)
 					extra = mergeBorrowInfo(extra, eb)
 				}
@@ -2966,7 +3329,15 @@ func (b *BorrowFunc) collectCall(eid int) BorrowInfo {
 				b.collectValue(e.Args[0], false)
 			}
 			for i := 1; i < nArgs; i++ {
-				b.collectValue(e.Args[i], false)
+				eb := b.collectValue(e.Args[i], false)
+				if dt := b.resOf(e.Args[0]).Type; p.Ok && b.isBorrowType(b.chk.TP.Types[b.underlying(dt)].Elem) && (len(eb.Direct) > 0 || len(eb.From) > 0) {
+					// The destination now holds what the elements borrow.
+					eb = copiedElements(eb)
+					if p.Behind || !b.slicesStorage(e.Args[0]) && b.isPtrLikeType(dt) || !b.localOwned(p.Local) {
+						b.addStoreEscape(at, eb, p.Local, false)
+					}
+					b.addDef(p.Local, p.Path, at, eb, false, p.Behind)
+				}
 			}
 			return info
 		}
@@ -3063,9 +3434,15 @@ func (b *BorrowFunc) collectCall(eid int) BorrowInfo {
 						b.addDef(rl, BorrowPath{}, at, borrowInfoDirect(BorrowSource{Local: recvPlace.Local, Path: cloneBorrowPath(recvPlace.Path), IsMut: false, Behind: recvPlace.Behind}), true, false)
 						reserved = append(reserved, rl)
 					}
+				} else if b.addrRootValue(recvEx) != NoNode {
+					recvInfo = b.collectTempAddr(recvEx, true, at)
 				} else {
 					b.collectValue(recvEx, false)
 				}
+			} else if fn.RecvIsPtr && !recvPlace.Ok && b.addrRootValue(recvEx) != NoNode {
+				// `f().M()`, `mk().M()`: the result borrows what the pointer
+				// points to, or the temporary.
+				recvInfo = b.collectTempAddr(recvEx, false, at)
 			} else {
 				ri := b.collectValue(recvEx, false)
 				if !fn.RecvIsPtr {
@@ -3186,7 +3563,7 @@ func (b *BorrowFunc) collectCall(eid int) BorrowInfo {
 					if ep := b.placeOf(arg); ep.Ok && !ep.Behind {
 						info = mergeBorrowInfo(info, borrowInfoDirect(BorrowSource{Local: ep.Local, Path: cloneBorrowPath(ep.Path), IsMut: false}))
 					} else if ep.Ok {
-						info = mergeBorrowInfo(info, b.borrowInfoFromLocal(ep.Local, true))
+						info = mergeBorrowInfo(info, b.readOut(&ep, true))
 					}
 				}
 			}
@@ -3273,6 +3650,8 @@ func (b *BorrowFunc) collectCall(eid int) BorrowInfo {
 					ac.readPaths = append(ac.readPaths, cloneBorrowPath(p.Path))
 				}
 				info = mergeBorrowInfo(info, borrowInfoDirect(BorrowSource{Local: p.Local, Path: cloneBorrowPath(p.Path), IsMut: isMut, Behind: p.Behind}))
+			} else if b.addrRootValue(recvEx) != NoNode {
+				info = mergeBorrowInfo(info, b.collectTempAddr(recvEx, isMut, at))
 			} else {
 				b.collectValue(recvEx, false)
 			}
@@ -3371,6 +3750,12 @@ func (b *BorrowFunc) addReborrow(expr int, targetType int, mv bool) {
 	if b.chk.TP.Types[b.underlying(t)].Kind == TKFunc {
 		return
 	}
+	if b.chk.readsReadOnly(b.fid, expr) && b.chk.holdsWritable(t) {
+		// A struct (array, enum, ?T) read out of a read-only place whole:
+		// a pointer or view read there has a read-only type already.
+		b.reportOnce(b.chk.exprStartSpan(expr), "rocopy:"+strconv.Itoa(expr), "cannot copy this "+b.chk.TP.TypeName(t)+" out of a read-only place: it holds a borrow that can be written through (12 2.1); borrow it instead (&x gives a *const)")
+		return
+	}
 	if p := b.placeOf(expr); p.Ok {
 		b.addMutBorrow(p.Local, p.Path, e.Span)
 	}
@@ -3414,7 +3799,8 @@ func (b *BorrowFunc) collectForTarget(expr int, targetType int, mv bool) BorrowI
 				// `q := p[:n]; p = p[n:]` leaves q valid.
 				return b.borrowInfoFromLocal(p.Local, true)
 			}
-			return borrowInfoDirect(BorrowSource{Local: p.Local, Path: cloneBorrowPath(p.Path), IsMut: false, Behind: p.Behind})
+			view := b.chk.TP.Types[b.underlying(b.resOf(e.X).Type)].Kind == TKSlice
+			return borrowInfoDirect(BorrowSource{Local: p.Local, Path: cloneBorrowPath(p.Path), IsMut: false, Behind: p.Behind, View: view, Slot: !view && len(p.Path.Steps) > 0 && b.isBorrowType(b.resOf(e.X).Type)})
 		}
 		// Not a place: a view of a temporary borrows it (collectValue).
 		return downgradeBorrowInfo(b.collectValue(expr, false))
@@ -3456,7 +3842,7 @@ func (b *BorrowFunc) collectForTarget(expr int, targetType int, mv bool) BorrowI
 		if p.Ok {
 			b.collectAddrOperands(expr)
 			b.addMutBorrow(p.Local, p.Path, b.chk.Prog.Tree.Exprs[expr].Span)
-			return borrowInfoDirect(BorrowSource{Local: p.Local, Path: cloneBorrowPath(p.Path), IsMut: true, Behind: true})
+			return borrowInfoDirect(BorrowSource{Local: p.Local, Path: cloneBorrowPath(p.Path), IsMut: true, Behind: true, View: true})
 		}
 	}
 	info := b.collectValue(expr, mv)
@@ -3465,10 +3851,20 @@ func (b *BorrowFunc) collectForTarget(expr int, targetType int, mv bool) BorrowI
 			info.Direct[i].IsMut = false
 		}
 		for i := 0; i < len(info.Downgrade); i++ {
-			info.Downgrade[i] = 1
+			info.Downgrade[i] |= fromReadOnly
 		}
 	}
 	return info
+}
+
+// slicesStorage: expr is `v[i:j]` of a Vec or an array, not of a view.
+func (b *const BorrowFunc) slicesStorage(expr int) bool {
+	e := b.chk.stripParens(expr)
+	if b.chk.Prog.Tree.Exprs[e].Kind != ExSlice {
+		return false
+	}
+	k := b.chk.TP.Types[b.underlying(b.resOf(b.chk.Prog.Tree.Exprs[e].X).Type)].Kind
+	return k == TKVec || k == TKArray
 }
 
 // slicesOwned reports whether expr is `v[i:j]` of a Vec or an array held by
@@ -3739,7 +4135,7 @@ func splitBorrowInfo(info *const BorrowInfo, k int) BorrowInfo {
 		out.Direct = append(out.Direct, move d)
 	}
 	for i := 0; i < len(info.From); i++ {
-		mut := !(i < len(info.Downgrade) && info.Downgrade[i] != 0)
+		mut := !(i < len(info.Downgrade) && info.Downgrade[i]&fromReadOnly != 0)
 		out.Direct = append(out.Direct, BorrowSource{Local: info.From[i], Path: BorrowPath{Steps: Vec[int]{step}}, IsMut: mut, Behind: true})
 	}
 	return out
@@ -3914,7 +4310,7 @@ func (b *BorrowFunc) collectAssign(sid int) {
 			b.addDef(tl, BorrowPath{}, at, infos[i], true, false)
 			ro := 1
 			for k := 0; k < len(infos[i].From); k++ {
-				if k >= len(infos[i].Downgrade) || infos[i].Downgrade[k] == 0 {
+				if k >= len(infos[i].Downgrade) || infos[i].Downgrade[k]&fromReadOnly == 0 {
 					ro = 0
 				}
 			}
@@ -3963,7 +4359,7 @@ func (b *BorrowFunc) takeBorrow(set *borrowTaken, expr int, t int, info *const B
 		}
 		set.locals.push(info.From[k])
 		set.paths.push(move path)
-		set.muts.push(!(k < len(info.Downgrade) && info.Downgrade[k] != 0) && info.From[k] >= 0 && info.From[k] < len(b.locals) && b.lendsWritable(info.From[k]))
+		set.muts.push(!(k < len(info.Downgrade) && info.Downgrade[k]&fromReadOnly != 0) && info.From[k] >= 0 && info.From[k] < len(b.locals) && b.lendsWritable(info.From[k]))
 	}
 	for n := first; n < len(set.locals); n++ {
 		for m := 0; m < first; m++ {
@@ -4106,7 +4502,6 @@ func (b *const BorrowFunc) rangeSourcePlace(sid int) BorrowPlace {
 
 func (b *BorrowFunc) collectRangeInit(sid int) {
 	var st *const StmtNode = &b.chk.Prog.Tree.Stmts[sid]
-	xi := b.collectValue(st.X, false)
 	// 13 V4: a loop over a map, or over a Vec with an element variable,
 	// borrows the container's structure for the whole loop: a pseudo-local
 	// holds that loan and is used at each iteration's binding.
@@ -4117,6 +4512,30 @@ func (b *BorrowFunc) collectRangeInit(sid int) {
 	}
 	xk := b.chk.TP.Types[xtu].Kind
 	hasElem := st.Val != NoNode && !(b.chk.Prog.Tree.Exprs[st.Val].Kind == ExIdent && b.chk.Prog.Tree.Exprs[st.Val].Text == "_")
+	p := b.placeOf(st.X)
+	if root := b.addrRootValue(st.X); !p.Ok && root != NoNode && (xk == TKMap || xk == TKVec || xk == TKArray) {
+		// `range f().v`, `range mk()`, `range l.Borrow().m`: what the
+		// pointer points to, or the temporary, stays as it is until the
+		// loop ends, and the element variable's copies carry what the
+		// elements do.
+		held := b.collectTempAddr(st.X, false, st.Span)
+		if _, temp := b.tempLocals[root]; !temp || !b.tempValue(root) {
+			b.rangeCarry[sid] = b.reserveLocal(st.X, xt)
+			b.addDef(b.rangeCarry[sid], BorrowPath{}, st.Span, cloneBorrowInfo(&held), true, false)
+		} else {
+			b.rangeCarry[sid] = b.tempLocals[root]
+		}
+		if xk == TKMap || hasElem {
+			b.addRangeHolder(sid, held)
+		}
+		return
+	}
+	xi := b.collectValue(st.X, false)
+	if !p.Ok && (len(xi.Direct) > 0 || len(xi.From) > 0) {
+		// A view that is no place (`range f(&x)`): as above.
+		b.rangeCarry[sid] = b.reserveLocal(st.X, xt)
+		b.addDef(b.rangeCarry[sid], BorrowPath{}, st.Span, cloneBorrowInfo(&xi), true, false)
+	}
 	if b.chk.TP.Types[b.underlying(xt)].Kind == TKSlice && hasElem {
 		// A view is copied when the loop starts: what it views (not the
 		// variable it came from) keeps its length until the loop ends.
@@ -4138,7 +4557,6 @@ func (b *BorrowFunc) collectRangeInit(sid int) {
 	if xk != TKMap && !(xk == TKVec && hasElem) {
 		return
 	}
-	p := b.placeOf(st.X)
 	if !p.Ok {
 		return
 	}
@@ -4199,9 +4617,14 @@ func (b *BorrowFunc) collectRangeBind(sid int) {
 				// A copy of a borrow the container holds.
 				if p := b.placeOf(st.X); p.Ok {
 					info = b.borrowInfoFromLocal(p.Local, b.isReadOnlyBorrowType(valT))
+					info.Downgrade[0] |= fromHeld
 					if !b.isReadOnlyBorrowType(valT) {
 						b.addMutBorrow(p.Local, borrowPathStep(p.Path, -1), st.Span)
 					}
+				} else if rl, ok := b.rangeCarry[sid]; ok {
+					info = b.borrowInfoFromLocal(rl, b.isReadOnlyBorrowType(valT))
+					info.Downgrade[0] |= fromHeld
+					info.Direct = append(info.Direct, BorrowSource{Local: rl, IsMut: !b.isReadOnlyBorrowType(valT), Behind: true, DerefCarry: true})
 				}
 			}
 			b.addDef(r.TargetID, BorrowPath{}, st.Span, info, true, false)
@@ -4463,14 +4886,29 @@ func (b *BorrowFunc) buildEvents() {
 			b.curConstOuter = ms.ConstOuterPlus1
 			b.checkingConstOuter = ms.ConstOuterPlus1
 			b.collectMIRStmt(ms)
+			b.endStmtGuards(ms.Span)
 		}
 		b.curConstOuter = b.body.Blocks[id].Term.ConstOuterPlus1
 		b.checkingConstOuter = b.body.Blocks[id].Term.ConstOuterPlus1
 		b.collectTerm(b.body.Blocks[id].Term)
+		b.endStmtGuards(b.body.Blocks[id].Term.Span)
 		b.curConstOuter = 0
 		b.checkingConstOuter = 0
 		b.succs[id] = b.blockSuccs(b.body.Blocks[id].Term)
 	}
+}
+
+func (b *const BorrowFunc) isGuardLocal(l int) bool {
+	k := b.chk.TP.Types[b.underlying(b.locals[l].Type)].Kind
+	return k == TKRefGuard || k == TKRefMutGuard
+}
+
+// endStmtGuards ends the guards the statement made and did not keep.
+func (b *BorrowFunc) endStmtGuards(at Span) {
+	for i := len(b.stmtGuards) - 1; i >= 0; i-- {
+		b.addEventAt(b.curBlock, BorrowEvent{Kind: BvKill, Local: b.stmtGuards[i], At: at})
+	}
+	b.stmtGuards = Vec[int]{}
 }
 
 func (b *const BorrowFunc) entryFlow() BorrowFlow {
@@ -4500,7 +4938,7 @@ func cloneInts(v Vec[int]) Vec[int] {
 func cloneLoans(v Vec[BorrowLoan]) Vec[BorrowLoan] {
 	out := Vec[BorrowLoan]{}
 	for i := 0; i < len(v); i++ {
-		l := BorrowLoan{Holder: v[i].Holder, Place: v[i].Place, Path: cloneBorrowPath(v[i].Path), IsMut: v[i].IsMut, IsParamView: v[i].IsParamView, Origin: v[i].Origin, Via: v[i].Via, Pointee: v[i].Pointee, Carried: v[i].Carried, Slot: v[i].Slot}
+		l := BorrowLoan{Holder: v[i].Holder, Place: v[i].Place, Path: cloneBorrowPath(v[i].Path), IsMut: v[i].IsMut, IsParamView: v[i].IsParamView, Origin: v[i].Origin, Via: v[i].Via, Pointee: v[i].Pointee, Carried: v[i].Carried, Slot: v[i].Slot, Stored: v[i].Stored, Put: v[i].Put, Storage: v[i].Storage}
 		out = append(out, move l)
 	}
 	return out

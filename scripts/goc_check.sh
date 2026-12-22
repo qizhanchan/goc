@@ -1061,6 +1061,35 @@ elif [ "$(cat "$out/testnobuild.out")" = "$(printf 'FAIL\ttests/goc/testnobuild 
 else
   echo "goc test build failure: FAILED"; cat "$out/testnobuild.out" "$out/testnobuild.err" | head -10; status=1
 fi
+# goc test builds inside the package's directory: a signal that ends goc
+# there (a timeout), or a reader that goes away (| head -1), leaves nothing
+# behind, and a stage whose goc was killed outright goes with the next test.
+stg="$out/teststage"
+mkdir -p "$stg"
+{ printf 'package p\n'; awk 'BEGIN { for (i = 0; i < 3000; i++) printf "\nfunc F%d(a int) int { return a*%d + 1 }\n", i, i }'; } >"$stg/p.goc"
+printf 'package p\n\nimport "testing"\n\nfunc TestF(t *testing.T) {\n\tif F1(1) != 2 {\n\t\tt.Fatal("F1")\n\t}\n}\n' >"$stg/p_test.goc"
+stages() { find "$stg" -name '.goc-test-*' | wc -l | tr -d ' '; }
+"$GOC" test -O "$O" "$stg" >"$out/teststage.out" 2>&1 &
+spid=$!
+n=0
+while [ "$(stages)" = 0 ] && kill -0 $spid 2>/dev/null && [ $n -lt 1000 ]; do n=$((n + 1)); sleep 0.01; done
+kill -TERM $spid 2>/dev/null
+wait $spid 2>/dev/null
+src=$?
+term=$(stages)
+mkdir -p "$stg/.goc-test-99999999-1"
+touch -t 202001010000 "$stg/.goc-test-99999999-1"
+guarded "$GOC" test -O "$O" "$stg" >"$out/teststage.out" 2>&1
+okrc=$?
+stale=$(stages)
+awk 'BEGIN { for (i = 0; i < 3000; i++) printf "\nfunc B%d() int { return \"x\" }\n", i }' >>"$stg/p.goc"
+"$GOC" test -O "$O" "$stg" 2>&1 | head -1 >"$out/teststage.head"
+if [ $src = 143 ] && [ "$term" = 0 ] && [ $okrc = 0 ] && [ "$stale" = 0 ] &&
+   [ -s "$out/teststage.head" ] && [ "$(stages)" = 0 ]; then
+  echo "goc test leaves no .goc-test-*: ok"
+else
+  echo "goc test leaves no .goc-test-*: FAILED (SIGTERM: exit $src, $term left; next test: exit $okrc, $stale left; head: $(stages) left)"; status=1
+fi
 # `goc run -o name` runs./name, not a `name` found on $PATH.
 mkdir -p "$out/fakebin" "$out/runo"
 printf '#!/bin/sh\necho HIJACKED\n' >"$out/fakebin/gocrun_o"

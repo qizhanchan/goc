@@ -89,7 +89,8 @@ and Go already auto-dereferences pointers to arrays in this way.
 
 - A guard borrows its `Var` read-only: while it lives, the `Var` cannot be assigned, moved or dropped. A guard has a `drop`, so its destruction is a use (`Spec12.2.3`).
 - A pointer obtained through a guard borrows the guard and cannot outlive it.
-- A guard cannot be alive across an `await` (`Spec27.3.6`).
+- A guard that is a temporary (`v.Borrow().n`) ends with its statement (`Spec12.2.3`): `return v.Borrow().n` leaves `v` free. Keep the guard in a variable to use a pointer or a view it gives in later statements, or to loop over what it guards.
+- A guard cannot be alive across an `await` (`Spec27.3.6`), a temporary one included: `await f(v.Borrow().n)` is an error; read the value in a statement before.
 
 ### 1.5 Library Types Known to the Language
 
