@@ -57,7 +57,7 @@ C 的回调接口几乎都是"函数指针加一个 `void*`"。`void*` 这一侧
 |---|---|---|
 | `unsafe.Of(&x)`（已有） | 借用换成裸指针，所有权不动 | 安全 |
 | `unsafe.Leak(move b)`，`b` 是 `Box[T]` | 交出 `Box`，得到 `unsafe.Ptr[T]`；对象不再自动释放 | 安全（泄漏不是内存错误） |
-| `unsafe.Adopt[T](p)` | 把 `unsafe.Ptr[T]` 重新变成 `Box[T]`，之后照常自动释放 | 不安全：担保 `p` 来自 `Leak`，并且只接管一次 |
+| `unsafe.Adopt[T](p)`，或 `unsafe.Adopt(p)` | 把 `unsafe.Ptr[T]` 重新变成 `Box[T]`，之后照常自动释放 | 不安全：担保 `p` 来自 `Leak`，并且只接管一次 |
 
 回调里把 `void*` 换回来：`unsafe.Cast[T](p)` 得到 `unsafe.Ptr[T]`，再转成借用（`Spec28.2.2`）。
 

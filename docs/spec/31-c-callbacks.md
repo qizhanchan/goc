@@ -57,7 +57,7 @@ C callback interfaces are almost always "a function pointer plus a `void*`." The
 |---|---|---|
 | `unsafe.Of(&x)` (existing) | Converts borrow to raw pointer; ownership unchanged | Safe |
 | `unsafe.Leak(move b)`, where `b` is `Box[T]` | Gives up `Box`, returns `unsafe.Ptr[T]`; object is no longer automatically freed | Safe (leaks are not memory errors) |
-| `unsafe.Adopt[T](p)` | Turns `unsafe.Ptr[T]` back into `Box[T]`, automatically freed thereafter | Unsafe: guarantees `p` came from `Leak` and is adopted only once |
+| `unsafe.Adopt[T](p)`, or `unsafe.Adopt(p)` | Turns `unsafe.Ptr[T]` back into `Box[T]`, automatically freed thereafter | Unsafe: guarantees `p` came from `Leak` and is adopted only once |
 
 Inside the callback, convert `void*` back: `unsafe.Cast[T](p)` yields `unsafe.Ptr[T]`, then convert to a borrow (`Spec28.2.2`).
 
