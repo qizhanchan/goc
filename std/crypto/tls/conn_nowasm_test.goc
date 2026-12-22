@@ -1,0 +1,361 @@
+//goc:build !wasm
+
+// Copyright 2010 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tls
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"net"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"thread"
+	"time"
+)
+
+// goc: Go's TestCertificateSelection and the BuildNameToCertificate half of
+// TestBrokenCertificateSkipped are not here (there is no NameToCertificate),
+// nor TestHairpinInClose (the transport cannot refer back to the Conn that
+// owns it, and a Conn has no lock to deadlock on).
+
+// tlsTCPPipe returns the two ends of a loopback TCP connection (Go's
+// localPipe). Unlike [net.Pipe], what is written is buffered.
+func tlsTCPPipe(t *testing.T) (net.Conn, net.Conn) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := net.Dial("tcp", l.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	a.SetDeadline(time.Now().Add(20 * time.Second))
+	b.SetDeadline(time.Now().Add(20 * time.Second))
+	return a, b
+}
+
+func TestRoundUp(t *testing.T) {
+	if roundUp(0, 16) != 0 ||
+		roundUp(1, 16) != 16 ||
+		roundUp(15, 16) != 16 ||
+		roundUp(16, 16) != 16 ||
+		roundUp(17, 16) != 32 {
+		t.Error("roundUp broken")
+	}
+}
+
+type paddingTest struct {
+	in          string
+	good        bool
+	expectedLen int
+}
+
+func TestRemovePadding(t *testing.T) {
+	padding255Bad := "\x00" + strings.Repeat("\xff", 255)
+	padding255Good := strings.Repeat("\xff", 256)
+	paddingTests := Vec[paddingTest]{
+		{"\x01\x02\x03\x04\x00", true, 4},
+		{"\x01\x02\x03\x04\x00\x01", false, 0},
+		{"\x01\x02\x03\x04\x63\x63", false, 0},
+		{"\x01\x02\x03\x04\x01\x01", true, 4},
+		{"\x01\x02\x03\x02\x02\x02", true, 3},
+		{"\x01\x02\x03\x03\x03\x03", true, 2},
+		{"\x01\x02\x03\x04\x03\x03", false, 0},
+		{"\x01\x04\x04\x04\x04\x04", true, 1},
+		{"\x05\x05\x05\x05\x05\x05", true, 0},
+		{"\x06\x06\x06\x06\x06\x06", false, 0},
+		{padding255Bad, false, 0},
+		{padding255Good, true, 0},
+	}
+	for i, test := range paddingTests {
+		in := []const byte(test.in)
+		paddingLen, good := extractPadding(in)
+		expectedGood := byte(255)
+		if !test.good {
+			expectedGood = 0
+		}
+		if good != expectedGood {
+			t.Errorf("#%d: wrong validity, want:%d got:%d", i, expectedGood, good)
+		}
+		if good == 255 && len(in)-paddingLen != test.expectedLen {
+			t.Errorf("#%d: got %d, want %d", i, len(in)-paddingLen, test.expectedLen)
+		}
+	}
+}
+
+// TestBrokenCertificateSkipped checks that a Certificate in Config.Certificates
+// whose leaf doesn't parse as X.509 doesn't prevent the next, valid certificate
+// from being selected (by the SupportsCertificate-based selection).
+func TestBrokenCertificateSkipped(t *testing.T) {
+	t.Run("SupportsCertificate", func(t *testing.T) {
+		brokenCert := Certificate{Certificate: Vec[Vec[byte]]{cloneBytes([]const byte("not a valid X.509 certificate"))}}
+		serverConfig := testConfigServer()
+		serverConfig.Certificates = Vec[Certificate]{move brokenCert, testECDSAP256Cert()}
+		clientConfig := testConfigClient()
+		_, cs, err := testHandshake(t, move clientConfig, move serverConfig)
+		if err != nil {
+			t.Fatalf("handshake failed: %v", err)
+		}
+		want := testECDSAP256Cert()
+		leaf := want.Leaf ?? panic("no leaf")
+		if !cs.PeerCertificates[0].Get().Equal(leaf.Get()) {
+			t.Fatalf("handshake succeeded but wrong certificate was used")
+		}
+	})
+}
+
+// Run with multiple crypto configs to test the logic for computing TLS record overheads.
+func runDynamicRecordSizingTest(t *testing.T, move serverConfig Config) {
+	a, b := tlsTCPPipe(t)
+	var clientConn ?net.Conn = move a
+	var serverConn ?net.Conn = move b
+
+	serverConfig.DynamicRecordSizingDisabled = false
+
+	clientConfig := testConfigClient()
+	clientConfig.MinVersion = serverConfig.MinVersion
+	clientConfig.MaxVersion = serverConfig.MaxVersion
+	clientConfig.CipherSuites = slices.Clone(serverConfig.CipherSuites[:])
+
+	serverRef := sync.NewRef(move serverConfig)
+	clientRef := sync.NewRef(move clientConfig)
+
+	// The server writes once the client's handshake is done, so that the
+	// client has not read any of the data when it starts to read records.
+	var handshakeDone sync.WaitGroup
+	handshakeDone.Add(1)
+
+	// The client performs a TLS handshake and then reads TLS records until
+	// EOF, noting all the record sizes.
+	var recordSizes Vec[int]
+	complete := false
+
+	problem := ""
+	thread.Both(func() {
+		tlsConn := Client(taken(&clientConn), clientRef)
+		if err := tlsConn.Handshake(); err != nil {
+			problem = fmt.Sprintf("Error from client handshake: %v", err)
+			handshakeDone.Done()
+			return
+		}
+		handshakeDone.Done()
+
+		var recordHeader [recordHeaderLen]byte
+		var record Vec[byte]
+
+		for {
+			n, err := io.ReadFull(tlsConn.NetConn(), recordHeader[:])
+			if err == io.EOF {
+				break
+			}
+			if err != nil || n != len(recordHeader) {
+				problem = fmt.Sprintf("io.ReadFull = %d, %v", n, err)
+				return
+			}
+
+			length := int(recordHeader[3])<<8 | int(recordHeader[4])
+			if len(record) < length {
+				record = make(Vec[byte], length)
+			}
+
+			n, err = io.ReadFull(tlsConn.NetConn(), record[:length])
+			if err != nil || n != length {
+				problem = fmt.Sprintf("io.ReadFull = %d, %v", n, err)
+				return
+			}
+
+			recordSizes = append(recordSizes, recordHeaderLen+length)
+		}
+		complete = true
+	}, func() {
+		tlsConn := Server(taken(&serverConn), serverRef)
+		if err := tlsConn.Handshake(); err != nil {
+			t.Errorf("Error from server handshake: %s", err)
+			tlsConn.Close()
+			return
+		}
+		handshakeDone.Wait()
+
+		// The server writes these plaintexts in order.
+		plaintext := bytes.Repeat([]const byte("x"), recordSizeBoostThreshold)
+		ys := bytes.Repeat([]const byte("y"), maxPlaintext*2)
+		zs := bytes.Repeat([]const byte("z"), maxPlaintext)
+		plaintext = append(plaintext, ys...)
+		plaintext = append(plaintext, zs...)
+
+		if _, err := tlsConn.Write(plaintext[:]); err != nil {
+			t.Errorf("Error from server write: %s", err)
+		}
+		if err := tlsConn.Close(); err != nil {
+			t.Errorf("Error from server close: %s", err)
+		}
+	})
+	if problem != "" {
+		t.Error(problem)
+	}
+
+	if t.Failed() || !complete {
+		t.Fatalf("Client encountered an error")
+	}
+
+	// Drop the size of the second to last record, which is likely to be
+	// truncated, and the last record, which is a close_notify alert.
+	recordSizes.Truncate(len(recordSizes) - 2)
+
+	// recordSizes should contain a series of records smaller than
+	// tcpMSSEstimate followed by some larger than maxPlaintext.
+	seenLargeRecord := false
+	for i, size := range recordSizes {
+		if !seenLargeRecord {
+			if size > (i+1)*tcpMSSEstimate {
+				t.Fatalf("Record #%d has size %d, which is too large too soon", i, size)
+			}
+			if size >= maxPlaintext {
+				seenLargeRecord = true
+			}
+		} else if size <= maxPlaintext {
+			t.Fatalf("Record #%d has size %d but should be full sized", i, size)
+		}
+	}
+
+	if !seenLargeRecord {
+		t.Fatalf("No large records observed")
+	}
+}
+
+func TestDynamicRecordSizingWithStreamCipher(t *testing.T) {
+	config := testConfigServer()
+	config.MaxVersion = VersionTLS12
+	config.CipherSuites = Vec[uint16]{TLS_RSA_WITH_RC4_128_SHA}
+	runDynamicRecordSizingTest(t, move config)
+}
+
+func TestDynamicRecordSizingWithCBC(t *testing.T) {
+	config := testConfigServer()
+	config.MaxVersion = VersionTLS12
+	config.CipherSuites = Vec[uint16]{TLS_RSA_WITH_AES_256_CBC_SHA}
+	runDynamicRecordSizingTest(t, move config)
+}
+
+func TestDynamicRecordSizingWithAEAD(t *testing.T) {
+	config := testConfigServer()
+	config.MaxVersion = VersionTLS12
+	config.CipherSuites = Vec[uint16]{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}
+	runDynamicRecordSizingTest(t, move config)
+}
+
+func TestDynamicRecordSizingWithTLSv13(t *testing.T) {
+	config := testConfigServer()
+	runDynamicRecordSizingTest(t, move config)
+}
+
+func TestRecordBadVersionTLS13(t *testing.T) {
+	a, b := tlsTCPPipe(t)
+	var client ?net.Conn = move a
+	var server ?net.Conn = move b
+
+	clientConfig := testConfigClient()
+	clientConfig.MinVersion, clientConfig.MaxVersion = VersionTLS13, VersionTLS13
+	serverConfig := testConfigServer()
+	serverConfig.MinVersion, serverConfig.MaxVersion = VersionTLS13, VersionTLS13
+	clientRef := sync.NewRef(move clientConfig)
+	serverRef := sync.NewRef(move serverConfig)
+
+	problem := ""
+	thread.Both(func() {
+		tlsConn := Client(taken(&client), clientRef)
+		if err := tlsConn.Handshake(); err != nil {
+			problem = fmt.Sprintf("Error from client handshake: %v", err)
+			return
+		}
+		tlsConn.e.vers = 0x1111
+		tlsConn.Write([]const byte{1})
+		// Wait for the server to be done with the connection.
+		var buf [1]byte
+		tlsConn.Read(buf[:])
+	}, func() {
+		tlsConn := Server(taken(&server), serverRef)
+		if err := tlsConn.Handshake(); err != nil {
+			t.Errorf("Error from client handshake: %v", err)
+			tlsConn.Close()
+			return
+		}
+
+		expectedErr := "tls: received record with version 1111 when expecting version 303"
+
+		var buf [10]byte
+		_, err := tlsConn.Read(buf[:])
+		if err == nil || err.Error() != expectedErr {
+			t.Errorf("unexpected error: got %v, want %q", err, expectedErr)
+		}
+		tlsConn.Close()
+	})
+	if problem != "" {
+		t.Error(problem)
+	}
+}
+
+// TestKeyUpdateSpamPostHandshakeTLS13 tests that TLS 1.3 KeyUpdate messages do
+// not count as a state-advancing message after a handshake has been completed.
+func TestKeyUpdateSpamPostHandshakeTLS13(t *testing.T) {
+	a, b := tlsTCPPipe(t)
+	var client ?net.Conn = move a
+	var server ?net.Conn = move b
+	clientRef := sync.NewRef(testConfigClient())
+	serverRef := sync.NewRef(testConfigServer())
+
+	problem := ""
+	thread.Both(func() {
+		c := Client(taken(&client), clientRef)
+		if err := c.Handshake(); err != nil {
+			problem = err.Error()
+			return
+		}
+		update := keyUpdateMsg{}
+		ku, err := update.marshal()
+		if err != nil {
+			problem = err.Error()
+			return
+		}
+		cs := cipherSuiteTLS13ByID(c.e.cipherSuite) ?? panic("not a TLS 1.3 cipher suite")
+		for i := 0; i <= maxUselessRecords; i++ {
+			c.e.writeRecord(recordTypeHandshake, ku[:])
+			next := cs.nextTrafficSecret(c.e.out.trafficSecret[:])
+			c.e.setWriteTrafficSecret(cs, move next)
+			if err := c.flush(); err != nil {
+				problem = err.Error()
+				return
+			}
+		}
+		// Wait for the server to be done with the connection.
+		var buf [1]byte
+		c.Read(buf[:])
+	}, func() {
+		s := Server(taken(&server), serverRef)
+		if err := s.Handshake(); err != nil {
+			t.Error(err)
+			s.Close()
+			return
+		}
+		expectedErr := "tls: too many non-advancing records"
+		var buf [1]byte
+		if _, err := s.Read(buf[:]); err == nil || err.Error() != expectedErr {
+			t.Errorf("unexpected error: got %v, want %q", err, expectedErr)
+		}
+		s.Close()
+	})
+	if problem != "" {
+		t.Error(problem)
+	}
+}

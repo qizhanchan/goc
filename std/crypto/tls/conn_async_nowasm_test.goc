@@ -1,0 +1,802 @@
+//goc:build !wasm
+
+// Tests of AsyncConn (goc only): a client and a server, mostly both on one
+// executor, over loopback TCP.
+
+package tls
+
+import (
+	"bytes"
+	"context"
+	"crypto/x509"
+	"errors"
+	"eventloop"
+	"exec"
+	"future"
+	"io"
+	"net"
+	"net/netip"
+	"sync"
+	"testing"
+	"thread"
+	"time"
+)
+
+func newExecutor(t *testing.T) exec.Rt {
+	rt, err := exec.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rt
+}
+
+func listenAsync(t *testing.T, rt exec.Rt) exec.Listener {
+	l, err := rt.ListenTCP(netip.MustParseAddrPort("127.0.0.1:0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+type asyncPair struct {
+	client, server AsyncConn
+}
+
+// connectAsync returns the two ends of a connection, before their handshake.
+async func connectAsync(rt exec.Rt, l *exec.Listener, clientConfig, serverConfig sync.Ref[Config]) (asyncPair, error) {
+	c, err := await rt.Dial(l.Addr())
+	if err != nil {
+		return _, err
+	}
+	s, err := await l.Accept()
+	if err != nil {
+		return _, err
+	}
+	return asyncPair{client: AsyncClient(move c, clientConfig), server: AsyncServer(move s, serverConfig)}, nil
+}
+
+// handshakeAsync runs both handshakes and returns their errors.
+async func handshakeAsync(p *const asyncPair) (error, error) {
+	clientErr, serverErr := await future.Join[error, error](async func() error {
+		return await p.client.Handshake()
+	}, async func() error {
+		return await p.server.Handshake()
+	})
+	return clientErr, serverErr
+}
+
+// updateKeys sends a TLS 1.3 KeyUpdate, which nothing public does, and changes
+// the sending key; with request set the peer is asked to change its own.
+async func updateKeys(c *const AsyncConn, request bool) error {
+	var err error
+	c.st.With(func(s *asyncState) {
+		suite := cipherSuiteTLS13ByID(s.e.cipherSuite) ?? panic("not a TLS 1.3 cipher suite")
+		msg := keyUpdateMsg{updateRequested: request}
+		err = s.e.writeHandshake(&msg, nil)
+		if err == nil {
+			next := suite.nextTrafficSecret(s.e.out.trafficSecret[:])
+			s.e.setWriteTrafficSecret(suite, move next)
+		}
+	})
+	if err != nil {
+		return err
+	}
+	return await c.flush()
+}
+
+// trafficSecrets returns the sending and the receiving traffic secret.
+func trafficSecrets(c *const AsyncConn) (Vec[byte], Vec[byte]) {
+	out, in := Vec[byte]{}, Vec[byte]{}
+	c.st.WithRO(func(s *const asyncState) {
+		out = cloneBytes(s.e.out.trafficSecret[:])
+		in = cloneBytes(s.e.in.trafficSecret[:])
+	})
+	return move out, move in
+}
+
+func patternByte(i int) byte { return byte(i*7 + i>>11) }
+
+const (
+	echoTotal = 4 << 20
+	echoChunk = 64 << 10
+)
+
+// echoUntilEOF sends back what it reads, and returns the error that ended the
+// reading. With updates set it changes keys now and then.
+async func echoUntilEOF(c *const AsyncConn, updates bool) error {
+	var buf [5000]byte
+	reads := 0
+	for {
+		n, err := await c.Read(buf[:])
+		if err != nil {
+			return err
+		}
+		if werr := await c.WriteAll(buf[:n]); werr != nil {
+			return werr
+		}
+		reads++
+		if updates && reads%40 == 0 {
+			if uerr := await updateKeys(c, reads%80 == 0); uerr != nil {
+				return uerr
+			}
+		}
+	}
+}
+
+// readPattern reads total bytes of the pattern from c.
+async func readPattern(c *const AsyncConn, total int) error {
+	buf := make(Vec[byte], 10000)
+	got := 0
+	for got < total {
+		n, err := await c.Read(buf[:])
+		if err != nil {
+			return err
+		}
+		for i := range n {
+			if buf[i] != patternByte(got+i) {
+				return errors.New("bad data")
+			}
+		}
+		got += n
+	}
+	if got != total {
+		return errors.New("too much data")
+	}
+	return nil
+}
+
+async func writePattern(c *const AsyncConn, total int, updates bool) error {
+	buf := make(Vec[byte], echoChunk)
+	for off := 0; off < total; off += len(buf) {
+		n := min(len(buf), total-off)
+		for i := range n {
+			buf[i] = patternByte(off + i)
+		}
+		if err := await c.WriteAll(buf[:n]); err != nil {
+			return err
+		}
+		if updates && off/echoChunk%4 == 1 {
+			if err := await updateKeys(c, true); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func testAsyncEcho(t *testing.T, version uint16, updates bool) {
+	rt := newExecutor(t)
+	l := listenAsync(t, rt)
+	clientConfig := testConfigClient()
+	clientConfig.MaxVersion = version
+	clientRef := sync.NewRef(move clientConfig)
+	serverRef := sync.NewRef(testConfigServer())
+
+	ran := false
+	rt.Block(async func() {
+		p, err := await connectAsync(rt, &l, clientRef, serverRef)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if cerr, serr := await handshakeAsync(&p); cerr != nil || serr != nil {
+			t.Errorf("handshake: client %v, server %v", cerr, serr)
+			return
+		}
+		state := p.client.ConnectionState()
+		if state.Version != version {
+			t.Errorf("version = %s, want %s", VersionName(state.Version), VersionName(version))
+		}
+		out0, in0 := Vec[byte]{}, Vec[byte]{}
+		if updates {
+			out0, in0 = trafficSecrets(&p.client)
+		}
+
+		_, _ = await future.Join[error, error](async func() error {
+			// The server: echo until the client closes its side, then close.
+			if err := await echoUntilEOF(&p.server, updates); err != io.EOF {
+				t.Errorf("server: %v, want EOF", err)
+			}
+			if err := await p.server.Shutdown(); err != nil {
+				t.Errorf("server Shutdown: %v", err)
+			}
+			return nil
+		}, async func() error {
+			// The client: one task reads while another writes.
+			_, _ = await future.Join[error, error](async func() error {
+				if err := await readPattern(&p.client, echoTotal); err != nil {
+					t.Errorf("client read: %v", err)
+				}
+				if err := await p.client.CloseWrite(); err != nil {
+					t.Errorf("client CloseWrite: %v", err)
+				}
+				var buf [10]byte
+				if n, err := await p.client.Read(buf[:]); n != 0 || err != io.EOF {
+					t.Errorf("client Read after all data = %d, %v; want 0, EOF", n, err)
+				}
+				return nil
+			}, async func() error {
+				if err := await writePattern(&p.client, echoTotal, updates); err != nil {
+					t.Errorf("client write: %v", err)
+				}
+				return nil
+			})
+			return nil
+		})
+
+		if updates {
+			out1, in1 := trafficSecrets(&p.client)
+			if bytes.Equal(out0[:], out1[:]) || bytes.Equal(in0[:], in1[:]) {
+				t.Error("the traffic secrets were not updated")
+			}
+			serverOut, serverIn := trafficSecrets(&p.server)
+			if !bytes.Equal(out1[:], serverIn[:]) || !bytes.Equal(in1[:], serverOut[:]) {
+				t.Error("the two ends disagree about the traffic secrets")
+			}
+		}
+		ran = true
+	})
+	if !ran && !t.Failed() {
+		t.Error("the test did not finish")
+	}
+}
+
+func TestAsyncEcho(t *testing.T) {
+	t.Run("TLSv12", func(t *testing.T) { testAsyncEcho(t, VersionTLS12, false) })
+	t.Run("TLSv13", func(t *testing.T) { testAsyncEcho(t, VersionTLS13, false) })
+}
+
+func TestAsyncKeyUpdate(t *testing.T) { testAsyncEcho(t, VersionTLS13, true) }
+
+func TestAsyncVerificationFailure(t *testing.T) {
+	for _, version := range []uint16{VersionTLS12, VersionTLS13} {
+		rt := newExecutor(t)
+		l := listenAsync(t, rt)
+		clientConfig := testConfigClient()
+		clientConfig.MaxVersion = version
+		clientConfig.ServerName = "wrong.example"
+		clientRef := sync.NewRef(move clientConfig)
+		serverRef := sync.NewRef(testConfigServer())
+
+		rt.Block(async func() {
+			p, err := await connectAsync(rt, &l, clientRef, serverRef)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			cerr, serr := await handshakeAsync(&p)
+			verr := errors.As[CertificateVerificationError](cerr)
+			if verr == nil {
+				t.Errorf("%s client error = %v, want a CertificateVerificationError", VersionName(version), cerr)
+			} else if len(verr.UnverifiedCertificates) != 1 ||
+				errors.As[x509.HostnameError](verr.Err) == nil {
+				t.Errorf("%s client error = %v, want a HostnameError with one certificate", VersionName(version), cerr)
+			}
+			remote := errors.As[net.OpError](serr)
+			if remote == nil || remote.Op != "remote error" {
+				t.Errorf("%s server error = %v, want a remote alert", VersionName(version), serr)
+			} else if a := errors.As[alert](serr); a == nil || *a != alertBadCertificate {
+				t.Errorf("%s server error = %v, want bad certificate", VersionName(version), serr)
+			}
+			// The connection stays broken.
+			var buf [10]byte
+			if _, err := await p.client.Read(buf[:]); errors.As[CertificateVerificationError](err) == nil {
+				t.Errorf("%s client Read = %v, want the handshake's error", VersionName(version), err)
+			}
+			if _, err := await p.client.Write([]const byte("secret")); err == nil {
+				t.Errorf("%s client Write succeeded after a failed verification", VersionName(version))
+			}
+		})
+	}
+}
+
+// A server that accepts a connection and never answers.
+func testAsyncHandshakeContext(t *testing.T, fromThread bool) {
+	rt := newExecutor(t)
+	l := listenAsync(t, rt)
+	clientRef := sync.NewRef(testConfigClient())
+
+	var want error = context.DeadlineExceeded
+	if fromThread {
+		want = context.Canceled
+	}
+
+	rt.Block(async func() {
+		c, err := await rt.Dial(l.Addr())
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		silent, err := await l.Accept()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		client := AsyncClient(move c, clientRef)
+
+		start := time.Now()
+		var herr error
+		if fromThread {
+			ctx, cancel := context.WithCancel(context.Background())
+			thread.Go(Box(move func() {
+				time.Sleep(50 * time.Millisecond)
+				cancel()
+			}))
+			herr = await client.HandshakeContext(ctx)
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			herr = await client.HandshakeContext(ctx)
+			cancel()
+		}
+		if herr != want {
+			t.Errorf("HandshakeContext = %v, want %v", herr, want)
+		}
+		if d := time.Since(start); d < 40*time.Millisecond || d > 5*time.Second {
+			t.Errorf("HandshakeContext took %v", d)
+		}
+		if err := await client.Handshake(); err == nil {
+			t.Error("Handshake succeeded after it was given up")
+		}
+		var buf [10]byte
+		if _, err := await client.Read(buf[:]); err == nil {
+			t.Error("Read succeeded after the handshake was given up")
+		}
+		// The connection was closed: the server reads the ClientHello and then
+		// the end of the stream.
+		var in [4096]byte
+		for {
+			n, err := await silent.Read(in[:])
+			if n == 0 || err != nil {
+				break
+			}
+		}
+	})
+}
+
+func TestAsyncHandshakeDeadline(t *testing.T) { testAsyncHandshakeContext(t, false) }
+
+func TestAsyncHandshakeCancelFromThread(t *testing.T) { testAsyncHandshakeContext(t, true) }
+
+async func gaveUp(rt exec.Rt, d time.Duration) int {
+	await rt.Sleep(d)
+	return -1
+}
+
+func TestAsyncHandshakeDropped(t *testing.T) {
+	rt := newExecutor(t)
+	l := listenAsync(t, rt)
+	clientRef := sync.NewRef(testConfigClient())
+	rt.Block(async func() {
+		c, err := await rt.Dial(l.Addr())
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		silent, err := await l.Accept()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		client := AsyncClient(move c, clientRef)
+		r := await future.Race[int](async func() int {
+			_ = await client.Handshake()
+			return 0
+		}, async func() int {
+			return await gaveUp(rt, 20*time.Millisecond)
+		})
+		if r != -1 {
+			t.Error("the handshake ended against a server that says nothing")
+		}
+		var buf [10]byte
+		if _, err := await client.Read(buf[:]); err != errInterrupted {
+			t.Errorf("Read after a dropped handshake = %v, want errInterrupted", err)
+		}
+		if err := client.Close(); err != net.ErrClosed {
+			t.Errorf("Close after a dropped handshake = %v, want net.ErrClosed", err)
+		}
+		// The server reads the ClientHello and then the end of the stream.
+		var in [4096]byte
+		for {
+			n, err := await silent.Read(in[:])
+			if n == 0 || err != nil {
+				break
+			}
+		}
+	})
+}
+
+// sealed returns data as the records that c would send, and keeps them from
+// being sent, so that a test can send them in pieces.
+func sealed(c *const AsyncConn, data []const byte) Vec[byte] {
+	out := Vec[byte]{}
+	c.st.With(func(s *asyncState) {
+		for off := 0; off < len(data); {
+			n, err := s.e.write(data[off:])
+			if err != nil {
+				panic(err.Error())
+			}
+			off += n
+		}
+		out = cloneBytes(s.e.sendBuf[:])
+		s.e.sendBuf.Clear()
+	})
+	return move out
+}
+
+func TestAsyncReadGivenUp(t *testing.T) {
+	for _, version := range []uint16{VersionTLS12, VersionTLS13} {
+		rt := newExecutor(t)
+		l := listenAsync(t, rt)
+		clientConfig := testConfigClient()
+		clientConfig.MaxVersion = version
+		clientRef := sync.NewRef(move clientConfig)
+		serverRef := sync.NewRef(testConfigServer())
+
+		const rounds, size = 8, 3000
+		rt.Block(async func() {
+			p, err := await connectAsync(rt, &l, clientRef, serverRef)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if cerr, serr := await handshakeAsync(&p); cerr != nil || serr != nil {
+				t.Errorf("handshake: client %v, server %v", cerr, serr)
+				return
+			}
+			givenUp := 0
+			_, _ = await future.Join[error, error](async func() error {
+				// Records that arrive in three pieces, with pauses.
+				data := make(Vec[byte], size)
+				for r := range rounds {
+					for i := range data {
+						data[i] = patternByte(r*size + i)
+					}
+					records := sealed(&p.server, data[:])
+					third := len(records) / 3
+					conn := p.server.NetConn()
+					await rt.Sleep(10 * time.Millisecond)
+					_ = await conn.WriteAll(records[:3])
+					await rt.Sleep(10 * time.Millisecond)
+					_ = await conn.WriteAll(records[3:third])
+					await rt.Sleep(10 * time.Millisecond)
+					_ = await conn.WriteAll(records[third:])
+				}
+				return nil
+			}, async func() error {
+				got := 0
+				buf := make(Vec[byte], 700)
+				for got < rounds*size {
+					var rerr error
+					n := await future.Race[int](async func() int {
+						m, err := await p.client.Read(buf[:])
+						rerr = err
+						return m
+					}, async func() int {
+						return await gaveUp(rt, 3*time.Millisecond)
+					})
+					if n < 0 {
+						givenUp++
+						continue
+					}
+					if rerr != nil {
+						t.Errorf("%s Read: %v", VersionName(version), rerr)
+						return nil
+					}
+					for i := range n {
+						if buf[i] != patternByte(got+i) {
+							t.Errorf("%s bad data at %d", VersionName(version), got+i)
+							return nil
+						}
+					}
+					got += n
+				}
+				return nil
+			})
+			if givenUp < rounds {
+				t.Errorf("%s: only %d reads were given up", VersionName(version), givenUp)
+			}
+		})
+	}
+}
+
+func TestAsyncCloseWakesReader(t *testing.T) {
+	rt := newExecutor(t)
+	l := listenAsync(t, rt)
+	clientRef := sync.NewRef(testConfigClient())
+	serverRef := sync.NewRef(testConfigServer())
+	rt.Block(async func() {
+		p, err := await connectAsync(rt, &l, clientRef, serverRef)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if cerr, serr := await handshakeAsync(&p); cerr != nil || serr != nil {
+			t.Errorf("handshake: client %v, server %v", cerr, serr)
+			return
+		}
+		woke := sync.NewMutex[bool](false)
+		_, _ = await future.Join[error, error](async func() error {
+			var buf [10]byte
+			n, err := await p.client.Read(buf[:])
+			if n != 0 || err != net.ErrClosed {
+				t.Errorf("Read = %d, %v; want 0, net.ErrClosed", n, err)
+			}
+			woke.With(func(w *bool) { *w = true })
+			return nil
+		}, async func() error {
+			await rt.Sleep(30 * time.Millisecond)
+			if woke.Get() {
+				t.Error("Read returned before Close")
+			}
+			if err := p.client.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			return nil
+		})
+		if err := p.client.Close(); err != net.ErrClosed {
+			t.Errorf("second Close = %v, want net.ErrClosed", err)
+		}
+		var buf [10]byte
+		if _, err := await p.client.Read(buf[:]); err != net.ErrClosed {
+			t.Errorf("Read after Close = %v, want net.ErrClosed", err)
+		}
+		if _, err := await p.client.Write(buf[:]); err != net.ErrClosed {
+			t.Errorf("Write after Close = %v, want net.ErrClosed", err)
+		}
+		// Close sent closeNotify.
+		if n, err := await p.server.Read(buf[:]); n != 0 || err != io.EOF {
+			t.Errorf("server Read = %d, %v; want 0, EOF", n, err)
+		}
+	})
+}
+
+// The ways a connection ends, as the peer sees them.
+const (
+	endShutdown      = iota // closeNotify
+	endCutBetween           // the TCP connection is cut between records
+	endCutInARecord         // and in the middle of one
+)
+
+func testAsyncEnd(t *testing.T, version uint16, how int, want error) {
+	rt := newExecutor(t)
+	l := listenAsync(t, rt)
+	clientConfig := testConfigClient()
+	clientConfig.MaxVersion = version
+	clientRef := sync.NewRef(move clientConfig)
+	serverRef := sync.NewRef(testConfigServer())
+	rt.Block(async func() {
+		p, err := await connectAsync(rt, &l, clientRef, serverRef)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if cerr, serr := await handshakeAsync(&p); cerr != nil || serr != nil {
+			t.Errorf("handshake: client %v, server %v", cerr, serr)
+			return
+		}
+		if err := await p.server.WriteAll([]const byte("data")); err != nil {
+			t.Error(err)
+		}
+		switch how {
+		case endShutdown:
+			if err := await p.server.Shutdown(); err != nil {
+				t.Errorf("Shutdown: %v", err)
+			}
+		case endCutBetween:
+			eventloop.ShutdownFd(p.server.Fd())
+		case endCutInARecord:
+			records := sealed(&p.server, []const byte("this never arrives whole"))
+			_ = await p.server.NetConn().WriteAll(records[:len(records)-1])
+			eventloop.ShutdownFd(p.server.Fd())
+		}
+		got := Vec[byte]{}
+		var buf [100]byte
+		for {
+			n, err := await p.client.Read(buf[:])
+			got = append(got, buf[:n]...)
+			if err != nil {
+				if err != want {
+					t.Errorf("%s end %d: Read = %v, want %v", VersionName(version), how, err, want)
+				}
+				break
+			}
+		}
+		if string(got[:]) != "data" {
+			t.Errorf("%s end %d: read %q, want %q", VersionName(version), how, string(got[:]), "data")
+		}
+	})
+}
+
+func TestAsyncEndOfStream(t *testing.T) {
+	for _, version := range []uint16{VersionTLS12, VersionTLS13} {
+		testAsyncEnd(t, version, endShutdown, io.EOF)
+		// As in Go, the end of the TCP stream between two records is taken
+		// for the end of the data, without a closeNotify too.
+		testAsyncEnd(t, version, endCutBetween, io.EOF)
+		testAsyncEnd(t, version, endCutInARecord, io.ErrUnexpectedEOF)
+	}
+}
+
+func TestAsyncRenegotiationRefused(t *testing.T) {
+	rt := newExecutor(t)
+	l := listenAsync(t, rt)
+	clientConfig := testConfigClient()
+	clientConfig.MaxVersion = VersionTLS12
+	clientRef := sync.NewRef(move clientConfig)
+	serverRef := sync.NewRef(testConfigServer())
+	rt.Block(async func() {
+		p, err := await connectAsync(rt, &l, clientRef, serverRef)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if cerr, serr := await handshakeAsync(&p); cerr != nil || serr != nil {
+			t.Errorf("handshake: client %v, server %v", cerr, serr)
+			return
+		}
+		// A HelloRequest, which this package's server never sends.
+		p.server.st.With(func(s *asyncState) {
+			msg := helloRequestMsg{}
+			if err := s.e.writeHandshake(&msg, nil); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := await p.server.flush(); err != nil {
+			t.Error(err)
+		}
+		var buf [100]byte
+		_, err = await p.client.Read(buf[:])
+		if a := errors.As[alert](err); a == nil || *a != alertNoRenegotiation {
+			t.Errorf("client Read = %v, want no renegotiation", err)
+		}
+		if _, err := await p.client.Write([]const byte("x")); err == nil {
+			t.Error("client Write succeeded after a refused renegotiation")
+		}
+		p.client.Close()
+		// The alert is a warning, which the server drops; no ClientHello
+		// follows it, only the end.
+		n, err := await p.server.Read(buf[:])
+		if n != 0 || err != io.EOF {
+			t.Errorf("server Read = %d, %v; want 0, EOF", n, err)
+		}
+	})
+}
+
+// blockingEcho is the server of a blocking Conn: it sends back what it reads.
+func blockingEcho(l *Listener) error {
+	conn, err := l.Accept()
+	if err != nil {
+		return err
+	}
+	var buf [8000]byte
+	for {
+		n, err := conn.Read(buf[:])
+		if n > 0 {
+			if _, werr := conn.Write(buf[:n]); werr != nil {
+				return werr
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return conn.Close()
+}
+
+// An AsyncConn client with a Conn server on another thread.
+func TestAsyncClientBlockingServer(t *testing.T) {
+	for _, version := range []uint16{VersionTLS12, VersionTLS13} {
+		listener, err := Listen("tcp", "127.0.0.1:0", sync.NewRef(testConfigServer()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := netip.MustParseAddrPort(listener.Addr())
+		clientConfig := testConfigClient()
+		clientConfig.MaxVersion = version
+		clientRef := sync.NewRef(move clientConfig)
+
+		var serverErr error
+		rt := newExecutor(t)
+		thread.Both(func() {
+			serverErr = blockingEcho(&listener)
+		}, func() {
+			rt.Block(async func() {
+				c, err := await rt.Dial(addr)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				client := AsyncClient(move c, clientRef)
+				const total = 1 << 20
+				_, _ = await future.Join[error, error](async func() error {
+					if err := await readPattern(&client, total); err != nil {
+						t.Errorf("client read: %v", err)
+					}
+					return nil
+				}, async func() error {
+					if err := await writePattern(&client, total, false); err != nil {
+						t.Errorf("client write: %v", err)
+					}
+					return nil
+				})
+				if err := await client.CloseWrite(); err != nil {
+					t.Errorf("CloseWrite: %v", err)
+				}
+				var buf [10]byte
+				if n, err := await client.Read(buf[:]); n != 0 || err != io.EOF {
+					t.Errorf("Read at the end = %d, %v; want 0, EOF", n, err)
+				}
+			})
+		})
+		if serverErr != nil {
+			t.Errorf("%s server: %v", VersionName(version), serverErr)
+		}
+		listener.Close()
+	}
+}
+
+// blockingClient writes and reads back the pattern over a blocking Conn.
+func blockingClient(addr string, config sync.Ref[Config], total int) error {
+	conn, err := Dial("tcp", addr, config)
+	if err != nil {
+		return err
+	}
+	buf := make(Vec[byte], 32<<10)
+	for off := 0; off < total; off += len(buf) {
+		n := min(len(buf), total-off)
+		for i := range n {
+			buf[i] = patternByte(off + i)
+		}
+		if _, err := conn.Write(buf[:n]); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(&conn, buf[:n]); err != nil {
+			return err
+		}
+		for i := range n {
+			if buf[i] != patternByte(off+i) {
+				return errors.New("bad data")
+			}
+		}
+	}
+	return conn.Close()
+}
+
+// An AsyncConn server with a Conn client on another thread.
+func TestBlockingClientAsyncServer(t *testing.T) {
+	for _, version := range []uint16{VersionTLS12, VersionTLS13} {
+		rt := newExecutor(t)
+		l := listenAsync(t, rt)
+		addr := l.Addr().String()
+		clientConfig := testConfigClient()
+		clientConfig.MaxVersion = version
+		clientRef := sync.NewRef(move clientConfig)
+		serverRef := sync.NewRef(testConfigServer())
+
+		var clientErr error
+		thread.Both(func() {
+			clientErr = blockingClient(addr, clientRef, 1<<20)
+		}, func() {
+			rt.Block(async func() {
+				c, err := await l.Accept()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				server := AsyncServer(move c, serverRef)
+				if err := await echoUntilEOF(&server, false); err != io.EOF {
+					t.Errorf("server: %v, want EOF", err)
+				}
+				if err := await server.Shutdown(); err != nil {
+					t.Errorf("server Shutdown: %v", err)
+				}
+			})
+		})
+		if clientErr != nil {
+			t.Errorf("%s client: %v", VersionName(version), clientErr)
+		}
+	}
+}

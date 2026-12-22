@@ -1,0 +1,2229 @@
+//goc:build !wasm
+
+package tls
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdh"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"future"
+	"io"
+	"mem"
+	"net"
+	"shared"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"thread"
+	"time"
+)
+
+// Pieces of the server handshake are run on an engine of their own, driven as
+// drive() in conn.goc drives a whole handshake.
+
+// partialHandshake runs the first steps of a server handshake. hello0 is the
+// ClientHello to process, or nil to read one. With processOnly it stops after
+// processClientHello.
+async func partialHandshake(move e Box[engine], move hello0 ?clientHelloMsg, processOnly bool, ctx context.Context, w shared.Var[wire]) finishedRun {
+	err := await e.checkClientHello(move hello0, processOnly, ctx, w)
+	return finishedRun{e: move e, err: err}
+}
+
+async func (c *engine) checkClientHello(move hello0 ?clientHelloMsg, processOnly bool, ctx context.Context, w shared.Var[wire]) error {
+	hello := mem.Take(&hello0)
+	if hello == nil {
+		h, err := await c.readClientHello(ctx, w)
+		if err != nil {
+			return err
+		}
+		hello = move h
+	}
+	ch := mem.Take(&hello)
+	if ch == nil {
+		return errors.New("no ClientHello")
+	}
+	if c.vers == VersionTLS13 {
+		hs := serverHandshakeStateTLS13{ctx: ctx, clientHello: move ch}
+		suite, err := await hs.processClientHello(c, w)
+		if err != nil || processOnly {
+			return err
+		}
+		if err := await hs.checkForResumption(c, w, suite); err != nil {
+			return err
+		}
+		return hs.pickCertificate(c)
+	}
+	hs := serverHandshakeState{ctx: ctx, clientHello: move ch}
+	if err := hs.processClientHello(c); err != nil || processOnly {
+		return err
+	}
+	return hs.pickCipherSuite(c)
+}
+
+func drivePartial(move e Box[engine], move hello ?clientHelloMsg, processOnly bool, conn *net.Conn) finishedRun {
+	w := shared.NewVar(wire{})
+	fr := future.New(partialHandshake(move e, move hello, processOnly, context.Background(), w)).Start()
+	cx := future.NewContext(future.NewWaker(Box(func() {})))
+	var buf [4096]byte
+	for {
+		switch run := fr.Poll(&cx).(type) {
+		case Ready:
+			return run
+		case Pending:
+		}
+		var job ?Box[func() & Sendable] = nil
+		out := Vec[byte]{}
+		w.With(func(x *wire) {
+			job = mem.Take(&x.job)
+			out = mem.Take(&x.out)
+		})
+		if job != nil {
+			job()
+			continue
+		}
+		var err error
+		if len(out) > 0 {
+			err = writeFull(conn, out[:])
+		}
+		n := 0
+		if err == nil {
+			n, err = conn.Read(buf[:])
+		}
+		w.With(func(x *wire) {
+			x.in = append(x.in, buf[:n]...)
+			x.err = err
+			x.errTemporary = false
+		})
+	}
+}
+
+// testRecords returns the records that a client sends for one handshake
+// message, with the protocol version vers in the state of the connection.
+func testRecords(t *testing.T, m *const handshakeMessage, vers uint16) Vec[byte] {
+	cli := newEngine(sync.NewRef(testConfigClient()), true)
+	cli.vers = vers
+	if err := cli.writeHandshake(m, nil); err != nil {
+		t.Fatalf("writing the message: %v", err)
+	}
+	return mem.Take(&cli.sendBuf)
+}
+
+// sendHelloTo sends m to the server side steps of a handshake and returns the
+// engine of the server and what the steps returned.
+func sendHelloTo(t *testing.T, serverConfig sync.Ref[Config], m *const handshakeMessage, vers uint16) finishedRun {
+	c, s := localPipe()
+	data := testRecords(t, m, vers)
+	var run ?finishedRun = nil
+	var werr error
+	thread.Both(func() {
+		werr = writeFull(&c, data[:])
+		c.Close()
+	}, func() {
+		run = drivePartial(Box(newEngine(serverConfig, false)), nil, false, &s)
+		s.Close()
+	})
+	if werr != nil {
+		t.Errorf("writing the message: %v", werr)
+	}
+	r := mem.Take(&run)
+	if r == nil {
+		panic("no result")
+	}
+	return move r
+}
+
+func testClientHello(t *testing.T, serverConfig sync.Ref[Config], m *const clientHelloMsg) {
+	testClientHelloFailure(t, serverConfig, m, m.vers, "")
+}
+
+func testClientHelloFailure(t *testing.T, serverConfig sync.Ref[Config], m *const handshakeMessage, vers uint16, expectedSubStr string) {
+	run := sendHelloTo(t, serverConfig, m, vers)
+	err := run.err
+	if len(expectedSubStr) == 0 {
+		if err != nil && err != io.EOF {
+			t.Errorf("Got error: %s; expected to succeed", err)
+		}
+	} else if err == nil || !strings.Contains(err.Error(), expectedSubStr) {
+		t.Errorf("Got error: %v; expected to match substring '%s'", err, expectedSubStr)
+	}
+}
+
+func TestSimpleError(t *testing.T) {
+	m := serverHelloDoneMsg{}
+	testClientHelloFailure(t, sync.NewRef(testConfigServer()), &m, 0, "unexpected handshake message")
+}
+
+var badProtocolVersions = []const uint16{0x0000, 0x0005, 0x0100, 0x0105, 0x0200, 0x0205, VersionSSL30}
+
+func zeroRandom() Vec[byte] { return make(Vec[byte], 32) }
+
+func TestRejectBadProtocolVersion(t *testing.T) {
+	cfg := testConfigServer()
+	cfg.MinVersion = VersionSSL30
+	config := sync.NewRef(move cfg)
+	for _, v := range badProtocolVersions {
+		m := clientHelloMsg{vers: v, random: zeroRandom()}
+		testClientHelloFailure(t, config, &m, v, "unsupported versions")
+	}
+	m := clientHelloMsg{
+		vers:              VersionTLS12,
+		supportedVersions: slices.Clone(badProtocolVersions),
+		random:            zeroRandom(),
+	}
+	testClientHelloFailure(t, config, &m, m.vers, "unsupported versions")
+}
+
+func TestNoSuiteOverlap(t *testing.T) {
+	m := clientHelloMsg{
+		vers:               VersionTLS12,
+		random:             zeroRandom(),
+		cipherSuites:       Vec[uint16]{0xff00},
+		compressionMethods: Vec[uint8]{compressionNone},
+	}
+	testClientHelloFailure(t, sync.NewRef(testConfigServer()), &m, m.vers, "no cipher suite supported by both client and server")
+}
+
+func TestNoCompressionOverlap(t *testing.T) {
+	m := clientHelloMsg{
+		vers:               VersionTLS12,
+		random:             zeroRandom(),
+		cipherSuites:       Vec[uint16]{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		compressionMethods: Vec[uint8]{0xff},
+	}
+	testClientHelloFailure(t, sync.NewRef(testConfigServer()), &m, m.vers, "client does not support uncompressed connections")
+}
+
+func TestNoRC4ByDefault(t *testing.T) {
+	m := clientHelloMsg{
+		vers:               VersionTLS12,
+		random:             zeroRandom(),
+		cipherSuites:       Vec[uint16]{TLS_RSA_WITH_RC4_128_SHA},
+		compressionMethods: Vec[uint8]{compressionNone},
+	}
+	cfg := testConfigServer()
+	// Reset the enabled cipher suites to nil in order to test the
+	// defaults.
+	cfg.CipherSuites = Vec[uint16]{}
+	testClientHelloFailure(t, sync.NewRef(move cfg), &m, m.vers, "no cipher suite supported by both client and server")
+}
+
+func TestRejectSNIWithTrailingDot(t *testing.T) {
+	m := clientHelloMsg{
+		vers:       VersionTLS12,
+		random:     zeroRandom(),
+		serverName: "foo.com.",
+	}
+	testClientHelloFailure(t, sync.NewRef(testConfigServer()), &m, m.vers, "decoding message")
+}
+
+func serverConfigOnly(move cert Certificate, suites []const uint16) sync.Ref[Config] {
+	cfg := testConfigServer()
+	cfg.CipherSuites = slices.Clone(suites)
+	cfg.Certificates = Vec[Certificate]{move cert}
+	return sync.NewRef(move cfg)
+}
+
+func TestDontSelectECDSAWithRSAKey(t *testing.T) {
+	// Test that, even when both sides support an ECDSA cipher suite, it
+	// won't be selected if the server's private key doesn't support it.
+	m := clientHelloMsg{
+		vers:               VersionTLS12,
+		random:             zeroRandom(),
+		cipherSuites:       Vec[uint16]{TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384},
+		compressionMethods: Vec[uint8]{compressionNone},
+		supportedCurves:    Vec[CurveID]{CurveP256},
+		supportedPoints:    Vec[uint8]{pointFormatUncompressed},
+	}
+	// First test that it *does* work when the server's key is ECDSA.
+	testClientHello(t, serverConfigOnly(testECDSAP256Cert(), m.cipherSuites[:]), &m)
+
+	// Now test that switching to an RSA key causes the expected error (and
+	// not an internal error about a signing failure).
+	testClientHelloFailure(t, serverConfigOnly(testRSA2048Cert(), m.cipherSuites[:]), &m, m.vers, "no cipher suite supported by both client and server")
+}
+
+func TestDontSelectRSAWithECDSAKey(t *testing.T) {
+	// Test that, even when both sides support an RSA cipher suite, it
+	// won't be selected if the server's private key doesn't support it.
+	m := clientHelloMsg{
+		vers:               VersionTLS12,
+		random:             zeroRandom(),
+		cipherSuites:       Vec[uint16]{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		compressionMethods: Vec[uint8]{compressionNone},
+		supportedCurves:    Vec[CurveID]{CurveP256},
+		supportedPoints:    Vec[uint8]{pointFormatUncompressed},
+	}
+	// First test that it *does* work when the server's key is RSA.
+	cfg := testConfigServer()
+	cfg.CipherSuites = slices.Clone(m.cipherSuites[:])
+	testClientHello(t, sync.NewRef(move cfg), &m)
+
+	// Now test that switching to an ECDSA key causes the expected error
+	// (and not an internal error about a signing failure).
+	testClientHelloFailure(t, serverConfigOnly(testECDSAP256Cert(), m.cipherSuites[:]), &m, m.vers, "no cipher suite supported by both client and server")
+}
+
+func TestRenegotiationExtension(t *testing.T) {
+	clientHello := clientHelloMsg{
+		vers:                         VersionTLS12,
+		compressionMethods:           Vec[uint8]{compressionNone},
+		random:                       zeroRandom(),
+		secureRenegotiationSupported: true,
+		cipherSuites:                 Vec[uint16]{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		supportedCurves:              Vec[CurveID]{CurveP256},
+		supportedPoints:              Vec[uint8]{pointFormatUncompressed},
+	}
+
+	c, s := localPipe()
+	var server ?net.Conn = move s
+	data := testRecords(t, &clientHello, clientHello.vers)
+	var werr, rerr error
+	buf := make(Vec[byte], 1024)
+	n := 0
+	thread.Both(func() {
+		werr = writeFull(&c, data[:])
+		if werr == nil {
+			n, rerr = c.Read(buf[:])
+		}
+		c.Close()
+	}, func() {
+		srv := testServer(taken(&server), testConfigServer())
+		_ = srv.Handshake()
+		srv.Close()
+	})
+	if werr != nil {
+		t.Fatal(werr)
+	}
+	if rerr != nil {
+		t.Errorf("Server read returned error: %s", rerr)
+	}
+
+	if n < 5+4 {
+		t.Fatalf("Server returned short message of length %d", n)
+	}
+	// buf contains a TLS record, with a 5 byte record header and a 4 byte
+	// handshake header. The length of the ServerHello is taken from the
+	// handshake header.
+	serverHelloLen := int(buf[6])<<16 | int(buf[7])<<8 | int(buf[8])
+
+	var serverHello serverHelloMsg
+	// unmarshal expects to be given the handshake header, but
+	// serverHelloLen doesn't include it.
+	if 9+serverHelloLen > n || !serverHello.unmarshal(buf[5:9+serverHelloLen]) {
+		t.Fatalf("Failed to parse ServerHello")
+	}
+
+	if !serverHello.secureRenegotiationSupported {
+		t.Errorf("Secure renegotiation extension was not echoed.")
+	}
+}
+
+// readServerHello reads the first handshake message of a server, which has to
+// be a ServerHello.
+func readServerHello(conn *net.Conn) (serverHelloMsg, error) {
+	var header [5]byte
+	if _, err := io.ReadFull(conn, header[:]); err != nil {
+		return _, err
+	}
+	n := int(header[3])<<8 | int(header[4])
+	body := make(Vec[byte], n)
+	if _, err := io.ReadFull(conn, body[:]); err != nil {
+		return _, err
+	}
+	if recordType(header[0]) != recordTypeHandshake || n < 4 {
+		return _, fmt.Errorf("got a record of type %d: %x", header[0], body[:])
+	}
+	size := 4 + (int(body[1])<<16 | int(body[2])<<8 | int(body[3]))
+	if body[0] != typeServerHello || size > n {
+		return _, fmt.Errorf("didn't get ServerHello message in reply: %x", body[:])
+	}
+	var m serverHelloMsg
+	if !m.unmarshal(body[:size]) {
+		return _, errors.New("failed to parse ServerHello")
+	}
+	return move m, nil
+}
+
+// serverHelloFor sends clientHello to a server and returns its ServerHello.
+func serverHelloFor(t *testing.T, move config Config, clientHello *const clientHelloMsg) serverHelloMsg {
+	c, s := localPipe()
+	var server ?net.Conn = move s
+	var cfg ?sync.Ref[Config] = sync.NewRef(move config)
+	data := testRecords(t, clientHello, clientHello.vers)
+	var werr, rerr error
+	var reply ?serverHelloMsg = nil
+	thread.Both(func() {
+		werr = writeFull(&c, data[:])
+		if werr == nil {
+			m, err := readServerHello(&c)
+			if err != nil {
+				rerr = err
+			} else {
+				reply = move m
+			}
+		}
+		c.Close()
+	}, func() {
+		if ref := cfg; ref != nil {
+			srv := Server(taken(&server), ref)
+			_ = srv.Handshake()
+			srv.Close()
+		}
+	})
+	if werr != nil {
+		t.Fatal(werr)
+	}
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	r := mem.Take(&reply)
+	if r == nil {
+		t.Fatal("no reply")
+		panic("unreachable")
+	}
+	return move r
+}
+
+func TestTLS12OnlyCipherSuites(t *testing.T) {
+	// Test that a Server doesn't select a TLS 1.2-only cipher suite when
+	// the client negotiates TLS 1.1.
+	clientHello := clientHelloMsg{
+		vers:   VersionTLS11,
+		random: zeroRandom(),
+		cipherSuites: Vec[uint16]{
+			// The Server, by default, will use the client's
+			// preference order. So the GCM cipher suite
+			// will be selected unless it's excluded because
+			// of the version in this ClientHello.
+			TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			TLS_RSA_WITH_RC4_128_SHA,
+		},
+		compressionMethods: Vec[uint8]{compressionNone},
+		supportedCurves:    Vec[CurveID]{CurveP256, CurveP384, CurveP521},
+		supportedPoints:    Vec[uint8]{pointFormatUncompressed},
+	}
+
+	config := testConfigServer()
+	config.CipherSuites = slices.Clone(clientHello.cipherSuites[:])
+	config.MinVersion = VersionTLS10
+	serverHello := serverHelloFor(t, move config, &clientHello)
+	if s := serverHello.cipherSuite; s != TLS_RSA_WITH_RC4_128_SHA {
+		t.Fatalf("bad cipher suite from server: %x", s)
+	}
+}
+
+type pointFormatTest struct {
+	name                string
+	cipherSuites        []const uint16
+	supportedCurves     []const CurveID
+	supportedPoints     []const uint8
+	wantSupportedPoints bool
+}
+
+func TestTLSPointFormats(t *testing.T) {
+	// Test that a Server returns the ec_point_format extension when ECC is
+	// negotiated, and not on a RSA handshake or if ec_point_format is missing.
+	tests := []const pointFormatTest{
+		{"ECC", []const uint16{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}, []const CurveID{CurveP256}, []const uint8{pointFormatUncompressed}, true},
+		{"ECC without ec_point_format", []const uint16{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}, []const CurveID{CurveP256}, []const uint8{}, false},
+		{"ECC with extra values", []const uint16{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}, []const CurveID{CurveP256}, []const uint8{13, 37, pointFormatUncompressed, 42}, true},
+		{"RSA", []const uint16{TLS_RSA_WITH_AES_256_GCM_SHA384}, []const CurveID{}, []const uint8{}, false},
+		{"RSA with ec_point_format", []const uint16{TLS_RSA_WITH_AES_256_GCM_SHA384}, []const CurveID{}, []const uint8{pointFormatUncompressed}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clientHello := clientHelloMsg{
+				vers:               VersionTLS12,
+				random:             zeroRandom(),
+				cipherSuites:       slices.Clone(tt.cipherSuites),
+				compressionMethods: Vec[uint8]{compressionNone},
+				supportedCurves:    slices.Clone(tt.supportedCurves),
+				supportedPoints:    slices.Clone(tt.supportedPoints),
+			}
+			serverConfig := testConfigServer()
+			serverConfig.Certificates = Vec[Certificate]{testRSA2048Cert()}
+			serverConfig.CipherSuites = slices.Clone(clientHello.cipherSuites[:])
+			serverHello := serverHelloFor(t, move serverConfig, &clientHello)
+			if tt.wantSupportedPoints {
+				if !bytes.Equal(serverHello.supportedPoints[:], []const byte{pointFormatUncompressed}) {
+					t.Fatal("incorrect ec_point_format extension from server")
+				}
+			} else {
+				if len(serverHello.supportedPoints) != 0 {
+					t.Fatalf("unexpected ec_point_format extension from server: %v", serverHello.supportedPoints[:])
+				}
+			}
+		})
+	}
+}
+
+func TestAlertForwarding(t *testing.T) {
+	c, s := localPipe()
+	var server ?net.Conn = move s
+	var err error
+	var cerr error
+	thread.Both(func() {
+		cli := newEngine(sync.NewRef(testConfigClient()), true)
+		cerr = cli.sendAlert(alertUnknownCA)
+		_ = writeFull(&c, cli.sendBuf[:])
+		c.Close()
+	}, func() {
+		srv := testServer(taken(&server), testConfigServer())
+		err = srv.Handshake()
+		srv.Close()
+	})
+	opErr := errors.As[net.OpError](err)
+	if opErr == nil {
+		t.Fatalf("Got error: %v; expected: %s (client: %v)", err, alertUnknownCA.Error(), cerr)
+	}
+	a := errors.As[alert](opErr.Err)
+	if a == nil || *a != alertUnknownCA || opErr.Op != "remote error" {
+		t.Errorf("Got error: %v; expected: %s", err, alertUnknownCA.Error())
+	}
+}
+
+func TestClose(t *testing.T) {
+	c, s := localPipe()
+	var server ?net.Conn = move s
+	var err error
+	thread.Both(func() {
+		c.Close()
+	}, func() {
+		srv := testServer(taken(&server), testConfigServer())
+		err = srv.Handshake()
+		srv.Close()
+	})
+	if err != io.EOF {
+		t.Errorf("Got error: %v; expected: %s", err, io.EOF)
+	}
+}
+
+// configCerts returns the certificates of testConfigServer.
+func configCerts() Vec[Certificate] {
+	cfg := testConfigServer()
+	return mem.Take(&cfg.Certificates)
+}
+
+func TestVersion(t *testing.T) {
+	state, _, err := testHandshake(t,
+		Config{InsecureSkipVerify: true, MinVersion: VersionTLS12},
+		Config{Certificates: configCerts(), MaxVersion: VersionTLS13})
+	if err != nil {
+		t.Fatalf("handshake failed: %s", err)
+	}
+	if state.Version != VersionTLS13 {
+		t.Fatalf("incorrect version %x, should be %x", state.Version, VersionTLS13)
+	}
+
+	_, _, err2 := testHandshake(t,
+		Config{InsecureSkipVerify: true},
+		Config{Certificates: configCerts(), MaxVersion: VersionTLS11})
+	if err2 == nil {
+		t.Fatalf("expected failure to connect with TLS 1.0/1.1")
+	}
+}
+
+func TestCipherSuitePreference(t *testing.T) {
+	problems := sync.NewMutex[Vec[string]](Vec[string]{})
+	calls := sync.NewMutex[int](0)
+	serverConfig := Config{
+		CipherSuites: Vec[uint16]{TLS_RSA_WITH_RC4_128_SHA, TLS_AES_128_GCM_SHA256,
+			TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256},
+		Certificates: configCerts(),
+		MaxVersion:   VersionTLS12,
+		GetConfigForClient: Box(move func(chi *const ClientHelloInfo) (?sync.Ref[Config], error) {
+			calls.With(func(n *int) { *n += 1 })
+			if chi.CipherSuites[0] != TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 {
+				problems.With(func(p *Vec[string]) {
+					*p = append(*p, "the advertised order should not depend on Config.CipherSuites")
+				})
+			}
+			if len(chi.CipherSuites) != 2+len(defaultCipherSuitesTLS13) {
+				problems.With(func(p *Vec[string]) {
+					*p = append(*p, "the advertised TLS 1.2 suites should be filtered by Config.CipherSuites")
+				})
+			}
+			return nil, nil
+		}),
+	}
+	clientConfig := Config{
+		CipherSuites:       Vec[uint16]{TLS_RSA_WITH_AES_128_CBC_SHA, TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256},
+		InsecureSkipVerify: true,
+	}
+	state, _, err := testHandshake(t, move clientConfig, move serverConfig)
+	problems.With(func(p *Vec[string]) {
+		for _, s := range p {
+			t.Error(s)
+		}
+	})
+	if calls.Get() != 1 {
+		t.Errorf("GetConfigForClient was called %d times", calls.Get())
+	}
+	if err != nil {
+		t.Fatalf("handshake failed: %s", err)
+	}
+	if state.CipherSuite != TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 {
+		t.Error("the preference order should not depend on Config.CipherSuites")
+	}
+}
+
+func TestSCTHandshake(t *testing.T) {
+	t.Run("TLSv12", func(t *testing.T) { testSCTHandshake(t, VersionTLS12) })
+	t.Run("TLSv13", func(t *testing.T) { testSCTHandshake(t, VersionTLS13) })
+}
+
+func testSCTHandshake(t *testing.T, version uint16) {
+	expected := []const string{"certificate", "transparency"}
+	cert := testRSA2048Cert()
+	scts := Vec[Vec[byte]]{}
+	for _, s := range expected {
+		scts = append(scts, Vec[byte](s))
+	}
+	cert.SignedCertificateTimestamps = move scts
+	serverConfig := Config{
+		Certificates: Vec[Certificate]{move cert},
+		MaxVersion:   version,
+	}
+	clientConfig := Config{
+		InsecureSkipVerify: true,
+	}
+	_, state, err := testHandshake(t, move clientConfig, move serverConfig)
+	if err != nil {
+		t.Fatalf("handshake failed: %s", err)
+	}
+	actual := &state.SignedCertificateTimestamps
+	if len(actual) != len(expected) {
+		t.Fatalf("got %d scts, want %d", len(actual), len(expected))
+	}
+	for i, sct := range expected {
+		if !bytes.Equal([]const byte(sct), actual[i][:]) {
+			t.Fatalf("SCT #%d was %x, but expected %x", i, actual[i][:], []const byte(sct))
+		}
+	}
+}
+
+func TestCrossVersionResume(t *testing.T) {
+	t.Run("TLSv12", func(t *testing.T) { testCrossVersionResume(t, VersionTLS12) })
+	t.Run("TLSv13", func(t *testing.T) { testCrossVersionResume(t, VersionTLS13) })
+}
+
+func testCrossVersionResume(t *testing.T, version uint16) {
+	serverConfig := sync.NewRef(Config{
+		CipherSuites: Vec[uint16]{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		Certificates: Vec[Certificate]{testRSA2048Cert()},
+		Time:         Box(testTime),
+	})
+	cache := NewLRUClientSessionCache(1)
+	clientConfig := func(maxVersion uint16) sync.Ref[Config] {
+		return sync.NewRef(Config{
+			CipherSuites:       Vec[uint16]{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+			InsecureSkipVerify: true,
+			ClientSessionCache: cache,
+			ServerName:         "servername",
+			MinVersion:         VersionTLS12,
+			MaxVersion:         maxVersion,
+			Time:               Box(testTime),
+		})
+	}
+
+	// Establish a session at TLS 1.3.
+	_, _, err := testHandshakeRef(t, clientConfig(VersionTLS13), serverConfig)
+	if err != nil {
+		t.Fatalf("handshake failed: %s", err)
+	}
+
+	// The client session cache now contains a TLS 1.3 session.
+	state, _, err2 := testHandshakeRef(t, clientConfig(VersionTLS13), serverConfig)
+	if err2 != nil {
+		t.Fatalf("handshake failed: %s", err2)
+	}
+	if !state.DidResume {
+		t.Fatalf("handshake did not resume at the same version")
+	}
+
+	// Test that the server will decline to resume at a lower version.
+	state2, _, err3 := testHandshakeRef(t, clientConfig(VersionTLS12), serverConfig)
+	if err3 != nil {
+		t.Fatalf("handshake failed: %s", err3)
+	}
+	if state2.DidResume {
+		t.Fatalf("handshake resumed at a lower version")
+	}
+
+	// The client session cache now contains a TLS 1.2 session.
+	state3, _, err4 := testHandshakeRef(t, clientConfig(VersionTLS12), serverConfig)
+	if err4 != nil {
+		t.Fatalf("handshake failed: %s", err4)
+	}
+	if !state3.DidResume {
+		t.Fatalf("handshake did not resume at the same version")
+	}
+
+	// Test that the server will decline to resume at a higher version.
+	state4, _, err5 := testHandshakeRef(t, clientConfig(VersionTLS13), serverConfig)
+	if err5 != nil {
+		t.Fatalf("handshake failed: %s", err5)
+	}
+	if state4.DidResume {
+		t.Fatalf("handshake resumed at a higher version")
+	}
+}
+
+// A serverTest is a test of the server handshake against a recording of a
+// reference implementation; see the harness in handshake_nowasm_test.goc.
+type serverTest struct {
+	// name is a freeform string identifying the test and the file in which
+	// the recording is stored.
+	name string
+	// config returns the Config to use for this test.
+	config Box[func() Config]
+	// expectedPeerCerts contains a list of PEM blocks of expected
+	// certificates from the client.
+	expectedPeerCerts []const string
+	// expectHandshakeErrorIncluding, when not empty, contains a string
+	// that must be a substring of the error resulting from the handshake.
+	expectHandshakeErrorIncluding string
+	// validate, if not nil, is a function that will be called with the
+	// ConnectionState of the resulting connection. It returns an error if
+	// the ConnectionState is unacceptable.
+	validate ?Box[func(cs *const ConnectionState) error]
+}
+
+func (test *const serverTest) run(t *testing.T, move conn net.Conn, minVersion uint16) {
+	makeConfig := &test.config
+	config := (*makeConfig)()
+	if config.MinVersion == 0 {
+		config.MinVersion = minVersion
+	}
+	server := testServer(move conn, move config)
+
+	_, err := server.Write([]const byte("hello, world\n"))
+	if len(test.expectHandshakeErrorIncluding) > 0 {
+		if err == nil {
+			t.Errorf("Error expected, but no error returned")
+		} else if s := err.Error(); !strings.Contains(s, test.expectHandshakeErrorIncluding) {
+			t.Errorf("Error expected containing '%s' but got '%s'", test.expectHandshakeErrorIncluding, s)
+		}
+	} else {
+		if err != nil {
+			t.Errorf("Error from Server.Write: '%s'", err)
+		}
+	}
+	server.Close()
+
+	connState := server.ConnectionState()
+	peerCerts := &connState.PeerCertificates
+	if len(peerCerts) == len(test.expectedPeerCerts) {
+		for i := range peerCerts {
+			block, _ := pem.Decode([]const byte(test.expectedPeerCerts[i]))
+			if block == nil || !bytes.Equal(block.Bytes[:], peerCerts[i].Get().Raw[:]) {
+				t.Fatalf("%s: mismatch on peer cert %d", test.name, i+1)
+			}
+		}
+	} else {
+		t.Fatalf("%s: mismatch on peer list length: %d (wanted) != %d (got)", test.name, len(test.expectedPeerCerts), len(peerCerts))
+	}
+
+	if test.validate != nil && !t.Failed() {
+		validate := &test.validate
+		if err := (*validate)(&connState); err != nil {
+			t.Fatalf("validate callback returned error: %s", err)
+		}
+	}
+}
+
+func runServerTestForVersion(t *testing.T, test *const serverTest, version string, minVersion uint16) {
+	runReferenceTest(t, version, func(t *testing.T) {
+		replay(t, "Server-"+version+"-"+test.name, true, func(t *testing.T, move conn net.Conn) {
+			test.run(t, move conn, minVersion)
+		})
+	})
+}
+
+func runServerTestTLS10(t *testing.T, test *const serverTest) {
+	runServerTestForVersion(t, test, "TLSv10", VersionTLS10)
+}
+
+func runServerTestTLS11(t *testing.T, test *const serverTest) {
+	runServerTestForVersion(t, test, "TLSv11", VersionTLS11)
+}
+
+// Go runs the TLS 1.2 and 1.3 recordings with the MinVersion that an earlier
+// TLS 1.0 run left in the template; it makes no difference to the handshake.
+func runServerTestTLS12(t *testing.T, test *const serverTest) {
+	runServerTestForVersion(t, test, "TLSv12", 0)
+}
+
+func runServerTestTLS13(t *testing.T, test *const serverTest) {
+	runServerTestForVersion(t, test, "TLSv13", 0)
+}
+
+func checkCipherSuite(state *const ConnectionState, want uint16) error {
+	if state.CipherSuite != want {
+		return fmt.Errorf("got cipher suite %x, want %x", state.CipherSuite, want)
+	}
+	return nil
+}
+
+func serverConfigSuite(id uint16) Config {
+	config := testConfigServer()
+	config.CipherSuites = Vec[uint16]{id}
+	return config
+}
+
+func TestHandshakeServerRSARC4(t *testing.T) {
+	test := serverTest{
+		name:     "RSA-RC4",
+		config:   Box(move func() Config { return serverConfigSuite(TLS_RSA_WITH_RC4_128_SHA) }),
+		validate: Box(move func(cs *const ConnectionState) error { return checkCipherSuite(cs, TLS_RSA_WITH_RC4_128_SHA) }),
+	}
+	runServerTestTLS10(t, &test)
+	runServerTestTLS11(t, &test)
+	runServerTestTLS12(t, &test)
+}
+
+func TestHandshakeServerRSA3DES(t *testing.T) {
+	test := serverTest{
+		name:     "RSA-3DES",
+		config:   Box(move func() Config { return serverConfigSuite(TLS_RSA_WITH_3DES_EDE_CBC_SHA) }),
+		validate: Box(move func(cs *const ConnectionState) error { return checkCipherSuite(cs, TLS_RSA_WITH_3DES_EDE_CBC_SHA) }),
+	}
+	runServerTestTLS10(t, &test)
+	runServerTestTLS12(t, &test)
+}
+
+func TestHandshakeServerRSAAES(t *testing.T) {
+	test := serverTest{
+		name:     "RSA-AES",
+		config:   Box(move func() Config { return serverConfigSuite(TLS_RSA_WITH_AES_128_CBC_SHA) }),
+		validate: Box(move func(cs *const ConnectionState) error { return checkCipherSuite(cs, TLS_RSA_WITH_AES_128_CBC_SHA) }),
+	}
+	runServerTestTLS10(t, &test)
+	runServerTestTLS12(t, &test)
+}
+
+func TestHandshakeServerAESGCM(t *testing.T) {
+	test := serverTest{
+		name:     "RSA-AES-GCM",
+		config:   Box(testConfigServer),
+		validate: Box(move func(cs *const ConnectionState) error { return checkCipherSuite(cs, TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256) }),
+	}
+	runServerTestTLS12(t, &test)
+}
+
+func TestHandshakeServerAES256GCMSHA384(t *testing.T) {
+	test := serverTest{
+		name:     "RSA-AES256-GCM-SHA384",
+		config:   Box(testConfigServer),
+		validate: Box(move func(cs *const ConnectionState) error { return checkCipherSuite(cs, TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384) }),
+	}
+	runServerTestTLS12(t, &test)
+}
+
+func TestHandshakeServerAES128SHA256(t *testing.T) {
+	test := serverTest{
+		name:     "AES128-SHA256",
+		config:   Box(testConfigServer),
+		validate: Box(move func(cs *const ConnectionState) error { return checkCipherSuite(cs, TLS_AES_128_GCM_SHA256) }),
+	}
+	runServerTestTLS13(t, &test)
+}
+
+func TestHandshakeServerAES256SHA384(t *testing.T) {
+	test := serverTest{
+		name:     "AES256-SHA384",
+		config:   Box(testConfigServer),
+		validate: Box(move func(cs *const ConnectionState) error { return checkCipherSuite(cs, TLS_AES_256_GCM_SHA384) }),
+	}
+	runServerTestTLS13(t, &test)
+}
+
+func TestHandshakeServerCHACHA20SHA256(t *testing.T) {
+	test := serverTest{
+		name:     "CHACHA20-SHA256",
+		config:   Box(testConfigServer),
+		validate: Box(move func(cs *const ConnectionState) error { return checkCipherSuite(cs, TLS_CHACHA20_POLY1305_SHA256) }),
+	}
+	runServerTestTLS13(t, &test)
+}
+
+func TestHandshakeServerECDHEECDSAAES(t *testing.T) {
+	test := serverTest{name: "ECDHE-ECDSA-AES", config: Box(testConfigServer)}
+	runServerTestTLS10(t, &test)
+	runServerTestTLS12(t, &test)
+	runServerTestTLS13(t, &test)
+}
+
+func checkCurveID(state *const ConnectionState, want CurveID) error {
+	if state.CurveID != want {
+		return fmt.Errorf("got curve %d, want %d", state.CurveID, want)
+	}
+	return nil
+}
+
+func TestHandshakeServerX25519(t *testing.T) {
+	test := serverTest{
+		name:     "X25519",
+		config:   Box(testConfigServer),
+		validate: Box(move func(cs *const ConnectionState) error { return checkCurveID(cs, X25519) }),
+	}
+	runServerTestTLS12(t, &test)
+	runServerTestTLS13(t, &test)
+}
+
+func TestHandshakeServerP256(t *testing.T) {
+	test := serverTest{
+		name:     "P256",
+		config:   Box(testConfigServer),
+		validate: Box(move func(cs *const ConnectionState) error { return checkCurveID(cs, CurveP256) }),
+	}
+	runServerTestTLS12(t, &test)
+	runServerTestTLS13(t, &test)
+}
+
+// A certificateCalls records what a GetCertificate callback was asked.
+type certificateCalls struct {
+	called bool
+	hrr    bool
+}
+
+func TestHandshakeServerHelloRetryRequest(t *testing.T) {
+	calls := sync.NewMutex[certificateCalls](certificateCalls{})
+	test := serverTest{
+		name: "HelloRetryRequest",
+		config: Box(move func() Config {
+			config := testConfigServer()
+			config.CurvePreferences = Vec[CurveID]{CurveP256}
+			c := calls
+			config.GetCertificate = Box(move func(clientHello *const ClientHelloInfo) (?sync.Ref[Certificate], error) {
+				hrr := clientHello.HelloRetryRequest
+				c.With(func(x *certificateCalls) { *x = certificateCalls{called: true, hrr: hrr} })
+				return nil, nil
+			})
+			return config
+		}),
+		validate: Box(move func(cs *const ConnectionState) error {
+			if !cs.HelloRetryRequest {
+				return errors.New("expected HelloRetryRequest")
+			}
+			seen := certificateCalls{}
+			calls.With(func(x *certificateCalls) { seen = *x })
+			if !seen.called {
+				return errors.New("expected GetCertificate to be called")
+			}
+			if !seen.hrr {
+				return errors.New("expected ClientHelloInfo.HelloRetryRequest to be true")
+			}
+			return nil
+		}),
+	}
+	runServerTestTLS13(t, &test)
+}
+
+// TestHandshakeServerKeySharePreference checks that we prefer a key share even
+// if it's later in the CurvePreferences order, and that the client hello HRR
+// field is correctly represented.
+func TestHandshakeServerKeySharePreference(t *testing.T) {
+	// We also use this test as a convenient place to assert the ClientHelloInfo
+	// HelloRetryRequest field is _not_ set for a non-HRR hello.
+	calls := sync.NewMutex[certificateCalls](certificateCalls{})
+	test := serverTest{
+		name: "KeySharePreference",
+		config: Box(move func() Config {
+			config := testConfigServer()
+			config.CurvePreferences = Vec[CurveID]{X25519, CurveP256}
+			c := calls
+			first := sync.NewRef(config.Certificates[0].Clone())
+			config.GetCertificate = Box(move func(clientHello *const ClientHelloInfo) (?sync.Ref[Certificate], error) {
+				hrr := clientHello.HelloRetryRequest
+				c.With(func(x *certificateCalls) { *x = certificateCalls{called: true, hrr: hrr} })
+				return first, nil
+			})
+			return config
+		}),
+		validate: Box(move func(cs *const ConnectionState) error {
+			if cs.HelloRetryRequest {
+				return errors.New("unexpected HelloRetryRequest")
+			}
+			seen := certificateCalls{}
+			calls.With(func(x *certificateCalls) { seen = *x })
+			if !seen.called {
+				return errors.New("expected GetCertificate to be called")
+			}
+			if seen.hrr {
+				return errors.New("expected ClientHelloInfo.HelloRetryRequest to be false")
+			}
+			return nil
+		}),
+	}
+	runServerTestTLS13(t, &test)
+}
+
+func checkNegotiatedProtocol(state *const ConnectionState, want string) error {
+	if state.NegotiatedProtocol != want {
+		return fmt.Errorf("got protocol %q, want %q", state.NegotiatedProtocol, want)
+	}
+	return nil
+}
+
+func serverConfigALPN(protos []const string) Config {
+	config := testConfigServer()
+	config.NextProtos = slices.Clone(protos)
+	return config
+}
+
+func TestHandshakeServerALPN(t *testing.T) {
+	test := serverTest{
+		name:   "ALPN",
+		config: Box(move func() Config { return serverConfigALPN([]const string{"proto1", "proto2"}) }),
+		// The server's preferences should override the client.
+		validate: Box(move func(cs *const ConnectionState) error { return checkNegotiatedProtocol(cs, "proto1") }),
+	}
+	runServerTestTLS12(t, &test)
+	runServerTestTLS13(t, &test)
+}
+
+func TestHandshakeServerALPNNoMatch(t *testing.T) {
+	test := serverTest{
+		name:                          "ALPN-NoMatch",
+		config:                        Box(move func() Config { return serverConfigALPN([]const string{"proto3"}) }),
+		expectHandshakeErrorIncluding: "client requested unsupported application protocol",
+	}
+	runServerTestTLS12(t, &test)
+	runServerTestTLS13(t, &test)
+}
+
+func TestHandshakeServerALPNNotConfigured(t *testing.T) {
+	test := serverTest{
+		name:     "ALPN-NotConfigured",
+		config:   Box(testConfigServer),
+		validate: Box(move func(cs *const ConnectionState) error { return checkNegotiatedProtocol(cs, "") }),
+	}
+	runServerTestTLS12(t, &test)
+	runServerTestTLS13(t, &test)
+}
+
+func TestHandshakeServerALPNFallback(t *testing.T) {
+	test := serverTest{
+		name:     "ALPN-Fallback",
+		config:   Box(move func() Config { return serverConfigALPN([]const string{"proto1", "h2", "proto2"}) }),
+		validate: Box(move func(cs *const ConnectionState) error { return checkNegotiatedProtocol(cs, "") }),
+	}
+	runServerTestTLS12(t, &test)
+	runServerTestTLS13(t, &test)
+}
+
+func checkServerName(state *const ConnectionState, want string) error {
+	if state.ServerName != want {
+		return fmt.Errorf("got ServerName %q, want %q", state.ServerName, want)
+	}
+	return nil
+}
+
+// TestHandshakeServerSNI involves a client sending an SNI extension that
+// matches a later certificate in Config.Certificates. The test verifies that
+// the server correctly selects that certificate.
+func TestHandshakeServerSNI(t *testing.T) {
+	test := serverTest{
+		name:     "SNI",
+		config:   Box(testConfigServer),
+		validate: Box(move func(cs *const ConnectionState) error { return checkServerName(cs, "different.example.com") }),
+	}
+	runServerTestTLS12(t, &test)
+	runServerTestTLS13(t, &test)
+}
+
+// TestHandshakeServerSNIGetCertificate is similar to TestHandshakeServerSNI, but
+// tests the dynamic GetCertificate method
+func TestHandshakeServerSNIGetCertificate(t *testing.T) {
+	test := serverTest{
+		name: "SNI-GetCertificate",
+		config: Box(move func() Config {
+			config := testConfigServer()
+			sni := sync.NewRef(testSNICert())
+			config.GetCertificate = Box(move func(clientHello *const ClientHelloInfo) (?sync.Ref[Certificate], error) {
+				return sni, nil
+			})
+			return config
+		}),
+		validate: Box(move func(cs *const ConnectionState) error { return checkServerName(cs, "different.example.com") }),
+	}
+	runServerTestTLS12(t, &test)
+	runServerTestTLS13(t, &test)
+}
+
+// TestHandshakeServerSNIGetCertificateNotFound is similar to
+// TestHandshakeServerSNICertForName, but tests to make sure that when the
+// GetCertificate method doesn't return a cert, we fall back to what's in
+// Config.Certificates.
+func TestHandshakeServerSNIGetCertificateNotFound(t *testing.T) {
+	test := serverTest{
+		name: "SNI-GetCertificateNotFound",
+		config: Box(move func() Config {
+			config := testConfigServer()
+			config.GetCertificate = Box(func(clientHello *const ClientHelloInfo) (?sync.Ref[Certificate], error) {
+				return nil, nil
+			})
+			return config
+		}),
+		validate: Box(move func(cs *const ConnectionState) error { return checkServerName(cs, "different.example.com") }),
+	}
+	runServerTestTLS12(t, &test)
+	runServerTestTLS13(t, &test)
+}
+
+// TestHandshakeServerGetCertificateExtensions tests to make sure that the
+// Extensions passed to GetCertificate match what we expect based on the
+// clientHelloMsg
+func TestHandshakeServerGetCertificateExtensions(t *testing.T) {
+	const errMsg = "TestHandshakeServerGetCertificateExtensions error"
+	// ensure the test condition inside our GetCertificate callback
+	// is actually invoked
+	called := sync.NewMutex[int](0)
+
+	testVersions := []const uint16{VersionTLS12, VersionTLS13}
+	for _, vers := range testVersions {
+		t.Run(fmt.Sprintf("TLS version %04x", vers), func(t *testing.T) {
+			pk, kerr := ecdh.P256().GenerateKey(nil)
+			if kerr != nil {
+				t.Fatal(kerr)
+			}
+			clientHello := clientHelloMsg{
+				vers:                         vers,
+				random:                       zeroRandom(),
+				cipherSuites:                 Vec[uint16]{TLS_AES_128_GCM_SHA256},
+				compressionMethods:           Vec[uint8]{compressionNone},
+				serverName:                   "test",
+				keyShares:                    Vec[keyShare]{keyShare{group: CurveP256, data: cloneBytes(pk.PublicKey().Bytes()[:])}},
+				supportedCurves:              Vec[CurveID]{CurveP256},
+				supportedSignatureAlgorithms: Vec[SignatureScheme]{ECDSAWithP256AndSHA256},
+			}
+
+			// the clientHelloMsg initialized just above is serialized with
+			// two extensions: server_name(0) and application_layer_protocol_negotiation(16)
+			expectedExtensions := Vec[uint16]{
+				extensionServerName,
+				extensionSupportedCurves,
+				extensionSignatureAlgorithms,
+				extensionKeyShare,
+			}
+
+			if vers == VersionTLS13 {
+				clientHello.supportedVersions = Vec[uint16]{VersionTLS13}
+				expectedExtensions = append(expectedExtensions, extensionSupportedVersions)
+			}
+
+			// Go's TLS client presents extensions in the ClientHello sorted by extension ID
+			slices.Sort(expectedExtensions[:])
+
+			mismatch := sync.NewMutex[string]("")
+			serverConfig := testConfigServer()
+			n := called
+			m := mismatch
+			serverConfig.GetCertificate = Box(move func(hello *const ClientHelloInfo) (?sync.Ref[Certificate], error) {
+				if !slices.Equal(expectedExtensions[:], hello.Extensions[:]) {
+					s := fmt.Sprintf("expected extensions on ClientHelloInfo (%v) to match clientHelloMsg (%v)", expectedExtensions[:], hello.Extensions[:])
+					m.With(func(x *string) { *x = s })
+				}
+				n.With(func(x *int) { *x += 1 })
+
+				return nil, errors.New(errMsg)
+			})
+			testClientHelloFailure(t, sync.NewRef(move serverConfig), &clientHello, clientHello.vers, errMsg)
+			mismatch.With(func(x *string) {
+				if len(*x) != 0 {
+					t.Error(*x)
+				}
+			})
+		})
+	}
+
+	if called.Get() != len(testVersions) {
+		t.Error("expected our GetCertificate test to be called twice")
+	}
+}
+
+// TestHandshakeServerSNIGetCertificateError tests to make sure that errors in
+// GetCertificate result in a tls alert.
+func TestHandshakeServerSNIGetCertificateError(t *testing.T) {
+	const errMsg = "TestHandshakeServerSNIGetCertificateError error"
+
+	serverConfig := testConfigServer()
+	serverConfig.GetCertificate = Box(func(clientHello *const ClientHelloInfo) (?sync.Ref[Certificate], error) {
+		return nil, errors.New(errMsg)
+	})
+
+	clientHello := clientHelloMsg{
+		vers:               VersionTLS12,
+		random:             zeroRandom(),
+		cipherSuites:       Vec[uint16]{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		compressionMethods: Vec[uint8]{compressionNone},
+		serverName:         "test",
+	}
+	testClientHelloFailure(t, sync.NewRef(move serverConfig), &clientHello, clientHello.vers, errMsg)
+}
+
+// TestHandshakeServerEmptyCertificates tests that GetCertificates is called in
+// the case that Certificates is empty, even without SNI.
+func TestHandshakeServerEmptyCertificates(t *testing.T) {
+	const errMsg = "TestHandshakeServerEmptyCertificates error"
+
+	serverConfig := testConfigServer()
+	serverConfig.GetCertificate = Box(func(clientHello *const ClientHelloInfo) (?sync.Ref[Certificate], error) {
+		return nil, errors.New(errMsg)
+	})
+	serverConfig.Certificates = Vec[Certificate]{}
+
+	clientHello := clientHelloMsg{
+		vers:               VersionTLS12,
+		random:             zeroRandom(),
+		cipherSuites:       Vec[uint16]{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		compressionMethods: Vec[uint8]{compressionNone},
+	}
+	testClientHelloFailure(t, sync.NewRef(move serverConfig), &clientHello, clientHello.vers, errMsg)
+
+	// With an empty Certificates and a nil GetCertificate, the server
+	// should always return a “no certificates” error.
+	serverConfig2 := testConfigServer()
+	serverConfig2.Certificates = Vec[Certificate]{}
+	testClientHelloFailure(t, sync.NewRef(move serverConfig2), &clientHello, clientHello.vers, "no certificates")
+}
+
+func checkDidResume(state *const ConnectionState, want bool) error {
+	if state.DidResume != want {
+		return fmt.Errorf("got DidResume %t, want %t", state.DidResume, want)
+	}
+	return nil
+}
+
+func TestServerResumption(t *testing.T) {
+	testIssue := serverTest{name: "IssueTicket", config: Box(testConfigServer)}
+	testResume := serverTest{
+		name:     "Resume",
+		config:   Box(testConfigServer),
+		validate: Box(move func(cs *const ConnectionState) error { return checkDidResume(cs, true) }),
+	}
+
+	runServerTestTLS12(t, &testIssue)
+	runServerTestTLS12(t, &testResume)
+
+	runServerTestTLS13(t, &testIssue)
+	runServerTestTLS13(t, &testResume)
+
+	testResumeHRR := serverTest{
+		name: "Resume-HelloRetryRequest",
+		config: Box(move func() Config {
+			config := testConfigServer()
+			config.CurvePreferences = Vec[CurveID]{CurveP256}
+			return config
+		}),
+		validate: Box(move func(state *const ConnectionState) error {
+			if !state.DidResume {
+				return errors.New("did not resume")
+			}
+			if !state.HelloRetryRequest {
+				return errors.New("expected HelloRetryRequest")
+			}
+			return nil
+		}),
+	}
+
+	runServerTestTLS13(t, &testResumeHRR)
+}
+
+func serverConfigTicketsDisabled() Config {
+	config := testConfigServer()
+	config.SessionTicketsDisabled = true
+	return config
+}
+
+func TestServerResumptionDisabled(t *testing.T) {
+	testIssue := serverTest{name: "IssueTicketPreDisable", config: Box(testConfigServer)}
+	testResume := serverTest{
+		name:     "ResumeDisabled",
+		config:   Box(serverConfigTicketsDisabled),
+		validate: Box(move func(cs *const ConnectionState) error { return checkDidResume(cs, false) }),
+	}
+
+	runServerTestTLS12(t, &testIssue)
+	runServerTestTLS12(t, &testResume)
+
+	runServerTestTLS13(t, &testIssue)
+	runServerTestTLS13(t, &testResume)
+}
+
+func TestFallbackSCSV(t *testing.T) {
+	test := serverTest{
+		name:                          "FallbackSCSV",
+		config:                        Box(testConfigServer),
+		expectHandshakeErrorIncluding: "inappropriate protocol fallback",
+	}
+	runServerTestTLS11(t, &test)
+}
+
+func TestHandshakeServerExportKeyingMaterial(t *testing.T) {
+	test := serverTest{
+		name:   "ExportKeyingMaterial",
+		config: Box(testConfigServer),
+		validate: Box(move func(state *const ConnectionState) error {
+			km, err := state.ExportKeyingMaterial("test", nil, 42)
+			if err != nil {
+				return fmt.Errorf("ExportKeyingMaterial failed: %v", err)
+			} else if len(km) != 42 {
+				return fmt.Errorf("Got %d bytes from ExportKeyingMaterial, wanted %d", len(km), 42)
+			}
+			return nil
+		}),
+	}
+	runServerTestTLS10(t, &test)
+	runServerTestTLS12(t, &test)
+	runServerTestTLS13(t, &test)
+}
+
+func TestHandshakeServerRSAPKCS1v15(t *testing.T) {
+	test := serverTest{name: "RSA-RSAPKCS1v15", config: Box(testConfigServer)}
+	runServerTestTLS12(t, &test)
+}
+
+func serverConfigRSA1024() Config {
+	config := testConfigServer()
+	config.Certificates = Vec[Certificate]{testRSA1024Cert()}
+	return config
+}
+
+func TestHandshakeServerRSAPSS(t *testing.T) {
+	// The client sends rsa_pss_rsae_sha512 first, as the test key won't fit,
+	// and we verify the server implementation will disregard the client
+	// preference in that case. See Issue 29793.
+	test := serverTest{name: "RSA-RSAPSS", config: Box(serverConfigRSA1024)}
+	runServerTestTLS12(t, &test)
+	runServerTestTLS13(t, &test)
+
+	test2 := serverTest{
+		name:                          "RSA-RSAPSS-TooSmall",
+		config:                        Box(serverConfigRSA1024),
+		expectHandshakeErrorIncluding: "peer doesn't support any of the certificate's signature algorithms",
+	}
+	runServerTestTLS13(t, &test2)
+}
+
+func TestHandshakeServerEd25519(t *testing.T) {
+	test := serverTest{name: "Ed25519", config: Box(testConfigServer)}
+	runServerTestTLS12(t, &test)
+	runServerTestTLS13(t, &test)
+}
+
+func serverConfigRequestClientCert() Config {
+	config := testConfigServer()
+	config.ClientAuth = RequestClientCert
+	return config
+}
+
+func TestClientAuth(t *testing.T) {
+	test := serverTest{
+		name:   "ClientAuthRequestedNotGiven",
+		config: Box(serverConfigRequestClientCert),
+	}
+	runServerTestTLS12(t, &test)
+	runServerTestTLS13(t, &test)
+
+	given := serverTest{
+		name:              "ClientAuthRequestedAndGiven",
+		config:            Box(serverConfigRequestClientCert),
+		expectedPeerCerts: []const string{testClientRSA2048CertPEM},
+	}
+	runServerTestTLS12(t, &given)
+	runServerTestTLS13(t, &given)
+
+	ecdsaGiven := serverTest{
+		name:              "ClientAuthRequestedAndECDSAGiven",
+		config:            Box(serverConfigRequestClientCert),
+		expectedPeerCerts: []const string{testClientECDSAP256CertPEM},
+	}
+	runServerTestTLS12(t, &ecdsaGiven)
+	runServerTestTLS13(t, &ecdsaGiven)
+
+	edGiven := serverTest{
+		name:              "ClientAuthRequestedAndEd25519Given",
+		config:            Box(serverConfigRequestClientCert),
+		expectedPeerCerts: []const string{testClientEd25519CertPEM},
+	}
+	runServerTestTLS12(t, &edGiven)
+	runServerTestTLS13(t, &edGiven)
+
+	pkcs1Given := serverTest{
+		name:              "ClientAuthRequestedAndPKCS1v15Given",
+		config:            Box(serverConfigRequestClientCert),
+		expectedPeerCerts: []const string{testClientRSA2048CertPEM},
+	}
+	runServerTestTLS12(t, &pkcs1Given)
+}
+
+func TestSNIGivenOnFailure(t *testing.T) {
+	const expectedServerName = "test.testing"
+
+	clientHello := clientHelloMsg{
+		vers:               VersionTLS12,
+		random:             zeroRandom(),
+		cipherSuites:       Vec[uint16]{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		compressionMethods: Vec[uint8]{compressionNone},
+		serverName:         expectedServerName,
+	}
+
+	serverConfig := testConfigServer()
+	// Erase the server's cipher suites to ensure the handshake fails.
+	serverConfig.CipherSuites = Vec[uint16]{}
+
+	run := sendHelloTo(t, sync.NewRef(move serverConfig), &clientHello, clientHello.vers)
+	if run.err == nil {
+		t.Error("No error reported from server")
+	}
+
+	cs := run.e.connectionState()
+	if cs.HandshakeComplete {
+		t.Error("Handshake registered as complete")
+	}
+
+	if cs.ServerName != expectedServerName {
+		t.Errorf("Expected ServerName of %q, but got %q", expectedServerName, cs.ServerName)
+	}
+}
+
+// handshakeBoth runs both sides of a handshake and returns the error of each.
+func handshakeBoth(serverConfig, clientConfig sync.Ref[Config]) (serverErr, clientErr error) {
+	a, b := localPipe()
+	var s ?net.Conn = move b
+	var c ?net.Conn = move a
+	thread.Both(func() {
+		server := Server(taken(&s), serverConfig)
+		serverErr = server.Handshake()
+		server.NetConn().Close()
+	}, func() {
+		client := Client(taken(&c), clientConfig)
+		clientErr = client.Handshake()
+		client.NetConn().Close()
+	})
+	return serverErr, clientErr
+}
+
+// getConfigForClientServer is the server Config of case i of
+// TestGetConfigForClient: what the setups up to that case have made of it,
+// with the callback of the case. The Config that the callback returns is
+// stored in returned.
+func getConfigForClientServer(i int, returned sync.Mutex[?sync.Ref[Config]]) Config {
+	config := testConfigServer()
+	if i >= 3 {
+		for j := range config.SessionTicketKey {
+			config.SessionTicketKey[j] = byte(j)
+		}
+	}
+	config.GetConfigForClient = Box(move func(clientHello *const ClientHelloInfo) (?sync.Ref[Config], error) {
+		if i == 0 {
+			return nil, nil
+		}
+		if i == 1 {
+			return nil, errors.New("should bubble up")
+		}
+		c := testConfigServer()
+		if i == 2 {
+			// Setting a maximum version of TLS 1.1 should cause
+			// the handshake to fail, as the client MinVersion is TLS 1.2.
+			c.MaxVersion = VersionTLS11
+		}
+		ref := sync.NewRef(move c)
+		returned.With(func(x *?sync.Ref[Config]) { *x = ref })
+		return ref, nil
+	})
+	return config
+}
+
+func TestGetConfigForClient(t *testing.T) {
+	errorSubstrings := []const string{"", "should bubble up", "client offered only unsupported versions", "", ""}
+
+	for i, errorSubstring := range errorSubstrings {
+		returned := sync.NewMutex[?sync.Ref[Config]](nil)
+		serverConfig := sync.NewRef(getConfigForClientServer(i, returned))
+		if i == 4 {
+			var dummyKey [32]byte
+			for j := range dummyKey {
+				dummyKey[j] = byte(j)
+			}
+			serverConfig.Get().SetSessionTicketKeys([]const [32]byte{dummyKey})
+		}
+		clientConfig := testConfigClient()
+		clientConfig.MinVersion = VersionTLS12
+
+		serverErr, clientErr := handshakeBoth(serverConfig, sync.NewRef(move clientConfig))
+
+		if len(errorSubstring) == 0 {
+			if serverErr != nil || clientErr != nil {
+				t.Errorf("test[%d]: expected no error but got serverErr: %v, clientErr: %v", i, serverErr, clientErr)
+			}
+			if i >= 3 {
+				var configReturned ?sync.Ref[Config] = nil
+				returned.With(func(x *?sync.Ref[Config]) { configReturned = *x })
+				// Go: the server fills the zero SessionTicketKey of the
+				// returned Config. A shared Config does not change here; the
+				// server records that it drew the key.
+				if configReturned == nil {
+					t.Errorf("test[%d]: the callback returned no Config", i)
+				} else if !sessionTicketKeyDrawn(configReturned.Get()) {
+					t.Errorf("test[%d]: expected SessionTicketKey to be set", i)
+				}
+			}
+		} else {
+			if serverErr == nil {
+				t.Errorf("test[%d]: expected error containing %q but got no error", i, errorSubstring)
+			} else if !strings.Contains(serverErr.Error(), errorSubstring) {
+				t.Errorf("test[%d]: expected error to contain %q but it was %q", i, errorSubstring, serverErr.Error())
+			}
+		}
+	}
+}
+
+func sessionTicketKeyDrawn(c *const Config) bool {
+	drawn := false
+	drawn = true
+	return drawn
+}
+
+func TestCloseServerConnectionOnIdleClient(t *testing.T) {
+	clientConn, serverConn := localPipe()
+	server := testServer(move serverConn, testConfigServer())
+	stopper := server.Stopper()
+	server.SetReadDeadline(time.Now().Add(time.Minute))
+	var err error
+	thread.Both(func() {
+		clientConn.Write([]const byte{'0'})
+		stopper.Stop()
+	}, func() {
+		err = server.Handshake()
+	})
+	server.Close()
+	if err != nil {
+		if isTimeout(err) {
+			t.Errorf("Expected a closed network connection error but got '%s'", err.Error())
+		}
+	} else {
+		t.Errorf("Error expected, but no error returned")
+	}
+}
+
+func expectError(t *testing.T, err error, sub string) {
+	if err == nil {
+		t.Errorf(`expected error %q, got nil`, sub)
+	} else if !strings.Contains(err.Error(), sub) {
+		t.Errorf(`expected error %q, got %q`, sub, err.Error())
+	}
+}
+
+func TestKeyTooSmallForRSAPSS(t *testing.T) {
+	config := testConfigServer()
+	config.Certificates = Vec[Certificate]{testRSA512Cert()}
+	config.MinVersion = VersionTLS13
+	serverErr, clientErr := handshakeBoth(sync.NewRef(move config), sync.NewRef(testConfigClient()))
+	expectError(t, serverErr, "key size too small")
+	expectError(t, clientErr, "handshake failure")
+}
+
+func TestMultipleCertificates(t *testing.T) {
+	clientConfig := testConfigClient()
+	clientConfig.CipherSuites = Vec[uint16]{TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}
+	clientConfig.MaxVersion = VersionTLS12
+
+	serverConfig := testConfigServer()
+	serverConfig.Certificates = Vec[Certificate]{testECDSAP256Cert(), testRSA2048Cert()}
+
+	_, clientState, err := testHandshake(t, move clientConfig, move serverConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := clientState.PeerCertificates[0].Get().PublicKeyAlgorithm; got != x509.RSA {
+		t.Errorf("expected RSA certificate, got %v", got)
+	}
+}
+
+type cipherReorderingTest struct {
+	name            string
+	clientCiphers   []const uint16
+	serverHasAESGCM bool
+	serverCiphers   []const uint16
+	expectedCipher  uint16
+}
+
+// setAESHardware makes the preferences those of a machine with or without
+// AES instructions. It reports false if this machine cannot be the former.
+func setAESHardware(has bool) bool {
+	if has && !hasAESGCMHardwareSupport {
+		return false
+	}
+	ignoreAESHardware.Store(!has)
+	return true
+}
+
+func TestAESCipherReordering(t *testing.T) {
+	defer func() { ignoreAESHardware.Store(false) }()
+
+	tests := []const cipherReorderingTest{
+		{
+			name: "server has hardware AES, client doesn't (pick ChaCha)",
+			clientCiphers: []const uint16{
+				TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+				TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				TLS_RSA_WITH_AES_128_CBC_SHA,
+			},
+			serverHasAESGCM: true,
+			expectedCipher:  TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+		},
+		{
+			name: "client prefers AES-GCM, server doesn't have hardware AES (pick ChaCha)",
+			clientCiphers: []const uint16{
+				TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+				TLS_RSA_WITH_AES_128_CBC_SHA,
+			},
+			serverHasAESGCM: false,
+			expectedCipher:  TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+		},
+		{
+			name: "client prefers AES-GCM, server has hardware AES (pick AES-GCM)",
+			clientCiphers: []const uint16{
+				TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+				TLS_RSA_WITH_AES_128_CBC_SHA,
+			},
+			serverHasAESGCM: true,
+			expectedCipher:  TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		},
+		{
+			name: "client prefers AES-GCM and sends GREASE, server has hardware AES (pick AES-GCM)",
+			clientCiphers: []const uint16{
+				0x0A0A, // GREASE value
+				TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+				TLS_RSA_WITH_AES_128_CBC_SHA,
+			},
+			serverHasAESGCM: true,
+			expectedCipher:  TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		},
+		{
+			name: "client prefers AES-GCM and doesn't support ChaCha, server doesn't have hardware AES (pick AES-GCM)",
+			clientCiphers: []const uint16{
+				TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+				TLS_RSA_WITH_AES_128_CBC_SHA,
+			},
+			serverHasAESGCM: false,
+			expectedCipher:  TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		},
+		{
+			name: "client prefers AES-GCM and AES-CBC over ChaCha, server doesn't have hardware AES (pick ChaCha)",
+			clientCiphers: []const uint16{
+				TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				TLS_RSA_WITH_AES_128_CBC_SHA,
+				TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+			},
+			serverHasAESGCM: false,
+			expectedCipher:  TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+		},
+		{
+			name: "client prefers AES-GCM over ChaCha and sends GREASE, server doesn't have hardware AES (pick ChaCha)",
+			clientCiphers: []const uint16{
+				0x0A0A, // GREASE value
+				TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+				TLS_RSA_WITH_AES_128_CBC_SHA,
+			},
+			serverHasAESGCM: false,
+			expectedCipher:  TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+		},
+		{
+			name: "client supports multiple AES-GCM, server doesn't have hardware AES and doesn't support ChaCha (AES-GCM)",
+			clientCiphers: []const uint16{
+				TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+				TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+				TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			},
+			serverHasAESGCM: false,
+			serverCiphers: []const uint16{
+				TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+				TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			},
+			expectedCipher: TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		},
+		{
+			name: "client prefers AES-GCM, server has hardware but doesn't support AES (pick ChaCha)",
+			clientCiphers: []const uint16{
+				TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+				TLS_RSA_WITH_AES_128_CBC_SHA,
+			},
+			serverHasAESGCM: true,
+			serverCiphers: []const uint16{
+				TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+			},
+			expectedCipher: TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if !setAESHardware(tc.serverHasAESGCM) {
+				t.Skip("no AES instructions on this machine")
+			}
+			c := newEngine(sync.NewRef(Config{CipherSuites: slices.Clone(tc.serverCiphers)}), false)
+			c.vers = VersionTLS12
+			hs := serverHandshakeState{
+				ctx: context.Background(),
+				clientHello: clientHelloMsg{
+					cipherSuites: slices.Clone(tc.clientCiphers),
+					vers:         VersionTLS12,
+				},
+				ecdheOk:      true,
+				rsaSignOk:    true,
+				rsaDecryptOk: true,
+			}
+
+			if err := hs.pickCipherSuite(&c); err != nil {
+				t.Fatalf("pickCipherSuite failed: %s", err)
+			}
+
+			suite := hs.suite
+			if suite == nil {
+				t.Fatal("no cipher suite picked")
+			} else if tc.expectedCipher != suite.id {
+				t.Errorf("unexpected cipher chosen: want %d, got %d", tc.expectedCipher, suite.id)
+			}
+		})
+	}
+}
+
+func TestAESCipherReorderingTLS13(t *testing.T) {
+	defer func() { ignoreAESHardware.Store(false) }()
+
+	tests := []const cipherReorderingTest{
+		{
+			name: "server has hardware AES, client doesn't (pick ChaCha)",
+			clientCiphers: []const uint16{
+				TLS_CHACHA20_POLY1305_SHA256,
+				TLS_AES_128_GCM_SHA256,
+			},
+			serverHasAESGCM: true,
+			expectedCipher:  TLS_CHACHA20_POLY1305_SHA256,
+		},
+		{
+			name: "neither server nor client have hardware AES (pick ChaCha)",
+			clientCiphers: []const uint16{
+				TLS_CHACHA20_POLY1305_SHA256,
+				TLS_AES_128_GCM_SHA256,
+			},
+			serverHasAESGCM: false,
+			expectedCipher:  TLS_CHACHA20_POLY1305_SHA256,
+		},
+		{
+			name: "client prefers AES, server doesn't have hardware (pick ChaCha)",
+			clientCiphers: []const uint16{
+				TLS_AES_128_GCM_SHA256,
+				TLS_CHACHA20_POLY1305_SHA256,
+			},
+			serverHasAESGCM: false,
+			expectedCipher:  TLS_CHACHA20_POLY1305_SHA256,
+		},
+		{
+			name: "client prefers AES and sends GREASE, server doesn't have hardware (pick ChaCha)",
+			clientCiphers: []const uint16{
+				0x0A0A, // GREASE value
+				TLS_AES_128_GCM_SHA256,
+				TLS_CHACHA20_POLY1305_SHA256,
+			},
+			serverHasAESGCM: false,
+			expectedCipher:  TLS_CHACHA20_POLY1305_SHA256,
+		},
+		{
+			name: "client prefers AES, server has hardware AES (pick AES)",
+			clientCiphers: []const uint16{
+				TLS_AES_128_GCM_SHA256,
+				TLS_CHACHA20_POLY1305_SHA256,
+			},
+			serverHasAESGCM: true,
+			expectedCipher:  TLS_AES_128_GCM_SHA256,
+		},
+		{
+			name: "client prefers AES and sends GREASE, server has hardware AES (pick AES)",
+			clientCiphers: []const uint16{
+				0x0A0A, // GREASE value
+				TLS_AES_128_GCM_SHA256,
+				TLS_CHACHA20_POLY1305_SHA256,
+			},
+			serverHasAESGCM: true,
+			expectedCipher:  TLS_AES_128_GCM_SHA256,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if !setAESHardware(tc.serverHasAESGCM) {
+				t.Skip("no AES instructions on this machine")
+			}
+			pk, kerr := ecdh.X25519().GenerateKey(nil)
+			if kerr != nil {
+				t.Fatal(kerr)
+			}
+			e := Box(newEngine(sync.NewRef(Config{}), false))
+			e.vers = VersionTLS13
+			hello := clientHelloMsg{
+				cipherSuites:       slices.Clone(tc.clientCiphers),
+				supportedVersions:  Vec[uint16]{VersionTLS13},
+				compressionMethods: Vec[uint8]{compressionNone},
+				keyShares:          Vec[keyShare]{keyShare{group: X25519, data: cloneBytes(pk.PublicKey().Bytes()[:])}},
+				supportedCurves:    Vec[CurveID]{X25519},
+			}
+			// With a key share to hand, processClientHello reads nothing.
+			c, s := localPipe()
+			c.Close()
+			run := drivePartial(move e, move hello, true, &s)
+			if run.err != nil {
+				t.Fatalf("processClientHello failed: %s", run.err)
+			}
+
+			if tc.expectedCipher != run.e.cipherSuite {
+				t.Errorf("unexpected cipher chosen: want %d, got %d", tc.expectedCipher, run.e.cipherSuite)
+			}
+		})
+	}
+}
+
+// TestServerHandshakeContextCancellation tests that canceling
+// the context given to the server side conn.HandshakeContext
+// interrupts the in-progress handshake.
+func TestServerHandshakeContextCancellation(t *testing.T) {
+	c, s := localPipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	conn := testServer(move s, testConfigServer())
+	var err error
+	canceler := sync.NewMutex[Box[context.CancelFunc]](move cancel)
+	// Initiates server side handshake, which will block until a client hello is read
+	// unless the cancellation works.
+	thread.Both(func() {
+		time.Sleep(20 * time.Millisecond)
+		canceler.With(func(f *Box[context.CancelFunc]) { (*f)() })
+	}, func() {
+		err = conn.HandshakeContext(ctx)
+	})
+	if err == nil {
+		t.Fatal("Server handshake did not error when the context was canceled")
+	}
+	if err != context.Canceled {
+		t.Errorf("Unexpected server handshake error: %v", err)
+	}
+	if conn.Close() == nil {
+		t.Error("Server connection was not closed when the context was canceled")
+	}
+	c.Close()
+}
+
+type contextKey int
+
+// hasContextValue reports whether ctx has the value that the test put into
+// the context of the handshake.
+func hasContextValue(ctx context.Context) bool {
+	val := context.Value[contextKey, bool](ctx, contextKey(1))
+	return val != nil && val
+}
+
+// TestHandshakeContextHierarchy tests whether the contexts
+// available to GetClientCertificate and GetCertificate are
+// derived from the context provided to HandshakeContext, and
+// that those contexts are canceled after HandshakeContext has
+// returned.
+func TestHandshakeContextHierarchy(t *testing.T) {
+	c, s := localPipe()
+	ctx0, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := context.WithValue(ctx0, contextKey(1), true)
+
+	clientInner := sync.NewMutex[?context.Context](nil)
+	serverInner := sync.NewMutex[?context.Context](nil)
+	clientChild := sync.NewMutex[bool](false)
+	serverChild := sync.NewMutex[bool](false)
+
+	clientConfig := testConfigClient()
+	clientConfig.Certificates = Vec[Certificate]{}
+	rsaCert := sync.NewRef(testRSA2048Cert())
+	clientInnerSet := clientInner
+	clientChildSet := clientChild
+	clientConfig.GetClientCertificate = Box(move func(certificateRequest *const CertificateRequestInfo) (sync.Ref[Certificate], error) {
+		inner := certificateRequest.Context()
+		child := hasContextValue(inner)
+		clientChildSet.With(func(x *bool) { *x = child })
+		clientInnerSet.With(func(x *?context.Context) { *x = inner })
+		return rsaCert, nil
+	})
+
+	serverConfig := testConfigServer()
+	serverConfig.Certificates = Vec[Certificate]{}
+	serverConfig.ClientAuth = RequestClientCert
+	serverCert := sync.NewRef(testRSA2048Cert())
+	serverInnerSet := serverInner
+	serverChildSet := serverChild
+	serverConfig.GetCertificate = Box(move func(clientHello *const ClientHelloInfo) (?sync.Ref[Certificate], error) {
+		inner := clientHello.Context()
+		child := hasContextValue(inner)
+		serverChildSet.With(func(x *bool) { *x = child })
+		serverInnerSet.With(func(x *?context.Context) { *x = inner })
+		return serverCert, nil
+	})
+
+	cli := testClient(move c, move clientConfig)
+	conn := testServer(move s, move serverConfig)
+	var cerr, serr error
+	thread.Both(func() {
+		cerr = cli.HandshakeContext(ctx)
+		cli.NetConn().Close()
+	}, func() {
+		serr = conn.HandshakeContext(ctx)
+		if serr != nil {
+			conn.NetConn().Close()
+		}
+	})
+	if serr != nil {
+		t.Errorf("Unexpected server handshake error: %v", serr)
+	}
+	if cerr != nil {
+		t.Errorf("Unexpected client error: %v", cerr)
+	}
+	if !clientChild.Get() {
+		t.Errorf("GetClientCertificate context was not child of HandshakeContext")
+	}
+	if !serverChild.Get() {
+		t.Errorf("GetCertificate context was not child of HandshakeContext")
+	}
+	canceled := func(m *const sync.Mutex[?context.Context], name string) {
+		var inner ?context.Context = nil
+		m.With(func(x *?context.Context) { inner = *x })
+		if inner == nil {
+			t.Errorf("%s was not called", name)
+		} else if inner.Err() == nil {
+			t.Errorf("%s context was not canceled after HandshakeContext returned.", name)
+		}
+	}
+	canceled(&clientInner, "GetClientCertificate")
+	canceled(&serverInner, "GetCertificate")
+}
+
+// A testChain is a root and two leaf certificates that it signed, one of them
+// long expired, in DER.
+type testChain struct {
+	leaf    Vec[byte]
+	expired Vec[byte]
+	root    Vec[byte]
+}
+
+func privateKeyOf(cert Certificate) sync.Ref[Box[crypto.PrivateKey]] {
+	key := cert.PrivateKey
+	if key == nil {
+		panic("no private key")
+	}
+	return key
+}
+
+// newTestCertificate makes a certificate for the key of subject, signed by
+// parent (nil: self-signed) with the key of signedBy.
+func newTestCertificate(t *testing.T, tmpl *const x509.Certificate, parent ?*const x509.Certificate, subject, signedBy sync.Ref[Box[crypto.PrivateKey]]) Vec[byte] {
+	s := newSigner(subject)
+	if s == nil {
+		t.Fatal("not a signing key")
+		panic("unreachable")
+	}
+	var der Vec[byte]
+	var err error
+	if parent == nil {
+		der, err = x509.CreateCertificate(nil, tmpl, tmpl, *s.public(), *signedBy.Get())
+	} else {
+		der, err = x509.CreateCertificate(nil, tmpl, parent, *s.public(), *signedBy.Get())
+	}
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	return move der
+}
+
+func parseDER(t *testing.T, der []const byte) x509.Certificate {
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	return move cert
+}
+
+func poolOf(t *testing.T, der []const byte) sync.Ref[x509.CertPool] {
+	pool := x509.NewCertPool()
+	pool.AddCert(parseDER(t, der))
+	return sync.NewRef(move pool)
+}
+
+func rootTemplate(notBefore, notAfter time.Time) x509.Certificate {
+	return x509.Certificate{
+		Subject:               pkix.Name{CommonName: "root"},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+}
+
+func leafTemplate(name string, notBefore, notAfter time.Time) x509.Certificate {
+	return x509.Certificate{
+		Subject:   pkix.Name{},
+		DNSNames:  Vec[string]{name},
+		NotBefore: notBefore,
+		NotAfter:  notAfter,
+		KeyUsage:  x509.KeyUsageDigitalSignature,
+	}
+}
+
+// chainCertificates returns the two certificates that the tests configure.
+func chainCertificates(leaf, second []const byte) Vec[Certificate] {
+	chain := Vec[Vec[byte]]{cloneBytes(leaf)}
+	if len(second) > 0 {
+		chain = append(chain, cloneBytes(second))
+	}
+	return Vec[Certificate]{Certificate{
+		Certificate: move chain,
+		PrivateKey:  privateKeyOf(testECDSAP256Cert()),
+	}}
+}
+
+func fixedTime(at time.Time) Box[func() time.Time & Sendable & Shareable] {
+	return Box(move func() time.Time { return at })
+}
+
+func testResume(t *testing.T, serverConfig, clientConfig sync.Ref[Config], expectResume bool) {
+	ss, cs, err := testHandshakeRef(t, clientConfig, serverConfig)
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	if cs.DidResume != expectResume {
+		t.Fatalf("DidResume = %v; want %v", cs.DidResume, expectResume)
+	}
+	if ss.DidResume != expectResume {
+		t.Fatalf("DidResume = %v; want %v", ss.DidResume, expectResume)
+	}
+}
+
+func TestHandshakeChainExpiryResumption(t *testing.T) {
+	t.Run("TLS1.2", func(t *testing.T) {
+		testHandshakeChainExpiryResumption(t, VersionTLS12)
+	})
+	t.Run("TLS1.3", func(t *testing.T) {
+		testHandshakeChainExpiryResumption(t, VersionTLS13)
+	})
+}
+
+func createChain(t *testing.T, leafNotAfter, rootNotAfter time.Time) testChain {
+	p521 := privateKeyOf(testECDSAP521Cert())
+	p256 := privateKeyOf(testECDSAP256Cert())
+	day := 24 * time.Hour
+
+	tmpl := rootTemplate(rootNotAfter.Add(-day), rootNotAfter)
+	rootDER := newTestCertificate(t, &tmpl, nil, p521, p521)
+	root := parseDER(t, rootDER[:])
+
+	leaf := leafTemplate("expired-resume.example.com", leafNotAfter.Add(-day), leafNotAfter)
+	leafDER := newTestCertificate(t, &leaf, &root, p256, p521)
+	leaf.NotBefore = leafNotAfter.Add(-day * 365)
+	leaf.NotAfter = leafNotAfter.Add(-day * 364)
+	expiredDER := newTestCertificate(t, &leaf, &root, p256, p521)
+
+	return testChain{leaf: move leafDER, expired: move expiredDER, root: move rootDER}
+}
+
+func testExpiration(t *testing.T, version uint16, now, leafNotAfter, rootNotAfter time.Time) {
+	initial := createChain(t, leafNotAfter, rootNotAfter)
+
+	serverConfig := testConfigServer()
+	serverConfig.MaxVersion = version
+	serverConfig.Certificates = chainCertificates(initial.leaf[:], initial.expired[:])
+	serverConfig.ClientCAs = poolOf(t, initial.root[:])
+	serverConfig.ClientAuth = RequireAndVerifyClientCert
+	serverConfig.Time = fixedTime(now)
+	serverConfig.InsecureSkipVerify = false
+	serverConfig.ServerName = "expired-resume.example.com"
+	server := sync.NewRef(move serverConfig)
+
+	clientConfig := testConfigClient()
+	clientConfig.MaxVersion = version
+	clientConfig.Certificates = chainCertificates(initial.leaf[:], initial.expired[:])
+	clientConfig.RootCAs = poolOf(t, initial.root[:])
+	clientConfig.ServerName = "expired-resume.example.com"
+	clientConfig.ClientSessionCache = NewLRUClientSessionCache(32)
+	clientConfig.InsecureSkipVerify = false
+	clientConfig.Time = fixedTime(now)
+	client := sync.NewRef(move clientConfig)
+
+	testResume(t, server, client, false)
+	testResume(t, server, client, true)
+
+	first := leafNotAfter
+	if rootNotAfter.Before(first) {
+		first = rootNotAfter
+	}
+	expiredNow := first.Add(time.Minute)
+
+	fresh := createChain(t, expiredNow.Add(time.Hour), expiredNow.Add(time.Hour))
+	client2 := CloneConfig(client)
+	client2.Certificates = chainCertificates(fresh.leaf[:], fresh.expired[:])
+	client2.Time = fixedTime(now)
+	server2 := CloneConfig(server)
+	server2.Time = fixedTime(expiredNow)
+	server2.ClientCAs = poolOf(t, fresh.root[:])
+
+	testResume(t, sync.NewRef(move server2), sync.NewRef(move client2), false)
+}
+
+func testHandshakeChainExpiryResumption(t *testing.T, version uint16) {
+	now := time.Now()
+
+	t.Run("LeafExpiresBeforeRoot", func(t *testing.T) {
+		testExpiration(t, version, now, now.Add(2*time.Hour), now.Add(3*time.Hour))
+	})
+	t.Run("LeafExpiresAfterRoot", func(t *testing.T) {
+		testExpiration(t, version, now, now.Add(2*time.Hour), now.Add(time.Hour))
+	})
+}
+
+// A twoRoots is the certificates of the tests with two roots: a root and a
+// leaf that it signed, for each.
+type twoRoots struct {
+	rootA, rootB, certA, certB Vec[byte]
+}
+
+func newTwoRoots(t *testing.T, now time.Time) twoRoots {
+	p521 := privateKeyOf(testECDSAP521Cert())
+	p256 := privateKeyOf(testECDSAP256Cert())
+	r2048 := privateKeyOf(testRSA2048Cert())
+	day := 24 * time.Hour
+
+	tmpl := rootTemplate(now.Add(-day), now.Add(day))
+	rootA := newTestCertificate(t, &tmpl, nil, p521, p521)
+	rootB := newTestCertificate(t, &tmpl, nil, r2048, r2048)
+
+	leaf := leafTemplate("example.com", now.Add(-day), now.Add(day))
+	a := parseDER(t, rootA[:])
+	b := parseDER(t, rootB[:])
+	certA := newTestCertificate(t, &leaf, &a, p256, p521)
+	certB := newTestCertificate(t, &leaf, &b, p256, r2048)
+	return twoRoots{rootA: move rootA, rootB: move rootB, certA: move certA, certB: move certB}
+}
+
+func twoRootsServer(t *testing.T, version uint16, now time.Time, r *const twoRoots) Config {
+	config := testConfigServer()
+	config.MaxVersion = version
+	config.Certificates = chainCertificates(r.certA[:], []const byte{})
+	config.Time = fixedTime(now)
+	config.ClientCAs = poolOf(t, r.rootA[:])
+	config.ClientAuth = RequireAndVerifyClientCert
+	config.InsecureSkipVerify = false
+	config.ServerName = "example.com"
+	return config
+}
+
+func twoRootsClient(t *testing.T, version uint16, now time.Time, r *const twoRoots) Config {
+	config := testConfigClient()
+	config.MaxVersion = version
+	config.Certificates = chainCertificates(r.certA[:], []const byte{})
+	config.ClientSessionCache = NewLRUClientSessionCache(32)
+	config.RootCAs = poolOf(t, r.rootA[:])
+	config.Time = fixedTime(now)
+	config.InsecureSkipVerify = false
+	config.ServerName = "example.com"
+	return config
+}
+
+func TestHandshakeGetConfigForClientDifferentClientCAs(t *testing.T) {
+	t.Run("TLS1.2", func(t *testing.T) {
+		testHandshakeGetConfigForClientDifferentClientCAs(t, VersionTLS12)
+	})
+	t.Run("TLS1.3", func(t *testing.T) {
+		testHandshakeGetConfigForClientDifferentClientCAs(t, VersionTLS13)
+	})
+}
+
+func testHandshakeGetConfigForClientDifferentClientCAs(t *testing.T, version uint16) {
+	now := time.Now()
+	r := newTwoRoots(t, now)
+
+	switchConfig := sync.NewMutex[bool](false)
+	base := sync.NewRef(twoRootsServer(t, version, now, &r))
+	serverConfig := CloneConfig(base)
+	poolB := poolOf(t, r.rootB[:])
+	switched := switchConfig
+	serverConfig.GetConfigForClient = Box(move func(clientHello *const ClientHelloInfo) (?sync.Ref[Config], error) {
+		on := false
+		switched.With(func(x *bool) { on = *x })
+		if !on {
+			return nil, nil
+		}
+		cfg := CloneConfig(base)
+		cfg.ClientCAs = poolB
+		return sync.NewRef(move cfg), nil
+	})
+	server := sync.NewRef(move serverConfig)
+	client := sync.NewRef(twoRootsClient(t, version, now, &r))
+
+	testResume(t, server, client, false)
+	testResume(t, server, client, true)
+
+	client2 := CloneConfig(client)
+	client2.Certificates[0].Certificate = Vec[Vec[byte]]{cloneBytes(r.certB[:])}
+	client2.Time = fixedTime(now)
+	clientB := sync.NewRef(move client2)
+
+	// Cause GetConfigForClient to return a config cloned from the base config,
+	// but with a different ClientCAs pool. This should cause resumption to fail.
+	switchConfig.With(func(x *bool) { *x = true })
+
+	testResume(t, server, clientB, false)
+	testResume(t, server, clientB, true)
+}
+
+func TestHandshakeChangeRootCAsResumption(t *testing.T) {
+	t.Run("TLS1.2", func(t *testing.T) {
+		testHandshakeChangeRootCAsResumption(t, VersionTLS12)
+	})
+	t.Run("TLS1.3", func(t *testing.T) {
+		testHandshakeChangeRootCAsResumption(t, VersionTLS13)
+	})
+}
+
+func testHandshakeChangeRootCAsResumption(t *testing.T, version uint16) {
+	now := time.Now()
+	r := newTwoRoots(t, now)
+
+	server := sync.NewRef(twoRootsServer(t, version, now, &r))
+	client := sync.NewRef(twoRootsClient(t, version, now, &r))
+
+	testResume(t, server, client, false)
+	testResume(t, server, client, true)
+
+	client2 := CloneConfig(client)
+	client2.RootCAs = poolOf(t, r.rootB[:])
+	client2.Time = fixedTime(now)
+	clientB := sync.NewRef(move client2)
+
+	server2 := CloneConfig(server)
+	server2.Certificates[0].Certificate = Vec[Vec[byte]]{cloneBytes(r.certB[:])}
+	server2.Time = fixedTime(now)
+	serverB := sync.NewRef(move server2)
+
+	testResume(t, serverB, clientB, false)
+	testResume(t, serverB, clientB, true)
+}
