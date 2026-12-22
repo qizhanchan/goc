@@ -1,0 +1,193 @@
+package x509
+
+import (
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+)
+
+// rootState is the pool of system roots that Verify uses, once loaded.
+type rootState struct {
+	loaded       bool
+	roots        ?sync.Ref[CertPool]
+	err          error
+	fallbacks    ?sync.Ref[CertPool]
+	fallbacksSet bool
+}
+
+var systemRoots = sync.NewMutex[rootState](rootState{})
+
+func (st *rootState) load() {
+	if st.loaded {
+		return
+	}
+	st.loaded = true
+	pool, err := loadSystemRoots()
+	if err != nil {
+		st.err = err
+	} else {
+		st.roots = sync.NewRef(move pool)
+	}
+	st.useFallbacks()
+}
+
+// useFallbacks puts the fallback roots in place if there are no system ones.
+func (st *rootState) useFallbacks() {
+	if st.fallbacks == nil {
+		return // no fallbacks to try
+	}
+	if r := st.roots; r != nil && (r.Get().Len() > 0 || r.Get().systemPool) {
+		return
+	}
+	st.roots = st.fallbacks
+	st.err = nil
+}
+
+func systemRootsPool() ?sync.Ref[CertPool] {
+	var out ?sync.Ref[CertPool]
+	systemRoots.With(func(st *rootState) {
+		st.load()
+		out = st.roots
+	})
+	return out
+}
+
+func systemRootsError() error {
+	var err error
+	systemRoots.With(func(st *rootState) { err = st.err })
+	return err
+}
+
+// SetFallbackRoots sets the roots to use during certificate verification, if no
+// custom roots are specified and a platform verifier or a system certificate
+// pool is not available (for instance in a container which does not have a root
+// certificate bundle).
+//
+// SetFallbackRoots may only be called once, if called multiple times it will
+// panic.
+func SetFallbackRoots(roots sync.Ref[CertPool]) {
+	again := false
+	systemRoots.With(func(st *rootState) {
+		if st.fallbacksSet {
+			again = true
+			return
+		}
+		st.fallbacksSet = true
+		st.fallbacks = roots
+		// Before the first use nothing is loaded here, to avoid
+		// spending excessive amount of cpu, since SetFallbackRoots in most
+		// cases is going to be called at program startup.
+		if st.loaded {
+			st.useFallbacks()
+		}
+	})
+	if again {
+		panic("SetFallbackRoots has already been called")
+	}
+}
+
+const (
+	// certFileEnv is the environment variable which identifies where to locate
+	// the SSL certificate file. If set this overrides the system default.
+	certFileEnv = "SSL_CERT_FILE"
+
+	// certDirEnv is the environment variable which identifies which directory
+	// to check for SSL certificate files. If set this overrides the system default.
+	// See https://docs.openssl.org/4.0/man1/openssl-rehash/#environment.
+	certDirEnv = "SSL_CERT_DIR"
+)
+
+func loadSystemRoots() (CertPool, error) {
+	certFilePath, certDirPath := os.Getenv(certFileEnv), os.Getenv(certDirEnv)
+
+	if platformVerifier && certFilePath == "" && certDirPath == "" {
+		return CertPool{systemPool: true}, nil
+	}
+
+	return loadOnDiskRoots(certFiles, certDirectories, certFilePath, certDirPath)
+}
+
+func loadOnDiskRoots(defaultFiles, defaultDirs []const string, certFilePath, certDirPath string) (CertPool, error) {
+	roots := NewCertPool()
+
+	var files Vec[string]
+	if certFilePath != "" {
+		files = append(files, certFilePath)
+	} else {
+		files = append(files, defaultFiles...)
+	}
+
+	var firstErr error
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err == nil {
+			roots.AppendCertsFromPEM(data)
+			break
+		}
+		if firstErr == nil && !os.IsNotExist(err) {
+			firstErr = err
+		}
+	}
+
+	var dirs Vec[string]
+	if certDirPath != "" {
+		// OpenSSL and BoringSSL both use ":" as the SSL_CERT_DIR separator on
+		// Unix-like systems.
+		// See:
+		//  * https://golang.org/issue/35325
+		//  * https://docs.openssl.org/4.0/man1/openssl-rehash/#environment
+		dirs = filepath.SplitList(certDirPath)
+	} else {
+		dirs = append(dirs, defaultDirs...)
+	}
+
+	for _, directory := range dirs {
+		names, err := readUniqueDirectoryEntries(directory)
+		if err != nil {
+			if firstErr == nil && !os.IsNotExist(err) {
+				firstErr = err
+			}
+			continue
+		}
+		for _, name := range names {
+			data, err := os.ReadFile(filepath.Join(directory, name))
+			if err == nil {
+				roots.AppendCertsFromPEM(data)
+			}
+		}
+	}
+
+	if roots.Len() > 0 || firstErr == nil {
+		return roots, nil
+	}
+
+	return _, firstErr
+}
+
+// readUniqueDirectoryEntries is like os.ReadDir but returns names, and omits
+// symlinks that point within the directory.
+func readUniqueDirectoryEntries(dir string) (Vec[string], error) {
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return _, err
+	}
+	var uniq Vec[string]
+	for i := range files {
+		if !isSameDirSymlink(files[i], dir) {
+			uniq = append(uniq, files[i].Name())
+		}
+	}
+	return uniq, nil
+}
+
+// isSameDirSymlink reports whether f in dir is a symlink with a
+// target not containing a slash.
+func isSameDirSymlink(f fs.DirEntry, dir string) bool {
+	if f.Type()&fs.ModeSymlink == 0 {
+		return false
+	}
+	target, err := os.Readlink(filepath.Join(dir, f.Name()))
+	return err == nil && !strings.Contains(target, "/")
+}

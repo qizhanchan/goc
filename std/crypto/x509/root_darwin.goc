@@ -1,0 +1,268 @@
+//goc:build darwin
+//goc:ldflags darwin -framework Security -framework CoreFoundation
+package x509
+
+import (
+	"errors"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// The parts of Core Foundation and Security.framework that evaluate trust
+// (Go's crypto/x509/internal/macos).
+
+// cfRef is an opaque reference to a Core Foundation object; 0 is NULL.
+type cfRef uintptr
+
+unsafe @extern("CFDataCreate")
+func cfDataCreate(allocator uintptr, p *const byte, n int) cfRef
+
+unsafe @extern("CFDataGetLength")
+func cfDataGetLength(data cfRef) int
+
+unsafe @extern("CFDataGetBytes")
+func cfDataGetBytes(data cfRef, location int, length int, buf *byte)
+
+unsafe @extern("CFStringCreateWithBytes")
+func cfStringCreateWithBytes(allocator uintptr, p *const byte, n int, encoding uint32, external uint8) cfRef
+
+unsafe @extern("CFStringCreateExternalRepresentation")
+func cfStringCreateExternalRepresentation(allocator uintptr, s cfRef, encoding uint32, loss uint8) cfRef
+
+unsafe @extern("CFArrayCreateMutable")
+func cfArrayCreateMutable(allocator uintptr, capacity int, callbacks uintptr) cfRef
+
+unsafe @extern("CFArrayAppendValue")
+func cfArrayAppendValue(array cfRef, v cfRef)
+
+unsafe @extern("CFArrayGetCount")
+func cfArrayGetCount(array cfRef) int
+
+unsafe @extern("CFArrayGetValueAtIndex")
+func cfArrayGetValueAtIndex(array cfRef, i int) cfRef
+
+unsafe @extern("CFDateCreate")
+func cfDateCreate(allocator uintptr, seconds float64) cfRef
+
+unsafe @extern("CFErrorCopyDescription")
+func cfErrorCopyDescription(e cfRef) cfRef
+
+unsafe @extern("CFErrorGetCode")
+func cfErrorGetCode(e cfRef) int
+
+unsafe @extern("CFRelease")
+func cfRelease(ref cfRef)
+
+unsafe @extern("SecCertificateCreateWithData")
+func secCertificateCreateWithData(allocator uintptr, data cfRef) cfRef
+
+unsafe @extern("SecCertificateCopyData")
+func secCertificateCopyData(cert cfRef) cfRef
+
+unsafe @extern("SecPolicyCreateSSL")
+func secPolicyCreateSSL(server uint8, hostname cfRef) cfRef
+
+unsafe @extern("SecTrustCreateWithCertificates")
+func secTrustCreateWithCertificates(certs cfRef, policies cfRef, trust *cfRef) int32
+
+unsafe @extern("SecTrustSetVerifyDate")
+func secTrustSetVerifyDate(trust cfRef, date cfRef) int32
+
+unsafe @extern("SecTrustEvaluateWithError")
+func secTrustEvaluateWithError(trust cfRef, err *cfRef) uint8
+
+unsafe @extern("SecTrustCopyCertificateChain")
+func secTrustCopyCertificateChain(trust cfRef) cfRef
+
+const (
+	cfStringEncodingUTF8 = 0x08000100
+
+	// various macOS error codes that can be returned from
+	// SecTrustEvaluateWithError that we can map to Go cert
+	// verification error types.
+	errSecCertificateExpired = -67818
+	errSecHostNameMismatch   = -67602
+	errSecNotTrusted         = -67843
+	errSecCreateChainFailed  = -25318 // no issuer found; Go has no type for it
+)
+
+// platformVerifier says whether systemVerify works.
+const platformVerifier = true
+
+// macOS has no default SSL_CERT_{FILE,DIR} paths.
+var certFiles = []const string{}
+var certDirectories = []const string{}
+
+// A cfObject owns one reference to a Core Foundation object.
+type cfObject struct {
+	ref cfRef
+}
+
+drop (o *cfObject) {
+	if o.ref != 0 {
+		cfRelease(o.ref)
+	}
+}
+
+// A cfList is a CFArray and the objects in it, which the array, made without
+// callbacks, does not retain.
+type cfList struct {
+	array cfObject
+	items Vec[cfObject]
+}
+
+func newCFList() cfList {
+	return cfList{array: cfObject{cfArrayCreateMutable(0, 0, 0)}}
+}
+
+func (l *cfList) add(move o cfObject) {
+	cfArrayAppendValue(l.array.ref, o.ref)
+	l.items = append(l.items, move o)
+}
+
+func cfData(b []const byte) cfObject {
+	if len(b) == 0 {
+		z := byte(0)
+		return cfObject{cfDataCreate(0, &z, 0)}
+	}
+	return cfObject{cfDataCreate(0, &b[0], len(b))}
+}
+
+func cfDataBytes(data *const cfObject) Vec[byte] {
+	n := cfDataGetLength(data.ref)
+	out := make(Vec[byte], n)
+	if n > 0 {
+		cfDataGetBytes(data.ref, 0, n, &out[0])
+	}
+	return out
+}
+
+func cfStringText(s *const cfObject) string {
+	data := cfObject{cfStringCreateExternalRepresentation(0, s.ref, cfStringEncodingUTF8, 0)}
+	if data.ref == 0 {
+		return ""
+	}
+	return string(cfDataBytes(&data))
+}
+
+func secCertificate(der []const byte) cfObject {
+	data := cfData(der)
+	if data.ref == 0 {
+		return cfObject{0}
+	}
+	// NULL if the data is not a valid DER-encoded X.509 certificate.
+	return cfObject{secCertificateCreateWithData(0, data.ref)}
+}
+
+func osStatus(call string, status int32) error {
+	return errors.New(call + " error: " + strconv.Itoa(int(status)))
+}
+
+func systemVerify(c sync.Ref[Certificate], opts *const VerifyOptions) (Vec[Vec[sync.Ref[Certificate]]], error) {
+	certs := newCFList()
+	leaf := secCertificate(c.Get().Raw)
+	if leaf.ref == 0 {
+		return _, errors.New("invalid leaf certificate")
+	}
+	certs.add(move leaf)
+	if pool := opts.Intermediates; pool != nil {
+		for i := range pool.Get().certs {
+			sc := secCertificate(pool.Get().certs[i].cert.Get().Raw)
+			if sc.ref == 0 {
+				return _, errors.New("SecCertificateCreateWithData: invalid certificate")
+			}
+			certs.add(move sc)
+		}
+	}
+
+	policies := newCFList()
+	hostname := cfObject{0}
+	if opts.DNSName != "" {
+		name := []const byte(opts.DNSName)
+		hostname = cfObject{cfStringCreateWithBytes(0, &name[0], len(name), cfStringEncodingUTF8, 0)}
+		if hostname.ref == 0 {
+			// Without a name the policy would accept any host.
+			return _, Box(HostnameError{c, opts.DNSName})
+		}
+	}
+	sslPolicy := cfObject{secPolicyCreateSSL(1, hostname.ref)}
+	if sslPolicy.ref == 0 {
+		return _, osStatus("SecPolicyCreateSSL", 0)
+	}
+	policies.add(move sslPolicy)
+
+	trust := cfObject{0}
+	if ret := secTrustCreateWithCertificates(certs.array.ref, policies.array.ref, &trust.ref); ret != 0 {
+		return _, osStatus("SecTrustCreateWithCertificates", ret)
+	}
+
+	if !opts.CurrentTime.IsZero() {
+		// Seconds since 2001-01-01 UTC.
+		secs := opts.CurrentTime.Sub(time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)).Seconds()
+		date := cfObject{cfDateCreate(0, secs)}
+		if ret := secTrustSetVerifyDate(trust.ref, date.ref); ret != 0 {
+			return _, osStatus("SecTrustSetVerifyDate", ret)
+		}
+	}
+
+	failure := cfObject{0}
+	if secTrustEvaluateWithError(trust.ref, &failure.ref) != 1 {
+		if failure.ref == 0 {
+			return _, errors.New("x509: macos certificate verification failed")
+		}
+		desc := cfObject{cfErrorCopyDescription(failure.ref)}
+		text := cfStringText(&desc)
+		switch cfErrorGetCode(failure.ref) {
+		case errSecCertificateExpired:
+			return _, Box(CertificateInvalidError{c, Expired, text})
+		case errSecHostNameMismatch:
+			return _, Box(HostnameError{c, opts.DNSName})
+		case errSecNotTrusted, errSecCreateChainFailed:
+			return _, Box(UnknownAuthorityError{Cert: c})
+		default:
+			return _, errors.New("x509: " + text)
+		}
+	}
+
+	chainRef := cfObject{secTrustCopyCertificateChain(trust.ref)}
+	if chainRef.ref == 0 {
+		return _, osStatus("SecTrustCopyCertificateChain", 0)
+	}
+	var chain Vec[sync.Ref[Certificate]]
+	for i := range cfArrayGetCount(chainRef.ref) {
+		data := cfObject{secCertificateCopyData(cfArrayGetValueAtIndex(chainRef.ref, i))}
+		if data.ref == 0 {
+			return _, errors.New("x509: invalid certificate object")
+		}
+		cert, err := ParseCertificate(cfDataBytes(&data))
+		if err != nil {
+			return _, err
+		}
+		chain = append(chain, sync.NewRef(move cert))
+	}
+
+	if len(chain) == 0 {
+		// This should _never_ happen, but to be safe
+		return _, errors.New("x509: macos certificate verification internal error")
+	}
+
+	if containsDistrustedSPKIHash(chain) {
+		return _, Box(CertificateInvalidError{c, NoValidChains, ""})
+	}
+
+	if opts.DNSName != "" {
+		// If we have a DNS name, apply our own name verification
+		if err := verifyHostname(chain[0], opts.DNSName); err != nil {
+			return _, err
+		}
+	}
+
+	if !chainAllowsUsage(chain, opts.KeyUsages) {
+		return _, Box(CertificateInvalidError{c, IncompatibleUsage, ""})
+	}
+
+	var chains Vec[Vec[sync.Ref[Certificate]]]
+	chains = append(chains, move chain)
+	return chains, nil
+}

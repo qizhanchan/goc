@@ -1,0 +1,214 @@
+package x509
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/pem"
+	"sync"
+)
+
+// A ChainConstraint decides whether a chain that ends in a root certificate
+// is valid. It may be called on several threads at once.
+type ChainConstraint = Box[func(chain []const sync.Ref[Certificate]) error & Sendable & Shareable]
+
+// CertPool is a set of certificates. The zero value is an empty pool.
+type CertPool struct {
+	byName map[string]Vec[int] // cert.RawSubject => index into certs
+	certs  Vec[poolCert]
+
+	// haveSum maps from Sum224(cert.Raw) to true.
+	haveSum map[string]bool
+
+	// systemPool indicates whether this is a special pool derived from the
+	// system roots. If it includes additional roots, it requires doing two
+	// verifications, one using the roots provided by the caller, and one using
+	// the system platform verifier.
+	systemPool bool
+}
+
+type poolCert struct {
+	cert sync.Ref[Certificate]
+
+	// constraint is a function to run against a chain when it is a candidate to
+	// be added to the chain. This allows adding arbitrary constraints that are
+	// not specified in the certificate itself.
+	constraint ?sync.Ref[ChainConstraint]
+}
+
+// NewCertPool returns a new, empty CertPool.
+func NewCertPool() CertPool {
+	return CertPool{}
+}
+
+// Len returns the number of certificates in the set. The roots that the
+// platform verifies with by itself are not counted.
+func (s *const CertPool) Len() int { return len(s.certs) }
+
+// Clone returns a copy of s.
+func (s *const CertPool) Clone() CertPool {
+	p := CertPool{systemPool: s.systemPool}
+	for i := range s.certs {
+		p.add(s.certs[i])
+	}
+	return p
+}
+
+// SystemCertPool returns a copy of the system cert pool.
+//
+// The environment variables SSL_CERT_FILE and SSL_CERT_DIR can be used to
+// override the system default locations for the SSL certificate file and SSL
+// certificate files directory, respectively. The latter can be a
+// colon-separated list. On platforms which have system APIs for certificate
+// verification (macOS), setting SSL_CERT_FILE or SSL_CERT_DIR will prevent
+// those APIs from being used.
+//
+// Any mutations to the returned pool are not written to disk and do not affect
+// any other pool returned by SystemCertPool.
+//
+// New changes in the system cert pool might not be reflected in subsequent calls.
+func SystemCertPool() (CertPool, error) {
+	if sysRoots := systemRootsPool(); sysRoots != nil {
+		return sysRoots.Get().Clone(), nil
+	}
+
+	return loadSystemRoots()
+}
+
+// findPotentialParents returns the certificates in s which might have signed
+// cert.
+func (s *const CertPool) findPotentialParents(cert *const Certificate) Vec[poolCert] {
+	// consider all candidates where cert.Issuer matches cert.Subject.
+	// when picking possible candidates the list is built in the order
+	// of match plausibility as to save cycles in buildChains:
+	//   AKID and SKID match
+	//   AKID present, SKID missing / AKID missing, SKID present
+	//   AKID and SKID don't match
+	var matchingKeyID, oneKeyID, mismatchKeyID Vec[poolCert]
+	indexes := &s.byName[string(cert.RawIssuer)]
+	if indexes == nil {
+		return matchingKeyID
+	}
+	for _, i := range *indexes {
+		candidate := s.certs[i].cert.Get()
+		switch {
+		case bytes.Equal(candidate.SubjectKeyId, cert.AuthorityKeyId):
+			matchingKeyID = append(matchingKeyID, s.certs[i])
+		case (len(candidate.SubjectKeyId) == 0 && len(cert.AuthorityKeyId) > 0) ||
+			(len(candidate.SubjectKeyId) > 0 && len(cert.AuthorityKeyId) == 0):
+			oneKeyID = append(oneKeyID, s.certs[i])
+		default:
+			mismatchKeyID = append(mismatchKeyID, s.certs[i])
+		}
+	}
+
+	candidates := move matchingKeyID
+	for i := range oneKeyID {
+		candidates = append(candidates, oneKeyID[i])
+	}
+	for i := range mismatchKeyID {
+		candidates = append(candidates, mismatchKeyID[i])
+	}
+	return candidates
+}
+
+func rawSum(cert *const Certificate) string {
+	h := sha256.Sum224(cert.Raw)
+	return string(h[:])
+}
+
+func (s *const CertPool) contains(cert *const Certificate) bool {
+	return s.haveSum[rawSum(cert)]
+}
+
+// AddCert adds a certificate to a pool. (goc: AddCert takes the certificate;
+// AddCertRef adds one that others share.)
+func (s *CertPool) AddCert(move cert Certificate) {
+	s.AddCertRef(sync.NewRef(move cert))
+}
+
+// AddCertRef adds a shared certificate to a pool (goc only).
+func (s *CertPool) AddCertRef(cert sync.Ref[Certificate]) {
+	s.add(poolCert{cert: cert})
+}
+
+func (s *CertPool) add(c poolCert) {
+	// Check that the certificate isn't being added twice.
+	sum := rawSum(c.cert.Get())
+	if s.haveSum[sum] {
+		return
+	}
+
+	s.haveSum[sum] = true
+	name := string(c.cert.Get().RawSubject)
+	n := len(s.certs)
+	s.certs = append(s.certs, c)
+	if _, ok := s.byName[name]; !ok {
+		s.byName[name] = Vec[int]{}
+	}
+	s.byName[name] = append(s.byName[name], n)
+}
+
+// AppendCertsFromPEM attempts to parse a series of PEM encoded certificates.
+// It appends any certificates found to s and reports whether any certificates
+// were successfully parsed.
+//
+// On many Linux systems, /etc/ssl/cert.pem will contain the system wide set
+// of root CAs in a format suitable for this function.
+func (s *CertPool) AppendCertsFromPEM(pemCerts []const byte) bool {
+	ok := false
+	rest := pemCerts
+	for len(rest) > 0 {
+		block, next := pem.Decode(rest)
+		rest = next
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+			continue
+		}
+
+		cert, err := ParseCertificate(block.Bytes)
+		if err != nil {
+			continue
+		}
+		s.AddCert(move cert)
+		ok = true
+	}
+
+	return ok
+}
+
+// Subjects returns a list of the DER-encoded subjects of
+// all of the certificates in the pool.
+//
+// Deprecated: if s was returned by [SystemCertPool], Subjects
+// will not include the system roots.
+func (s *const CertPool) Subjects() Vec[Vec[byte]] {
+	var res Vec[Vec[byte]]
+	for i := range s.certs {
+		res = append(res, cloneBytes(s.certs[i].cert.Get().RawSubject))
+	}
+	return res
+}
+
+// Equal reports whether s and other are equal.
+func (s *const CertPool) Equal(other *const CertPool) bool {
+	if s.systemPool != other.systemPool || len(s.haveSum) != len(other.haveSum) {
+		return false
+	}
+	for h := range s.haveSum {
+		if !other.haveSum[h] {
+			return false
+		}
+	}
+	return true
+}
+
+// AddCertWithConstraint adds a certificate to the pool with the additional
+// constraint. When Certificate.Verify builds a chain which is rooted by cert,
+// it will additionally pass the whole chain to constraint to determine its
+// validity. If constraint returns a non-nil error, the chain will be discarded.
+// constraint may be called concurrently on multiple threads.
+func (s *CertPool) AddCertWithConstraint(move cert Certificate, move constraint ChainConstraint) {
+	s.add(poolCert{cert: sync.NewRef(move cert), constraint: sync.NewRef(move constraint)})
+}
