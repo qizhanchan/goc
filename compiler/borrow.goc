@@ -22,6 +22,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"thread"
 )
 
 // Borrow event kinds.
@@ -1536,7 +1539,7 @@ func (b *BorrowFunc) check(ev BorrowEvent, st *BorrowFlow, liveAfter Vec[int]) {
 	if ev.Kind != BvDef || ev.Replaces {
 		b.checkUse(ev.At, ev.Local, ev.Path, ev.Kind, reinit, *st, liveAfter, -1, ev.Kind == BvDef && len(ev.Path.Steps) == 0 && !ev.Behind)
 	}
-	if ev.Kind == BvDef && len(ev.Path.Steps) == 0 && !ev.Behind {
+	if b.chk.WantHover && ev.Kind == BvDef && len(ev.Path.Steps) == 0 && !ev.Behind {
 		b.recordHover(ev, *st)
 	}
 	if ev.Kind == BvDef {
@@ -4570,6 +4573,7 @@ func CheckBorrows(chk *Checker, mp *MirProgram) {
 		closureByFunc[chk.Closures[i].FuncID] = i
 	}
 	out := takeBorrowOut(chk)
+	jobs := Vec[borrowJob]{}
 	sites := Vec[BorrowErrSite]{}
 	for ei := 0; ei < len(chk.Errors); ei++ {
 		if chk.SoftErrs[ei] {
@@ -4621,14 +4625,88 @@ func CheckBorrows(chk *Checker, mp *MirProgram) {
 		if fid >= len(mp.Bodies) || fid >= len(mp.Funcs) {
 			continue
 		}
-		b := newBorrowFunc(chk, &out, mp, fid, clID)
-		b.run()
+		jobs = append(jobs, borrowJob{fid: fid, clID: clID})
 	}
+	runBorrowJobs(chk, mp, &jobs, &out)
 	putBorrowOut(chk, move out)
 }
 
+// borrowJob is a function to check, and its closure or -1.
+type borrowJob struct {
+	fid, clID int
+}
+
+// borrowPart is what checking one run of jobs wrote.
+type borrowPart struct {
+	at  int
+	out BorrowOut
+}
+
+// borrowInput is what the pass reads. Shareable: the Checker's one pointer
+// that could be written through is Prog, and the pass only reads the program
+// (BorrowFunc.chk).
+unsafe @assume(Shareable)
+type borrowInput struct {
+	chk *const Checker
+	mp  *const MirProgram
+}
+
+// runBorrowJobs checks the functions on several threads. A function's check
+// reads the program and writes only its BorrowOut: they are put together in
+// the functions' order, so the errors come out as one thread would give them.
+func runBorrowJobs(chk *const Checker, mp *const MirProgram, jobs *const Vec[borrowJob], out *BorrowOut) {
+	const run = 64
+	in := borrowInput{chk: chk, mp: mp}
+	parts := sync.NewMutex[Vec[borrowPart]](Vec[borrowPart]{})
+	var next atomic.Int32
+	n := (len(*jobs) + run - 1) / run
+	thread.Parallel(max(1, min(n, thread.NumCPU())), func(_ int) {
+		memo := map[int]int{}
+		for {
+			i := int(next.Add(1)) - 1
+			if i >= n {
+				return
+			}
+			po := BorrowOut{TypeMemo: move memo, Hover: Vec[HoverBorrow]{}}
+			for k := i * run; k < min(len(*jobs), (i+1)*run); k++ {
+				b := newBorrowFunc(in.chk, &po, in.mp, (*jobs)[k].fid, (*jobs)[k].clID)
+				b.run()
+			}
+			memo = mem.Take(&po.TypeMemo)
+			ready := sync.NewMutex[BorrowOut](move po)
+			parts.With(func(ps *Vec[borrowPart]) {
+				ready.With(func(r *BorrowOut) { ps.push(borrowPart{at: i, out: mem.Take(r)}) })
+			})
+		}
+	})
+	parts.With(func(ps *Vec[borrowPart]) {
+		place := make(Vec[int], n)
+		for k := 0; k < len(*ps); k++ {
+			place[(*ps)[k].at] = k
+		}
+		for at := 0; at < n; at++ {
+			po := &(*ps)[place[at]].out
+			for i := 0; i < len(po.Errs); i++ {
+				out.Errs.push(po.Errs[i])
+			}
+			for i := 0; i < len(po.OmitBare); i++ {
+				out.OmitBare = addInt(out.OmitBare, po.OmitBare[i])
+			}
+			for i := 0; i < len(po.Hover); i++ {
+				out.Hover.push(po.Hover[i])
+			}
+			// An escape in any function (false) counts.
+			for eid, slot := range po.IfaceTempSlot {
+				if old, seen := out.IfaceTempSlot[eid]; !seen || old {
+					out.IfaceTempSlot[eid] = slot
+				}
+			}
+		}
+	})
+}
+
 // newBorrowFunc sets up the checker of function fid (closure clID or -1).
-func newBorrowFunc(chk *const Checker, out *BorrowOut, mp *MirProgram, fid int, clID int) BorrowFunc from chk, out, mp {
+func newBorrowFunc(chk *const Checker, out *BorrowOut, mp *const MirProgram, fid int, clID int) BorrowFunc from chk, out, mp {
 	locals := Vec[BorrowLocal]{}
 	var resultLocals *const Vec[int] = &chk.Funcs[fid].ResultLocals
 	for i := 0; i < len(mp.Funcs[fid].Locals); i++ {

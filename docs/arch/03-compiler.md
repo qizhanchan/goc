@@ -176,6 +176,40 @@ optimized IR, and return the host triple. The compiler declares them with
    maps program counters to functions, files and lines, and powers
    tracebacks and profiles without DWARF at run time (`Spec34`).
 
+### The build cache
+
+A host build compiles the program in parts and keeps each part's object
+(`bridge/llvm/partition.cpp`), so that an edit costs what it touched. Before
+LLVM parses anything, the bridge cuts the IR text into functions, globals,
+types and metadata. It names what the compiler numbers (closures, types,
+drop helpers) after its content, drops what `main` does not reach, and
+groups the rest by source file. Like ThinLTO, a part also gets the bodies of
+the small functions it calls, so they still inline. The key of a part is a
+hash of its text, the options, the bridge and LLVM's version: the text says
+all that the code depends on, so there is nothing to invalidate. Source
+paths are those that tracebacks show, so checkouts share parts.
+
+What makes this work in the front end: nothing in the IR may depend on a
+number that an unrelated edit shifts. Run-time type ids are therefore hashes
+of the type's name (`typeids.goc`), and only the functions that something
+names are generated (`reach.goc`).
+
+`compiler/buildcache.goc` caches the rest: objects of `.c`, `.m` and `.s`
+files by the text of every header they include, and `goc-clang`'s manifests.
+
+| Variable | Effect |
+|---|---|
+| `GOCCACHE` | where the cache is (default `~/.cache/goc`); entries unused for five days are removed |
+| `GOC_NO_CACHE=1` | builds without it |
+| `GOC_PARTITIONS=0`, `=1` | the program as one module, or split however small it is |
+| `GOC_BUILD_TIMES=1`, `GOC_LLVM_TIMES=1` | the time of each step; the parts compiled, of how many |
+
+Programs under 1 MB of IR and `-O 3` builds are one part. `-O 3` is the build
+for the last percent: calls between files are then optimized without limits.
+`-debug`, `-S`, `-emit-ir`, sanitizer and cross builds do not use parts.
+`scripts/buildcache_check.sh` checks that builds with and without the cache
+give the same bytes.
+
 ## 7. Linking and targets
 
 `link.goc` and `target.goc` choose the linker by target:
@@ -219,7 +253,7 @@ source tree.
 | An ownership rule | `mir.goc` (what the event is), `borrow.goc` (what conflicts) |
 | Generated code | `codegen.goc` (functions, statements, layouts), `codegen_expr.goc` (expressions and calls) |
 | C/C++ import | `bridge/clang/goc_clang.cpp` (manifest), `cpp.goc` (reading it), `codegen_cpp.goc` |
-| The LLVM pipeline | `bridge/llvm/llvm_bridge.cpp` |
+| The LLVM pipeline | `bridge/llvm/llvm_bridge.cpp`; the parts of a build, `bridge/llvm/partition.cpp` |
 
 After any compiler change, rebuild with `scripts/build_goc.sh`. Then run
 `scripts/selfhost.sh` so the change also survives compiling itself.

@@ -3,6 +3,7 @@
 #define GOC_LLVM_PCLN_H
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "llvm/ADT/StringRef.h"
@@ -23,6 +24,16 @@ std::vector<std::string> externalize_functions(llvm::Module& mod);
 // an error.
 std::string build(llvm::Module& mod, llvm::TargetMachine* tm, const std::vector<llvm::StringRef>& objects,
                   const std::vector<std::string>& func_names, const char* out_path);
+
+// build in two steps, for objects compiled at different times: extract reads
+// what one object (compiled from mod) adds to the table, merge writes the
+// table of all of them. display: absolute source path -> the path shown.
+std::string extract(llvm::Module& mod, llvm::TargetMachine* tm, llvm::StringRef object,
+                    const std::vector<std::string>& func_names, std::string* table);
+// The operands of mod's !goc.pcln.files.
+std::vector<std::pair<std::string, std::string>> display_files(llvm::Module& mod);
+std::string merge(llvm::Module& mod, llvm::TargetMachine* tm, const std::vector<llvm::StringRef>& tables,
+                  const std::vector<std::pair<std::string, std::string>>& display, const char* out_path);
 
 }  // namespace goc_pcln
 

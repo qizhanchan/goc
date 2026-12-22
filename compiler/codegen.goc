@@ -2,6 +2,7 @@
 package main
 
 import (
+	"mem"
 	"strconv"
 	"strings"
 )
@@ -44,11 +45,19 @@ type Codegen struct {
 	emittedVtables map[string]bool
 	// Interface ==: the concrete types behind interfaces, and
 	// whether any comparison needs @goc_iface_eq.
+	reach        bool           // only the functions named are written (reach.goc)
+	linkFunc     map[string]int // LinkName -> function
+	closureOf    map[int]int    // function -> closure
+	needed       map[int]bool
+	pending      Vec[int]       // needed, not written yet
+	rtIDs        map[int]int  // rtTypeID
+	rtIDTaken    map[int]bool
 	vtConcrete   Vec[int]
 	vtConcreteOK map[int]bool
 	ifaceEqUsed  bool
 	emittedAsserts map[int]bool
 	assertQueue    Vec[int]
+	assertsDone  int // of assertQueue, written
 	vtableQueue    Vec[VtableRequest]
 	emittedThunks  map[int]bool
 	exportWrappers Vec[int]     // @export functions with view parameters (31 1.4)
@@ -184,6 +193,12 @@ func GenerateLLVMIR(chk *Checker, mir *const MirProgram, debug bool, lines bool)
 		emittedJsonEnc: map[int]bool{},
 		emittedJsonDec: map[int]bool{},
 		emittedVtables: map[string]bool{},
+		reach:          lines && !debug && HasMainFunc(chk),
+		linkFunc:       map[string]int{},
+		closureOf:      map[int]int{},
+		needed:         map[int]bool{},
+		rtIDs:          map[int]int{},
+		rtIDTaken:      map[int]bool{},
 		vtConcreteOK:   map[int]bool{},
 		emittedAsserts: map[int]bool{},
 		emittedThunks:  map[int]bool{},
@@ -481,7 +496,8 @@ func (g *Codegen) newFrameSlot(t int) string {
 }
 
 // frameDropsMark marks where a return drops the function-lifetime slots.
-const frameDropsMark = "  ;goc.framedrops\n"
+// A byte that is nowhere else in the text: every function is searched for it.
+const frameDropsMark = "\x01"
 
 // dropFrameTemps drops the function-lifetime slots before a return. Which
 // slots there are is known only once the whole function is emitted: blocks
@@ -498,7 +514,7 @@ func (g *Codegen) dropFrameTemps() {
 // withFrameDrops is the function's code with each return's mark replaced
 // by the drops of every function-lifetime slot (dropFrameTemps).
 func (g *Codegen) withFrameDrops(body string) string {
-	if !strings.Contains(body, frameDropsMark) {
+	if strings.IndexByte(body, frameDropsMark[0]) < 0 {
 		return body
 	}
 	var drops strings.Builder
@@ -938,51 +954,54 @@ func (g *Codegen) emitModule() string {
 		}
 	}
 
-	// 5. Emit all non-generic functions, methods, and monomorphized functions
-	for fid := 0; fid < nF; fid++ {
-		var fn *const FuncInfo = &g.chk.Funcs[fid]
-		if fn.IsGeneric {
-			continue
+	if g.reach {
+		// 5. to 7.: what main and the variables' initializers name.
+		g.startReach()
+		body := mem.Take(&g.buf)
+		g.emitGlobalInitAndMain()
+		text := g.buf.String()
+		g.noteRefs(text)
+		body.WriteString(text)
+		g.buf = move body
+		g.noteRefs(g.constBuf.String())
+		g.noteRefs(g.thunkBuf.String())
+		g.emitReached()
+	} else {
+		// 5. Emit all non-generic functions, methods, and monomorphized functions
+		for fid := 0; fid < nF; fid++ {
+			var fn *const FuncInfo = &g.chk.Funcs[fid]
+			if fn.IsGeneric || (fn.ExternSym == "" && fn.Body == NoNode) {
+				continue
+			}
+			g.emitFuncOrWrapper(fid)
 		}
-		if fn.ExternSym != "" {
-			g.emitExternWrapper(fid)
-			continue
-		}
-		if fn.Body == NoNode {
-			continue
-		}
-		// Closures are emitted with env pointer
-		clID := g.findClosureByFunc(fid)
-		g.emitFunc(fid, clID)
+
+		// 6. Emit global init function + C `main(argc, argv)` entry
+		g.emitGlobalInitAndMain()
+
+		// 6.5. Interface assertion functions (they queue vtables).
+		g.emitAssertFns()
+
+		// 7. Emit queued helper functions (json, drop, map descriptors, vtables)
+		g.emitQueued()
 	}
 
-	// 6. Emit global init function + C `main(argc, argv)` entry
-	g.emitGlobalInitAndMain()
-
-	// 6.5. Interface assertion functions (they queue vtables).
-	g.emitAssertFns()
-
-	// 7. Emit queued helper functions (json, drop, map descriptors, vtables)
-	// Loop until fixpoint because json/drop helpers may enqueue each other.
-	for len(g.jsonEncQueue) > 0 || len(g.jsonDecQueue) > 0 ||
-		len(g.dropQueue) > 0 || len(g.retainQueue) > 0 || len(g.mapQueue) > 0 || len(g.vtableQueue) > 0 {
-		g.emitQueuedJsonHelpers()
-		g.emitQueuedDrops()
-		g.emitQueuedRetains()
-		g.emitQueuedMapDescs()
-		g.emitQueuedVtables()
-	}
-
-	// 7.4. Interface == compares the values behind two interfaces.
+	// 7.4. Interface == compares the values behind two interfaces: those of
+	// every type that has a method table by now.
 	if g.ifaceEqUsed {
+		tables := len(g.vtConcrete)
+		body := mem.Take(&g.buf)
 		g.emitIfaceEq()
-		for len(g.jsonEncQueue) > 0 || len(g.jsonDecQueue) > 0 ||
-			len(g.dropQueue) > 0 || len(g.retainQueue) > 0 || len(g.mapQueue) > 0 || len(g.vtableQueue) > 0 {
-			g.emitQueuedJsonHelpers()
-			g.emitQueuedDrops()
-			g.emitQueuedRetains()
-			g.emitQueuedMapDescs()
-			g.emitQueuedVtables()
+		g.emitQueued()
+		text := g.buf.String()
+		body.WriteString(text)
+		g.buf = move body
+		if g.reach {
+			g.noteRefs(text)
+			g.emitReached()
+			if len(g.vtConcrete) != tables {
+				panic("goc: comparing interfaces reached a type that goc_iface_eq does not know")
+			}
 		}
 	}
 
@@ -2135,6 +2154,9 @@ func (g *Codegen) emitFunc(fid int, clID int) {
 	hdr.WriteString(hdrTail.String())
 
 	body := g.withFrameDrops(g.fnBuf.String())
+	if g.reach {
+		g.noteRefs(body)
+	}
 	g.buf.WriteString(hdr.String())
 	g.writeCheckSlot()
 	g.buf.WriteString(g.entryBuf.String())
@@ -3373,7 +3395,7 @@ func (g *Codegen) emitIfaceEq() {
 	sb.WriteString("tids:\n  %ta = load i64, ptr %va\n  %tb = load i64, ptr %vb\n  %st = icmp eq i64 %ta, %tb\n  br i1 %st, label %sw, label %no\n")
 	sb.WriteString("sw:\n  switch i64 %ta, label %ident [")
 	for _, ct := range cases {
-		sb.WriteString(" i64 " + strconv.Itoa(ct) + ", label %c" + strconv.Itoa(ct))
+		sb.WriteString(" i64 " + g.rtTypeID(ct) + ", label %c" + strconv.Itoa(ct))
 	}
 	sb.WriteString(" ]\n")
 	for _, ct := range cases {
@@ -3517,7 +3539,7 @@ func (g *Codegen) emitQueuedVtables() {
 		var typesS strings.Builder
 		var valsS strings.Builder
 		typesS.WriteString("{ " + g.pw() + ", ptr")
-		valsS.WriteString("{ " + g.pw() + " " + strconv.Itoa(req.ConcreteType) + ", ptr " + dropSym)
+		valsS.WriteString("{ " + g.pw() + " " + g.rtTypeID(req.ConcreteType) + ", ptr " + dropSym)
 		for mi := 0; mi < len(g.chk.TP.Types[req.IfaceType].Methods); mi++ {
 			mname := g.chk.TP.Types[req.IfaceType].Methods[mi].Name
 			typesS.WriteString(", ptr")
@@ -5119,12 +5141,14 @@ func (g *Codegen) emitSwitchTerm(t MirTerm) {
 					// A typed-nil pointer boxed into the interface carries the
 					// type's vtable but no object: a value case cannot load it.
 					eq := g.nextTmp()
-					g.emit(eq + " = icmp eq i64 " + ss.ActualTID + ", " + strconv.Itoa(wantBase))
+					rtid := g.rtTypeID(wantBase)
+					g.emit(eq + " = icmp eq i64 " + ss.ActualTID + ", " + rtid)
 					nn := g.nextTmp()
 					g.emit(nn + " = icmp ne ptr " + ss.ObjPtr + ", null")
 					g.emit(c1 + " = and i1 " + eq + ", " + nn)
 				} else {
-					g.emit(c1 + " = icmp eq i64 " + ss.ActualTID + ", " + strconv.Itoa(wantBase))
+					rtid := g.rtTypeID(wantBase)
+					g.emit(c1 + " = icmp eq i64 " + ss.ActualTID + ", " + rtid)
 				}
 			}
 			if cmp == "" {

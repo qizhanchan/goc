@@ -797,6 +797,14 @@ else
   echo "goc-clang cache, 6 concurrent builds: FAILED"; head -5 "$out"/cc_*.build; status=1
 fi
 
+# The build cache (bridge/llvm/partition.cpp): with it, without it and after
+# edits, the same binaries.
+if GOC="$GOC" scripts/buildcache_check.sh >"$out/buildcache.txt" 2>&1; then
+  echo "build cache: ok"
+else
+  echo "build cache: FAILED"; cat "$out/buildcache.txt"; status=1
+fi
+
 # The LLVM bridge's weak goc_str_from_bytes/goc_str_release fallbacks are for
 # the stage-0 seed only: a self-hosted goc must link the runtime's strong
 # definitions, or every bridge string leaks.

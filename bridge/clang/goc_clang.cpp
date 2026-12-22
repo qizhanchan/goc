@@ -870,6 +870,7 @@ int main(int argc, char** argv) {
       std::string cached;
       if (deps_fresh(cache_path + ".deps") && read_file(cache_path, &cached) && artifacts_exist(cached)) {
         std::fputs(cached.c_str(), stdout);
+        if (std::getenv("GOC_CLANG_DEPS") != nullptr) std::printf("J|%s.deps\n", cache_path.c_str());
         return 0;
       }
     }
@@ -1234,7 +1235,9 @@ int main(int argc, char** argv) {
         }
       }
       if (write_file_atomic(cache_path + ".deps", deps_txt)) {
-        write_file_atomic(cache_path, ctx.out);
+        // compiler/buildcache.goc keeps the manifest too, while these last.
+        if (write_file_atomic(cache_path, ctx.out) && std::getenv("GOC_CLANG_DEPS") != nullptr)
+          std::printf("J|%s.deps\n", cache_path.c_str());
       }
     }
   }

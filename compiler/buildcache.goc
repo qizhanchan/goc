@@ -1,0 +1,355 @@
+// The build cache for C sources, and running tools side by side. The
+// program's own objects are cached by the LLVM bridge
+// (bridge/llvm/partition.h) in the same directory.
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"thread"
+	"time"
+)
+
+// toolRun is one command and what came of it.
+type toolRun struct {
+	args Vec[string] // args[0] is the program
+	out  string
+	err  string // "" when it succeeded
+	deps bool   // a goc-clang run that names its dependencies (headerRuns)
+}
+
+func newToolRun(move args Vec[string]) toolRun {
+	return toolRun{args: move args}
+}
+
+type toolOut struct {
+	i        int
+	out, err string
+}
+
+// runTools runs every command, as many at a time as there are processors.
+func runTools(runs *Vec[toolRun]) {
+	n := len(*runs)
+	if n == 0 {
+		return
+	}
+	argv := Vec[Vec[string]]{}
+	deps := Vec[bool]{}
+	for i := 0; i < n; i++ {
+		argv.push(cloneStrings((*runs)[i].args))
+		deps.push((*runs)[i].deps)
+	}
+	done := sync.NewMutex[Vec[toolOut]](Vec[toolOut]{})
+	var next atomic.Int32
+	thread.Parallel(min(n, thread.NumCPU()), func(_ int) {
+		for {
+			i := int(next.Add(1)) - 1
+			if i >= n {
+				return
+			}
+			cmd := exec.Command(argv[i][0])
+			cmd.AddArgs(argv[i][1:])
+			if deps[i] {
+				cmd.SetEnv("GOC_CLANG_DEPS", "1")
+			}
+			out, err := cmd.OutputString()
+			msg := ""
+			if err != nil {
+				msg = err.Error()
+			}
+			done.With(func(d *Vec[toolOut]) { d.push(toolOut{i: i, out: out, err: msg}) })
+		}
+	})
+	done.With(func(d *Vec[toolOut]) {
+		for _, r := range *d {
+			(*runs)[r.i].out = r.out
+			(*runs)[r.i].err = r.err
+		}
+	})
+}
+
+// buildCacheDir is $GOCCACHE/build, else ~/.cache/goc/build, or "" when
+// $GOC_NO_CACHE is set or there is no such directory of the user's own.
+func buildCacheDir() string {
+	if os.Getenv("GOC_NO_CACHE") != "" {
+		return ""
+	}
+	base := os.Getenv("GOCCACHE")
+	if base == "" {
+		home := os.Getenv("HOME")
+		if home == "" {
+			return ""
+		}
+		base = filepath.Join(home, ".cache", "goc")
+	}
+	dir, err := filepath.Abs(filepath.Join(base, "build"))
+	if err != nil || os.MkdirAll(dir, 0700) != nil {
+		return ""
+	}
+	fi, serr := os.Stat(dir)
+	if serr != nil || !fi.IsDir() || fi.Mode()&0022 != 0 {
+		return ""
+	}
+	return dir
+}
+
+func cacheKey(parts []const string) string {
+	h := sha256.New()
+	for _, p := range parts {
+		_, _ = h.Write([]const byte(strconv.Itoa(len(p)) + " "))
+		_, _ = h.Write([]const byte(p))
+	}
+	sum := h.Sum(Vec[byte]{})
+	return hex.EncodeToString(sum[:20])
+}
+
+// cacheFile is where the cache keeps key's file; the directory is made.
+func cacheFile(dir string, key string, ext string) string {
+	sub := filepath.Join(dir, key[:2])
+	_ = os.MkdirAll(sub, 0700)
+	return filepath.Join(sub, key+ext)
+}
+
+// headerRuns runs goc-clang for each header (args[1]), or takes what it
+// printed last time from the cache: goc-clang has a cache of its own, but
+// only starting it for every header of a program takes a fifth of a second.
+func headerRuns(runs *Vec[toolRun]) {
+	dir := buildCacheDir()
+	if dir == "" {
+		runTools(runs)
+		return
+	}
+	keys := Vec[string]{}
+	left := Vec[toolRun]{}
+	which := Vec[int]{}
+	stamp := ""
+	for i := 0; i < len(*runs); i++ {
+		var r *const toolRun = &(*runs)[i]
+		if i == 0 {
+			// What the arguments do not say: the tool, and which SDK.
+			stamp = fileStamp(r.args[0]) + fileStamp("/var/db/xcode_select_link")
+			for _, v := range []const string{"SDKROOT", "DEVELOPER_DIR", "GOC_LLVM_DIR", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"} {
+				stamp += "\x00" + os.Getenv(v)
+			}
+		}
+		text, err := os.ReadFileString(r.args[1])
+		key := ""
+		if err == nil {
+			key = cacheKey([]string{"goc header 1", stamp, strings.Join(r.args[:], "\x00"), text})
+			if out, ok := cachedHeader(cacheFile(dir, key, ".hdr")); ok {
+				(*runs)[i].out = out
+				keys.push("")
+				continue
+			}
+		}
+		keys.push(key)
+		n := newToolRun(cloneStrings(r.args))
+		n.deps = true
+		left.push(move n)
+		which.push(i)
+	}
+	runTools(&left)
+	for k := 0; k < len(left); k++ {
+		i := which[k]
+		(*runs)[i].out = left[k].out
+		(*runs)[i].err = left[k].err
+		if keys[i] != "" && left[k].err == "" && strings.Contains(left[k].out, "\nJ|") {
+			_ = writeFileAtomic(cacheFile(dir, keys[i], ".hdr"), left[k].out, 0600)
+		}
+	}
+}
+
+// cachedHeader is a manifest kept by headerRuns, if every file it was made
+// from is as it was (`J|`: a list of times, sizes and paths) and every file
+// it names (`L|`, `W|`) is there.
+func cachedHeader(path string) (string, bool) {
+	out, err := os.ReadFileString(path)
+	if err != nil {
+		return "", false
+	}
+	fresh := false
+	for _, ln := range strings.Split(out, "\n") {
+		if strings.HasPrefix(ln, "L|") || strings.HasPrefix(ln, "W|") {
+			if _, serr := os.Stat(ln[2:]); serr != nil {
+				return "", false
+			}
+		} else if strings.HasPrefix(ln, "J|") {
+			list, derr := os.ReadFileString(ln[2:])
+			if derr != nil {
+				return "", false
+			}
+			for _, dep := range strings.Split(list, "\n") {
+				f := strings.SplitN(dep, "\t", 3)
+				if len(f) != 3 {
+					continue
+				}
+				fi, serr := os.Stat(f[2])
+				if serr != nil || strconv.FormatInt(fi.ModTime().Unix(), 10) != f[0] || strconv.FormatInt(fi.Size(), 10) != f[1] {
+					return "", false
+				}
+			}
+			fresh = true
+		}
+	}
+	if fresh {
+		cacheUsed(path)
+	}
+	return out, fresh
+}
+
+// cacheUsed marks a file as used, so that trimming (by age) keeps it.
+func cacheUsed(path string) {
+	if fi, err := os.Stat(path); err == nil && time.Since(fi.ModTime()) > time.Hour {
+		now := time.Now()
+		_ = os.Chtimes(path, now, now)
+	}
+}
+
+// fileStamp names a file's version by size and time (a tool, an SDK).
+func fileStamp(path string) string {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return path + " -"
+	}
+	return path + " " + strconv.Itoa(int(fi.Size())) + " " + strconv.FormatInt(fi.ModTime().UnixNano(), 10)
+}
+
+// depsKey is the key of what a source compiles to, given the headers that
+// it read last time (depFile, as compileCached writes it): "" when one is
+// gone or the list is not there.
+func depsKey(key string, depFile string) string {
+	list, err := os.ReadFileString(depFile)
+	if err != nil {
+		return ""
+	}
+	parts := Vec[string]{key}
+	for _, dep := range strings.Split(list, "\n") {
+		if dep == "" {
+			continue
+		}
+		text, derr := os.ReadFileString(dep)
+		if derr != nil {
+			return ""
+		}
+		parts.push(dep)
+		parts.push(text)
+	}
+	return cacheKey(parts[:])
+}
+
+// makeDeps are the prerequisites of a make rule that clang -MMD wrote.
+func makeDeps(rule string) Vec[string] {
+	out := Vec[string]{}
+	colon := strings.Index(rule, ": ")
+	if colon < 0 {
+		return move out
+	}
+	var cur strings.Builder
+	s := rule[colon+2:]
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' && i+1 < len(s) && s[i+1] == '\n' {
+			i++
+		} else if (c == '\\' && i+1 < len(s) && (s[i+1] == ' ' || s[i+1] == '#')) || (c == '$' && i+1 < len(s) && s[i+1] == '$') {
+			i++
+			cur.WriteByte(s[i])
+		} else if c == ' ' || c == '\n' {
+			if cur.Len() > 0 {
+				out.push(cur.String())
+				cur.Reset()
+			}
+		} else {
+			cur.WriteByte(c)
+		}
+	}
+	if cur.Len() > 0 {
+		out.push(cur.String())
+	}
+	return move out
+}
+
+// compileCached compiles C sources: cmds[i] is a clang command line without
+// its output, srcs[i] its source, objs[i] where the object goes without a
+// cache. It returns the objects' paths, in the cache when it is on. The key
+// covers the command, the tools (stamp) and the text of the source and of
+// every header it includes, but for the system's.
+func compileCached(what string, cmds *const Vec[Vec[string]], srcs *const Vec[string], objs *const Vec[string], stamp string, cache bool) (Vec[string], string) {
+	dir := ""
+	if cache {
+		dir = buildCacheDir()
+	}
+	paths := Vec[string]{}
+	runs := Vec[toolRun]{}
+	which := Vec[int]{}
+	keys := Vec[string]{}
+	for i := 0; i < len(*cmds); i++ {
+		key := ""
+		if dir != "" {
+			if text, err := os.ReadFileString((*srcs)[i]); err == nil {
+				key = cacheKey([]string{"goc C object 1", stamp, strings.Join((*cmds)[i][:], "\x00"), text})
+			}
+		}
+		keys.push(key)
+		if key != "" {
+			deps := cacheFile(dir, key, ".deps")
+			if ok := depsKey(key, deps); ok != "" {
+				obj := cacheFile(dir, ok, ".o")
+				if _, err := os.Stat(obj); err == nil {
+					cacheUsed(deps)
+					cacheUsed(obj)
+					paths.push(obj)
+					continue
+				}
+			}
+		}
+		args := cloneStrings((*cmds)[i])
+		if key != "" {
+			args.push("-MMD")
+			args.push("-MF")
+			args.push((*objs)[i] + ".d")
+		}
+		args.push("-o")
+		args.push((*objs)[i])
+		runs.push(newToolRun(move args))
+		which.push(i)
+		paths.push((*objs)[i])
+	}
+	runTools(&runs)
+	for k := 0; k < len(runs); k++ {
+		i := which[k]
+		if runs[k].err != "" {
+			return move paths, what + " " + (*srcs)[i] + " failed: " + runs[k].err + "\n" + runs[k].out
+		}
+		if keys[i] == "" {
+			continue
+		}
+		rule, rerr := os.ReadFileString((*objs)[i] + ".d")
+		if rerr != nil {
+			// Plain assembly (.s) is not preprocessed: no rule, and nothing
+			// read but by the assembler's own directives.
+			src, serr := os.ReadFileString((*srcs)[i])
+			if !strings.HasSuffix((*srcs)[i], ".s") || serr != nil || strings.Contains(src, ".inc") {
+				continue
+			}
+			rule = ""
+		}
+		deps := cacheFile(dir, keys[i], ".deps")
+		if writeFileAtomic(deps, strings.Join(makeDeps(rule)[:], "\n"), 0600) != nil {
+			continue
+		}
+		if ok := depsKey(keys[i], deps); ok != "" {
+			obj := cacheFile(dir, ok, ".o")
+			if text, err := os.ReadFileString((*objs)[i]); err == nil && writeFileAtomic(obj, text, 0600) == nil {
+				paths[i] = obj
+			}
+		}
+	}
+	return move paths, ""
+}

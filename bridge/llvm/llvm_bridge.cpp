@@ -1,3 +1,7 @@
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <cstdlib>
 #include "llvm_bridge.h"
@@ -14,6 +18,14 @@
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/AsmParser/Parser.h"
+#include "partition.h"
+
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/BLAKE3.h"
+#include "llvm/Support/Format.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
@@ -205,7 +217,9 @@ void apply_frame_pointer_policy(llvm::Module& mod, const llvm::Triple& triple) {
 // archive). Per-function CPU attributes from clang are dropped so the inliner
 // sees the same target as the goc functions. A file that cannot be read or
 // linked is skipped: the wrapper archive on the link line still defines it.
-void link_wrapper_bitcode(llvm::Module& mod, const char* ir_text) {
+// With only_stateless, a file whose code keeps variables of its own is left
+// to the wrapper archive: each partition linking it would get its own.
+void link_wrapper_bitcode(llvm::Module& mod, const char* ir_text, bool only_stateless = false) {
   static const char kTag[] = "; goc-link-bitcode: ";
   const char* p = ir_text;
   while (p && *p == ';') {
@@ -220,6 +234,11 @@ void link_wrapper_bitcode(llvm::Module& mod, const char* ir_text) {
     std::unique_ptr<llvm::Module> other =
         llvm::parseIRFile(path, diag, mod.getContext());
     if (!other) continue;
+    if (only_stateless && std::any_of(other->global_begin(), other->global_end(), [](const llvm::GlobalVariable& g) {
+          return !g.isDeclaration() && !g.isConstant();
+        })) {
+      continue;
+    }
     other->setTargetTriple(mod.getTargetTriple());
     other->setDataLayout(mod.getDataLayout());
     other->setModuleIdentifier("goc-wrappers");
@@ -441,19 +460,355 @@ std::string codegen_partitions(llvm::Module& mod, llvm::TargetMachine* tm, const
   return "";
 }
 
+// ---- Partitioned builds (partition.h) ----
+
+// GOC_BRIDGE_DIGEST names this bridge and its LLVM (scripts/build_cabi.sh):
+// what it compiled is not taken for what another one would.
+#ifndef GOC_BRIDGE_DIGEST
+#define GOC_BRIDGE_DIGEST "unknown"
+#endif
+
+// BuildCache keeps the object and location table of each partition compiled,
+// under a hash of everything they were made from, as go build does: in
+// $GOCCACHE/build, else ~/.cache/goc/build (beside goc-clang's cache).
+// GOC_NO_CACHE=1 does without.
+class BuildCache {
+ public:
+  BuildCache() {
+    if (std::getenv("GOC_NO_CACHE") != nullptr) return;
+    llvm::SmallString<256> d;
+    const char* env = std::getenv("GOCCACHE");
+    const char* home = std::getenv("HOME");
+    if (env && *env) {
+      d = env;
+    } else if (home && *home) {
+      d = home;
+      llvm::sys::path::append(d, ".cache", "goc");
+    } else {
+      return;
+    }
+    llvm::sys::path::append(d, "build");
+    if (!llvm::sys::path::is_absolute(d) && llvm::sys::fs::make_absolute(d)) return;
+    // Others must not be able to put objects here.
+    if (llvm::sys::fs::create_directories(d, true, llvm::sys::fs::owner_all)) return;
+    llvm::sys::fs::file_status st;
+    if (llvm::sys::fs::status(d, st) || st.type() != llvm::sys::fs::file_type::directory_file ||
+        st.getUser() != ::getuid() ||
+        (st.permissions() & (llvm::sys::fs::group_write | llvm::sys::fs::others_write))) {
+      return;
+    }
+    dir_ = std::string(d);
+  }
+
+  bool on() const { return !dir_.empty(); }
+
+  std::string path(const std::string& key, const char* ext) const {
+    llvm::SmallString<256> p(dir_);
+    llvm::sys::path::append(p, key.substr(0, 2), key + ext);
+    return std::string(p);
+  }
+
+  // The file, touched when it was last used over an hour ago (trim goes by
+  // age); null when it is not there.
+  std::unique_ptr<llvm::MemoryBuffer> get(const std::string& file) const {
+    auto buf = llvm::MemoryBuffer::getFile(file, /*IsText=*/false, /*RequiresNullTerminator=*/false);
+    if (!buf) return nullptr;
+    llvm::sys::fs::file_status st;
+    auto now = std::chrono::system_clock::now();
+    if (!llvm::sys::fs::status(file, st) && now - st.getLastModificationTime() > std::chrono::hours(1)) {
+      int fd;
+      if (!llvm::sys::fs::openFileForReadWrite(file, fd, llvm::sys::fs::CD_OpenExisting, llvm::sys::fs::OF_None)) {
+        (void)llvm::sys::fs::setLastAccessAndModificationTime(fd, now);
+        llvm::sys::Process::SafelyCloseFileDescriptor(fd);
+      }
+    }
+    return std::move(*buf);
+  }
+
+  // Written under another name first: a reader sees all of it or nothing.
+  bool put(const std::string& file, llvm::StringRef data) const {
+    if (llvm::sys::fs::create_directories(llvm::sys::path::parent_path(file))) return false;
+    int fd;
+    llvm::SmallString<256> tmp;
+    if (llvm::sys::fs::createUniqueFile(file + ".tmp-%%%%%%%%", fd, tmp)) return false;
+    llvm::raw_fd_ostream os(fd, /*shouldClose=*/true);
+    os << data;
+    os.close();
+    if (os.has_error()) {
+      os.clear_error();
+      llvm::sys::fs::remove(tmp);
+      return false;
+    }
+    if (llvm::sys::fs::rename(tmp, file)) {
+      llvm::sys::fs::remove(tmp);
+      return false;
+    }
+    return true;
+  }
+
+  // Once a day, removes what no build used for five days (as go does).
+  void trim() const {
+    auto now = std::chrono::system_clock::now();
+    llvm::SmallString<256> stamp(dir_);
+    llvm::sys::path::append(stamp, "trim.txt");
+    llvm::sys::fs::file_status st;
+    if (!llvm::sys::fs::status(stamp, st) && now - st.getLastModificationTime() < std::chrono::hours(24)) return;
+    if (!put(std::string(stamp), "goc build cache: when it was last trimmed\n")) return;
+    static const char* d = "0123456789abcdef";
+    for (int i = 0; i < 256; ++i) {
+      llvm::SmallString<256> sub(dir_);
+      llvm::sys::path::append(sub, std::string{d[i >> 4], d[i & 15]});
+      std::error_code ec;
+      for (llvm::sys::fs::directory_iterator it(sub, ec), end; it != end && !ec; it.increment(ec)) {
+        if (!llvm::sys::fs::status(it->path(), st) &&
+            now - st.getLastModificationTime() > std::chrono::hours(5 * 24)) {
+          llvm::sys::fs::remove(it->path());
+        }
+      }
+    }
+  }
+
+ private:
+  std::string dir_;
+};
+
+std::string hex_digest(llvm::BLAKE3& h) {
+  auto sum = h.final<20>();
+  return llvm::toHex(llvm::ArrayRef<uint8_t>(sum), /*LowerCase=*/true);
+}
+
+// The key of a partition's object: its text, the options, this bridge, and
+// the wrapper bitcode the text names.
+std::string partition_key(const goc_part::Partition& p, int32_t opt_level, const std::string& triple) {
+  llvm::BLAKE3 h;
+  h.update(llvm::StringRef("goc partition 1 " GOC_BRIDGE_DIGEST " " LLVM_VERSION_STRING "\n"));
+  h.update(llvm::StringRef(triple + " O" + std::to_string(opt_level) + "\n"));
+  static const char kTag[] = "; goc-link-bitcode: ";
+  llvm::StringRef rest = p.text;
+  while (rest.starts_with(kTag)) {
+    llvm::StringRef line;
+    std::tie(line, rest) = rest.split('\n');
+    if (auto buf = llvm::MemoryBuffer::getFile(line.drop_front(sizeof(kTag) - 1))) h.update((*buf)->getBuffer());
+  }
+  h.update(p.text);
+  return hex_digest(h);
+}
+
+std::string compile_partition(const goc_part::Partition& p, int32_t opt_level, const std::string& triple_str,
+                              llvm::SmallVector<char, 0>* obj, std::string* table) {
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic diag;
+  std::unique_ptr<llvm::Module> mod = llvm::parseAssemblyString(p.text, diag, ctx);
+  if (!mod) {
+    std::string msg;
+    llvm::raw_string_ostream os(msg);
+    diag.print("goc", os);
+    return msg;
+  }
+  std::string err;
+  auto tm = create_target_machine(triple_str, opt_level, err);
+  if (!tm) return err;
+  llvm::Triple triple(triple_str);
+  mod->setTargetTriple(triple);
+  mod->setDataLayout(tm->createDataLayout());
+  link_wrapper_bitcode(*mod, p.text.c_str(), /*only_stateless=*/true);
+  apply_frame_pointer_policy(*mod, triple);
+  {
+    std::string msg;
+    llvm::raw_string_ostream os(msg);
+    if (llvm::verifyModule(*mod, &os)) return "LLVM IR verification failed:\n" + msg;
+  }
+  run_opt_pipeline(*mod, tm.get(), opt_level);
+  if (opt_level <= 0) {
+    // The O0 pipeline runs only for coroutines; the bodies brought along for
+    // inlining are not code of this partition.
+    for (llvm::Function& f : *mod) {
+      if (f.hasAvailableExternallyLinkage()) f.deleteBody();
+    }
+  }
+  std::vector<std::string> names = goc_pcln::externalize_functions(*mod);
+  llvm::raw_svector_ostream os(*obj);
+  llvm::legacy::PassManager pass;
+  if (tm->addPassesToEmitFile(pass, os, nullptr, llvm::CodeGenFileType::ObjectFile)) {
+    return "TargetMachine cannot emit object file for " + triple_str;
+  }
+  pass.run(*mod);
+  return goc_pcln::extract(*mod, tm.get(), llvm::StringRef(obj->data(), obj->size()), names, table);
+}
+
+std::string write_file(const std::string& path, llvm::StringRef data) {
+  std::error_code ec;
+  llvm::raw_fd_ostream os(path, ec, llvm::sys::fs::OF_None);
+  if (ec) return "could not open output file " + path + ": " + ec.message();
+  os << data;
+  os.close();
+  if (os.has_error()) {
+    std::string msg = os.error().message();
+    os.clear_error();
+    return "failed writing " + path + ": " + msg;
+  }
+  return "";
+}
+
+// The operands of !goc.pcln.files, read from the text.
+std::vector<std::pair<std::string, std::string>> text_display_files(llvm::StringRef ir) {
+  std::vector<std::pair<std::string, std::string>> out;
+  size_t at = ir.find("\n!goc.pcln.files = !{");
+  if (at == llvm::StringRef::npos) return out;
+  llvm::StringRef list = ir.substr(at + 1);
+  list = list.substr(0, list.find('\n'));
+  // The pairs alone, as a module of their own.
+  std::string text = list.str() + "\n";
+  llvm::DenseSet<unsigned> want;
+  llvm::StringRef ids = list.split('{').second;
+  while (!ids.empty()) {
+    llvm::StringRef one;
+    std::tie(one, ids) = ids.split(',');
+    unsigned n;
+    if (!one.trim(" !}").getAsInteger(10, n)) want.insert(n);
+  }
+  size_t left = want.size();
+  for (size_t p = ir.find("\n!"); p != llvm::StringRef::npos && left > 0; p = ir.find("\n!", p + 1)) {
+    llvm::StringRef line = ir.substr(p + 1);
+    unsigned n;
+    if (line.drop_front(1).split(' ').first.getAsInteger(10, n) || !want.count(n)) continue;
+    text += line.substr(0, line.find('\n') + 1);
+    --left;
+  }
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic diag;
+  if (auto mod = llvm::parseAssemblyString(text, diag, ctx)) out = goc_pcln::display_files(*mod);
+  return out;
+}
+
+// compile_partitioned compiles ir as partitions, taking from the cache what
+// it holds. The first object is written to out_path; the paths of the others
+// go to <out_path>.objs, one a line. handled says whether ir was one it can split.
+std::string compile_partitioned(llvm::StringRef ir, int32_t opt_level, const std::string& triple_str,
+                                const char* out_path, const char* pcln_path, PhaseTimer& timer, bool* handled) {
+  *handled = false;
+  std::vector<goc_part::Partition> parts;
+  // -O 3 optimizes the program as one.
+  // GOC_PARTITIONS=1 splits even a small program: how the tests reach this.
+  const char* env = std::getenv("GOC_PARTITIONS");
+  const goc_part::Mode mode = env && std::strcmp(env, "1") == 0 ? goc_part::Mode::kSplit
+                              : opt_level >= 3                   ? goc_part::Mode::kWhole
+                                                                 : goc_part::Mode::kAuto;
+  if (!goc_part::split(ir, mode, &parts)) return "";
+  *handled = true;
+  timer.mark("split");
+  if (const char* dir = std::getenv("GOC_PARTITION_DUMP")) {
+    for (size_t i = 0; i < parts.size(); ++i) {
+      write_file(std::string(dir) + "/" + std::to_string(i) + ".ll", "; " + parts[i].name + "\n" + parts[i].text);
+    }
+  }
+  BuildCache cache;
+  const size_t n = parts.size();
+  std::vector<std::string> errs(n), objs(n), tables(n);
+  std::vector<size_t> order(n);
+  for (size_t i = 0; i < n; ++i) order[i] = i;
+  // The largest first, so that none is left running alone at the end.
+  std::stable_sort(order.begin(), order.end(),
+                   [&](size_t a, size_t b) { return parts[a].text.size() > parts[b].text.size(); });
+  std::atomic<unsigned> hits{0};
+  const bool verbose = std::getenv("GOC_LLVM_TIMES") != nullptr;
+  {
+    llvm::DefaultThreadPool pool(llvm::hardware_concurrency());
+    for (size_t i : order) {
+      pool.async([&, i] {
+        std::string key;
+        if (cache.on()) {
+          key = partition_key(parts[i], opt_level, triple_str);
+          objs[i] = cache.path(key, ".o");
+          auto table = cache.get(cache.path(key, ".pcln"));
+          if (table && cache.get(objs[i])) {
+            tables[i] = table->getBuffer().str();
+            ++hits;
+            return;
+          }
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        llvm::SmallVector<char, 0> obj;
+        errs[i] = compile_partition(parts[i], opt_level, triple_str, &obj, &tables[i]);
+        if (!errs[i].empty()) return;
+        llvm::StringRef data(obj.data(), obj.size());
+        // The table last: with it, the pair is complete.
+        if (!cache.on() || !cache.put(objs[i], data) || !cache.put(cache.path(key, ".pcln"), tables[i])) {
+          objs[i] = std::string(out_path) + "." + std::to_string(i) + ".o";  // not goc_llvm_compile_ir_pcln_goc's .part<k>.o
+          errs[i] = write_file(objs[i], data);
+        }
+        if (verbose) {
+          double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+          std::string line;
+          llvm::raw_string_ostream(line) << llvm::format("goc llvm:   %6.2f s %7zu KB  ", s, parts[i].text.size() >> 10)
+                                         << parts[i].name << "\n";
+          std::fputs(line.c_str(), stderr);
+        }
+      });
+    }
+    pool.wait();
+  }
+  timer.mark(("parts " + std::to_string(n - hits) + "/" + std::to_string(n)).c_str());
+  for (size_t i = 0; i < n; ++i) {
+    if (!errs[i].empty()) return "(" + parts[i].name + ") " + errs[i];
+  }
+  std::string list;
+  std::vector<llvm::StringRef> refs;
+  for (size_t i = 0; i < n; ++i) {
+    if (i > 0) list += objs[i] + "\n";
+    refs.push_back(tables[i]);
+  }
+  std::string err;
+  if (auto first = llvm::MemoryBuffer::getFile(objs[0], false, false)) {
+    err = write_file(out_path, (*first)->getBuffer());
+  } else {
+    err = "reading " + objs[0] + ": " + first.getError().message();
+  }
+  if (err.empty()) err = write_file(std::string(out_path) + ".objs", list);
+  if (!err.empty()) return err;
+  llvm::LLVMContext ctx;
+  llvm::Module mod("goc", ctx);
+  auto tm = create_target_machine(triple_str, opt_level, err);
+  if (!tm) return err;
+  mod.setTargetTriple(llvm::Triple(triple_str));
+  mod.setDataLayout(tm->createDataLayout());
+  auto shown = text_display_files(ir);
+  // The partitions have the paths as shown already (partition.cpp).
+  for (size_t i = 0, k = shown.size(); i < k; ++i) shown.emplace_back(shown[i].second, shown[i].second);
+  err = goc_pcln::merge(mod, tm.get(), refs, shown, pcln_path);
+  timer.mark("pcln");
+  if (cache.on()) cache.trim();
+  return err;
+}
+
 // What compile_impl writes: an object file, the optimized IR, or the
 // target's assembly (`goc build -S`, docs/spec 33 3.1).
 enum class EmitKind { Object, IR, Assembly };
 
 const char* compile_impl(const char* ir_text, int32_t opt_level,
                          const char* target_triple, const char* out_path,
-                         EmitKind kind, const char* pcln_path = nullptr) {
+                         EmitKind kind, const char* pcln_path = nullptr, bool parts = false) {
   init_llvm_once();
   if (!ir_text || !out_path) {
     return set_err("null input or output path");
   }
 
   PhaseTimer timer;
+  if (const char* dump = std::getenv("GOC_LLVM_DUMP_IR")) {
+    std::error_code dec;
+    llvm::raw_fd_ostream d(dump, dec, llvm::sys::fs::OF_None);
+    if (!dec) d << ir_text;
+  }
+  // A full debug build keeps its types and variables together.
+  const char* parts_env = std::getenv("GOC_PARTITIONS");
+  if (parts && pcln_path && *pcln_path && !(parts_env && std::strcmp(parts_env, "0") == 0) &&
+      std::strstr(ir_text, "emissionKind: FullDebug") == nullptr) {
+    bool handled = false;
+    std::string err = compile_partitioned(ir_text, opt_level, resolve_triple(target_triple), out_path, pcln_path,
+                                          timer, &handled);
+    if (handled) return set_err(std::move(err));
+  }
+
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic sm_err;
   std::unique_ptr<llvm::Module> mod =
@@ -644,6 +999,23 @@ void goc_llvm_compile_ir_pcln_goc(const GocStringAbi* ir, int32_t opt_level,
   std::string ps = goc_arg_string(pcln_out);
   const char* e = compile_impl(irs.c_str(), opt_level, ts.c_str(), outs.c_str(),
                                EmitKind::Object, ps.c_str());
+  std::string err_copy = (e && *e) ? std::string(e) : std::string();
+  fill_goc_string(err, err_copy);
+}
+
+// Like goc_llvm_compile_ir_pcln_goc, and may leave more objects to link, whose
+// paths are the lines of <out>.objs: compiled in parts, those it has seen
+// before from the build cache (partition.h). A name of its own, since the
+// seed compiler of a bootstrap knows only the one above.
+void goc_llvm_compile_ir_parts_goc(const GocStringAbi* ir, int32_t opt_level,
+                                const GocStringAbi* triple, const GocStringAbi* out,
+                                const GocStringAbi* pcln_out, GocStringAbi* err) {
+  std::string irs = goc_arg_string(ir);
+  std::string ts = goc_arg_string(triple);
+  std::string outs = goc_arg_string(out);
+  std::string ps = goc_arg_string(pcln_out);
+  const char* e = compile_impl(irs.c_str(), opt_level, ts.c_str(), outs.c_str(),
+                               EmitKind::Object, ps.c_str(), true);
   std::string err_copy = (e && *e) ? std::string(e) : std::string();
   fill_goc_string(err, err_copy);
 }

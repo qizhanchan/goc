@@ -190,7 +190,7 @@ std::vector<std::string> externalize_functions(llvm::Module& mod) {
   // on ELF objects), so a frame never shows a link name.
   llvm::NamedMDNode* disp = mod.getOrInsertNamedMetadata("goc.pcln.names");
   for (llvm::Function& f : mod) {
-    if (f.isDeclaration() || !f.getSubprogram()) continue;
+    if (f.isDeclarationForLinker() || !f.getSubprogram()) continue;
     if (f.hasLocalLinkage()) {
       // Hidden: never exported from the executable; only pcln.o's pointer
       // to it needs the symbol. Optimization is done, so internal linkage
@@ -258,18 +258,42 @@ class CallFinder {
   std::unordered_map<uint64_t, std::pair<uint64_t, llvm::StringRef>> text_;
 };
 
-std::string build(llvm::Module& mod, llvm::TargetMachine* tm, const std::vector<llvm::StringRef>& objects,
-                  const std::vector<std::string>& func_names, const char* out_path) {
-  // Absolute source path -> display path (compiler/codegen_debug.goc).
-  std::unordered_map<std::string, std::string> display;
-  if (llvm::NamedMDNode* files = mod.getNamedMetadata("goc.pcln.files")) {
-    for (llvm::MDNode* pair : files->operands()) {
-      if (pair->getNumOperands() != 2) continue;
-      auto* a = llvm::dyn_cast<llvm::MDString>(pair->getOperand(0));
-      auto* d = llvm::dyn_cast<llvm::MDString>(pair->getOperand(1));
-      if (a && d) display[a->getString().str()] = d->getString().str();
+// extract's output, for one object: numbers as varints, names as indexes
+// into string lists of its own, so that merge need not see the object.
+struct Reader {
+  llvm::StringRef b;
+  size_t at = 0;
+  bool bad = false;
+  uint64_t num() {
+    uint64_t v = 0;
+    for (int shift = 0; shift < 64; shift += 7) {
+      if (at >= b.size()) break;
+      uint8_t c = static_cast<uint8_t>(b[at++]);
+      v |= uint64_t(c & 0x7f) << shift;
+      if (!(c & 0x80)) return v;
     }
+    bad = true;
+    return 0;
   }
+  std::string str() {
+    uint64_t n = num();
+    if (bad || n > b.size() - at) {
+      bad = true;
+      return "";
+    }
+    std::string s = b.substr(at, n).str();
+    at += n;
+    return s;
+  }
+};
+
+void put_str(std::string& b, const std::string& s) {
+  put_varint(b, s.size());
+  b += s;
+}
+
+std::string extract(llvm::Module& mod, llvm::TargetMachine* tm, llvm::StringRef object,
+                    const std::vector<std::string>& func_names, std::string* table) {
   std::unordered_map<std::string, std::string> want;
   for (const std::string& n : func_names) want.emplace(n, n);
   if (llvm::NamedMDNode* disp = mod.getNamedMetadata("goc.pcln.names")) {
@@ -286,39 +310,20 @@ std::string build(llvm::Module& mod, llvm::TargetMachine* tm, const std::vector<
   Strings strs;
   Strings files;
   strs.id("");
-  auto file_of = [&](const std::string& path) -> uint32_t {
-    std::string d;
-    auto it = display.find(path);
-    if (it != display.end()) {
-      d = it->second;
-    } else {
-      llvm::SmallString<256> norm(path);
-      llvm::sys::path::remove_dots(norm, true);
-      it = display.find(std::string(norm));
-      d = it != display.end() ? it->second : llvm::sys::path::filename(path).str();
-    }
-    return files.id(d);
-  };
+  auto file_of = [&](const std::string& path) -> uint32_t { return files.id(path); };
   auto bad = [](const std::string& s) { return s == llvm::DILineInfo::BadString ? std::string() : s; };
 
   llvm::DILineInfoSpecifier spec(
       llvm::DILineInfoSpecifier::FileLineInfoKind::AbsoluteFilePath,
       llvm::DILineInfoSpecifier::FunctionNameKind::ShortName);
 
-  struct FuncOut {
-    uint32_t size, blob, blob_len, name, file;
-  };
   struct Row {
     uint64_t off;
     uint32_t node, line, col;
   };
-  std::vector<FuncOut> fouts;
-  std::vector<std::string> fnames;
-  std::vector<std::string> inl_blobs;      // per function: its inline nodes
-  std::vector<std::vector<Row>> func_rows;  // per function: its rows
-  size_t stats_nrows = 0, stats_ninl = 0;
+  size_t nfuncs = 0;
+  std::string funcs_out;
 
-  for (llvm::StringRef object : objects) {
   auto obj = llvm::object::ObjectFile::createObjectFile(
       llvm::MemoryBufferRef(object, "goc-program.o"));
   if (!obj) {
@@ -372,7 +377,6 @@ std::string build(llvm::Module& mod, llvm::TargetMachine* tm, const std::vector<
       }
       const llvm::DILineInfo& inner = fr.getFrame(0);
       if (!first && node == last_node && inner.Line == last_line && inner.Column == last_col) continue;
-      ++stats_nrows;
       rows.push_back(Row{off, node, inner.Line, inner.Column});
       first = false;
       last_node = node;
@@ -401,27 +405,113 @@ std::string build(llvm::Module& mod, llvm::TargetMachine* tm, const std::vector<
         }
         kept.push_back(r);
       }
-      stats_nrows -= rows.size() - kept.size();
       rows = std::move(kept);
     } else {
       ++stats_undecoded;
     }
-    std::string blob;
-    put_varint(blob, inl.size());
+    ++nfuncs;
+    put_str(funcs_out, f.name);
+    put_varint(funcs_out, f.size);
+    put_varint(funcs_out, fname);
+    put_varint(funcs_out, ffile);
+    put_varint(funcs_out, inl.size());
     for (const Inl& in : inl) {
-      put_varint(blob, in.name);
-      put_varint(blob, in.file);
-      put_varint(blob, in.line);
-      put_varint(blob, in.col);
-      put_varint(blob, in.parent);
+      for (uint32_t v : {in.name, in.file, in.line, in.col, in.parent}) put_varint(funcs_out, v);
     }
-    stats_ninl += inl.size();
-    inl_blobs.push_back(std::move(blob));
-    func_rows.push_back(std::move(rows));
-    fouts.push_back(FuncOut{static_cast<uint32_t>(f.size), 0, 0, fname, ffile});
-    fnames.push_back(f.name);
+    put_varint(funcs_out, rows.size());
+    for (const Row& r : rows) {
+      put_varint(funcs_out, r.off);
+      for (uint32_t v : {r.node, r.line, r.col}) put_varint(funcs_out, v);
+    }
   }
-  }  // objects
+  for (const Strings* l : {&strs, &files}) {
+    put_varint(*table, l->list.size());
+    for (const std::string& x : l->list) put_str(*table, x);
+  }
+  put_varint(*table, stats_undecoded);
+  put_varint(*table, nfuncs);
+  *table += funcs_out;
+  return "";
+}
+
+std::string merge(llvm::Module& mod, llvm::TargetMachine* tm, const std::vector<llvm::StringRef>& tables,
+                  const std::vector<std::pair<std::string, std::string>>& display_files, const char* out_path) {
+  // Absolute source path -> display path (compiler/codegen_debug.goc).
+  std::unordered_map<std::string, std::string> display(display_files.begin(), display_files.end());
+  Strings strs;
+  Strings files;
+  strs.id("");
+  auto file_of = [&](const std::string& path) -> uint32_t {
+    if (path.empty()) return files.id("");
+    std::string d;
+    auto it = display.find(path);
+    if (it != display.end()) {
+      d = it->second;
+    } else {
+      llvm::SmallString<256> norm(path);
+      llvm::sys::path::remove_dots(norm, true);
+      it = display.find(std::string(norm));
+      d = it != display.end() ? it->second : llvm::sys::path::filename(path).str();
+    }
+    return files.id(d);
+  };
+  struct FuncOut {
+    uint32_t size, blob, blob_len, name, file;
+  };
+  struct Row {
+    uint64_t off;
+    uint32_t node, line, col;
+  };
+  std::vector<FuncOut> fouts;
+  std::vector<std::string> fnames;
+  std::vector<std::string> inl_blobs;      // per function: its inline nodes
+  std::vector<std::vector<Row>> func_rows;  // per function: its rows
+  size_t stats_nrows = 0, stats_ninl = 0, stats_undecoded = 0;
+  for (llvm::StringRef table : tables) {
+    Reader in{table};
+    std::vector<uint32_t> smap, fmap;
+    for (uint64_t n = in.num(); n > 0 && !in.bad; --n) smap.push_back(strs.id(in.str()));
+    for (uint64_t n = in.num(); n > 0 && !in.bad; --n) fmap.push_back(file_of(in.str()));
+    auto at = [&](const std::vector<uint32_t>& m) -> uint32_t {
+      uint64_t i = in.num();
+      if (i >= m.size()) {
+        in.bad = true;
+        return 0;
+      }
+      return m[i];
+    };
+    stats_undecoded += in.num();
+    for (uint64_t n = in.num(); n > 0 && !in.bad; --n) {
+      std::string link = in.str();
+      uint32_t size = static_cast<uint32_t>(in.num());
+      uint32_t name = at(smap);
+      uint32_t file = at(fmap);
+      std::string blob;
+      uint64_t ninl = in.num();
+      put_varint(blob, ninl);
+      for (uint64_t k = 0; k < ninl && !in.bad; ++k) {
+        put_varint(blob, at(smap));
+        put_varint(blob, at(fmap));
+        for (int j = 0; j < 3; ++j) put_varint(blob, in.num());
+      }
+      stats_ninl += ninl;
+      std::vector<Row> rows;
+      for (uint64_t k = in.num(); k > 0 && !in.bad; --k) {
+        Row r;
+        r.off = in.num();
+        r.node = static_cast<uint32_t>(in.num());
+        r.line = static_cast<uint32_t>(in.num());
+        r.col = static_cast<uint32_t>(in.num());
+        rows.push_back(r);
+      }
+      stats_nrows += rows.size();
+      inl_blobs.push_back(std::move(blob));
+      func_rows.push_back(std::move(rows));
+      fouts.push_back(FuncOut{size, 0, 0, name, file});
+      fnames.push_back(std::move(link));
+    }
+    if (in.bad) return "goc.pcln: a damaged table";
+  }
 
   // Rows: offsets in units of the instruction size where it is fixed
   // (arm64), unless some row breaks it; the node only when it changes.
@@ -551,6 +641,31 @@ std::string build(llvm::Module& mod, llvm::TargetMachine* tm, const std::vector<
     return "goc.pcln: writing " + std::string(out_path) + ": " + em;
   }
   return "";
+}
+
+std::vector<std::pair<std::string, std::string>> display_files(llvm::Module& mod) {
+  std::vector<std::pair<std::string, std::string>> out;
+  if (llvm::NamedMDNode* files = mod.getNamedMetadata("goc.pcln.files")) {
+    for (llvm::MDNode* pair : files->operands()) {
+      if (pair->getNumOperands() != 2) continue;
+      auto* a = llvm::dyn_cast<llvm::MDString>(pair->getOperand(0));
+      auto* d = llvm::dyn_cast<llvm::MDString>(pair->getOperand(1));
+      if (a && d) out.emplace_back(a->getString().str(), d->getString().str());
+    }
+  }
+  return out;
+}
+
+std::string build(llvm::Module& mod, llvm::TargetMachine* tm, const std::vector<llvm::StringRef>& objects,
+                  const std::vector<std::string>& func_names, const char* out_path) {
+  std::vector<std::string> tables(objects.size());
+  std::vector<llvm::StringRef> refs;
+  for (size_t i = 0; i < objects.size(); ++i) {
+    std::string err = extract(mod, tm, objects[i], func_names, &tables[i]);
+    if (!err.empty()) return err;
+    refs.push_back(tables[i]);
+  }
+  return merge(mod, tm, refs, display_files(mod), out_path);
 }
 
 }  // namespace goc_pcln

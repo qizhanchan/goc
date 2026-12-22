@@ -26,15 +26,20 @@ fi
 rm -f "$stamp"
 
 echo "building bridge/llvm/libgoc_llvm_bridge.a ..."
+# Names the bridge in the build cache's keys (llvm_bridge.cpp).
+bridge_digest=$({ cat bridge/llvm/*.cpp bridge/llvm/*.h; echo "$LLVM_DIR"; "$CXX" --version 2>/dev/null | head -1; } | shasum | cut -d' ' -f1)
 "$CXX" -std=c++17 -O2 -fno-exceptions -Wall -Wextra \
-  -isystem "$LLVM_DIR/include" \
+  -isystem "$LLVM_DIR/include" -DGOC_BRIDGE_DIGEST="\"$bridge_digest\"" \
   -c bridge/llvm/llvm_bridge.cpp -o bridge/llvm/llvm_bridge.o
 "$CXX" -std=c++17 -O2 -fno-exceptions -Wall -Wextra \
   -isystem "$LLVM_DIR/include" \
   -c bridge/llvm/pcln.cpp -o bridge/llvm/pcln.o
+"$CXX" -std=c++17 -O2 -fno-exceptions -Wall -Wextra \
+  -isystem "$LLVM_DIR/include" \
+  -c bridge/llvm/partition.cpp -o bridge/llvm/partition.o
 rm -f bridge/llvm/libgoc_llvm_bridge.a
-"$AR" rcs bridge/llvm/libgoc_llvm_bridge.a bridge/llvm/llvm_bridge.o bridge/llvm/pcln.o
-rm -f bridge/llvm/llvm_bridge.o bridge/llvm/pcln.o
+"$AR" rcs bridge/llvm/libgoc_llvm_bridge.a bridge/llvm/llvm_bridge.o bridge/llvm/pcln.o bridge/llvm/partition.o
+rm -f bridge/llvm/llvm_bridge.o bridge/llvm/pcln.o bridge/llvm/partition.o
 
 echo "building bin/goc-clang ..."
 "$CXX" -std=c++17 -O2 -isystem "$LLVM_DIR/include" \
