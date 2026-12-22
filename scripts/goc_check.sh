@@ -920,6 +920,19 @@ done
 # shellcheck disable=SC2086
 run_pool fail $fails
 
+# tests/goc/open/x.goc: a correct program (it should print x.out) that the
+# compiler does not take yet, one bug each, described at its top. When one
+# works it moves to tests/goc.
+for t in tests/goc/open/*.goc; do
+  [ -e "$t" ] || continue
+  if "$GOC" build -o "$out/open.bin" "$t" >"$out/open.build" 2>&1 &&
+     guarded "$out/open.bin" >"$out/open.out" 2>&1 && diff -q "$out/open.out" "${t%.goc}.out" >/dev/null; then
+    echo "goc $t: FAILED (it works now: move it and its .out to tests/goc)"; status=1
+  else
+    echo "goc $t: ok (still open)"
+  fi
+done
+
 }
 side_debug() {
 # tests/debug: what lldb shows of a goc -debug build (macOS, lldb).

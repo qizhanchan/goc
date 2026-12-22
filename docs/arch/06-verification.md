@@ -42,6 +42,10 @@ point. Only then is the seed updated, and only if needed.
   each test after the spec rule it covers (`AC_c_callbacks.goc`,
   `fail_AC_c_callbacks.goc`). Every safety rule needs at least one program
   that must be rejected (`Spec0.3.3`).
+- **`tests/goc/open/`**: compiler bugs that are known and not fixed. Each file
+  is a correct program with what it should print, and says at its top what
+  happens today. The check fails when one starts to work, so that it moves to
+  `tests/goc/`.
 - **`tests/mir/`, `tests/fmt/`, `tests/vet/`, `tests/lsp/`, `tests/debug/`**:
   golden files for MIR dumps, formatting, vet findings, language-server
   sessions and lldb output.
