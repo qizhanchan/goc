@@ -21,7 +21,7 @@ FromItem   = identifier | "*" identifier .
 - At any point in time, a place has either one live writable borrow, or any number of live read-only borrows.
   - While a writable borrow is alive, the place cannot be read, written, moved out of, or borrowed again except through that borrow.
   - While a read-only borrow is alive, the place cannot be written, moved out of, or writably borrowed.
-- Read-only is deep: everything reached through `*const T` is read-only, including contents of owned `Box`es and `Vec`s.
+- Read-only is deep: everything reached through `*const T` is read-only, including contents of owned `Box`es and `Vec`s. A pointer or view stored there reads as read-only: with `h *const H` and a field `p *P`, `h.p` is a `*const P`; a struct holding a writable borrow cannot be copied out.
   The only exception is internally mutable types (`Spec10.1.5`, `Spec10.1.7`).
 - A borrow cannot outlive the place it borrows from: there must be no live borrows pointing to a place when it leaves scope, is moved away, is overwritten by assignment, or when its containing container changes structure.
 
@@ -171,7 +171,7 @@ func (it *ListIter[T]) Next() ?*const T from *it   // Non-lending iterator (Spec
 - A borrow-carrying value has only **one** origin set, not tracked per field: after `r := Request{Body: buf[:n], Peer: &conn}`, `r` borrows from both `buf` and `conn`,
   and both remain borrowed as long as `r` is alive.
 - Writing a borrow-carrying value into a field or element only grows the origin set; reassigning the entire value replaces it with the new value's origin set.
-- A value cannot borrow from itself: storing a borrow of part of `x` into `x` (`s.cur = &s.buf[0]`) is a compile error; use an index instead.
+- A value cannot borrow from itself: storing a borrow of part of `x` into `x` (`s.cur = &s.buf[0]`) is a compile error; use an index instead. This holds whether `x` is written directly or through a pointer to it (`func (w *W) f() { w.it = iterate(&w.text) }`), and includes what `x` owns through a `Box` or a container.
 - No annotations are written at type declarations. Diagnostics identify which field brought the borrow: "`req` still borrows `buf` because `Request.Body` is a borrow".
 
 ### 2.10 Control Flow
