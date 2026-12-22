@@ -1,0 +1,414 @@
+// Copyright 2022 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package x509
+
+// Ported from Go's root_test.go. There is no GODEBUG here: TestFallback's
+// rows that force the fallback roots and TestSSLCertEnvOverride are not
+// ported. The certificates of TestEnvVars are made here.
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"fmt"
+	"math/big"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type vtRootSaved struct {
+	loaded       bool
+	roots        ?sync.Ref[CertPool]
+	err          error
+	fallbacks    ?sync.Ref[CertPool]
+	fallbacksSet bool
+}
+
+// vtSaveRootState returns the state of the system roots, to restore later.
+func vtSaveRootState() vtRootSaved {
+	var s vtRootSaved
+	systemRoots.With(func(st *rootState) {
+		s.loaded = st.loaded
+		s.roots = st.roots
+		s.err = st.err
+		s.fallbacks = st.fallbacks
+		s.fallbacksSet = st.fallbacksSet
+	})
+	return s
+}
+
+func vtRestoreRootState(s *const vtRootSaved) {
+	systemRoots.With(func(st *rootState) {
+		st.loaded = s.loaded
+		st.roots = s.roots
+		st.err = s.err
+		st.fallbacks = s.fallbacks
+		st.fallbacksSet = s.fallbacksSet
+	})
+}
+
+func TestFallbackPanic(t *testing.T) {
+	saved := vtSaveRootState()
+	defer vtRestoreRootState(&saved)
+	systemRoots.With(func(st *rootState) { st.fallbacksSet = false })
+
+	first := runtime.Catch(func() {
+		SetFallbackRoots(sync.NewRef(NewCertPool()))
+	})
+	if first != nil {
+		t.Fatalf("the first call to SetFallbackRoots panicked: %v", first)
+	}
+	second := runtime.Catch(func() {
+		SetFallbackRoots(sync.NewRef(NewCertPool()))
+	})
+	if second == nil {
+		t.Fatal("Multiple calls to SetFallbackRoots should panic")
+	}
+}
+
+type vtFallbackTest struct {
+	name            string
+	hasSystemRoots  bool
+	systemPool      bool
+	poolContent     int // empty certificates in the system roots
+	returnsFallback bool
+}
+
+var vtFallbackTests = []const vtFallbackTest{
+	{
+		name:            "nil systemRoots",
+		returnsFallback: true,
+	},
+	{
+		name:            "empty systemRoots",
+		hasSystemRoots:  true,
+		returnsFallback: true,
+	},
+	{
+		name:           "empty systemRoots system pool",
+		hasSystemRoots: true,
+		systemPool:     true,
+	},
+	{
+		name:           "filled systemRoots system pool",
+		hasSystemRoots: true,
+		poolContent:    1,
+		systemPool:     true,
+	},
+	{
+		name:           "filled systemRoots",
+		hasSystemRoots: true,
+		poolContent:    1,
+	},
+}
+
+// vtFallbackMarker is in the fallback pool of TestFallback, to tell it from
+// other pools.
+const vtFallbackMarker = "fallback marker"
+
+func TestFallback(t *testing.T) {
+	// call systemRootsPool so that the roots are loaded, and we can
+	// manipulate them without worrying about our work being overwritten
+	systemRootsPool()
+	saved := vtSaveRootState()
+	defer vtRestoreRootState(&saved)
+
+	for _, tc := range vtFallbackTests {
+		t.Run(tc.name, func(t *testing.T) {
+			var roots ?sync.Ref[CertPool]
+			if tc.hasSystemRoots {
+				pool := NewCertPool()
+				pool.systemPool = tc.systemPool
+				for range tc.poolContent {
+					pool.AddCert(Certificate{})
+				}
+				roots = sync.NewRef(move pool)
+			}
+			systemRoots.With(func(st *rootState) {
+				st.loaded = true
+				st.fallbacksSet = false
+				st.roots = roots
+			})
+
+			fallbackPool := NewCertPool()
+			fallbackPool.AddCert(Certificate{Raw: Vec[byte](vtFallbackMarker)})
+			SetFallbackRoots(sync.NewRef(move fallbackPool))
+
+			systemPoolIsFallback := false
+			if r := systemRootsPool(); r != nil {
+				pool := r.Get()
+				systemPoolIsFallback = len(pool.certs) == 1 && string(pool.certs[0].cert.Get().Raw) == vtFallbackMarker
+			}
+
+			if tc.returnsFallback && !systemPoolIsFallback {
+				t.Error("systemRoots was not set to fallback pool")
+			} else if !tc.returnsFallback && systemPoolIsFallback {
+				t.Error("systemRoots was set to fallback pool when it shouldn't have been")
+			}
+		})
+	}
+}
+
+const (
+	vtTestDirCN   = "test-dir"
+	vtTestFile    = "test-file.crt"
+	vtTestFileCN  = "test-file"
+	vtTestMissing = "missing"
+)
+
+// vtRootPEM returns a self-signed CA certificate with the common name cn.
+func vtRootPEM(t *testing.T, cn string) Vec[byte] {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var serial big.Int
+	serial.SetUint64(1)
+	tmpl := Certificate{
+		SerialNumber:          move serial,
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err2 := CreateCertificate(nil, &tmpl, &tmpl, key.PublicKey, key)
+	if err2 != nil {
+		t.Fatal(err2)
+	}
+	block := pem.Block{Type: "CERTIFICATE", Bytes: move der}
+	return pem.EncodeToMemory(&block)
+}
+
+type vtEnvTest struct {
+	name    string
+	fileEnv string
+	dirEnv  string
+	files   Vec[string]
+	dirs    Vec[string]
+	cns     Vec[string]
+}
+
+func TestEnvVars(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, vtTestFile), string(vtRootPEM(t, vtTestDirCN)), 0o644); err != nil {
+		t.Fatalf("failed to write test cert: %s", err)
+	}
+	// Go has test-file.crt in its package directory; here it is made in
+	// another temporary directory.
+	testFile := filepath.Join(t.TempDir(), vtTestFile)
+	if err := os.WriteFile(testFile, string(vtRootPEM(t, vtTestFileCN)), 0o644); err != nil {
+		t.Fatalf("failed to write test cert: %s", err)
+	}
+
+	testCases := Vec[vtEnvTest]{
+		{
+			// Environment variables override the default locations preventing fall through.
+			name:    "override-defaults",
+			fileEnv: vtTestMissing,
+			dirEnv:  vtTestMissing,
+			files:   Vec[string]{testFile},
+			dirs:    Vec[string]{tmpDir},
+			cns:     Vec[string]{},
+		},
+		{
+			// File environment overrides default file locations.
+			name:    "file",
+			fileEnv: testFile,
+			dirEnv:  "",
+			cns:     Vec[string]{vtTestFileCN},
+		},
+		{
+			// Directory environment overrides default directory locations.
+			name:    "dir",
+			fileEnv: "",
+			dirEnv:  tmpDir,
+			cns:     Vec[string]{vtTestDirCN},
+		},
+		{
+			// File & directory environment overrides both default locations.
+			name:    "file+dir",
+			fileEnv: testFile,
+			dirEnv:  tmpDir,
+			cns:     Vec[string]{vtTestFileCN, vtTestDirCN},
+		},
+		{
+			// Environment variable empty / unset uses default locations.
+			name:    "empty-fall-through",
+			fileEnv: "",
+			dirEnv:  "",
+			files:   Vec[string]{testFile},
+			dirs:    Vec[string]{tmpDir},
+			cns:     Vec[string]{vtTestFileCN, vtTestDirCN},
+		},
+	}
+
+	for i := range testCases {
+		t.Run(testCases[i].name, func(t *testing.T) {
+			tc := &testCases[i]
+			t.Setenv(certFileEnv, tc.fileEnv)
+			t.Setenv(certDirEnv, tc.dirEnv)
+
+			wantSystemPool := platformVerifier && tc.dirEnv == "" && tc.fileEnv == ""
+
+			// Go replaces the default locations by the row's. Here they are
+			// fixed, so where the platform has none of its own
+			// loadSystemRoots runs as it is, and elsewhere loadOnDiskRoots
+			// gets the row's.
+			var r CertPool
+			if platformVerifier {
+				p, err := loadSystemRoots()
+				if err != nil {
+					t.Fatal("unexpected failure:", err)
+				}
+				r = move p
+			} else {
+				p, err := loadOnDiskRoots(tc.files[:], tc.dirs[:], os.Getenv(certFileEnv), os.Getenv(certDirEnv))
+				if err != nil {
+					t.Fatal("unexpected failure:", err)
+				}
+				r = move p
+			}
+
+			if wantSystemPool {
+				if !r.systemPool {
+					t.Fatal("expected returned cert pool to be a system pool")
+				}
+				if r.Len() != 0 {
+					t.Fatalf("expected empty system pool, pool has %d roots", r.Len())
+				}
+				return
+			}
+			if r.systemPool {
+				t.Fatal("unexpected system pool")
+			}
+
+			// Verify that the returned certs match, otherwise report where the mismatch is.
+			for i, cn := range tc.cns {
+				if i >= r.Len() {
+					t.Errorf("missing cert %v @ %v", cn, i)
+				} else if got := r.certs[i].cert.Get().Subject.CommonName; got != cn {
+					t.Errorf("unexpected cert common name %q, want %q", got, cn)
+				}
+			}
+			if r.Len() > len(tc.cns) {
+				t.Errorf("got %v certs, which is more than %v wanted", r.Len(), len(tc.cns))
+			}
+		})
+	}
+}
+
+// Ensure that "SSL_CERT_DIR" when used as the environment variable delimited by
+// colons on Unix-like systems, and semicolons on Windows, allows
+// loadSystemRoots to load all the roots from the respective directories.
+// See https://golang.org/issue/35325.
+func TestLoadSystemCertsLoadColonSeparatedDirs(t *testing.T) {
+	// To prevent any other certs from being loaded in
+	// through "SSL_CERT_FILE" or from known "certFiles",
+	// clear them all.
+	t.Setenv(certFileEnv, "")
+
+	tmpDir := t.TempDir()
+
+	rootPEMs := Vec[string]{
+		gtsRoot,
+		googleLeaf,
+	}
+
+	var certDirs Vec[string]
+	for i, certPEM := range rootPEMs {
+		certDir := filepath.Join(tmpDir, fmt.Sprintf("cert-%d", i))
+		if err := os.MkdirAll(certDir, 0o755); err != nil {
+			t.Fatalf("failed to create certificate dir: %v", err)
+		}
+		certOutFile := filepath.Join(certDir, "cert.crt")
+		if err := os.WriteFile(certOutFile, certPEM, 0o655); err != nil {
+			t.Fatalf("failed to write certificate to file: %v", err)
+		}
+		certDirs = append(certDirs, certDir)
+	}
+
+	// Sanity check: the number of certDirs should be equal to the number of roots.
+	if g, w := len(certDirs), len(rootPEMs); g != w {
+		t.Fatalf("failed sanity check: len(certsDir)=%d is not equal to len(rootsPEMS)=%d", g, w)
+	}
+
+	// Now finally concatenate them with a colon/semicolon.
+	concatCertDirs := strings.Join(certDirs, string(rune(filepath.ListSeparator)))
+	t.Setenv(certDirEnv, concatCertDirs)
+	var gotPool CertPool
+	if platformVerifier {
+		p, err := loadSystemRoots()
+		if err != nil {
+			t.Fatalf("failed to load system roots: %v", err)
+		}
+		gotPool = move p
+	} else {
+		p, err := loadOnDiskRoots([]const string{}, certDirectories, os.Getenv(certFileEnv), os.Getenv(certDirEnv))
+		if err != nil {
+			t.Fatalf("failed to load system roots: %v", err)
+		}
+		gotPool = move p
+	}
+	subjects := gotPool.Subjects()
+	// We expect exactly len(rootPEMs) subjects back.
+	if g, w := len(subjects), len(rootPEMs); g != w {
+		t.Fatalf("invalid number of subjects: got %d want %d", g, w)
+	}
+
+	wantPool := NewCertPool()
+	for _, certPEM := range rootPEMs {
+		wantPool.AppendCertsFromPEM([]const byte(certPEM))
+	}
+
+	if !gotPool.Equal(&wantPool) {
+		got, want := vtPoolSubjects(&gotPool), vtPoolSubjects(&wantPool)
+		t.Fatalf("mismatched certPools\nGot:\n%s\n\nWant:\n%s", got, want)
+	}
+}
+
+func vtPoolSubjects(p *const CertPool) string {
+	var out Vec[byte]
+	subjects := p.Subjects()
+	for i := range subjects {
+		if i > 0 {
+			out = append(out, '\n')
+		}
+		out = append(out, subjects[i]...)
+	}
+	return string(out)
+}
+
+func TestReadUniqueDirectoryEntries(t *testing.T) {
+	baseTmpDir := t.TempDir()
+	path := func(base string) string { return filepath.Join(baseTmpDir, base) }
+	if f, err := os.Create(path("file")); err != nil {
+		t.Fatal(err)
+	} else {
+		f.Close()
+	}
+	if err := os.Symlink("target-in", path("link-in")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../target-out", path("link-out")); err != nil {
+		t.Fatal(err)
+	}
+	gotNames, err := readUniqueDirectoryEntries(baseTmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantNames := Vec[string]{"file", "link-out"}
+	if !slices.Equal(gotNames[:], wantNames[:]) {
+		t.Errorf("got %q; want %q", gotNames, wantNames)
+	}
+}
