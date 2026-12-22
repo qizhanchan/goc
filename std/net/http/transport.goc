@@ -539,6 +539,7 @@ async func (t *const Transport) getConn(ctx context.Context, rt exec.Rt, cm *con
 	h.With(func(s *poolState) {
 		s.maxIdle = t.MaxIdleConns
 		s.maxIdlePerHost = t.maxIdleConnsPerHost()
+		s.idleTimeout = t.IdleConnTimeout
 	})
 	var slot ?connSlot = nil
 	for {
@@ -691,7 +692,9 @@ async func (t *const Transport) roundTrip(req *Request, rt exec.Rt) (Response, e
 			})
 		}
 		if werr != nil {
-			if reused && attempt == 0 {
+			if reused && attempt == 0 && req.isReplayable() {
+				// (Another request may have been read and acted on before
+				// the server closed.)
 				continue
 			}
 			return Response{}, werr
@@ -859,6 +862,10 @@ async func (pc *persistConn) fillBy(rt ?exec.Rt, deadline time.Time) (bool, erro
 	return more, ferr
 }
 
+// maxContinueHead bounds the head awaitContinue waits for; readResponseOn
+// then applies the Transport's own limit.
+const maxContinueHead = 10 << 20
+
 // awaitContinue is what a request with "Expect: 100-continue" does after
 // its header is written: it waits for the server's first response head,
 // up to timeout. It reports whether to send the body: yes on a 100
@@ -867,13 +874,27 @@ async func (pc *persistConn) fillBy(rt ?exec.Rt, deadline time.Time) (bool, erro
 async func (pc *persistConn) awaitContinue(rt exec.Rt, timeout time.Duration) (bool, error) {
 	deadline := time.Now().Add(timeout)
 	pc.compact()
+	at := pc.off // past other informational heads, which stay in buf
+	scanned := 0
 	for {
-		if end := headerEnd(pc.buf[pc.off:]); end >= 0 {
-			if statusOf(pc.buf[pc.off:pc.off+end]) == 100 {
-				pc.off += end
+		if end := headerEndFrom(pc.buf[at:], scanned); end >= 0 {
+			status := statusOf(pc.buf[at : at+end])
+			if status == 100 {
+				if at == pc.off {
+					pc.off += end
+				}
 				return true, nil
 			}
+			if status > 100 && status <= 199 && status != 101 {
+				at += end
+				scanned = 0
+				continue
+			}
 			return false, nil
+		}
+		scanned = len(pc.buf) - at
+		if scanned > maxContinueHead {
+			return false, nil // readResponseOn reports it
 		}
 		more, err := await pc.fillBy(rt, deadline)
 		if err == errHeaderTimeout {
@@ -957,11 +978,13 @@ async func readResponseOn(pc *persistConn, req *const Request, maxHeader int64, 
 		pc.compact() // the message starts at buf[0] (fill keeps offsets valid)
 		// The head.
 		end := -1
+		scanned := 0
 		for {
-			end = headerEnd(pc.buf[pc.off:])
+			end = headerEndFrom(pc.buf[pc.off:], scanned)
 			if end >= 0 {
 				break
 			}
+			scanned = len(pc.buf) - pc.off
 			if int64(len(pc.buf)-pc.off) > maxHeader {
 				return Response{}, nil, sawBytes, fmt.Errorf("net/http: server response headers exceeded %d bytes; aborted", maxHeader)
 			}
@@ -1297,7 +1320,8 @@ async func (cc *ClientConn) RoundTrip(req *Request) (Response, error) {
 	if requestedGzip {
 		ungzipResponse(&resp)
 	}
-	if resp.Close || pc.eof {
+	if resp.Close || pc.eof || pc.off < len(pc.buf) {
+		// (Bytes after the response are not the answer to the next request.)
 		cc.closed = errors.New("http: server closed connection")
 	} else {
 		cc.pc = move pc

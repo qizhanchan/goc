@@ -1,0 +1,360 @@
+//goc:build !wasm
+
+package http_test
+
+import (
+	"context"
+	"exec"
+	"future"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"shared"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// What a hostile or a broken peer must not be able to do.
+
+// race runs f while the server task runs.
+async func race(server async func(), f async func()) {
+	_ = await future.Race[bool](async func() bool {
+		await server()
+		return true
+	}, async func() bool {
+		await f()
+		return true
+	})
+}
+
+// A second response sent with the first is not the answer to the next
+// request: the connection is not used again.
+func TestUnsolicitedResponse(t *testing.T) {
+	const evil = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"
+	for _, tt := range []struct{ name, method, wire string }{
+		{"length", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ngood" + evil},
+		{"chunked", "GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ngood\r\n0\r\n\r\n" + evil},
+		{"head", "HEAD", "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n" + evil},
+		{"204", "GET", "HTTP/1.1 204 No Content\r\n\r\n" + evil},
+	} {
+		for _, stream := range []bool{false, true} {
+			run(async func(rt exec.Rt) {
+				ln := listen(rt)
+				u := "http://" + ln.Addr().String()
+				await race(async func() {
+					await rawServer(&ln, async func(c *const exec.Conn, i int) {
+						await readHead(c)
+						if i == 0 {
+							_ = await c.WriteAll([]const byte(tt.wire))
+							await readHead(c) // until the client closes
+							return
+						}
+						_ = await c.WriteAll([]const byte("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecond"))
+					})
+				}, async func() {
+					var tr http.Transport
+					req := get(u)
+					req.Method = tt.method
+					req.Stream = stream
+					resp, err := await tr.RoundTrip(&req)
+					if err != nil {
+						t.Errorf("%s: %v", tt.name, err)
+						return
+					}
+					if resp.Stream != nil {
+						_, _ = await resp.Stream.ReadAll(1000)
+					} else {
+						textOf(&resp)
+					}
+					req2 := get(u)
+					resp2, err := await tr.RoundTrip(&req2)
+					if err != nil {
+						t.Errorf("%s: second request: %v", tt.name, err)
+						return
+					}
+					if s := textOf(&resp2); s != "second" {
+						t.Errorf("%s (stream %t): the second request got %q", tt.name, stream, s)
+					}
+				})
+			})
+		}
+	}
+}
+
+// A chunked request whose lines do not end in CRLF is refused: another server
+// would see another request after it.
+func TestServerChunkLines(t *testing.T) {
+	for _, tt := range []struct{ body, want string }{
+		{"3\r\nabc\r\n0\r\n\r\n", "200"},
+		{"3;a=b\r\nabc\r\n0\r\n\r\n", "200"},
+		{"3\nabc\r\n0\r\n\r\n", "400"},
+		{"3;a\nabc\r\n0\r\n\r\n", "400"},
+		{"3;a\rb\r\nabc\r\n0\r\n\r\n", "400"},
+		{"3\r\nabc\n0\r\n\r\n\r\n", "400"},
+		{"3\r\nabc\r\n0\n\r\n", "400"},
+	} {
+		run(async func(rt exec.Rt) {
+			ts := httptest.NewServer(hello())
+			await with(rt, &ts, async func() {
+				u, _ := url.Parse(ts.URL)
+				c, err := await rt.Dial(netip.MustParseAddrPort(u.Host))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = await c.WriteAll([]const byte("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n" + tt.body))
+				got := await readHead(&c)
+				if !strings.HasPrefix(got, "HTTP/1.1 "+tt.want) {
+					t.Errorf("%q: got %q, want %s", tt.body, got, tt.want)
+				}
+			})
+		})
+	}
+}
+
+// A POST is not sent again when the connection it went out on breaks: the
+// server may have acted on it.
+func TestPostNotRepeated(t *testing.T) {
+	run(async func(rt exec.Rt) {
+		ln := listen(rt)
+		u := "http://" + ln.Addr().String()
+		posts := shared.NewVar(0)
+		await race(async func() {
+			await rawServer(&ln, async func(c *const exec.Conn, i int) {
+				await readHead(c)
+				_ = await c.WriteAll([]const byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+				head := await readHead(c)
+				if strings.HasPrefix(head, "POST") {
+					posts.With(func(n *int) { *n++ })
+				}
+			})
+		}, async func() {
+			var tr http.Transport
+			req := get(u)
+			resp, err := await tr.RoundTrip(&req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			textOf(&resp)
+			// Large: the server reads the beginning and closes with the rest
+			// unread, which breaks the write.
+			body := strings.NewReader(strings.Repeat("x", 8<<20))
+			post, _ := http.NewRequest("POST", u, &body)
+			if _, err := await tr.RoundTrip(&post); err == nil {
+				t.Error("no error from a broken connection")
+			}
+			await rt.Sleep(50 * time.Millisecond)
+			if n := posts.Get(); n != 1 {
+				t.Errorf("the server saw %d POSTs, want 1", n)
+			}
+		})
+	})
+}
+
+// A Request can be sent again, also with a Timeout, and keeps the header it
+// had.
+func TestRequestUsedAgain(t *testing.T) {
+	run(async func(rt exec.Rt) {
+		ts := httptest.NewServer(hello())
+		await with(rt, &ts, async func() {
+			c := http.NewClient(rt)
+			c.Timeout = 10 * time.Second
+			req := get(strings.Replace(ts.URL, "://", "://user:secret@", 1))
+			for i := 0; i < 3; i++ {
+				resp, err := await c.Do(&req)
+				if err != nil {
+					t.Errorf("request %d: %v", i, err)
+					return
+				}
+				if s := textOf(&resp); s != "hello over plain" {
+					t.Errorf("request %d: %q", i, s)
+				}
+				if a := req.Header.Get("Authorization"); a != "" {
+					t.Error("the caller's request has an Authorization header now")
+				}
+			}
+		})
+	})
+}
+
+// A response that ends its connection arrives whole over TLS, also when the
+// socket took all but a part of the last record at once: for some size that is
+// so, whatever the sockets' buffers hold.
+func TestTLSSlowReader(t *testing.T) {
+	run(async func(rt exec.Rt) {
+		ts := httptest.NewTLSServer(Box(async func(w *http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Connection", "close")
+			n, _ := strconv.Atoi(r.URL.Path[1:])
+			w.Header().Set("Content-Length", strconv.Itoa(n))
+			io.WriteString(w, strings.Repeat("x", n))
+		}))
+		await with(rt, &ts, async func() {
+			tr := trusting(&ts)
+			for size := 64 << 10; size < 1<<20; size += 8 << 10 {
+				req := streaming(ts.URL + "/" + strconv.Itoa(size))
+				resp, err := await tr.RoundTrip(&req)
+				if err != nil || resp.Stream == nil {
+					t.Error(err)
+					return
+				}
+				await rt.Sleep(2 * time.Millisecond)
+				b, err := await resp.Stream.ReadAll(2 * size)
+				if len(b) != size || err != nil {
+					t.Errorf("%d bytes of %d, %v", len(b), size, err)
+				}
+			}
+		})
+	})
+}
+
+// A host with a line end does not get into a CONNECT.
+func TestConnectInjection(t *testing.T) {
+	run(async func(rt exec.Rt) {
+		ln := listen(rt)
+		proxy, _ := url.Parse("http://" + ln.Addr().String())
+		seen := shared.NewVar("")
+		await race(async func() {
+			await rawServer(&ln, async func(c *const exec.Conn, i int) {
+				h := await readHead(c)
+				seen.With(func(s *string) { *s += h })
+			})
+		}, async func() {
+			var tr http.Transport
+			tr.Proxy = Box(move func(r *const http.Request) (?url.URL, error) { return proxy, nil })
+			req := get("https://a.example/")
+			req.URL.Host = "a.example:443 HTTP/1.1\r\nX-Injected: 1\r\nY: b"
+			if _, err := await tr.RoundTrip(&req); err == nil {
+				t.Error("no error")
+			}
+			if s := seen.Get(); s != "" {
+				t.Errorf("the proxy was sent %q", s)
+			}
+		})
+	})
+}
+
+// Canceling ends the reading of a body that arrives without a pause.
+func TestCancelBusyBody(t *testing.T) {
+	run(async func(rt exec.Rt) {
+		ln := listen(rt)
+		u := "http://" + ln.Addr().String()
+		await race(async func() {
+			await rawServer(&ln, async func(c *const exec.Conn, i int) {
+				await readHead(c)
+				_ = await c.WriteAll([]const byte("HTTP/1.1 200 OK\r\n\r\n"))
+				piece := strings.Repeat("x", 64<<10)
+				for {
+					if err := await c.WriteAll([]const byte(piece)); err != nil {
+						return
+					}
+				}
+			})
+		}, async func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			req := streaming(u)
+			req = req.WithContext(ctx)
+			var tr http.Transport
+			resp, err := await tr.RoundTrip(&req)
+			if err != nil || resp.Stream == nil {
+				t.Error(err)
+				return
+			}
+			await rt.Sleep(20 * time.Millisecond) // the sockets fill
+			cancel()
+			buf := make(Vec[byte], 1000)
+			for i := 0; ; i++ {
+				if _, err := await resp.Stream.Read(buf[:]); err != nil {
+					break
+				}
+				if i > 20 {
+					t.Error("reading goes on after the cancel")
+					break
+				}
+			}
+		})
+	})
+}
+
+// An informational response before the 100 does not stop the body.
+func TestEarlyHintsBeforeContinue(t *testing.T) {
+	run(async func(rt exec.Rt) {
+		ln := listen(rt)
+		u := "http://" + ln.Addr().String()
+		await race(async func() {
+			await rawServer(&ln, async func(c *const exec.Conn, i int) {
+				await readHead(c)
+				_ = await c.WriteAll([]const byte("HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n"))
+				var buf [100]byte
+				n, _ := await c.Read(buf[:])
+				_ = await c.WriteAll([]const byte("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ngot " + string(buf[:n])))
+			})
+		}, async func() {
+			var tr http.Transport
+			tr.ExpectContinueTimeout = 10 * time.Second
+			body := strings.NewReader("body")
+			req, _ := http.NewRequest("POST", u, &body)
+			req.Header.Set("Expect", "100-continue")
+			resp, err := await tr.RoundTrip(&req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if s := textOf(&resp); s != "got body" {
+				t.Errorf("got %q", s)
+			}
+		})
+	})
+}
+
+// An idle connection past IdleConnTimeout is closed when the Transport is next
+// used, for whatever host; the oldest one goes when MaxIdleConns is reached.
+func TestIdleConnsClosed(t *testing.T) {
+	for _, max := range []int{0, 1} {
+		run(async func(rt exec.Rt) {
+			a, b := listen(rt), listen(rt)
+			ua, ub := "http://"+a.Addr().String(), "http://"+b.Addr().String()
+			closed := shared.NewVar(false)
+			answer := async func(c *const exec.Conn) {
+				await readHead(c)
+				_ = await c.WriteAll([]const byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+				await readHead(c) // until the client closes
+			}
+			await race(async func() {
+				_, _ = await future.Join[bool, bool](async func() bool {
+					await rawServer(&a, async func(c *const exec.Conn, i int) {
+						await answer(c)
+						closed.Set(true)
+					})
+					return true
+				}, async func() bool {
+					await rawServer(&b, async func(c *const exec.Conn, i int) { await answer(c) })
+					return true
+				})
+			}, async func() {
+				var tr http.Transport
+				tr.MaxIdleConns = max
+				if max == 0 {
+					tr.IdleConnTimeout = 20 * time.Millisecond
+				}
+				for _, u := range []string{ua, ub} {
+					req := get(u)
+					resp, err := await tr.RoundTrip(&req)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					textOf(&resp)
+					await rt.Sleep(50 * time.Millisecond)
+				}
+				if !closed.Get() {
+					t.Errorf("MaxIdleConns %d: the first host's connection is still open", max)
+				}
+			})
+		})
+	}
+}

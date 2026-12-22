@@ -582,6 +582,7 @@ type acceptResult struct {
 async func acceptLoop(sa uintptr, rt exec.Rt, move ln exec.Listener, config ?sync.Ref[tls.Config], baseCtx context.Context, tsa uintptr, resa uintptr) {
 	s := unsafe(unsafe.FromAddr[Server](sa).Raw())
 	ts := unsafe(unsafe.FromAddr[taskSet](tsa).Raw())
+	backoff := time.Duration(0)
 	for !s.shuttingDown() {
 		r := await future.Race[acceptResult](async func() acceptResult {
 			c, err := await ln.Accept()
@@ -596,6 +597,26 @@ async func acceptLoop(sa uintptr, rt exec.Rt, move ln exec.Listener, config ?syn
 		if r.stop {
 			break
 		}
+		if e := errors.As[eventloop.Error](r.err); e != nil && e.Temporary() && !s.shuttingDown() {
+			// No descriptor left, for one: connections will end (as Go).
+			backoff = min(max(2*backoff, 5*time.Millisecond), time.Second)
+			d := backoff
+			msg := fmt.Sprintf("http: Accept error: %v; retrying in %v", r.err, d)
+			if s.ErrorLog != nil {
+				s.ErrorLog(msg)
+			} else {
+				log.Println(msg)
+			}
+			_ = await future.Race[bool](async func() bool {
+				await rt.Sleep(d)
+				return true
+			}, async func() bool {
+				await s.untilStopped()
+				return false
+			})
+			continue
+		}
+		backoff = 0
 		if r.err != nil {
 			if !s.shuttingDown() {
 				unsafe(unsafe.FromAddr[error](resa).Store(r.err))
@@ -767,8 +788,13 @@ async func serveConnTask(sa uintptr, rt exec.Rt, move tc exec.Conn, config ?sync
 
 // headerEnd returns the length of the message head at the start of b (up
 // to and including the empty line), or -1 if it is not complete.
-func headerEnd(b []const byte) int {
-	for i := 0; i < len(b); i++ {
+func headerEnd(b []const byte) int { return headerEndFrom(b, 0) }
+
+// headerEndFrom is headerEnd for a b whose first scanned bytes were looked at
+// before, without finding the end: a head that arrives in many pieces is
+// scanned once.
+func headerEndFrom(b []const byte, scanned int) int {
+	for i := max(scanned-2, 0); i < len(b); i++ {
 		if b[i] != '\n' {
 			continue
 		}
@@ -792,6 +818,21 @@ type chunkState struct {
 	last    bool      // the last chunk was scanned: i is at the trailer
 }
 
+// chunkLine is a chunk-size line without its line end, given up to the LF. It
+// ends in CRLF and has no other CR (Go's internal/chunked): what takes a bare
+// LF for the end of a line, or not, sees another request after it (request
+// smuggling).
+func chunkLine(line []const byte) ([]const byte, error) {
+	cr := bytes.IndexByte(line, '\r')
+	if cr < 0 {
+		return _, errChunkBareLF
+	}
+	if cr != len(line)-1 {
+		return _, errChunkCR
+	}
+	return line[:cr], nil
+}
+
 // chunkedEnd scans a chunked body at the start of b from where st left
 // off: its length up to and including the trailer, or -1 if it is not
 // complete yet. The data and the trailer go to st.
@@ -805,9 +846,9 @@ func chunkedEnd(b []const byte, st *chunkState) (int, error) {
 			}
 			return -1, nil
 		}
-		line := b[i : i+nl]
-		if len(line) > 0 && line[len(line)-1] == '\r' {
-			line = line[:len(line)-1]
+		line, lerr := chunkLine(b[i : i+nl])
+		if lerr != nil {
+			return 0, lerr
 		}
 		if semi := bytes.IndexByte(line, ';'); semi >= 0 {
 			line = line[:semi]
@@ -845,17 +886,11 @@ func chunkedEnd(b []const byte, st *chunkState) (int, error) {
 		}
 		data := b[i : i+int(size)]
 		i += int(size)
-		if b[i] == '\r' {
-			i++
-		}
-		if i >= len(b) {
-			return -1, nil
-		}
-		if b[i] != '\n' {
+		if b[i] != '\r' || b[i+1] != '\n' {
 			return 0, errors.New("http: malformed chunked encoding")
 		}
 		st.data = append(st.data, data...)
-		st.i = i + 1
+		st.i = i + 2
 	}
 	// The trailer: header lines up to an empty one (scanned again from its
 	// start until it is complete).
@@ -950,15 +985,17 @@ async func (s *const Server) serveOne(cs *connCtx, first bool) bool {
 	limit := int(s.initialReadLimitSize())
 	cs.compact() // the request starts at buf[0] (fill keeps offsets valid)
 	end := -1
+	scanned := 0
 	sawBytes := len(cs.buf) > cs.off
 	if sawBytes {
 		s.setState(cs.c.tcp(), StateActive)
 	}
 	for {
-		end = headerEnd(cs.buf[cs.off:])
+		end = headerEndFrom(cs.buf[cs.off:], scanned)
 		if end >= 0 {
 			break
 		}
+		scanned = len(cs.buf) - cs.off
 		if len(cs.buf)-cs.off >= limit {
 			const publicErr = "431 Request Header Fields Too Large"
 			await reply(cs, "HTTP/1.1 "+publicErr+errorHeaders+publicErr)

@@ -175,6 +175,83 @@ type poolState struct {
 	closed  bool              // the Transport is gone
 	maxIdle        int
 	maxIdlePerHost int
+	idleTimeout    time.Duration
+	lastSweep      time.Time
+}
+
+// poolSweepEvery is how often, at most, using the pool looks at all its
+// connections.
+const poolSweepEvery = time.Second
+
+// sweep takes out the idle connections that are of no more use: past the
+// timeout, or closed by the server (which would otherwise hold a descriptor
+// until their host is asked again).
+func (s *poolState) sweep(out *Vec[persistConn]) {
+	now := time.Now()
+	if now.Sub(s.lastSweep) < poolSweepEvery && (s.idleTimeout <= 0 || now.Sub(s.lastSweep) < s.idleTimeout) {
+		return
+	}
+	s.lastSweep = now
+	keys := Vec[string]{}
+	for k, _ := range s.idle {
+		keys = append(keys, k)
+	}
+	for _, k := range keys {
+		all := s.idle.Take(k)
+		if all == nil {
+			continue
+		}
+		keep := Vec[persistConn]{}
+		for {
+			pc := all.Remove(0)
+			if pc.useless(s.idleTimeout, now) {
+				out.push(move pc)
+			} else {
+				keep = append(keep, move pc)
+			}
+			if len(all) == 0 {
+				break
+			}
+		}
+		if len(keep) > 0 {
+			s.idle[k] = move keep
+		}
+	}
+}
+
+// evictOldest takes out the connection that has been idle longest.
+func (s *poolState) evictOldest(out *Vec[persistConn]) {
+	key, at := "", -1
+	var oldest time.Time
+	for k, v := range s.idle {
+		for i := range v {
+			if at < 0 || v[i].idleSince.Before(oldest) {
+				key, at, oldest = k, i, v[i].idleSince
+			}
+		}
+	}
+	if at < 0 {
+		return
+	}
+	empty := false
+	if p := &s.idle[key]; p != nil {
+		out.push(p.Remove(at))
+		empty = len(*p) == 0
+	}
+	if empty {
+		delete(s.idle, key)
+	}
+}
+
+// useless reports whether an idle connection cannot serve another request: it
+// is too old, or the server has closed it or sent something unasked.
+func (pc *const persistConn) useless(timeout time.Duration, now time.Time) bool {
+	if timeout > 0 && now.Sub(pc.idleSince) > timeout {
+		return true
+	}
+	var b [1]byte
+	_, bad, _ := pc.c.TryRead(b[:])
+	return bad
 }
 
 // connPool is a Transport's handle on its pool, made when it is first used.
@@ -271,6 +348,7 @@ func takeIdle(h shared.Var[poolState], key string, timeout time.Duration) ?persi
 	var out ?persistConn
 	stale := Vec[persistConn]{} // dropped after With: that frees their slots
 	h.With(func(s *poolState) {
+		s.sweep(&stale)
 		if p := &s.idle[key]; p != nil {
 			for len(*p) > 0 {
 				pc := p.Pop()
@@ -308,9 +386,15 @@ func takeSlot(h shared.Var[poolState], key string, limit int) ?connSlot {
 }
 
 // putIdle gives a connection back to the pool, or closes it if the pool does
-// not take it.
+// not take it. One that holds bytes after the response is not taken: they
+// would be read as the answer to the next request (Go: "Unsolicited response
+// received on idle HTTP channel").
 func putIdle(h shared.Var[poolState], key string, move pc persistConn) bool {
+	if pc.off < len(pc.buf) {
+		return false
+	}
 	pc.idleSince = time.Now()
+	stale := Vec[persistConn]{} // dropped after With, as in takeIdle
 	var slot ?persistConn = move pc
 	ws := Vec[future.Waker]{}
 	taken := false
@@ -318,15 +402,16 @@ func putIdle(h shared.Var[poolState], key string, move pc persistConn) bool {
 		if s.closed || s.maxIdlePerHost < 0 {
 			return
 		}
+		s.sweep(&stale)
+		if len(s.idle[key]) >= s.maxIdlePerHost {
+			return
+		}
 		n := 0
 		for _, v := range s.idle {
 			n += len(v)
 		}
 		if s.maxIdle != 0 && n >= s.maxIdle {
-			return
-		}
-		if len(s.idle[key]) >= s.maxIdlePerHost {
-			return
+			s.evictOldest(&stale)
 		}
 		if x := mem.Take(&slot); x != nil {
 			s.idle[key] = append(s.idle[key], move x)
@@ -342,6 +427,9 @@ func putIdle(h shared.Var[poolState], key string, move pc persistConn) bool {
 
 // recv reads into p, giving up when ctx is canceled.
 async func recv(c shared.Ptr[wireConn], rt ?exec.Rt, ctx context.Context, p []byte) (int, error) {
+	if ctx.Err() != nil {
+		return 0, context.Cause(ctx) // also while there is always more to read
+	}
 	n, ok, err := c.TryRead(p)
 	if ok {
 		return n, err
