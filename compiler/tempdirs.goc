@@ -1,0 +1,153 @@
+// The temporary directories a goc command works in, removed also when a
+// signal ends it: `goc test` stages its build inside the package's own
+// directory, so what it leaves behind is in the user's source tree.
+package main
+
+import (
+	"os"
+	"os/signal"
+	"path/filepath"
+	"queue"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"thread"
+	"time"
+)
+
+// tempDirs are the directories to remove when a signal ends goc.
+var tempDirs = sync.NewMutex[Vec[string]](Vec[string]{})
+
+// foreground counts the children running in the foreground: an interrupt
+// is theirs (runForeground).
+var foreground atomic.Int32
+
+const (
+	sigPipe syscall.Signal = 13
+	sigAlrm syscall.Signal = 14
+)
+
+// makeTempDir is os.MkdirTemp for a directory that goes when goc does.
+func makeTempDir(dir string, pattern string) (string, error) {
+	name := ""
+	var err error
+	// Made under the lock: a signal finds the directory listed, or not
+	// there yet.
+	tempDirs.With(func(d *Vec[string]) {
+		name, err = os.MkdirTemp(dir, pattern)
+		if err == nil {
+			d.push(name)
+		}
+	})
+	return name, err
+}
+
+// removeTempDir removes a directory makeTempDir made.
+func removeTempDir(dir string) {
+	os.RemoveAll(dir)
+	keepTempDir(dir)
+}
+
+// keepTempDir leaves a directory makeTempDir made to the user (the IR of a
+// failed LLVM compile).
+func keepTempDir(dir string) {
+	tempDirs.With(func(d *Vec[string]) {
+		for i := 0; i < len(*d); i++ {
+			if (*d)[i] == dir {
+				(*d)[i] = ""
+			}
+		}
+	})
+}
+
+// cleanUpOnSignal makes the signals that end a program (Ctrl+C, a timeout's
+// SIGTERM or SIGALRM, a closed terminal) remove the temporary directories
+// first; goc then ends by that signal, as its parent expects. Called before
+// goc starts threads (signal.Notify).
+//
+// SIGPIPE is ignored: with `goc test 2>&1 | head -1` goc's own writes fail,
+// and it goes on to its normal end. Its children get SIGPIPE back.
+func cleanUpOnSignal() {
+	signal.Ignore(sigPipe)
+	sigs := Vec[syscall.Signal]{}
+	for _, s := range []const syscall.Signal{syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, sigAlrm} {
+		// Ignored from the start (nohup, a shell's background job): stays so.
+		if !signal.Ignored(s) {
+			sigs.push(s)
+		}
+	}
+	q := queue.New[syscall.Signal](8)
+	for _, s := range sigs {
+		signal.Notify(q, s)
+	}
+	_ = thread.Spawn(Box(move func() {
+		for {
+			s := q.Recv() ?? syscall.SIGTERM // never closed
+			if s == syscall.SIGINT && foreground.Load() > 0 {
+				continue
+			}
+			// The lock is kept to the end: no new directory appears.
+			tempDirs.With(func(d *Vec[string]) {
+				for _, dir := range *d {
+					// The build still runs, and may add a file meanwhile.
+					for try := 0; dir != "" && try < 50; try++ {
+						if os.RemoveAll(dir) == nil {
+							break
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				}
+				signal.Raise(s)
+			})
+		}
+	}))
+}
+
+const testStagePrefix = ".goc-test-"
+
+// makeTestStage makes the directory goc test builds the package in dir in,
+// a .goc-test-PID-* inside it, after removing those of goc processes that
+// were killed outright (SIGKILL, a crash).
+func makeTestStage(dir string) (string, error) {
+	removeStaleStages(dir)
+	return makeTempDir(dir, testStagePrefix+strconv.Itoa(os.Getpid())+"-*")
+}
+
+// staleStageAge: a stage younger than this stays though its process is not
+// found: it may run in a container that shares the directory.
+const staleStageAge = 10 * time.Minute
+
+func removeStaleStages(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, testStagePrefix) || !e.IsDir() {
+			continue
+		}
+		num, _, ok := strings.Cut(name[len(testStagePrefix):], "-")
+		if !ok {
+			continue
+		}
+		pid, perr := strconv.Atoi(num)
+		if perr != nil || pid <= 0 || processAlive(pid) {
+			continue
+		}
+		stage := filepath.Join(dir, name)
+		if st, serr := os.Stat(stage); serr == nil && time.Since(st.ModTime()) > staleStageAge {
+			os.RemoveAll(stage)
+		}
+	}
+}
+
+func processAlive(pid int) bool {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return true
+	}
+	return p.Signal(syscall.Signal(0)) != os.ErrProcessDone
+}
