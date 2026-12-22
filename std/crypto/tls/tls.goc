@@ -1,0 +1,401 @@
+// Package tls partially implements TLS 1.2, as specified in RFC 5246,
+// and TLS 1.3, as specified in RFC 8446.
+//
+// Ported from Go 1.27's crypto/tls (BSD license). Defaults are Go's: TLS 1.2
+// and later, the same cipher suites and key exchanges (post-quantum hybrids
+// first), and certificates are always verified unless
+// Config.InsecureSkipVerify says otherwise.
+//
+//	conn, err := tls.Dial("tcp", "example.com:443", nil)
+//
+// goc differences:
+//   - There are two kinds of connection: [Conn] over a net.Conn, for threads,
+//     and [AsyncConn] over an exec.Conn, for async functions. Both run the
+//     same protocol engine. A Conn belongs to one thread at a time; an
+//     AsyncConn can be read by one task and written by another.
+//   - A Config is shared as a sync.Ref (Go: *Config), and changed by making a
+//     variant with [CloneConfig]. Session ticket keys can still be set while
+//     it is in use.
+//   - Certificates that Go shares by pointer are sync.Ref[x509.Certificate].
+//   - Not here: Encrypted Client Hello, the QUIC API (QUICConn), the FIPS
+//     140-3 mode, NameToCertificate (deprecated in Go), and the settings that
+//     Go reads from GODEBUG; the behavior is that of their defaults.
+package tls
+
+// BUG(agl): The crypto/tls package only implements some countermeasures
+// against Lucky13 attacks on CBC-mode encryption, and only on SHA1
+// variants. See http://www.isg.rhul.ac.uk/tls/TLStiming.pdf and
+// https://www.imperialviolet.org/2013/02/04/luckythirteen.html.
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"sync"
+)
+
+// Server returns a new TLS server side connection
+// using conn as the underlying transport.
+// The configuration config must include
+// at least one certificate or else set GetCertificate.
+func Server(move conn net.Conn, config sync.Ref[Config]) Conn {
+	return newConn(move conn, config, false)
+}
+
+// Client returns a new TLS client side connection
+// using conn as the underlying transport.
+// Users must set either ServerName or
+// InsecureSkipVerify in the config.
+func Client(move conn net.Conn, config sync.Ref[Config]) Conn {
+	return newConn(move conn, config, true)
+}
+
+// A Listener is a network listener for TLS connections (Go: a net.Listener).
+type Listener struct {
+	inner  net.Listener
+	config sync.Ref[Config]
+}
+
+// Accept waits for and returns the next incoming TLS connection. The
+// handshake has not been run yet.
+func (l *Listener) Accept() (Conn, error) {
+	c, err := l.inner.Accept()
+	if err != nil {
+		return _, err
+	}
+	return Server(move c, l.config), nil
+}
+
+// Close closes the listener.
+func (l *Listener) Close() error { return l.inner.Close() }
+
+// Addr returns the listener's network address.
+func (l *const Listener) Addr() string { return l.inner.Addr() }
+
+// Stopper returns a handle that ends Accept from another thread; see
+// [net.Listener.Stopper].
+func (l *Listener) Stopper() (net.Stopper, error) { return l.inner.Stopper() }
+
+// NewListener creates a Listener which accepts connections from an inner
+// Listener and wraps each connection with [Server].
+// The configuration config must include
+// at least one certificate or else set GetCertificate.
+func NewListener(move inner net.Listener, config sync.Ref[Config]) Listener {
+	return Listener{inner: move inner, config: config}
+}
+
+// CanServe returns an error if a server with this Config would have no
+// certificate to present (goc only; Go checks this in [Listen] and in
+// net/http).
+func (c *const Config) CanServe() error {
+	if len(c.Certificates) == 0 && c.getCertificate() == nil && c.getConfigForClient() == nil {
+		return errors.New("tls: neither Certificates, GetCertificate, nor GetConfigForClient set in Config")
+	}
+	return nil
+}
+
+// Listen creates a TLS listener accepting connections on the
+// given network address using net.Listen.
+// The configuration config must include
+// at least one certificate or else set GetCertificate.
+func Listen(network, laddr string, config sync.Ref[Config]) (Listener, error) {
+	if err := config.Get().CanServe(); err != nil {
+		return _, err
+	}
+	l, err := net.Listen(network, laddr)
+	if err != nil {
+		return _, err
+	}
+	return NewListener(move l, config), nil
+}
+
+// DialWithDialer connects to the given network address using dialer.Dial and
+// then initiates a TLS handshake, returning the resulting TLS connection. Any
+// timeout or deadline given in the dialer apply to connection and TLS
+// handshake as a whole.
+//
+// DialWithDialer interprets a nil configuration as equivalent to the zero
+// configuration; see the documentation of [Config] for the defaults.
+//
+// DialWithDialer uses context.Background internally; to specify the context,
+// use [Dialer.DialContext] with NetDialer set to the desired dialer.
+func DialWithDialer(dialer *const net.Dialer, network, addr string, config ?sync.Ref[Config]) (Conn, error) {
+	return dial(context.Background(), dialer, network, addr, config)
+}
+
+// configForAddr returns config with the server name of an address filled in if
+// it has none.
+func configForAddr(config ?sync.Ref[Config], addr string) sync.Ref[Config] {
+	colonPos := strings.LastIndex(addr, ":")
+	if colonPos == -1 {
+		colonPos = len(addr)
+	}
+	hostname := addr[:colonPos]
+
+	if config == nil {
+		return sync.NewRef(Config{ServerName: hostname})
+	}
+	// If no ServerName is set, infer the ServerName
+	// from the hostname we're connecting to.
+	if config.Get().ServerName == "" {
+		// Make a copy to avoid polluting argument or default.
+		c := CloneConfig(config)
+		c.ServerName = hostname
+		return sync.NewRef(move c)
+	}
+	return config
+}
+
+func dial(ctx0 context.Context, netDialer *const net.Dialer, network, addr string, config ?sync.Ref[Config]) (Conn, error) {
+	ctx, cancel := context.WithCancel(ctx0)
+	defer cancel()
+	if netDialer.Timeout != 0 {
+		c, _ := context.WithTimeout(ctx, netDialer.Timeout)
+		ctx = c
+	}
+
+	if !netDialer.Deadline.IsZero() {
+		c, _ := context.WithDeadline(ctx, netDialer.Deadline)
+		ctx = c
+	}
+
+	rawConn, err := netDialer.DialContext(ctx, network, addr)
+	if err != nil {
+		return _, err
+	}
+
+	conn := Client(move rawConn, configForAddr(config, addr))
+	if err := conn.HandshakeContext(ctx); err != nil {
+		return _, err
+	}
+	return conn, nil
+}
+
+// Dial connects to the given network address using net.Dial
+// and then initiates a TLS handshake, returning the resulting
+// TLS connection.
+// Dial interprets a nil configuration as equivalent to
+// the zero configuration; see the documentation of Config
+// for the defaults.
+func Dial(network, addr string, config ?sync.Ref[Config]) (Conn, error) {
+	return DialWithDialer(&net.Dialer{}, network, addr, config)
+}
+
+// Dialer dials TLS connections given a configuration and a Dialer for the
+// underlying connection.
+type Dialer struct {
+	// NetDialer is the dialer to use for the TLS connections'
+	// underlying TCP connections.
+	NetDialer net.Dialer
+
+	// Config is the TLS configuration to use for new connections.
+	// A nil configuration is equivalent to the zero
+	// configuration; see the documentation of Config for the
+	// defaults.
+	Config ?sync.Ref[Config]
+}
+
+// Dial connects to the given network address and initiates a TLS
+// handshake, returning the resulting TLS connection.
+//
+// Dial uses context.Background internally; to specify the context,
+// use [Dialer.DialContext].
+func (d *const Dialer) Dial(network, addr string) (Conn, error) {
+	return d.DialContext(context.Background(), network, addr)
+}
+
+// DialContext connects to the given network address and initiates a TLS
+// handshake, returning the resulting TLS connection.
+//
+// If the context expires before
+// the connection is complete, an error is returned. Once successfully
+// connected, any expiration of the context will not affect the
+// connection.
+func (d *const Dialer) DialContext(ctx context.Context, network, addr string) (Conn, error) {
+	return dial(ctx, &d.NetDialer, network, addr, d.Config)
+}
+
+// LoadX509KeyPair reads and parses a public/private key pair from a pair of
+// files. The files must contain PEM encoded data. The certificate file may
+// contain intermediate certificates following the leaf certificate to form a
+// certificate chain. On successful return, Certificate.Leaf will be populated.
+func LoadX509KeyPair(certFile, keyFile string) (Certificate, error) {
+	certPEMBlock, err := os.ReadFile(certFile)
+	if err != nil {
+		return _, err
+	}
+	keyPEMBlock, err := os.ReadFile(keyFile)
+	if err != nil {
+		return _, err
+	}
+	return X509KeyPair(certPEMBlock[:], keyPEMBlock[:])
+}
+
+// X509KeyPair parses a public/private key pair from a pair of
+// PEM encoded data. On successful return, Certificate.Leaf will be populated.
+func X509KeyPair(certPEMBlock0, keyPEMBlock0 []const byte) (Certificate, error) {
+	certPEMBlock := certPEMBlock0
+	keyPEMBlock := keyPEMBlock0
+	var cert Certificate
+	var skippedBlockTypes Vec[string]
+	for {
+		block, rest := pem.Decode(certPEMBlock)
+		certPEMBlock = rest
+		if block == nil {
+			break
+		}
+		if block.Type == "CERTIFICATE" {
+			cert.Certificate = append(cert.Certificate, move block.Bytes)
+		} else {
+			skippedBlockTypes = append(skippedBlockTypes, block.Type)
+		}
+	}
+
+	if len(cert.Certificate) == 0 {
+		if len(skippedBlockTypes) == 0 {
+			return _, errors.New("tls: failed to find any PEM data in certificate input")
+		}
+		if len(skippedBlockTypes) == 1 && strings.HasSuffix(skippedBlockTypes[0], "PRIVATE KEY") {
+			return _, errors.New("tls: failed to find certificate PEM data in certificate input, but did find a private key; PEM inputs may have been switched")
+		}
+		return _, fmt.Errorf("tls: failed to find \"CERTIFICATE\" PEM block in certificate input after skipping PEM blocks of the following types: %v", skippedBlockTypes[:])
+	}
+
+	skippedBlockTypes.Clear()
+	keyDER := Vec[byte]{}
+	for {
+		block, rest := pem.Decode(keyPEMBlock)
+		keyPEMBlock = rest
+		if block == nil {
+			if len(skippedBlockTypes) == 0 {
+				return _, errors.New("tls: failed to find any PEM data in key input")
+			}
+			if len(skippedBlockTypes) == 1 && skippedBlockTypes[0] == "CERTIFICATE" {
+				return _, errors.New("tls: found a certificate rather than a key in the PEM for the private key")
+			}
+			return _, fmt.Errorf("tls: failed to find PEM block with type ending in \"PRIVATE KEY\" in key input after skipping PEM blocks of the following types: %v", skippedBlockTypes[:])
+		}
+		if block.Type == "PRIVATE KEY" || strings.HasSuffix(block.Type, " PRIVATE KEY") {
+			keyDER = move block.Bytes
+			break
+		}
+		skippedBlockTypes = append(skippedBlockTypes, block.Type)
+	}
+
+	// We don't need to parse the public key for TLS, but we so do anyway
+	// to check that it looks sane and matches the private key.
+	x509Cert, err := x509.ParseCertificate(cert.Certificate[0][:])
+	if err != nil {
+		return _, err
+	}
+
+	key, err := parsePrivateKey(keyDER[:])
+	wipe(keyDER[:])
+	if err != nil {
+		return _, err
+	}
+	if err := checkKeyPair(&x509Cert, &key); err != nil {
+		return _, err
+	}
+
+	cert.Leaf = sync.NewRef(move x509Cert)
+	cert.PrivateKey = sync.NewRef(move key)
+	return cert, nil
+}
+
+// NewCertificate returns a Certificate for a chain of DER certificates, leaf
+// first, and the leaf's private key (goc only: the fields of a Certificate
+// written out are long).
+func NewCertificate(move chain Vec[Vec[byte]], move key Box[crypto.PrivateKey]) (Certificate, error) {
+	if len(chain) == 0 {
+		return _, errors.New("tls: no certificates in chain")
+	}
+	x509Cert, err := x509.ParseCertificate(chain[0][:])
+	if err != nil {
+		return _, err
+	}
+	if err := checkKeyPair(&x509Cert, &key); err != nil {
+		return _, err
+	}
+	return Certificate{Certificate: move chain, PrivateKey: sync.NewRef(move key), Leaf: sync.NewRef(move x509Cert)}, nil
+}
+
+// checkKeyPair reports whether the private key is that of the certificate.
+func checkKeyPair(x509Cert *const x509.Certificate, key *const crypto.PrivateKey) error {
+	errType := errors.New("tls: private key type does not match public key type")
+	errKey := errors.New("tls: private key does not match public key")
+	if x509Cert.PublicKey == nil {
+		return errors.New("tls: unknown public key algorithm")
+	}
+	switch pub := x509Cert.PublicKey.(type) {
+	case *const rsa.PublicKey:
+		priv := key.(?*const rsa.PrivateKey)
+		if priv == nil {
+			return errType
+		}
+		if !priv.PublicKey.Equal(*pub) {
+			return errKey
+		}
+	case *const ecdsa.PublicKey:
+		priv := key.(?*const ecdsa.PrivateKey)
+		if priv == nil {
+			return errType
+		}
+		if !priv.PublicKey.Equal(*pub) {
+			return errKey
+		}
+	case *const ed25519.PublicKey:
+		priv := key.(?*const ed25519.PrivateKey)
+		if priv == nil {
+			return errType
+		}
+		if !priv.Public().Equal(*pub) {
+			return errKey
+		}
+	case *const mldsa.PublicKey:
+		priv := key.(?*const mldsa.PrivateKey)
+		if priv == nil {
+			return errType
+		}
+		if !priv.PublicKey().Equal(*pub) {
+			return errKey
+		}
+	default:
+		return errors.New("tls: unknown public key algorithm")
+	}
+	return nil
+}
+
+// Attempt to parse the given private key DER block. OpenSSL 0.9.8 generates
+// PKCS #1 private keys by default, while OpenSSL 1.0.0 generates PKCS #8 keys.
+// OpenSSL ecparam generates SEC1 EC private keys for ECDSA. We try all three.
+func parsePrivateKey(der []const byte) (Box[crypto.PrivateKey], error) {
+	key, pkcs8Err := x509.ParsePKCS8PrivateKey(der)
+	if pkcs8Err == nil {
+		switch key.(type) {
+		case *const rsa.PrivateKey, *const ecdsa.PrivateKey, *const ed25519.PrivateKey, *const mldsa.PrivateKey:
+			return key, nil
+		}
+		return _, errors.New("tls: found unknown private key type in PKCS#8 wrapping")
+	}
+	rsaKey, err := x509.ParsePKCS1PrivateKey(der)
+	if err == nil {
+		return Box(move rsaKey), nil
+	}
+	ecKey, err := x509.ParseECPrivateKey(der)
+	if err == nil {
+		return Box(move ecKey), nil
+	}
+	// Return the PKCS#8 error if all parsing attempts fail.
+	return _, fmt.Errorf("tls: failed to parse private key: %w", pkcs8Err)
+}

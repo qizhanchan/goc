@@ -1,0 +1,345 @@
+package tls
+
+import (
+	"crypto"
+	"crypto/ecdh"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/mlkem"
+	"errors"
+	"hash"
+	"io"
+)
+
+// This file contains the functions necessary to compute the TLS 1.3 key
+// schedule. See RFC 8446, Section 7.
+
+// expandLabel implements HKDF-Expand-Label from RFC 8446, Section 7.1.
+func expandLabel(h crypto.Hash, secret []const byte, label string, context []const byte, length int) Vec[byte] {
+	if len("tls13 ")+len(label) > 255 || len(context) > 255 {
+		// It should be impossible for this to panic: labels are fixed strings,
+		// and context is either a fixed-length computed hash, or parsed from a
+		// field which has the same length limitation.
+		panic("tls13: label or context too long")
+	}
+	hkdfLabel := make(Vec[byte], 0, 2+1+len("tls13 ")+len(label)+1+len(context))
+	hkdfLabel = append(hkdfLabel, byte(length>>8), byte(length))
+	hkdfLabel = append(hkdfLabel, byte(len("tls13 ")+len(label)))
+	hkdfLabel = append(hkdfLabel, []const byte("tls13 ")...)
+	hkdfLabel = append(hkdfLabel, []const byte(label)...)
+	hkdfLabel = append(hkdfLabel, byte(len(context)))
+	hkdfLabel = append(hkdfLabel, context...)
+	out, err := hkdf.Expand(func() Box[hash.Hash] { return h.New() }, secret, string(hkdfLabel), length)
+	if err != nil {
+		panic("tls: internal error: " + err.Error())
+	}
+	return out
+}
+
+func hkdfExtract(h crypto.Hash, newSecret ?[]const byte, currentSecret []const byte) Vec[byte] {
+	zero := make(Vec[byte], h.Size())
+	out, err := hkdf.Extract(func() Box[hash.Hash] { return h.New() }, newSecret ?? zero[:], currentSecret)
+	if err != nil {
+		panic("tls: internal error: " + err.Error())
+	}
+	return out
+}
+
+// deriveSecret implements Derive-Secret from RFC 8446, Section 7.1; no
+// transcript is the empty one.
+func deriveSecret(h crypto.Hash, secret []const byte, label string, transcript ?*const hash.Hash) Vec[byte] {
+	sum := Vec[byte]{}
+	if transcript != nil {
+		sum = transcript.Sum(sum)
+	} else {
+		sum = h.New().Sum(sum)
+	}
+	return expandLabel(h, secret, label, sum[:], h.Size())
+}
+
+const (
+	resumptionBinderLabel         = "res binder"
+	clientEarlyTrafficLabel       = "c e traffic"
+	clientHandshakeTrafficLabel   = "c hs traffic"
+	serverHandshakeTrafficLabel   = "s hs traffic"
+	clientApplicationTrafficLabel = "c ap traffic"
+	serverApplicationTrafficLabel = "s ap traffic"
+	exporterLabel                 = "exp master"
+	resumptionLabel               = "res master"
+)
+
+// A scheduleSecret is the early secret, handshake secret or master secret of
+// the key schedule.
+type scheduleSecret struct {
+	secret Vec[byte]
+	hash   crypto.Hash
+}
+
+func newEarlySecret(h crypto.Hash, psk ?[]const byte) scheduleSecret {
+	return scheduleSecret{secret: hkdfExtract(h, psk, []const byte("")), hash: h}
+}
+
+// next returns the secret after s, with newSecret (the shared secret, or none
+// for the master secret) mixed in, and wipes s.
+func (s *scheduleSecret) next(newSecret ?[]const byte) scheduleSecret {
+	derived := deriveSecret(s.hash, s.secret[:], "derived", nil)
+	wipe(s.secret[:])
+	return scheduleSecret{secret: hkdfExtract(s.hash, newSecret, derived[:]), hash: s.hash}
+}
+
+// derive returns the secret for label from the transcript.
+func (s *const scheduleSecret) derive(label string, transcript ?*const hash.Hash) Vec[byte] {
+	return deriveSecret(s.hash, s.secret[:], label, transcript)
+}
+
+// nextTrafficSecret generates the next traffic secret, given the current one,
+// according to RFC 8446, Section 7.2.
+func (c cipherSuiteTLS13) nextTrafficSecret(trafficSecret []const byte) Vec[byte] {
+	return expandLabel(c.hash, trafficSecret, "traffic upd", []const byte(""), c.hash.Size())
+}
+
+// trafficCipher makes the cipher for a traffic secret, with keys according to
+// RFC 8446, Section 7.3.
+func (c cipherSuiteTLS13) trafficCipher(trafficSecret []const byte) recordCipher {
+	key := expandLabel(c.hash, trafficSecret, "key", []const byte(""), c.keyLen)
+	iv := expandLabel(c.hash, trafficSecret, "iv", []const byte(""), aeadNonceLength)
+	out := newAEAD(c.bulk, key[:], iv[:], true)
+	wipe(key[:])
+	return out
+}
+
+// finishedHash generates the Finished verify_data or PskBinderEntry according
+// to RFC 8446, Section 4.4.4. See sections 4.4 and 4.2.11.2 for the baseKey
+// selection.
+func (c cipherSuiteTLS13) finishedHash(baseKey []const byte, transcript *const hash.Hash) Vec[byte] {
+	finishedKey := expandLabel(c.hash, baseKey, "finished", []const byte(""), c.hash.Size())
+	h := c.hash
+	verifyData := hmac.New(func() Box[hash.Hash] { return h.New() }, finishedKey[:])
+	sum := transcript.Sum(Vec[byte]{})
+	verifyData.Write(sum[:])
+	return verifyData.Sum(Vec[byte]{})
+}
+
+// exportKeyingMaterial implements RFC5705 exporters for TLS 1.3 according to
+// RFC 8446, Section 7.5.
+func (c cipherSuiteTLS13) exportKeyingMaterial(master *const scheduleSecret, transcript *const hash.Hash) exporter {
+	return exporter{tls13: true, secret: master.derive(exporterLabel, transcript), hash: c.hash}
+}
+
+func exportTLS13(h crypto.Hash, exporterSecret []const byte, label string, context []const byte, length int) Vec[byte] {
+	secret := deriveSecret(h, exporterSecret, label, nil)
+	c := h.New()
+	c.Write(context)
+	sum := c.Sum(Vec[byte]{})
+	return expandLabel(h, secret[:], "exporter", sum[:], length)
+}
+
+type keySharePrivateKeys struct {
+	ecdhe ?ecdh.PrivateKey
+	mlkem ?Box[crypto.Decapsulator]
+}
+
+// A keyExchange implements a TLS 1.3 KEM: ECDH, ML-KEM, or a hybrid of both.
+type keyExchange struct {
+	id    CurveID
+	curve ?ecdh.Curve // the ECDH part
+	kem   int         // the ML-KEM part: 0, 768 or 1024
+
+	ecdhID              CurveID
+	ecdhElementSize     int
+	mlkemPublicKeySize  int
+	mlkemCiphertextSize int
+}
+
+func keyExchangeForCurveID(id CurveID) (keyExchange, error) {
+	switch id {
+	case X25519:
+		return keyExchange{id: id, ecdhID: id, curve: ecdh.X25519()}, nil
+	case CurveP256:
+		return keyExchange{id: id, ecdhID: id, curve: ecdh.P256()}, nil
+	case CurveP384:
+		return keyExchange{id: id, ecdhID: id, curve: ecdh.P384()}, nil
+	case CurveP521:
+		return keyExchange{id: id, ecdhID: id, curve: ecdh.P521()}, nil
+	case X25519MLKEM768:
+		return keyExchange{id, ecdh.X25519(), 768, X25519, 32, mlkem.EncapsulationKeySize768, mlkem.CiphertextSize768}, nil
+	case SecP256r1MLKEM768:
+		return keyExchange{id, ecdh.P256(), 768, CurveP256, 65, mlkem.EncapsulationKeySize768, mlkem.CiphertextSize768}, nil
+	case SecP384r1MLKEM1024:
+		return keyExchange{id, ecdh.P384(), 1024, CurveP384, 97, mlkem.EncapsulationKeySize1024, mlkem.CiphertextSize1024}, nil
+	case MLKEM1024:
+		return keyExchange{id: id, kem: 1024, mlkemPublicKeySize: mlkem.EncapsulationKeySize1024, mlkemCiphertextSize: mlkem.CiphertextSize1024}, nil
+	default:
+		return _, errors.New("tls: unsupported key exchange")
+	}
+}
+
+// generateMLKEM makes a decapsulation key and returns it with the encoding of
+// its public key.
+func generateMLKEM(size int) (Box[crypto.Decapsulator], Vec[byte], error) {
+	if size == 768 {
+		k, err := mlkem.GenerateKey768()
+		if err != nil {
+			return _, _, err
+		}
+		pub := k.EncapsulationKey().Bytes()
+		return Box(move k), pub, nil
+	}
+	k, err := mlkem.GenerateKey1024()
+	if err != nil {
+		return _, _, err
+	}
+	pub := k.EncapsulationKey().Bytes()
+	return Box(move k), pub, nil
+}
+
+// encapsulate returns the shared key and the ciphertext for a peer's ML-KEM
+// public key.
+func encapsulate(size int, peer []const byte) (Vec[byte], Vec[byte], error) {
+	if size == 768 {
+		k, err := mlkem.NewEncapsulationKey768(peer)
+		if err != nil {
+			return _, _, err
+		}
+		shared, ct := k.Encapsulate()
+		return shared, ct, nil
+	}
+	k, err := mlkem.NewEncapsulationKey1024(peer)
+	if err != nil {
+		return _, _, err
+	}
+	shared, ct := k.Encapsulate()
+	return shared, ct, nil
+}
+
+// keyShares generates one or two key shares.
+//
+// The first one will match the id, the second (if any) reuses the
+// traditional component of the requested hybrid, as allowed by
+// draft-ietf-tls-hybrid-design-09, Section 3.2.
+func (ke *const keyExchange) keyShares(rand ?*io.Reader) (keySharePrivateKeys, Vec[keyShare], error) {
+	var priv keySharePrivateKeys
+	var ecdhShare Vec[byte]
+	if ke.curve != nil {
+		k, err := ke.curve.GenerateKey(rand)
+		if err != nil {
+			return _, _, err
+		}
+		ecdhShare = k.PublicKey().Bytes()
+		priv.ecdhe = move k
+	}
+	if ke.kem == 0 {
+		return priv, Vec[keyShare]{{ke.id, move ecdhShare}}, nil
+	}
+	k, mlkemShare, err := generateMLKEM(ke.kem)
+	if err != nil {
+		return _, _, err
+	}
+	priv.mlkem = move k
+	if ke.curve == nil {
+		return priv, Vec[keyShare]{{ke.id, move mlkemShare}}, nil
+	}
+	var shareData Vec[byte]
+	// For X25519MLKEM768, the ML-KEM-768 encapsulation key comes first.
+	// For SecP256r1MLKEM768 and SecP384r1MLKEM1024, the ECDH share comes first.
+	// See draft-ietf-tls-ecdhe-mlkem-02, Section 4.1.
+	if ke.id == X25519MLKEM768 {
+		shareData = concat(mlkemShare[:], ecdhShare[:])
+	} else {
+		shareData = concat(ecdhShare[:], mlkemShare[:])
+	}
+	return priv, Vec[keyShare]{{ke.id, move shareData}, {ke.ecdhID, move ecdhShare}}, nil
+}
+
+// split cuts the share of a hybrid into the ECDH and ML-KEM parts.
+func (ke *const keyExchange) split(share []const byte, mlkemSize int) ([]const byte, []const byte) from share {
+	if ke.curve == nil {
+		return share[:0], share
+	}
+	if ke.id == X25519MLKEM768 {
+		return share[mlkemSize:], share[:mlkemSize]
+	}
+	return share[:ke.ecdhElementSize], share[ke.ecdhElementSize:]
+}
+
+// join puts together the ECDH and ML-KEM parts of a share or secret.
+func (ke *const keyExchange) join(ecdhPart, mlkemPart []const byte) Vec[byte] {
+	if ke.id == X25519MLKEM768 {
+		return concat(mlkemPart, ecdhPart)
+	}
+	return concat(ecdhPart, mlkemPart)
+}
+
+// serverSharedSecret computes the shared secret and the server's key share.
+func (ke *const keyExchange) serverSharedSecret(rand ?*io.Reader, clientKeyShare []const byte) (Vec[byte], keyShare, error) {
+	ecdhShareData, mlkemShareData := clientKeyShare, clientKeyShare[:0]
+	if ke.kem != 0 {
+		if ke.curve != nil && len(clientKeyShare) != ke.ecdhElementSize+ke.mlkemPublicKeySize {
+			return _, _, errors.New("tls: invalid client key share length for hybrid key exchange")
+		}
+		ecdhShareData, mlkemShareData = ke.split(clientKeyShare, ke.mlkemPublicKeySize)
+	}
+	var ecdhSecret, ecdhShare Vec[byte]
+	if ke.curve != nil {
+		key, err := ke.curve.GenerateKey(rand)
+		if err != nil {
+			return _, _, err
+		}
+		peerKey, err2 := ke.curve.NewPublicKey(ecdhShareData)
+		if err2 != nil {
+			return _, _, err2
+		}
+		secret, err3 := key.ECDH(&peerKey)
+		if err3 != nil {
+			return _, _, err3
+		}
+		ecdhSecret = move secret
+		ecdhShare = key.PublicKey().Bytes()
+	}
+	if ke.kem == 0 {
+		return ecdhSecret, keyShare{ke.id, move ecdhShare}, nil
+	}
+	mlkemSecret, mlkemShare, err := encapsulate(ke.kem, mlkemShareData)
+	if err != nil {
+		return _, _, err
+	}
+	return ke.join(ecdhSecret[:], mlkemSecret[:]), keyShare{ke.id, ke.join(ecdhShare[:], mlkemShare[:])}, nil
+}
+
+// clientSharedSecret computes the shared secret given the server's key
+// share and the keys generated by keyShares.
+func (ke *const keyExchange) clientSharedSecret(priv *const keySharePrivateKeys, serverKeyShare []const byte) (Vec[byte], error) {
+	ecdhShareData, mlkemShareData := serverKeyShare, serverKeyShare[:0]
+	if ke.kem != 0 {
+		if ke.curve != nil && len(serverKeyShare) != ke.ecdhElementSize+ke.mlkemCiphertextSize {
+			return _, errors.New("tls: invalid server key share length for hybrid key exchange")
+		}
+		ecdhShareData, mlkemShareData = ke.split(serverKeyShare, ke.mlkemCiphertextSize)
+	}
+	var ecdhSecret Vec[byte]
+	if ke.curve != nil {
+		if priv.ecdhe == nil {
+			return _, errors.New("tls: internal error: no ECDHE key")
+		}
+		peerKey, err := ke.curve.NewPublicKey(ecdhShareData)
+		if err != nil {
+			return _, err
+		}
+		secret, err2 := priv.ecdhe.ECDH(&peerKey)
+		if err2 != nil {
+			return _, err2
+		}
+		ecdhSecret = move secret
+	}
+	if ke.kem == 0 {
+		return ecdhSecret, nil
+	}
+	if priv.mlkem == nil {
+		return _, errors.New("tls: internal error: no ML-KEM key")
+	}
+	mlkemSecret, err := priv.mlkem.Decapsulate(mlkemShareData)
+	if err != nil {
+		return _, err
+	}
+	return ke.join(ecdhSecret[:], mlkemSecret[:]), nil
+}

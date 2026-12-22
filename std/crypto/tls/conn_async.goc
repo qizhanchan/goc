@@ -1,0 +1,622 @@
+package tls
+
+import (
+	"context"
+	"errors"
+	"eventloop"
+	"exec"
+	"fmt"
+	"future"
+	"io"
+	"mem"
+	"meta"
+	"net"
+	"net/netip"
+	"shared"
+	"sync"
+	"time"
+)
+
+// An AsyncConn is a secured connection for async functions, over an
+// [exec.Conn] (goc only). It is the same protocol as a [Conn]. One task may
+// read it while another writes; more than one of either wait for each other
+// only as far as the records allow, as on an exec.Conn. Dropping it closes the
+// connection, without a closeNotify alert if that cannot be sent at once.
+//
+// Like Go's methods that take a context, HandshakeContext gives up when its
+// context is canceled, from any thread. Any other call is given up by dropping
+// it, for example with future.Race. A Read that is given up loses nothing; a
+// Write may have sent part of its data; a handshake that is given up closes
+// the connection.
+type AsyncConn struct {
+	conn exec.Conn
+	st   shared.Var[asyncState]
+}
+
+type asyncState struct {
+	e           Box[engine]
+	sent        int // of e.sendBuf
+	handshaking bool
+	flushing    bool
+	closed      bool
+	waiting     Vec[future.Waker] // for handshaking or flushing to end
+}
+
+func (s *asyncState) wakeAll() Vec[future.Waker] { return mem.Take(&s.waiting) }
+
+func wake(ws []const future.Waker) {
+	for i := range ws {
+		ws[i].Wake()
+	}
+}
+
+// AsyncClient returns a new TLS client side connection using conn as the
+// underlying transport. Users must set either ServerName or
+// InsecureSkipVerify in the config.
+func AsyncClient(move conn exec.Conn, config sync.Ref[Config]) AsyncConn {
+	return newAsyncConn(move conn, config, true)
+}
+
+// AsyncServer returns a new TLS server side connection using conn as the
+// underlying transport. The configuration config must include at least one
+// certificate or else set GetCertificate.
+func AsyncServer(move conn exec.Conn, config sync.Ref[Config]) AsyncConn {
+	return newAsyncConn(move conn, config, false)
+}
+
+func newAsyncConn(move conn exec.Conn, config sync.Ref[Config], isClient bool) AsyncConn {
+	e := newEngine(config, isClient)
+	e.localAddr = conn.LocalAddr().String()
+	e.remoteAddr = conn.RemoteAddr().String()
+	return AsyncConn{conn: move conn, st: shared.NewVar(asyncState{e: Box(move e)})}
+}
+
+drop (c *AsyncConn) { c.Close() }
+
+// A gate is ready when the handshake, or with flush set the sending of data,
+// that another task does is over.
+type gate struct {
+	st    shared.Var[asyncState]
+	flush bool
+}
+
+func (g *gate) Poll(cx *future.Context) future.Poll[bool] {
+	busy := false
+	flush := g.flush
+	g.st.With(func(s *asyncState) {
+		busy = s.handshaking
+		if flush {
+			busy = s.flushing
+		}
+		if busy {
+			s.waiting = append(s.waiting, cx.Waker())
+		}
+	})
+	if busy {
+		return future.Pending[bool]()
+	}
+	return future.Ready[bool](true)
+}
+
+func (c *const AsyncConn) gate(flush bool) gate { return gate{st: c.st, flush: flush} }
+
+// A flusher is the one task that sends; when it is dropped the next may.
+type flusher struct{ st shared.Var[asyncState] }
+
+drop (f *flusher) {
+	ws := Vec[future.Waker]{}
+	f.st.With(func(s *asyncState) {
+		s.flushing = false
+		ws = s.wakeAll()
+	})
+	wake(ws[:])
+}
+
+// startFlushing makes the caller the one that sends.
+async func (c *const AsyncConn) startFlushing() flusher {
+	for {
+		mine := false
+		c.st.With(func(s *asyncState) {
+			if !s.flushing {
+				s.flushing = true
+				mine = true
+			}
+		})
+		if mine {
+			return flusher{st: c.st}
+		}
+		await c.gate(true)
+	}
+}
+
+// flush sends what the engine has made.
+async func (c *const AsyncConn) flush() error {
+	pending := false
+	var werr error
+	c.st.WithRO(func(s *const asyncState) {
+		pending = len(s.e.sendBuf) > 0
+		if !pending {
+			werr = s.e.out.err
+		}
+	})
+	if !pending {
+		return werr
+	}
+	f := await c.startFlushing() // dropped on return
+	_ = f.st
+	for {
+		more := false
+		var ferr error
+		c.st.With(func(s *asyncState) {
+			for s.sent < len(s.e.sendBuf) {
+				n, err := c.conn.TryWrite(s.e.sendBuf[s.sent:])
+				if err != nil {
+					ferr = err
+					if s.e.out.err == nil {
+						s.e.out.err = err
+					}
+					break
+				}
+				if n == 0 {
+					more = true
+					return
+				}
+				s.sent += n
+			}
+			s.sent = 0
+			s.e.releaseSendBuf()
+		})
+		if ferr != nil {
+			return ferr
+		}
+		if !more {
+			return nil
+		}
+		if err := await c.conn.WaitWritable(); err != nil {
+			return err
+		}
+	}
+}
+
+// Read reads data into b: the count, 0 with io.EOF at the end of the stream.
+// It runs the handshake first if that has not been done.
+async func (c *const AsyncConn) Read(b []byte) (int, error) {
+	if err := await c.Handshake(); err != nil {
+		return 0, err
+	}
+	if len(b) == 0 {
+		return 0, nil
+	}
+	for {
+		n := 0
+		state := 0
+		flushNow := false
+		wouldBlock := false
+		var err error
+		c.st.With(func(s *asyncState) {
+			if s.closed {
+				err = net.ErrClosed
+				return
+			}
+			for {
+				n, state, err = s.e.read(b)
+				if err != nil || state != readNeedsInput {
+					break
+				}
+				m, ok, rerr := c.conn.TryRead(s.e.inputBuf())
+				if !ok {
+					wouldBlock = true
+					break
+				}
+				if m > 0 {
+					s.e.fed(m)
+				}
+				if rerr != nil {
+					s.e.fail(rerr, false)
+				} else if m == 0 {
+					s.e.fail(io.EOF, false)
+				}
+			}
+			// There may be an alert, or the answer to a key update. If a
+			// task is sending, it sends that too.
+			flushNow = len(s.e.sendBuf) > 0 && !s.flushing
+		})
+		if flushNow {
+			_ = await c.flush()
+		}
+		if err != nil {
+			return n, err
+		}
+		if wouldBlock {
+			if werr := await c.conn.WaitReadable(); werr != nil {
+				return 0, werr
+			}
+			continue
+		}
+		if state == readRenegotiate {
+			if herr := await c.runHandshake(context.Background(), true); herr != nil {
+				return 0, herr
+			}
+			continue
+		}
+		return n, nil
+	}
+}
+
+// Write writes b: its length, or how much of it was made into records and an
+// error. It runs the handshake first if that has not been done.
+async func (c *const AsyncConn) Write(b []const byte) (int, error) {
+	if err := await c.Handshake(); err != nil {
+		return 0, err
+	}
+	n := 0
+	for {
+		m := 0
+		var err error
+		c.st.With(func(s *asyncState) {
+			if s.closed {
+				err = net.ErrClosed
+				return
+			}
+			m, err = s.e.write(b[n:])
+		})
+		if ferr := await c.flush(); ferr != nil && err == nil {
+			err = ferr
+			m = 0
+		}
+		n += m
+		if err != nil || n == len(b) {
+			return n, err
+		}
+		await c.gate(false) // a renegotiation may have begun
+	}
+}
+
+// WriteAll writes all of b.
+async func (c *const AsyncConn) WriteAll(b []const byte) error {
+	_, err := await c.Write(b)
+	return err
+}
+
+// TryWrite sends what fits in the socket's buffer now, without waiting: the
+// count, 0 if there is no room or the handshake has not been done. For a
+// drop, which cannot wait.
+func (c *const AsyncConn) TryWrite(b []const byte) (int, error) {
+	n := 0
+	var err error
+	c.st.With(func(s *asyncState) {
+		if s.closed {
+			err = net.ErrClosed
+			return
+		}
+		if !s.e.isHandshakeComplete || s.handshaking || s.flushing || len(s.e.sendBuf) > 0 {
+			return
+		}
+		// A record is sent whole or not at all: what does not fit stays for
+		// the next call that sends.
+		n, err = s.e.write(b[:min(len(b), maxPlaintext)])
+		if err == nil {
+			err = c.sendNow(s)
+		}
+	})
+	return n, err
+}
+
+// sendNow sends what it can of the engine's output.
+func (c *const AsyncConn) sendNow(s *asyncState) error {
+	for s.sent < len(s.e.sendBuf) {
+		n, err := c.conn.TryWrite(s.e.sendBuf[s.sent:])
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+		s.sent += n
+	}
+	s.sent = 0
+	s.e.releaseSendBuf()
+	return nil
+}
+
+// Handshake runs the client or server handshake protocol if it has not yet
+// been run. Read and Write call it.
+async func (c *const AsyncConn) Handshake() error {
+	return await c.runHandshake(context.Background(), false)
+}
+
+// HandshakeContext runs the client or server handshake protocol if it has not
+// yet been run.
+//
+// If ctx is canceled before the handshake is complete, from any thread, the
+// connection is closed and ctx's error returned. Once the handshake has
+// completed, cancellation of the context will not affect the connection.
+async func (c *const AsyncConn) HandshakeContext(ctx context.Context) error {
+	if !ctx.CanBeCanceled() {
+		return await c.runHandshake(ctx, false)
+	}
+	cur := await exec.Current()
+	if cur == nil {
+		return errNoExecutor
+	}
+	var rt exec.Rt = cur
+	r := await future.Race[ctxResult](async func() ctxResult {
+		return ctxResult{err: await c.runHandshake(ctx, false)}
+	}, async func() ctxResult {
+		return ctxResult{err: await rt.Done(ctx), canceled: true}
+	})
+	if r.canceled {
+		c.Close()
+	}
+	return r.err
+}
+
+type ctxResult struct {
+	err      error
+	canceled bool
+}
+
+var errNoExecutor = errors.New("tls: an AsyncConn needs a task of an exec.Rt")
+
+// A running handshake that is dropped leaves the connection without its
+// engine: it is closed.
+type running struct {
+	st   shared.Var[asyncState]
+	fd   int
+	done bool
+}
+
+drop (r *running) {
+	ws := Vec[future.Waker]{}
+	done := r.done
+	r.st.With(func(s *asyncState) {
+		s.handshaking = false
+		if !done {
+			s.closed = true
+		}
+		ws = s.wakeAll()
+	})
+	if !done {
+		eventloop.ShutdownFd(r.fd)
+	}
+	wake(ws[:])
+}
+
+async func (c *const AsyncConn) runHandshake(ctx0 context.Context, again bool) error {
+	for {
+		complete := false
+		busy := false
+		var err error
+		c.st.WithRO(func(s *const asyncState) {
+			busy = s.handshaking
+			complete = s.e.isHandshakeComplete
+			err = s.e.handshakeErr
+			if s.closed && err == nil {
+				err = net.ErrClosed
+			}
+		})
+		if !busy {
+			if complete && !again {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			break
+		}
+		await c.gate(false)
+	}
+	run := running{st: c.st, fd: c.conn.Fd()}
+	c.st.With(func(s *asyncState) { s.handshaking = true })
+	ctx, cancel := context.WithCancel(ctx0)
+	defer cancel()
+
+	// What was to be sent goes first.
+	if err := await c.flush(); err != nil {
+		return err
+	}
+	var taken ?Box[engine] = nil
+	c.st.With(func(s *asyncState) {
+		taken = mem.Replace(&s.e, newAbsentEngine(&s.e))
+	})
+	if taken == nil {
+		return errInterrupted
+	}
+	r := await driveAsync(move taken, &c.conn, ctx)
+	err := r.err
+	var back ?Box[engine] = move r.e
+	c.st.With(func(s *asyncState) {
+		b := mem.Take(&back)
+		if b != nil {
+			s.e = move b
+		}
+	})
+	run.done = true
+	if ferr := await c.flush(); ferr != nil && err == nil {
+		err = ferr
+		c.st.With(func(s *asyncState) {
+			s.e.isHandshakeComplete = false
+			s.e.handshakeErr = ferr
+		})
+	}
+	return err
+}
+
+async func driveAsync(move e Box[engine], conn *const exec.Conn, ctx context.Context) finishedRun {
+	w := shared.NewVar(wire{})
+	fr := future.New(runHandshake(move e, ctx, w)).Start()
+	var buf [4096]byte
+	for {
+		cx := future.NewContext(future.NewWaker(Box(func() {})))
+		switch run := fr.Poll(&cx).(type) {
+		case Ready:
+			return run
+		case Pending:
+		}
+		var job ?Box[func() & Sendable] = nil
+		out := Vec[byte]{}
+		w.With(func(x *wire) {
+			job = mem.Take(&x.job)
+			out = mem.Take(&x.out)
+		})
+		if job != nil {
+			await runJob(move job)
+			continue
+		}
+		var err error
+		if len(out) > 0 {
+			err = await conn.WriteAll(out[:])
+		}
+		n := 0
+		if err == nil {
+			n, err = await conn.Read(buf[:])
+			if n == 0 && err == nil {
+				err = io.EOF
+			}
+		}
+		w.With(func(x *wire) {
+			x.in = append(x.in, buf[:n]...)
+			x.err = err
+			x.errTemporary = false
+		})
+	}
+}
+
+// runJob runs what may block on another thread, where there are threads.
+async func runJob(move job Box[func() & Sendable]) {
+	const if meta.Arch != "wasm" {
+		cur := await exec.Current()
+		if cur != nil {
+			var rt exec.Rt = cur
+			_ = await exec.Offload[bool](&rt, Box(move func() bool {
+				job()
+				return true
+			}))
+			return
+		}
+	}
+	job()
+}
+
+var errAsyncCloseNotify = errors.New("tls: failed to send closeNotify alert (but connection was closed anyway)")
+
+// Close closes the connection. It sends the closeNotify alert if the socket
+// takes it at once: see [AsyncConn.Shutdown] for the other case.
+func (c *const AsyncConn) Close() error {
+	var err error
+	fd := c.conn.Fd()
+	ws := Vec[future.Waker]{}
+	c.st.With(func(s *asyncState) {
+		if s.closed {
+			err = net.ErrClosed
+			return
+		}
+		s.closed = true
+		if s.e.isHandshakeComplete && !s.handshaking && !s.e.closeNotifySent {
+			s.e.closeNotifySent = true
+			_ = s.e.sendAlert(alertCloseNotify)
+			if !s.flushing {
+				serr := c.sendNow(s)
+				if serr != nil || len(s.e.sendBuf) > 0 {
+					err = errAsyncCloseNotify
+				}
+			}
+		}
+		ws = s.wakeAll()
+	})
+	eventloop.ShutdownFd(fd)
+	wake(ws[:])
+	return err
+}
+
+// CloseWrite shuts down the writing side of the connection: it sends the
+// closeNotify alert. It should only be called once the handshake has completed
+// and does not shut down the underlying connection.
+async func (c *const AsyncConn) CloseWrite() error {
+	complete := false
+	c.st.With(func(s *asyncState) {
+		complete = s.e.isHandshakeComplete
+		if complete && !s.closed && !s.e.closeNotifySent {
+			s.e.closeNotifySent = true
+			s.e.closeNotifyErr = s.e.sendAlert(alertCloseNotify)
+		}
+	})
+	if !complete {
+		return errEarlyCloseWrite
+	}
+	err := await c.flush()
+	c.st.With(func(s *asyncState) {
+		if s.e.closeNotifyErr != nil && err == nil {
+			err = s.e.closeNotifyErr
+		}
+		// Any subsequent writes will fail.
+		if s.e.out.err == nil {
+			s.e.out.err = errShutdown
+		}
+	})
+	if err == errShutdown {
+		return nil
+	}
+	return err
+}
+
+// Shutdown sends the closeNotify alert, waiting up to five seconds for it to
+// be taken, and closes the connection: what Go's Close does.
+async func (c *const AsyncConn) Shutdown() error {
+	cur := await exec.Current()
+	if cur == nil {
+		return c.Close()
+	}
+	var rt exec.Rt = cur
+	err := await future.Race[error](async func() error {
+		return await c.CloseWrite()
+	}, async func() error {
+		await rt.Sleep(5 * time.Second)
+		return errAsyncCloseNotify
+	})
+	cerr := c.Close()
+	if err == errEarlyCloseWrite {
+		err = nil
+	}
+	if err != nil {
+		return fmt.Errorf("tls: failed to send closeNotify alert (but connection was closed anyway): %w", err)
+	}
+	return cerr
+}
+
+// ConnectionState returns basic TLS details about the connection. It is only
+// meaningful after the handshake has completed.
+func (c *const AsyncConn) ConnectionState() ConnectionState {
+	var cs ConnectionState
+	c.st.WithRO(func(s *const asyncState) { cs = s.e.connectionState() })
+	return cs
+}
+
+// OCSPResponse returns the stapled OCSP response from the TLS server, if
+// any. (Only valid for client connections.)
+func (c *const AsyncConn) OCSPResponse() Vec[byte] {
+	b := Vec[byte]{}
+	c.st.WithRO(func(s *const asyncState) { b = cloneBytes(s.e.ocspResponse[:]) })
+	return b
+}
+
+// VerifyHostname checks that the peer certificate chain is valid for
+// connecting to host. If so, it returns nil; if not, it returns an error
+// describing the problem.
+func (c *const AsyncConn) VerifyHostname(host string) error {
+	var err error
+	c.st.WithRO(func(s *const asyncState) { err = s.e.verifyHostname(host) })
+	return err
+}
+
+// LocalAddr and RemoteAddr return the two ends' addresses.
+func (c *const AsyncConn) LocalAddr() netip.AddrPort  { return c.conn.LocalAddr() }
+func (c *const AsyncConn) RemoteAddr() netip.AddrPort { return c.conn.RemoteAddr() }
+
+// Fd returns the connection's descriptor (-1 when it is closed), for
+// eventloop.ShutdownFd.
+func (c *const AsyncConn) Fd() int { return c.conn.Fd() }
+
+// NetConn returns the underlying connection. Reading from or writing to it
+// directly will corrupt the TLS session.
+func (c *const AsyncConn) NetConn() *const exec.Conn { return &c.conn }

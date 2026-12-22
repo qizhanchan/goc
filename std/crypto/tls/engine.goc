@@ -1,0 +1,786 @@
+package tls
+
+import (
+	"context"
+	"crypto/internal/cryptobyte"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"future"
+	"mem"
+	"io"
+	"shared"
+	"slices"
+	"sync"
+)
+
+// An engine is one side of a TLS connection without the connection: it takes
+// the bytes that arrive and makes the bytes to send, and does no I/O. The
+// front ends (Conn, AsyncConn) move the bytes.
+//
+//   - Input: the front end reads into inputBuf and calls fed, or fail.
+//   - Output: everything the engine makes is appended to sendBuf, which the
+//     front end sends.
+//   - The handshake is a coroutine that takes the engine, and a wire to reach
+//     its front end when it needs input (see wire).
+//   - After the handshake, read and write are plain functions; read says so
+//     when it needs more input, or when a TLS 1.2 peer asks to renegotiate,
+//     which is another run of the handshake.
+type engine struct {
+	isClient bool
+	// localAddr and remoteAddr are for ClientHelloInfo and for the session
+	// cache.
+	localAddr  string
+	remoteAddr string
+
+	// isHandshakeComplete is true if the connection is currently transferring
+	// application data (i.e. is not currently processing a handshake).
+	// isHandshakeComplete is true implies handshakeErr == nil.
+	isHandshakeComplete bool
+	// constant after handshake
+	handshakeErr error            // error resulting from handshake
+	vers         uint16           // TLS version
+	haveVers     bool             // version has been negotiated
+	config       sync.Ref[Config] // configuration passed to constructor
+	// handshakes counts the number of handshakes performed on the
+	// connection so far. If renegotiation is disabled then this is either
+	// zero or one.
+	handshakes       int
+	extMasterSecret  bool
+	didResume        bool // whether this connection was a session resumption
+	didHRR           bool // whether a HelloRetryRequest was sent/received
+	cipherSuite      uint16
+	curveID          CurveID
+	peerSigAlg       SignatureScheme
+	ocspResponse     Vec[byte]      // stapled OCSP response
+	scts             Vec[Vec[byte]] // signed certificate timestamps from server
+	peerCertificates Vec[sync.Ref[x509.Certificate]]
+	localCertificate Vec[Vec[byte]]
+	// verifiedChains contains the certificate chains that we built, as
+	// opposed to the ones presented by the server.
+	verifiedChains Vec[Vec[sync.Ref[x509.Certificate]]]
+	// serverName contains the server name indicated by the client, if any.
+	serverName string
+	// secureRenegotiation is true if the server echoed the secure
+	// renegotiation extension. (This is meaningless as a server because
+	// renegotiation is not supported in that case.)
+	secureRenegotiation bool
+	// ekm is for exporting keying material.
+	ekm ?sync.Ref[exporter]
+	// resumptionSecret is the resumption_master_secret for handling
+	// or sending NewSessionTicket messages.
+	resumptionSecret Vec[byte]
+
+	// ticketKeys is the set of active session ticket keys for this
+	// connection. The first one is used to encrypt new tickets and
+	// all are tried to decrypt tickets.
+	ticketKeys Vec[ticketKey]
+
+	// clientFinishedIsFirst is true if the client sent the first Finished
+	// message during the most recent handshake. This is recorded because
+	// the first transmitted Finished message is the tls-unique
+	// channel-binding value.
+	clientFinishedIsFirst bool
+
+	// closeNotifyErr is any error from sending the alertCloseNotify record.
+	closeNotifyErr error
+	// closeNotifySent is true if the Conn attempted to send an
+	// alertCloseNotify record.
+	closeNotifySent bool
+
+	// clientFinished and serverFinished contain the Finished message sent
+	// by the client or server in the most recent handshake. This is
+	// retained to support the renegotiation extension and tls-unique
+	// channel-binding.
+	clientFinished [12]byte
+	serverFinished [12]byte
+
+	// clientProtocol is the negotiated ALPN protocol.
+	clientProtocol string
+
+	// input/output
+	in, out halfConn
+
+	raw              Vec[byte] // raw input, starting with a record header
+	rawStart, rawEnd int       // the part of raw that holds input
+	need             int       // how much more input is needed
+	readErr          error     // what ended the input
+	readErrTemporary bool
+
+	plain      Vec[byte] // the plaintext of the last record
+	plainStart int       // application data waiting to be read is from here on
+	hand       Vec[byte] // handshake data waiting to be read
+	sendBuf    Vec[byte] // records waiting to be sent
+
+	// bytesSent counts the bytes of application data sent.
+	// packetsSent counts packets.
+	bytesSent   int64
+	packetsSent int64
+
+	// retryCount counts the number of consecutive non-advancing records
+	// received by readRecord. That is, records that neither advance the
+	// handshake, nor deliver application data.
+	retryCount int
+}
+
+func newEngine(config sync.Ref[Config], isClient bool) engine {
+	return engine{config: config, isClient: isClient}
+}
+
+// A wire connects a handshake, which holds the engine, with the front end
+// that drives it. When the handshake needs input it puts what is to be sent
+// into out and waits. The front end sends that, reads, puts the bytes into in
+// (or the error into err), and polls the handshake again.
+type wire struct {
+	in           Vec[byte]
+	out          Vec[byte]
+	err          error
+	errTemporary bool
+	// job is set instead when the handshake has work that may block, such as
+	// asking the system to verify a certificate. The front end runs it where
+	// that is fine, clears it and polls again.
+	job ?Box[func() & Sendable]
+}
+
+// waitInput is pending until the front end has put something into the wire.
+type waitInput struct{ w shared.Var[wire] }
+
+func (l *waitInput) Poll(cx *future.Context) future.Poll[bool] {
+	ready := false
+	l.w.WithRO(func(x *const wire) { ready = len(x.in) > 0 || x.err != nil })
+	if ready {
+		return future.Ready[bool](true)
+	}
+	return future.Pending[bool]()
+}
+
+func inputOf(w shared.Var[wire]) waitInput { return waitInput{w: w} }
+
+// waitJob is pending until the front end has run the job.
+type waitJob struct{ w shared.Var[wire] }
+
+func (l *waitJob) Poll(cx *future.Context) future.Poll[bool] {
+	done := false
+	l.w.WithRO(func(x *const wire) { done = x.job == nil })
+	if done {
+		return future.Ready[bool](true)
+	}
+	return future.Pending[bool]()
+}
+
+func jobOf(w shared.Var[wire]) waitJob { return waitJob{w: w} }
+
+// verifyChains runs x509's verification of leaf as a job.
+async func verifyChains(w shared.Var[wire], leaf sync.Ref[x509.Certificate], move opts x509.VerifyOptions) (Vec[Vec[sync.Ref[x509.Certificate]]], error) {
+	once := sync.NewMutex[?x509.VerifyOptions](move opts)
+	res := sync.NewMutex[verifyResult](verifyResult{err: errNotVerified})
+	out := res
+	w.With(func(x *wire) {
+		x.job = Box(move func() {
+			var o ?x509.VerifyOptions = nil
+			once.With(func(p *?x509.VerifyOptions) { o = mem.Take(p) })
+			if o == nil {
+				return
+			}
+			chains, err := x509.VerifyShared(leaf, move o)
+			if err != nil {
+				e := err
+				out.With(func(r *verifyResult) { r.err = e })
+				return
+			}
+			got := sync.NewMutex[Vec[Vec[sync.Ref[x509.Certificate]]]](move chains)
+			out.With(func(r *verifyResult) {
+				r.err = nil
+				got.With(func(c *Vec[Vec[sync.Ref[x509.Certificate]]]) { r.chains = mem.Take(c) })
+			})
+		})
+	})
+	await jobOf(w)
+	r := verifyResult{}
+	res.With(func(x *verifyResult) { r = mem.Take(x) })
+	if r.err != nil {
+		return _, r.err
+	}
+	return move r.chains, nil
+}
+
+type verifyResult struct {
+	chains Vec[Vec[sync.Ref[x509.Certificate]]]
+	err    error
+}
+
+var errNotVerified = errors.New("tls: internal error: certificate was not verified")
+
+// anyValidChain runs anyValidVerifiedChain as a job.
+async func anyValidChain(w shared.Var[wire], move chains Vec[Vec[sync.Ref[x509.Certificate]]], move opts x509.VerifyOptions) bool {
+	once := sync.NewMutex[?x509.VerifyOptions](move opts)
+	kept := sync.NewRef(move chains)
+	res := sync.NewMutex[bool](false)
+	out := res
+	w.With(func(x *wire) {
+		x.job = Box(move func() {
+			var o ?x509.VerifyOptions = nil
+			once.With(func(p *?x509.VerifyOptions) { o = mem.Take(p) })
+			if o == nil {
+				return
+			}
+			ok := anyValidVerifiedChain(kept.Get()[:], move o)
+			out.With(func(r *bool) { *r = ok })
+		})
+	})
+	await jobOf(w)
+	return res.Get()
+}
+
+// moreInput sends what the engine has made and waits for input.
+async func (c *engine) moreInput(w shared.Var[wire]) {
+	w.With(func(x *wire) {
+		x.out = append(x.out, c.sendBuf...)
+		c.sendBuf.Clear()
+	})
+	await inputOf(w)
+	w.With(func(x *wire) {
+		n := len(x.in)
+		if n > 0 {
+			c.need = max(c.need, n)
+			copy(c.inputBuf(), x.in[:])
+			c.fed(n)
+			x.in.Clear()
+		} else {
+			c.fail(x.err, x.errTemporary)
+			x.err = nil
+		}
+	})
+}
+
+// readChangeCipherSpec reads a ChangeCipherSpec message.
+async func (c *engine) readChangeCipherSpec(w shared.Var[wire]) error {
+	for {
+		ok, err := c.readRecord(true)
+		if err != nil || ok {
+			return err
+		}
+		await c.moreInput(w)
+	}
+}
+
+// readHandshakeBytes reads handshake data until c.hand contains at least n bytes.
+async func (c *engine) readHandshakeBytes(w shared.Var[wire], n int) error {
+	for len(c.hand) < n {
+		ok, err := c.readRecord(false)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			await c.moreInput(w)
+		}
+	}
+	return nil
+}
+
+// A rawMessage is a handshake message that was read: its header and body.
+type rawMessage struct {
+	data Vec[byte]
+}
+
+func (m *const rawMessage) typ() uint8 { return m.data[0] }
+
+// readHandshake reads the next handshake message from the record layer.
+// accept parses it; the caller writes it to the transcript (Go does both
+// here).
+async func (c *engine) readHandshake(w shared.Var[wire]) (rawMessage, error) {
+	if err := await c.readHandshakeBytes(w, 4); err != nil {
+		return _, err
+	}
+	n, err := c.nextMessageLen()
+	if err != nil {
+		return _, err
+	}
+	if err := await c.readHandshakeBytes(w, n); err != nil {
+		return _, err
+	}
+	return c.takeMessage(n)
+}
+
+// nextMessageLen returns the length, with the header, of the message that
+// c.hand starts with; the header is there.
+func (c *engine) nextMessageLen() (int, error) {
+	maxHandshakeSize := maxHandshake
+	// hasVers indicates we're past the first message, forcing someone trying to
+	// make us just allocate a large buffer to at least do the initial part of
+	// the handshake first.
+	if c.haveVers && c.hand[0] == typeCertificate {
+		// Since certificate messages are likely to be the only messages that
+		// can be larger than maxHandshake, we use a special limit for just
+		// those messages.
+		maxHandshakeSize = maxHandshakeCertificateMsg
+	}
+
+	n := int(c.hand[1])<<16 | int(c.hand[2])<<8 | int(c.hand[3])
+	if n > maxHandshakeSize {
+		c.sendAlert(alertInternalError)
+		return 0, c.in.setError(fmt.Errorf("tls: handshake message of length %d bytes exceeds maximum of %d bytes", n, maxHandshakeSize))
+	}
+	return 4 + n, nil
+}
+
+func (c *engine) takeMessage(n int) (rawMessage, error) {
+	msg := rawMessage{data: cloneBytes(c.hand[:n])}
+	rest := len(c.hand) - n
+	for i := range rest {
+		c.hand[i] = c.hand[n+i]
+	}
+	c.hand.Truncate(rest)
+	if messageName(msg.typ(), c.vers) == "" {
+		return _, c.inAlert(alertUnexpectedMessage)
+	}
+	return msg, nil
+}
+
+// messageName returns Go's name for a message type, or "".
+func messageName(typ uint8, vers uint16) string {
+	tls13 := vers == VersionTLS13
+	switch typ {
+	case typeHelloRequest:
+		return "*tls.helloRequestMsg"
+	case typeClientHello:
+		return "*tls.clientHelloMsg"
+	case typeServerHello:
+		return "*tls.serverHelloMsg"
+	case typeNewSessionTicket:
+		if tls13 {
+			return "*tls.newSessionTicketMsgTLS13"
+		}
+		return "*tls.newSessionTicketMsg"
+	case typeCertificate:
+		if tls13 {
+			return "*tls.certificateMsgTLS13"
+		}
+		return "*tls.certificateMsg"
+	case typeCertificateRequest:
+		if tls13 {
+			return "*tls.certificateRequestMsgTLS13"
+		}
+		return "*tls.certificateRequestMsg"
+	case typeCertificateStatus:
+		return "*tls.certificateStatusMsg"
+	case typeServerKeyExchange:
+		return "*tls.serverKeyExchangeMsg"
+	case typeServerHelloDone:
+		return "*tls.serverHelloDoneMsg"
+	case typeClientKeyExchange:
+		return "*tls.clientKeyExchangeMsg"
+	case typeCertificateVerify:
+		return "*tls.certificateVerifyMsg"
+	case typeFinished:
+		return "*tls.finishedMsg"
+	case typeEncryptedExtensions:
+		return "*tls.encryptedExtensionsMsg"
+	case typeEndOfEarlyData:
+		return "*tls.endOfEarlyDataMsg"
+	case typeKeyUpdate:
+		return "*tls.keyUpdateMsg"
+	}
+	return ""
+}
+
+type unmarshaler interface {
+	*unmarshal(data []const byte) bool
+}
+
+// accept parses msg into m, which is a message of type typ. If msg is of
+// another type, or malformed, it sends the alert and returns the error.
+func (c *engine) accept(msg *const rawMessage, typ uint8, m *unmarshaler) error {
+	if msg.typ() != typ {
+		return c.unexpectedMessage(typ, msg)
+	}
+	if !m.unmarshal(msg.data[:]) {
+		return c.inAlert(alertDecodeError)
+	}
+	return nil
+}
+
+func (c *engine) unexpectedMessage(wanted uint8, got *const rawMessage) error {
+	c.sendAlert(alertUnexpectedMessage)
+	return fmt.Errorf("tls: received unexpected handshake message of type %s when waiting for %s",
+		messageName(got.typ(), c.vers), messageName(wanted, c.vers))
+}
+
+// writeHandshake writes a handshake message to the connection and updates
+// the record layer state. The marshaled message is written to transcript, if
+// there is one.
+func (c *engine) writeHandshake(msg *const handshakeMessage, transcript ?*io.Writer) error {
+	data, err := msg.marshal()
+	if err != nil {
+		return err
+	}
+	if transcript != nil {
+		transcript.Write(data[:])
+	}
+	return c.writeRecord(recordTypeHandshake, data[:])
+}
+
+// writeChangeCipherRecord writes a ChangeCipherSpec message to the connection and
+// updates the record layer state.
+func (c *engine) writeChangeCipherRecord() error {
+	return c.writeRecord(recordTypeChangeCipherSpec, []const byte{1})
+}
+
+// setReadTrafficSecret sets the read traffic secret. If being called at the
+// same time as setWriteTrafficSecret, the caller must ensure the call to
+// setWriteTrafficSecret happens first so any alerts are sent at the write level.
+func (c *engine) setReadTrafficSecret(suite cipherSuiteTLS13, move secret Vec[byte]) error {
+	// Ensure that there are no buffered handshake messages before changing the
+	// read keys, since that can cause messages to be parsed that were encrypted
+	// using old keys which are no longer appropriate.
+	if len(c.hand) != 0 {
+		c.sendAlert(alertUnexpectedMessage)
+		return errors.New("tls: handshake buffer not empty before setting read traffic secret")
+	}
+	c.in.setTrafficSecret(suite, move secret)
+	return nil
+}
+
+func (c *engine) setWriteTrafficSecret(suite cipherSuiteTLS13, move secret Vec[byte]) {
+	c.out.setTrafficSecret(suite, move secret)
+}
+
+// handshake runs the client or server handshake, once.
+async func (c *engine) handshake(ctx context.Context, w shared.Var[wire]) error {
+	var err error
+	if c.isClient {
+		err = await c.clientHandshake(ctx, w)
+	} else {
+		err = await c.serverHandshake(ctx, w)
+	}
+	if err == nil && !c.isHandshakeComplete {
+		err = errors.New("tls: internal error: handshake should have had a result")
+	}
+	if err != nil && c.isHandshakeComplete {
+		panic("tls: internal error: handshake returned an error but is marked successful")
+	}
+	c.handshakeErr = err
+	if err == nil {
+		c.handshakes++
+	}
+	return err
+}
+
+// A finishedRun is an engine back from its handshake.
+type finishedRun struct {
+	e   Box[engine]
+	err error
+}
+
+// runHandshake runs a handshake as a task of its own. A task cannot borrow, so
+// it is given the engine and hands it back.
+async func runHandshake(move e Box[engine], ctx context.Context, w shared.Var[wire]) finishedRun {
+	err := await e.handshake(ctx, w)
+	return finishedRun{e: move e, err: err}
+}
+
+var errInterrupted = errors.New("tls: handshake was interrupted")
+
+// newAbsentEngine returns what stands in for the engine of a connection while
+// its handshake runs, and for good if the handshake is given up.
+func newAbsentEngine(e *const engine) Box[engine] {
+	a := newEngine(e.config, e.isClient)
+	a.handshakeErr = errInterrupted
+	return Box(move a)
+}
+
+// The outcomes of engine.read.
+const (
+	readOK          = 0 // n bytes were read, or there is an error
+	readNeedsInput  = 1
+	readRenegotiate = 2 // renegotiate must be run
+)
+
+// read reads application data into b, which is not empty.
+func (c *engine) read(b []byte) (n int, state int, err error) {
+	for c.plainStart == len(c.plain) {
+		for len(c.hand) > 0 {
+			state, err := c.handlePostHandshakeMessage()
+			if err != nil || state != readOK {
+				return 0, state, err
+			}
+			if c.plainStart < len(c.plain) {
+				// Go: the next message cannot be read with data pending.
+				return 0, readOK, c.in.setError(errors.New("tls: internal error: attempted to read record with pending application data"))
+			}
+		}
+		ok, err := c.readRecord(false)
+		if err != nil {
+			return 0, readOK, err
+		}
+		if !ok {
+			return 0, readNeedsInput, nil
+		}
+	}
+
+	n = copy(b, c.plain[c.plainStart:])
+	c.plainStart += n
+
+	// If a close-notify alert is waiting, read it so that we can return (n,
+	// EOF) instead of (n, nil), to signal to the HTTP response reading
+	// goroutine that the connection is now closed. This eliminates a race
+	// where the HTTP response reading goroutine would otherwise not observe
+	// the EOF until its next read, by which time a client goroutine might
+	// have already tried to reuse the HTTP connection for a new request.
+	// See https://golang.org/cl/76400046 and https://golang.org/issue/3514
+	if n != 0 && c.plainStart == len(c.plain) && c.rawEnd > c.rawStart &&
+		recordType(c.raw[c.rawStart]) == recordTypeAlert {
+		if _, err := c.readRecord(false); err != nil {
+			return n, readOK, err // will be io.EOF on closeNotify
+		}
+	}
+
+	return n, readOK, nil
+}
+
+// handlePostHandshakeMessage processes a handshake message arrived after the
+// handshake is complete. Up to TLS 1.2, it indicates the start of a renegotiation.
+// It returns readNeedsInput if the message is not all there.
+func (c *engine) handlePostHandshakeMessage() (int, error) {
+	n := 4
+	if len(c.hand) >= 4 {
+		m, err := c.nextMessageLen()
+		if err != nil {
+			return 0, err
+		}
+		n = m
+	}
+	for len(c.hand) < n {
+		ok, err := c.readRecord(false)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			return readNeedsInput, nil
+		}
+		if c.plainStart < len(c.plain) || len(c.hand) >= 4 {
+			// Data is an error, for read; and a message whose length can be
+			// read now is looked at again.
+			return readOK, nil
+		}
+	}
+
+	if c.vers != VersionTLS13 {
+		return c.prepareRenegotiation(n)
+	}
+
+	msg, err := c.takeMessage(n)
+	if err != nil {
+		return 0, err
+	}
+	switch msg.typ() {
+	case typeNewSessionTicket:
+		var m newSessionTicketMsgTLS13
+		if err := c.accept(&msg, typeNewSessionTicket, &m); err != nil {
+			return 0, err
+		}
+		if err := c.countUseless(); err != nil {
+			return 0, err
+		}
+		return readOK, c.handleNewSessionTicket(m)
+	case typeKeyUpdate:
+		var m keyUpdateMsg
+		if err := c.accept(&msg, typeKeyUpdate, &m); err != nil {
+			return 0, err
+		}
+		if err := c.countUseless(); err != nil {
+			return 0, err
+		}
+		return readOK, c.handleKeyUpdate(m)
+	}
+	if err := c.countUseless(); err != nil {
+		return 0, err
+	}
+	c.sendAlert(alertUnexpectedMessage)
+	return 0, fmt.Errorf("tls: received unexpected handshake message of type %s", messageName(msg.typ(), c.vers))
+}
+
+func (c *engine) countUseless() error {
+	c.retryCount++
+	if c.retryCount > maxUselessRecords {
+		c.sendAlert(alertUnexpectedMessage)
+		return c.in.setError(errors.New("tls: too many non-advancing records"))
+	}
+	return nil
+}
+
+// prepareRenegotiation processes a HelloRequest handshake message, which is
+// n bytes long.
+func (c *engine) prepareRenegotiation(n int) (int, error) {
+	msg, err := c.takeMessage(n)
+	if err != nil {
+		return 0, err
+	}
+
+	var helloReq helloRequestMsg
+	if err := c.accept(&msg, typeHelloRequest, &helloReq); err != nil {
+		return 0, err
+	}
+
+	if !c.isClient {
+		return 0, c.sendAlert(alertNoRenegotiation)
+	}
+
+	switch c.config.Get().Renegotiation {
+	case RenegotiateNever:
+		return 0, c.sendAlert(alertNoRenegotiation)
+	case RenegotiateOnceAsClient:
+		if c.handshakes > 1 {
+			return 0, c.sendAlert(alertNoRenegotiation)
+		}
+	case RenegotiateFreelyAsClient:
+		// Ok.
+	default:
+		c.sendAlert(alertInternalError)
+		return 0, errors.New("tls: unknown Renegotiation value")
+	}
+
+	c.isHandshakeComplete = false
+	return readRenegotiate, nil
+}
+
+func (c *engine) handleKeyUpdate(keyUpdate keyUpdateMsg) error {
+	cipherSuite := cipherSuiteTLS13ByID(c.cipherSuite)
+	if cipherSuite == nil {
+		return c.inAlert(alertInternalError)
+	}
+
+	if keyUpdate.updateRequested {
+		var msg keyUpdateMsg
+		if err := c.writeHandshake(&msg, nil); err != nil {
+			// Surface the error at the next write.
+			c.out.setError(err)
+			return nil
+		}
+
+		newSecret := cipherSuite.nextTrafficSecret(c.out.trafficSecret[:])
+		c.setWriteTrafficSecret(cipherSuite, move newSecret)
+	}
+
+	newSecret := cipherSuite.nextTrafficSecret(c.in.trafficSecret[:])
+	return c.setReadTrafficSecret(cipherSuite, move newSecret)
+}
+
+var errShutdown = errors.New("tls: protocol is shutdown")
+
+// sendHighWater is how much output write makes before the front end sends it.
+const sendHighWater = 64 * 1024
+
+// write makes records of the first bytes of b, and returns how many it took:
+// at least one if there is no error. The front end calls it again, after it
+// has sent what is in sendBuf, until b is done.
+func (c *engine) write(b []const byte) (int, error) {
+	if err := c.out.err; err != nil {
+		return 0, err
+	}
+
+	if !c.isHandshakeComplete {
+		return 0, Box(alertInternalError)
+	}
+
+	if c.closeNotifySent {
+		return 0, errShutdown
+	}
+
+	// TLS 1.0 is susceptible to a chosen-plaintext
+	// attack when using block mode ciphers due to predictable IVs.
+	// This can be prevented by splitting each Application Data
+	// record into two records, effectively randomizing the IV.
+	//
+	// https://www.openssl.org/~bodo/tls-cbc.txt
+	// https://bugzilla.mozilla.org/show_bug.cgi?id=665814
+	// https://www.imperialviolet.org/2012/01/15/beastfollowup.html
+
+	m := 0
+	if len(b) > 1 && c.vers == VersionTLS10 {
+		if c.out.cipher.kind == cipherCBC {
+			if err := c.writeRecord(recordTypeApplicationData, b[:1]); err != nil {
+				return 0, c.out.setError(err)
+			}
+			m = 1
+		}
+	}
+
+	for m < len(b) && len(c.sendBuf) < sendHighWater {
+		n, err := c.writeOneRecord(recordTypeApplicationData, b[m:])
+		if err != nil {
+			return m, c.out.setError(err)
+		}
+		m += n
+	}
+	return m, nil
+}
+
+// connectionState returns basic TLS details about the connection.
+func (c *const engine) connectionState() ConnectionState {
+	var state ConnectionState
+	state.HandshakeComplete = c.isHandshakeComplete
+	state.Version = c.vers
+	state.NegotiatedProtocol = c.clientProtocol
+	state.DidResume = c.didResume
+	state.HelloRetryRequest = c.didHRR
+	state.testingOnlyPeerSignatureAlgorithm = c.peerSigAlg
+	state.CurveID = c.curveID
+	state.NegotiatedProtocolIsMutual = true
+	state.ServerName = c.serverName
+	state.CipherSuite = c.cipherSuite
+	state.PeerCertificates = slices.Clone(c.peerCertificates[:])
+	state.LocalCertificate = cloneByteVecs(c.localCertificate[:])
+	state.VerifiedChains = cloneChains(c.verifiedChains[:])
+	state.SignedCertificateTimestamps = cloneByteVecs(c.scts[:])
+	state.OCSPResponse = cloneBytes(c.ocspResponse[:])
+	if (!c.didResume || c.extMasterSecret) && c.vers != VersionTLS13 {
+		if c.clientFinishedIsFirst {
+			state.TLSUnique = cloneBytes(c.clientFinished[:])
+		} else {
+			state.TLSUnique = cloneBytes(c.serverFinished[:])
+		}
+	}
+	if c.config.Get().Renegotiation != RenegotiateNever {
+		state.ekm = sync.NewRef(exporter{err: errNoEKMBecauseRenegotiation})
+	} else if c.vers != VersionTLS13 && !c.extMasterSecret {
+		state.ekm = sync.NewRef(exporter{err: errNoEKMBecauseNoEMS})
+	} else {
+		state.ekm = c.ekm
+	}
+	return state
+}
+
+// verifyHostname checks that the peer certificate chain is valid for
+// connecting to host. If so, it returns nil; if not, it returns an error
+// describing the problem.
+func (c *const engine) verifyHostname(host string) error {
+	if !c.isClient {
+		return errors.New("tls: VerifyHostname called on TLS server connection")
+	}
+	if !c.isHandshakeComplete {
+		return errors.New("tls: handshake has not yet been performed")
+	}
+	if len(c.verifiedChains) == 0 {
+		return errors.New("tls: handshake did not verify certificate chain")
+	}
+	return c.peerCertificates[0].Get().VerifyHostname(host)
+}
+
+// sessionState returns a partially filled-out [SessionState] with information
+// from the current connection.
+func (c *const engine) sessionState() SessionState {
+	return SessionState{
+		version:          c.vers,
+		cipherSuite:      c.cipherSuite,
+		createdAt:        uint64(c.config.Get().time().Unix()),
+		alpnProtocol:     c.clientProtocol,
+		peerCertificates: slices.Clone(c.peerCertificates[:]),
+		ocspResponse:     cloneBytes(c.ocspResponse[:]),
+		scts:             cloneByteVecs(c.scts[:]),
+		isClient:         c.isClient,
+		extMasterSecret:  c.extMasterSecret,
+		verifiedChains:   cloneChains(c.verifiedChains[:]),
+		curveID:          c.curveID,
+	}
+}

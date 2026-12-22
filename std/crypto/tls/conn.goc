@@ -1,0 +1,381 @@
+package tls
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"future"
+	"io"
+	"mem"
+	"net"
+	"shared"
+	"sync"
+	"time"
+)
+
+// A Conn represents a secured connection. It is the blocking kind, over a
+// [net.Conn], and like that one it is used by one thread at a time; for async
+// functions there is [AsyncConn].
+type Conn struct {
+	conn net.Conn
+	e    Box[engine]
+	open bool
+}
+
+// LocalAddr returns the local network address.
+func (c *const Conn) LocalAddr() Box[net.Addr] {
+	return c.conn.LocalAddr()
+}
+
+// RemoteAddr returns the remote network address.
+func (c *const Conn) RemoteAddr() Box[net.Addr] {
+	return c.conn.RemoteAddr()
+}
+
+// SetDeadline sets the read and write deadlines associated with the connection.
+// A zero value for t means [Conn.Read] and [Conn.Write] will not time out.
+// After a Write has timed out, the TLS state is corrupt and all future writes will return the same error.
+func (c *Conn) SetDeadline(t time.Time) error {
+	return c.conn.SetDeadline(t)
+}
+
+// SetReadDeadline sets the read deadline on the underlying connection.
+// A zero value for t means [Conn.Read] will not time out.
+func (c *Conn) SetReadDeadline(t time.Time) error {
+	return c.conn.SetReadDeadline(t)
+}
+
+// SetWriteDeadline sets the write deadline on the underlying connection.
+// A zero value for t means [Conn.Write] will not time out.
+// After a [Conn.Write] has timed out, the TLS state is corrupt and all future writes will return the same error.
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	return c.conn.SetWriteDeadline(t)
+}
+
+// NetConn returns the underlying connection that is wrapped by c.
+// Note that writing to or reading from this connection directly will corrupt the
+// TLS session.
+func (c *Conn) NetConn() *net.Conn {
+	return &c.conn
+}
+
+// Stopper returns a handle that stops c from another thread; see
+// [net.Conn.Stopper].
+func (c *Conn) Stopper() net.ConnStopper {
+	return c.conn.Stopper()
+}
+
+// flush sends what the engine has made.
+func (c *Conn) flush() error {
+	if len(c.e.sendBuf) == 0 {
+		return nil
+	}
+	err := writeFull(&c.conn, c.e.sendBuf[:])
+	c.e.releaseSendBuf()
+	if err != nil {
+		if c.e.out.err == nil {
+			c.e.out.err = err
+		}
+		return err
+	}
+	return nil
+}
+
+// releaseSendBuf empties sendBuf, and frees it if it has grown: connections
+// that are idle should not hold on to memory.
+func (c *engine) releaseSendBuf() {
+	if cap(c.sendBuf) > 4096 {
+		c.sendBuf = Vec[byte]{}
+	} else {
+		c.sendBuf.Clear()
+	}
+}
+
+func writeFull(conn *net.Conn, b0 []const byte) error {
+	b := b0
+	for len(b) > 0 {
+		n, err := conn.Write(b)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
+func isTimeout(err error) bool {
+	e := errors.As[net.OpError](err)
+	return e != nil && e.Timeout()
+}
+
+// Write writes data to the connection.
+//
+// As Write calls [Conn.Handshake], in order to prevent indefinite blocking a deadline
+// must be set for both [Conn.Read] and Write before Write is called when the handshake
+// has not yet completed. See [Conn.SetDeadline], [Conn.SetReadDeadline], and
+// [Conn.SetWriteDeadline].
+func (c *Conn) Write(b []const byte) (int, error) {
+	if !c.open {
+		return 0, net.ErrClosed
+	}
+	if err := c.Handshake(); err != nil {
+		return 0, err
+	}
+
+	n := 0
+	for {
+		m, err := c.e.write(b[n:])
+		if ferr := c.flush(); ferr != nil {
+			return n, ferr
+		}
+		n += m
+		if err != nil || n == len(b) {
+			return n, err
+		}
+	}
+}
+
+// Read reads data from the connection.
+//
+// As Read calls [Conn.Handshake], in order to prevent indefinite blocking a deadline
+// must be set for both Read and [Conn.Write] before Read is called when the handshake
+// has not yet completed. See [Conn.SetDeadline], [Conn.SetReadDeadline], and
+// [Conn.SetWriteDeadline].
+func (c *Conn) Read(b []byte) (int, error) {
+	if !c.open {
+		return 0, net.ErrClosed
+	}
+	if err := c.Handshake(); err != nil {
+		return 0, err
+	}
+	if len(b) == 0 {
+		// Put this after Handshake, in case people were calling
+		// Read(nil) for the side effect of the Handshake.
+		return 0, nil
+	}
+
+	for {
+		n, state, err := c.e.read(b)
+		// There may be an alert, or the answer to a key update. An error in
+		// sending it is for the next Write.
+		_ = c.flush()
+		if err != nil || state == readOK {
+			return n, err
+		}
+		if state == readRenegotiate {
+			if err := c.runHandshake(context.Background()); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		n, err = c.conn.Read(c.e.inputBuf())
+		if n > 0 {
+			c.e.fed(n)
+		}
+		if err != nil {
+			c.e.fail(err, isTimeout(err))
+		}
+	}
+}
+
+// Close closes the connection.
+func (c *Conn) Close() error {
+	if !c.open {
+		return net.ErrClosed
+	}
+	c.open = false
+
+	var alertErr error
+	if c.e.isHandshakeComplete {
+		if err := c.closeNotify(); err != nil {
+			alertErr = fmt.Errorf("tls: failed to send closeNotify alert (but connection was closed anyway): %w", err)
+		}
+	}
+
+	if err := c.conn.Close(); err != nil {
+		return err
+	}
+	return alertErr
+}
+
+var errEarlyCloseWrite = errors.New("tls: CloseWrite called before handshake complete")
+
+// CloseWrite shuts down the writing side of the connection. It should only be
+// called once the handshake has completed and does not call CloseWrite on the
+// underlying connection. Most callers should just use [Conn.Close].
+func (c *Conn) CloseWrite() error {
+	if !c.e.isHandshakeComplete {
+		return errEarlyCloseWrite
+	}
+
+	return c.closeNotify()
+}
+
+func (c *Conn) closeNotify() error {
+	if !c.e.closeNotifySent {
+		// Set a Write Deadline to prevent possibly blocking forever.
+		c.SetWriteDeadline(time.Now().Add(time.Second * 5))
+		err := c.e.sendAlert(alertCloseNotify)
+		if ferr := c.flush(); ferr != nil {
+			err = ferr
+		}
+		c.e.closeNotifyErr = err
+		c.e.closeNotifySent = true
+		// Any subsequent writes will fail.
+		c.SetWriteDeadline(time.Now())
+	}
+	return c.e.closeNotifyErr
+}
+
+// Handshake runs the client or server handshake
+// protocol if it has not yet been run.
+//
+// Most uses of this package need not call Handshake explicitly: the
+// first [Conn.Read] or [Conn.Write] will call it automatically.
+//
+// For control over canceling or setting a timeout on a handshake, use
+// [Conn.HandshakeContext] or the [Dialer]'s DialContext method instead.
+//
+// In order to avoid denial of service attacks, the maximum RSA key size allowed
+// in certificates sent by either the TLS server or client is limited to 8192
+// bits.
+func (c *Conn) Handshake() error {
+	if c.e.isHandshakeComplete {
+		return nil
+	}
+	if err := c.e.handshakeErr; err != nil {
+		return err
+	}
+	if !c.open {
+		return net.ErrClosed
+	}
+	return c.runHandshake(context.Background())
+}
+
+// HandshakeContext runs the client or server handshake
+// protocol if it has not yet been run.
+//
+// If the context is canceled before
+// the handshake is complete, the handshake is interrupted and an error is returned.
+// Once the handshake has completed, cancellation of the context will not affect the
+// connection.
+//
+// Most uses of this package need not call HandshakeContext explicitly: the
+// first [Conn.Read] or [Conn.Write] will call it automatically.
+func (c *Conn) HandshakeContext(ctx context.Context) error {
+	if c.e.isHandshakeComplete {
+		return nil
+	}
+	if err := c.e.handshakeErr; err != nil {
+		return err
+	}
+	if !c.open {
+		return net.ErrClosed
+	}
+
+	// Shut the connection down if ctx is canceled before the function returns.
+	stopper := c.conn.Stopper()
+	stop := context.AfterFunc(ctx, Box(move func() { stopper.Stop() }))
+	err := c.runHandshake(ctx)
+	if !stop() {
+		// Return context error to user.
+		c.open = false
+		c.conn.Close()
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		return context.Canceled
+	}
+	return err
+}
+
+// runHandshake drives a handshake coroutine with blocking reads and writes.
+func (c *Conn) runHandshake(ctx0 context.Context) error {
+	if c.e.remoteAddr == "" {
+		c.e.remoteAddr = c.conn.RemoteAddr().String()
+		c.e.localAddr = c.conn.LocalAddr().String()
+	}
+	ctx, cancel := context.WithCancel(ctx0)
+	defer cancel()
+
+	w := shared.NewVar(wire{})
+	run := drive(mem.Replace(&c.e, newAbsentEngine(&c.e)), &c.conn, ctx, w)
+	c.e = move run.e
+	err := run.err
+	// If an error occurred during the handshake try to send the
+	// alert that might be left in the buffer.
+	if ferr := c.flush(); ferr != nil && err == nil {
+		c.e.isHandshakeComplete = false
+		c.e.handshakeErr = ferr
+		return ferr
+	}
+	return err
+}
+
+func drive(move e Box[engine], conn *net.Conn, ctx context.Context, w shared.Var[wire]) finishedRun {
+	fr := future.New(runHandshake(move e, ctx, w)).Start()
+	cx := future.NewContext(future.NewWaker(Box(func() {})))
+	var buf [4096]byte
+	for {
+		switch run := fr.Poll(&cx).(type) {
+		case Ready:
+			return run
+		case Pending:
+		}
+		var job ?Box[func() & Sendable] = nil
+		out := Vec[byte]{}
+		w.With(func(x *wire) {
+			job = mem.Take(&x.job)
+			out = mem.Take(&x.out)
+		})
+		if job != nil {
+			job()
+			continue
+		}
+		var err error
+		if len(out) > 0 {
+			err = writeFull(conn, out[:])
+		}
+		n := 0
+		if err == nil {
+			n, err = conn.Read(buf[:])
+		}
+		w.With(func(x *wire) {
+			x.in = append(x.in, buf[:n]...)
+			x.err = err
+			x.errTemporary = false
+		})
+	}
+}
+
+// ConnectionState returns basic TLS details about the connection.
+//
+// The returned [ConnectionState] is only meaningful after the handshake has
+// completed, as reported by [ConnectionState.HandshakeComplete]; before then
+// its fields are not populated. The handshake is run automatically by the
+// first [Conn.Read] or [Conn.Write], or it can be triggered explicitly with
+// [Conn.Handshake].
+func (c *const Conn) ConnectionState() ConnectionState {
+	return c.e.connectionState()
+}
+
+// OCSPResponse returns the stapled OCSP response from the TLS server, if
+// any. (Only valid for client connections.)
+func (c *const Conn) OCSPResponse() Vec[byte] {
+	return cloneBytes(c.e.ocspResponse[:])
+}
+
+// VerifyHostname checks that the peer certificate chain is valid for
+// connecting to host. If so, it returns nil; if not, it returns an error
+// describing the problem.
+func (c *const Conn) VerifyHostname(host string) error {
+	return c.e.verifyHostname(host)
+}
+
+// newConn makes a Conn.
+func newConn(move conn net.Conn, config sync.Ref[Config], isClient bool) Conn {
+	return Conn{conn: move conn, e: Box(newEngine(config, isClient)), open: true}
+}

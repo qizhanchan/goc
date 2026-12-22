@@ -1,0 +1,1152 @@
+package tls
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/rsa"
+	"crypto/subtle"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	"mem"
+	"net"
+	"shared"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+type clientHandshakeState struct {
+	ctx          context.Context
+	serverHello  serverHelloMsg
+	hello        clientHelloMsg
+	suite        cipherSuite
+	finishedHash finishedHash
+	masterSecret Vec[byte]
+	session      ?sync.Ref[SessionState] // the session being resumed
+	ticket       Vec[byte]               // a fresh ticket received during this handshake
+}
+
+func (c *const engine) makeClientHello() (clientHelloMsg, ?keySharePrivateKeys, error) {
+	config := c.config.Get()
+	if len(config.ServerName) == 0 && !config.InsecureSkipVerify {
+		return _, _, errors.New("tls: either ServerName or InsecureSkipVerify must be specified in the tls.Config")
+	}
+
+	nextProtosLength := 0
+	for _, proto := range config.NextProtos {
+		if l := len(proto); l == 0 || l > 255 {
+			return _, _, errors.New("tls: invalid NextProtos value")
+		} else {
+			nextProtosLength += 1 + l
+		}
+	}
+	if nextProtosLength > 0xffff {
+		return _, _, errors.New("tls: NextProtos values too large")
+	}
+
+	supportedVersions := config.supportedVersions()
+	if len(supportedVersions) == 0 {
+		return _, _, errors.New("tls: no supported versions satisfy MinVersion and MaxVersion")
+	}
+	// Since supportedVersions is sorted in descending order, the first element
+	// is the maximum version and the last element is the minimum version.
+	maxVersion := supportedVersions[0]
+	minVersion := supportedVersions[len(supportedVersions)-1]
+
+	hello := clientHelloMsg{
+		vers:                         maxVersion,
+		compressionMethods:           Vec[uint8]{compressionNone},
+		random:                       make(Vec[byte], 32),
+		extendedMasterSecret:         true,
+		ocspStapling:                 true,
+		scts:                         true,
+		serverName:                   hostnameInSNI(config.ServerName),
+		supportedCurves:              config.curvePreferences(maxVersion),
+		supportedPoints:              Vec[uint8]{pointFormatUncompressed},
+		secureRenegotiationSupported: true,
+		alpnProtocols:                slices.Clone(config.NextProtos[:]),
+		supportedVersions:            move supportedVersions,
+	}
+
+	// The version at the beginning of the ClientHello was capped at TLS 1.2
+	// for compatibility reasons. The supported_versions extension is used
+	// to negotiate versions now. See RFC 8446, Section 4.2.1.
+	if hello.vers > VersionTLS12 {
+		hello.vers = VersionTLS12
+	}
+
+	if c.handshakes > 0 {
+		hello.secureRenegotiation = cloneBytes(c.clientFinished[:])
+	}
+
+	hello.cipherSuites = config.cipherSuites(aesGCMIsFast())
+	// Don't advertise TLS 1.2-only cipher suites unless we're attempting TLS 1.2.
+	if maxVersion < VersionTLS12 {
+		hello.cipherSuites = slices.DeleteFunc(mem.Take(&hello.cipherSuites), func(id uint16) bool {
+			s := cipherSuiteByID(id)
+			return s == nil || s.flags&suiteTLS12 != 0
+		})
+	}
+
+	random := config.random()
+	if _, err := io.ReadFull(&random, hello.random[:]); err != nil {
+		return _, _, errors.New("tls: short read from Rand: " + err.Error())
+	}
+
+	// A random session ID is used to detect when the server accepted a ticket
+	// and is resuming a session (see RFC 5077). In TLS 1.3, it's always set as
+	// a compatibility measure (see RFC 8446, Section 4.1.2).
+	hello.sessionId = make(Vec[byte], 32)
+	if _, err := io.ReadFull(&random, hello.sessionId[:]); err != nil {
+		return _, _, errors.New("tls: short read from Rand: " + err.Error())
+	}
+
+	if maxVersion >= VersionTLS12 {
+		hello.supportedSignatureAlgorithms = config.supportedSignatureAlgorithms(minVersion, maxVersion)
+		hello.supportedSignatureAlgorithmsCert = supportedSignatureAlgorithmsCert(minVersion, maxVersion)
+	}
+
+	var keyShareKeys ?keySharePrivateKeys = nil
+	if maxVersion >= VersionTLS13 {
+		// Reset the list of ciphers when the client only supports TLS 1.3.
+		if minVersion >= VersionTLS13 {
+			hello.cipherSuites.Clear()
+		}
+
+		if aesGCMIsFast() {
+			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13...)
+		} else {
+			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13NoAES...)
+		}
+
+		if len(hello.supportedCurves) == 0 {
+			return _, _, errors.New("tls: no supported key exchange methods (CurveIDs)")
+		}
+		// Since the order is fixed, the first one is always the one to send a
+		// key share for. All the PQ hybrids sort first, and produce a fallback
+		// ECDH share.
+		curveID := hello.supportedCurves[0]
+		ke, err := keyExchangeForCurveID(curveID)
+		if err != nil {
+			return _, _, errors.New("tls: internal error: supportsCurve accepted unimplemented curve")
+		}
+		keys, shares, err2 := ke.keyShares(nil)
+		if err2 != nil {
+			return _, _, err2
+		}
+		keyShareKeys = move keys
+		hello.keyShares = move shares
+		// Only send the fallback ECDH share if the corresponding CurveID is enabled.
+		if len(hello.keyShares) == 2 && !slices.Contains(hello.supportedCurves[:], hello.keyShares[1].group) {
+			hello.keyShares.Truncate(1)
+		}
+	}
+
+	return hello, keyShareKeys, nil
+}
+
+// A resumption is what loadSession finds.
+type resumption struct {
+	session ?sync.Ref[SessionState]
+	// Set for TLS 1.3.
+	earlySecret ?scheduleSecret
+	binderKey   Vec[byte]
+}
+
+async func (c *engine) clientHandshake(ctx context.Context, w shared.Var[wire]) error {
+	// This may be a renegotiation handshake, in which case some fields
+	// need to be reset.
+	c.didResume = false
+	c.curveID = 0
+
+	hello, keyShareKeys, err := c.makeClientHello()
+	if err != nil {
+		return err
+	}
+
+	r, err := await c.loadSession(w, &hello)
+	if err != nil {
+		return err
+	}
+	resuming := r.session != nil
+
+	err = await c.clientHandshakeWith(ctx, w, move hello, move keyShareKeys, move r)
+
+	// If we got a handshake failure when resuming a session, throw away
+	// the session ticket. See RFC 5077, Section 3.2.
+	//
+	// RFC 8446 makes no mention of dropping tickets on failure, but it
+	// does require servers to abort on invalid binders, so we need to
+	// delete tickets to recover from a corrupted PSK.
+	if err != nil && resuming {
+		if cacheKey := c.clientSessionCacheKey(); cacheKey != "" {
+			c.putSession(cacheKey, nil)
+		}
+	}
+	return err
+}
+
+// putSession stores a session in the cache, or removes it.
+func (c *const engine) putSession(cacheKey string, cs ?ClientSessionState) {
+	config := c.config.Get()
+	if config.ClientSessionCache != nil {
+		config.ClientSessionCache.Get().Put(cacheKey, cs)
+	}
+}
+
+async func (c *engine) clientHandshakeWith(ctx context.Context, w shared.Var[wire], move hello clientHelloMsg, move keyShareKeys ?keySharePrivateKeys, move r resumption) error {
+	c.serverName = hello.serverName
+
+	if err := c.writeHandshake(&hello, nil); err != nil {
+		return err
+	}
+
+	// serverHelloMsg is not included in the transcript
+	msg, err := await c.readHandshake(w)
+	if err != nil {
+		return err
+	}
+
+	var serverHello serverHelloMsg
+	if err := c.accept(&msg, typeServerHello, &serverHello); err != nil {
+		return err
+	}
+
+	if err := c.pickTLSVersion(serverHello); err != nil {
+		return err
+	}
+
+	// If we are negotiating a protocol version that's lower than what we
+	// support, check for the server downgrade canaries.
+	// See RFC 8446, Section 4.1.3.
+	maxVers := c.config.Get().maxSupportedVersion()
+	tls12Downgrade := string(serverHello.random[24:]) == downgradeCanaryTLS12
+	tls11Downgrade := string(serverHello.random[24:]) == downgradeCanaryTLS11
+	if maxVers == VersionTLS13 && c.vers <= VersionTLS12 && (tls12Downgrade || tls11Downgrade) ||
+		maxVers == VersionTLS12 && c.vers <= VersionTLS11 && tls11Downgrade {
+		c.sendAlert(alertIllegalParameter)
+		return errors.New("tls: downgrade attempt detected, possibly due to a MitM attack or a broken middlebox")
+	}
+
+	if c.vers == VersionTLS13 {
+		hs := clientHandshakeStateTLS13{
+			ctx:          ctx,
+			serverHello:  move serverHello,
+			hello:        move hello,
+			keyShareKeys: move keyShareKeys,
+			session:      r.session,
+			earlySecret:  move r.earlySecret,
+			binderKey:    move r.binderKey,
+		}
+		return await hs.handshake(c, w)
+	}
+
+	suite := mutualCipherSuite(hello.cipherSuites[:], serverHello.cipherSuite)
+	if suite == nil {
+		// Go looks at the session ID first, below; both are fatal.
+		if err := checkCompatibilitySessionID(c, &hello, serverHello, r.session != nil); err != nil {
+			return err
+		}
+		c.sendAlert(alertHandshakeFailure)
+		return errors.New("tls: server chose an unconfigured cipher suite")
+	}
+	hs := clientHandshakeState{
+		ctx:          ctx,
+		serverHello:  move serverHello,
+		hello:        move hello,
+		suite:        suite,
+		session:      r.session,
+		finishedHash: newFinishedHash(c.vers, suite),
+	}
+	return await hs.handshake(c, w)
+}
+
+async func (c *engine) loadSession(w shared.Var[wire], hello *clientHelloMsg) (resumption, error) {
+	config := c.config.Get()
+	if config.SessionTicketsDisabled || config.ClientSessionCache == nil {
+		return resumption{}, nil
+	}
+
+	hello.ticketSupported = true
+
+	if hello.supportedVersions[0] == VersionTLS13 {
+		// Require DHE on resumption as it guarantees forward secrecy against
+		// compromise of the session ticket key. See RFC 8446, Section 4.2.9.
+		hello.pskModes = Vec[uint8]{pskModeDHE}
+	}
+
+	// Session resumption is not allowed if renegotiating because
+	// renegotiation is primarily used to allow a client to send a client
+	// certificate, which would be skipped if session resumption occurred.
+	if c.handshakes != 0 {
+		return resumption{}, nil
+	}
+
+	// Try to resume a previously negotiated TLS session, if available.
+	cacheKey := c.clientSessionCacheKey()
+	if cacheKey == "" {
+		return resumption{}, nil
+	}
+	cs := config.ClientSessionCache.Get().Get(cacheKey)
+	if cs == nil || cs.session == nil {
+		return resumption{}, nil
+	}
+	sessionRef := cs.session
+	session := sessionRef.Get()
+	if len(session.peerCertificates) == 0 {
+		// ParseSessionState does not make such a client session; this one is
+		// a server's.
+		return resumption{}, nil
+	}
+
+	// Check that version used for the previous session is still valid.
+	if !slices.Contains(hello.supportedVersions[:], session.version) {
+		return resumption{}, nil
+	}
+
+	now := config.time()
+	if now.After(session.peerCertificates[0].Get().NotAfter) {
+		// Expired certificate, delete the entry.
+		c.putSession(cacheKey, nil)
+		return resumption{}, nil
+	}
+	if !config.InsecureSkipVerify {
+		if len(session.verifiedChains) == 0 {
+			// The original connection had InsecureSkipVerify, while this doesn't.
+			return resumption{}, nil
+		}
+		if err := session.peerCertificates[0].Get().VerifyHostname(config.ServerName); err != nil {
+			// This should be ensured by the cache key, but protect the
+			// application from a faulty ClientSessionCache implementation.
+			return resumption{}, nil
+		}
+		opts := x509.VerifyOptions{
+			CurrentTime: now,
+			Roots:       config.RootCAs,
+			KeyUsages:   Vec[x509.ExtKeyUsage]{x509.ExtKeyUsageServerAuth},
+		}
+		if !await anyValidChain(w, cloneChains(session.verifiedChains[:]), move opts) {
+			// No valid chains, delete the entry.
+			c.putSession(cacheKey, nil)
+			return resumption{}, nil
+		}
+	}
+
+	if session.version != VersionTLS13 {
+		// In TLS 1.2 the cipher suite must match the resumed session. Ensure we
+		// are still offering it.
+		if mutualCipherSuite(hello.cipherSuites[:], session.cipherSuite) == nil {
+			return resumption{}, nil
+		}
+
+		hello.sessionTicket = cloneBytes(session.ticket[:])
+		return resumption{session: sessionRef}, nil
+	}
+
+	// Check that the session ticket is not expired.
+	if now.After(time.Unix(int64(session.useBy), 0)) {
+		c.putSession(cacheKey, nil)
+		return resumption{}, nil
+	}
+
+	// In TLS 1.3 the KDF hash must match the resumed session. Ensure we
+	// offer at least one cipher suite with that hash.
+	cipherSuite := cipherSuiteTLS13ByID(session.cipherSuite)
+	if cipherSuite == nil {
+		return resumption{}, nil
+	}
+	cipherSuiteOk := false
+	for _, offeredID := range hello.cipherSuites {
+		offeredSuite := cipherSuiteTLS13ByID(offeredID)
+		if offeredSuite != nil && offeredSuite.hash == cipherSuite.hash {
+			cipherSuiteOk = true
+			break
+		}
+	}
+	if !cipherSuiteOk {
+		return resumption{}, nil
+	}
+
+	// Set the pre_shared_key extension. See RFC 8446, Section 4.2.11.1.
+	ticketAge := now.Sub(time.Unix(int64(session.createdAt), 0))
+	hello.pskIdentities = Vec[pskIdentity]{{
+		label:               cloneBytes(session.ticket[:]),
+		obfuscatedTicketAge: uint32(ticketAge/time.Millisecond) + session.ageAdd,
+	}}
+	hello.pskBinders = Vec[Vec[byte]]{make(Vec[byte], cipherSuite.hash.Size())}
+
+	// Compute the PSK binders. See RFC 8446, Section 4.2.11.2.
+	earlySecret := newEarlySecret(cipherSuite.hash, session.secret[:])
+	binderKey := earlySecret.derive(resumptionBinderLabel, nil)
+	transcript := cipherSuite.hash.New()
+	if err := computeAndUpdatePSK(hello, binderKey[:], &transcript, cipherSuite); err != nil {
+		return _, err
+	}
+
+	return resumption{session: sessionRef, earlySecret: move earlySecret, binderKey: move binderKey}, nil
+}
+
+func (c *engine) pickTLSVersion(serverHello serverHelloMsg) error {
+	peerVersion := serverHello.vers
+	if serverHello.supportedVersion != 0 {
+		peerVersion = serverHello.supportedVersion
+	}
+
+	vers := c.config.Get().mutualVersion([]const uint16{peerVersion})
+	if vers == 0 {
+		c.sendAlert(alertProtocolVersion)
+		return fmt.Errorf("tls: server selected unsupported protocol version %x", peerVersion)
+	}
+
+	c.vers = vers
+	c.haveVers = true
+	c.in.version = vers
+	c.out.version = vers
+
+	return nil
+}
+
+// If we did not load a session, but we did set a session ID in the transmitted
+// client hello, it means we tried to negotiate TLS 1.3 and sent a random
+// session ID as a compatibility measure (see RFC 8446, Section 4.1.2).
+//
+// Since we're now handshaking for TLS 1.2, if the server echoed the
+// transmitted ID back to us, we know mischief is afoot: the session ID
+// was random and can't possibly be recognized by the server.
+func checkCompatibilitySessionID(c *engine, hello *const clientHelloMsg, serverHello serverHelloMsg, resuming bool) error {
+	if !resuming && len(hello.sessionId) != 0 && bytes.Equal(hello.sessionId[:], serverHello.sessionId[:]) {
+		c.sendAlert(alertIllegalParameter)
+		return errors.New("tls: server echoed TLS 1.3 compatibility session ID in TLS 1.2")
+	}
+	return nil
+}
+
+// Does the handshake, either a full one or resumes old session. Requires
+// hs.hello, hs.serverHello, hs.suite, hs.finishedHash and, optionally,
+// hs.session to be set.
+async func (hs *clientHandshakeState) handshake(c *engine, w shared.Var[wire]) error {
+	if err := checkCompatibilitySessionID(c, &hs.hello, hs.serverHello, hs.session != nil); err != nil {
+		return err
+	}
+
+	isResume, err := hs.processServerHello(c)
+	if err != nil {
+		return err
+	}
+
+	config := c.config
+	// No signatures of the handshake are needed in a resumption.
+	// Otherwise, in a full handshake, if we don't have any certificates
+	// configured then we will never send a CertificateVerify message and
+	// thus no signatures are needed in that case either.
+	if isResume || (len(config.Get().Certificates) == 0 && config.Get().getClientCertificate() == nil) {
+		hs.finishedHash.discardHandshakeBuffer()
+	}
+
+	helloBytes, err := hs.hello.marshal()
+	if err != nil {
+		return err
+	}
+	hs.finishedHash.Write(helloBytes[:])
+	hs.finishedHash.Write(hs.serverHello.original[:])
+
+	c.didResume = isResume
+	if isResume {
+		hs.establishKeys(c)
+		if err := await hs.readSessionTicket(c, w); err != nil {
+			return err
+		}
+		verify, err := await hs.readFinished(c, w)
+		if err != nil {
+			return err
+		}
+		copy(c.serverFinished[:], verify[:])
+		c.clientFinishedIsFirst = false
+		// Make sure the connection is still being verified whether or not this
+		// is a resumption. Resumptions currently don't reverify certificates so
+		// they don't call verifyServerCertificate. See Issue 31641.
+		if err := c.callVerifyConnection(); err != nil {
+			return err
+		}
+		if err := hs.sendFinished(c); err != nil {
+			return err
+		}
+	} else {
+		if err := await hs.doFullHandshake(c, w); err != nil {
+			return err
+		}
+		hs.establishKeys(c)
+		if err := hs.sendFinished(c); err != nil {
+			return err
+		}
+		c.clientFinishedIsFirst = true
+		if err := await hs.readSessionTicket(c, w); err != nil {
+			return err
+		}
+		verify, err := await hs.readFinished(c, w)
+		if err != nil {
+			return err
+		}
+		copy(c.serverFinished[:], verify[:])
+	}
+	hs.saveSessionTicket(c)
+
+	c.ekm = sync.NewRef(ekmFromMasterSecret(c.vers, hs.suite, hs.masterSecret[:], hs.hello.random[:], hs.serverHello.random[:]))
+	c.isHandshakeComplete = true
+
+	return nil
+}
+
+// callVerifyConnection calls Config.VerifyConnection, if it is set.
+func (c *engine) callVerifyConnection() error {
+	config := c.config
+	if f := config.Get().verifyConnection(); f != nil {
+		state := c.connectionState()
+		if err := (*f)(&state); err != nil {
+			c.sendAlert(alertBadCertificate)
+			return err
+		}
+	}
+	return nil
+}
+
+async func (hs *clientHandshakeState) doFullHandshake(c *engine, w shared.Var[wire]) error {
+	config := c.config
+
+	msg, err := await c.readHandshake(w)
+	if err != nil {
+		return err
+	}
+	var certMsg certificateMsg
+	if err := c.accept(&msg, typeCertificate, &certMsg); err != nil {
+		return err
+	}
+	if len(certMsg.certificates) == 0 {
+		return c.unexpectedMessage(typeCertificate, &msg)
+	}
+	hs.finishedHash.Write(msg.data[:])
+
+	msg, err = await c.readHandshake(w)
+	if err != nil {
+		return err
+	}
+
+	if msg.typ() == typeCertificateStatus {
+		var cs certificateStatusMsg
+		if err := c.accept(&msg, typeCertificateStatus, &cs); err != nil {
+			return err
+		}
+		hs.finishedHash.Write(msg.data[:])
+
+		// RFC4366 on Certificate Status Request:
+		// The server MAY return a "certificate_status" message.
+
+		if !hs.serverHello.ocspStapling {
+			// If a server returns a "CertificateStatus" message, then the
+			// server MUST have included an extension of type "status_request"
+			// with empty "extension_data" in the extended server hello.
+
+			c.sendAlert(alertUnexpectedMessage)
+			return errors.New("tls: received unexpected CertificateStatus message")
+		}
+
+		c.ocspResponse = move cs.response
+
+		msg, err = await c.readHandshake(w)
+		if err != nil {
+			return err
+		}
+	}
+
+	if c.handshakes == 0 {
+		// If this is the first handshake on a connection, process and
+		// (optionally) verify the server's certificates.
+		if err := await c.verifyServerCertificate(w, certMsg.certificates[:]); err != nil {
+			return err
+		}
+	} else {
+		// This is a renegotiation handshake. We require that the
+		// server's identity (i.e. leaf certificate) is unchanged and
+		// thus any previous trust decision is still valid.
+		//
+		// See https://mitls.org/pages/attacks/3SHAKE for the
+		// motivation behind this requirement.
+		if len(c.peerCertificates) == 0 || !bytes.Equal(c.peerCertificates[0].Get().Raw[:], certMsg.certificates[0][:]) {
+			c.sendAlert(alertBadCertificate)
+			return errors.New("tls: server's identity changed during renegotiation")
+		}
+	}
+	serverCert := c.peerCertificates[0]
+
+	keyAgreement := hs.suite.keyAgreement(c.vers)
+
+	if msg.typ() == typeServerKeyExchange {
+		var skx serverKeyExchangeMsg
+		if err := c.accept(&msg, typeServerKeyExchange, &skx); err != nil {
+			return err
+		}
+		hs.finishedHash.Write(msg.data[:])
+
+		err = keyAgreement.processServerKeyExchange(config.Get(), &hs.hello, &hs.serverHello, serverCert.Get(), &skx)
+		if err != nil {
+			c.sendAlert(alertIllegalParameter)
+			return err
+		}
+		if keyAgreement.ecdhe {
+			c.curveID = keyAgreement.curveID
+			c.peerSigAlg = keyAgreement.signatureAlgorithm
+		}
+
+		msg, err = await c.readHandshake(w)
+		if err != nil {
+			return err
+		}
+	}
+
+	var chainToSend ?certHandle = nil
+	certRequested := false
+	certReq := certificateRequestMsg{hasSignatureAlgorithm: c.vers >= VersionTLS12}
+	if msg.typ() == typeCertificateRequest {
+		if err := c.accept(&msg, typeCertificateRequest, &certReq); err != nil {
+			return err
+		}
+		hs.finishedHash.Write(msg.data[:])
+		certRequested = true
+
+		cri := certificateRequestInfoFromMsg(hs.ctx, c.vers, &certReq)
+		cri.allowSHA1 = config.Get().testing.allowSHA1
+		chain, cerr := c.getClientCertificate(&cri)
+		if cerr != nil {
+			c.sendAlert(alertInternalError)
+			return cerr
+		}
+		chainToSend = move chain
+
+		msg, err = await c.readHandshake(w)
+		if err != nil {
+			return err
+		}
+	}
+
+	if chainToSend != nil {
+		c.localCertificate = cloneByteVecs(chainToSend.get().Certificate[:])
+	}
+
+	var shd serverHelloDoneMsg
+	if err := c.accept(&msg, typeServerHelloDone, &shd); err != nil {
+		return err
+	}
+	hs.finishedHash.Write(msg.data[:])
+
+	// If the server requested a certificate then we have to send a
+	// Certificate message, even if it's empty because we don't have a
+	// certificate to send.
+	if certRequested {
+		var certMsg certificateMsg
+		if chainToSend != nil {
+			certMsg.certificates = cloneByteVecs(chainToSend.get().Certificate[:])
+		}
+		if err := c.writeHandshake(&certMsg, &hs.finishedHash); err != nil {
+			return err
+		}
+	}
+
+	preMasterSecret, ckx, err := keyAgreement.generateClientKeyExchange(config.Get(), &hs.hello, serverCert.Get())
+	if err != nil {
+		c.sendAlert(alertInternalError)
+		return err
+	}
+	if err := c.writeHandshake(&ckx, &hs.finishedHash); err != nil {
+		return err
+	}
+
+	if hs.serverHello.extendedMasterSecret {
+		c.extMasterSecret = true
+		transcript := hs.finishedHash.Sum()
+		hs.masterSecret = extMasterFromPreMasterSecret(c.vers, hs.suite, preMasterSecret[:], transcript[:])
+	} else {
+		hs.masterSecret = masterFromPreMasterSecret(c.vers, hs.suite, preMasterSecret[:],
+			hs.hello.random[:], hs.serverHello.random[:])
+	}
+	if err := config.Get().writeKeyLog(keyLogLabelTLS12, hs.hello.random[:], hs.masterSecret[:]); err != nil {
+		c.sendAlert(alertInternalError)
+		return errors.New("tls: failed to write to key log: " + err.Error())
+	}
+
+	if chainToSend != nil && len(chainToSend.get().Certificate) > 0 {
+		var certVerify certificateVerifyMsg
+
+		chain := chainToSend.get()
+		key := newSigner(chain.PrivateKey)
+		if key == nil {
+			c.sendAlert(alertInternalError)
+			return errors.New("tls: client certificate private key does not implement crypto.Signer")
+		}
+		random := config.Get().random()
+
+		if c.vers >= VersionTLS12 {
+			signatureAlgorithm, serr := selectSignatureScheme(c.vers, chain, certReq.supportedSignatureAlgorithms[:], config.Get().testing.allowSHA1)
+			if serr != nil {
+				c.sendAlert(alertHandshakeFailure)
+				return serr
+			}
+			sigType, sigHash, terr := typeAndHashFromSignatureScheme(signatureAlgorithm)
+			if terr != nil {
+				return c.sendAlert(alertInternalError)
+			}
+			certVerify.hasSignatureAlgorithm = true
+			certVerify.signatureAlgorithm = signatureAlgorithm
+			signed := mem.Take(&hs.finishedHash.buffer)
+			if signed == nil {
+				c.sendAlert(alertInternalError)
+				return errors.New("tls: internal error: did not keep handshake transcript for TLS 1.2")
+			}
+			sig, sigErr := key.signHandshake(&random, sigType, sigHash, signed[:])
+			if sigErr != nil {
+				c.sendAlert(alertInternalError)
+				return sigErr
+			}
+			certVerify.signature = move sig
+		} else {
+			sigType, sigHash, terr := legacyTypeAndHashFromPublicKey(*key.public())
+			if terr != nil {
+				c.sendAlert(alertIllegalParameter)
+				return terr
+			}
+			signed := hs.finishedHash.hashForClientCertificate(sigType)
+			opts := sigHash
+			sig, sigErr := key.sign(&random, signed[:], &opts)
+			if sigErr != nil {
+				c.sendAlert(alertInternalError)
+				return sigErr
+			}
+			certVerify.signature = move sig
+		}
+
+		if err := c.writeHandshake(&certVerify, &hs.finishedHash); err != nil {
+			return err
+		}
+	}
+
+	hs.finishedHash.discardHandshakeBuffer()
+
+	return nil
+}
+
+func (hs *const clientHandshakeState) establishKeys(c *engine) {
+	k := keysFromMasterSecret(c.vers, hs.suite, hs.masterSecret[:], hs.hello.random[:], hs.serverHello.random[:], hs.suite.macLen, hs.suite.keyLen, hs.suite.ivLen)
+	c.in.prepareCipherSpec(c.vers, hs.suite.newCipher(k.serverKey[:], k.serverIV[:]), hs.suite.newMAC(k.serverMAC[:]))
+	c.out.prepareCipherSpec(c.vers, hs.suite.newCipher(k.clientKey[:], k.clientIV[:]), hs.suite.newMAC(k.clientMAC[:]))
+	k.wipe()
+}
+
+func (hs *clientHandshakeState) processServerHello(c *engine) (bool, error) {
+	c.cipherSuite = hs.suite.id
+
+	if hs.serverHello.compressionMethod != compressionNone {
+		c.sendAlert(alertIllegalParameter)
+		return false, errors.New("tls: server selected unsupported compression format")
+	}
+
+	supportsPointFormat := false
+	offeredNonCompressedFormat := false
+	for _, format := range hs.serverHello.supportedPoints {
+		if format == pointFormatUncompressed {
+			supportsPointFormat = true
+		} else {
+			offeredNonCompressedFormat = true
+		}
+	}
+	if !supportsPointFormat && offeredNonCompressedFormat {
+		return false, errors.New("tls: server offered only incompatible point formats")
+	}
+
+	if c.handshakes == 0 && hs.serverHello.secureRenegotiationSupported {
+		c.secureRenegotiation = true
+		if len(hs.serverHello.secureRenegotiation) != 0 {
+			c.sendAlert(alertHandshakeFailure)
+			return false, errors.New("tls: initial handshake had non-empty renegotiation extension")
+		}
+	}
+
+	if c.handshakes > 0 && c.secureRenegotiation {
+		var expectedSecureRenegotiation [24]byte
+		copy(expectedSecureRenegotiation[:], c.clientFinished[:])
+		copy(expectedSecureRenegotiation[12:], c.serverFinished[:])
+		if !bytes.Equal(hs.serverHello.secureRenegotiation[:], expectedSecureRenegotiation[:]) {
+			c.sendAlert(alertHandshakeFailure)
+			return false, errors.New("tls: incorrect renegotiation extension contents")
+		}
+	}
+
+	if err := checkALPN(hs.hello.alpnProtocols[:], hs.serverHello.alpnProtocol); err != nil {
+		c.sendAlert(alertUnsupportedExtension)
+		return false, err
+	}
+	c.clientProtocol = hs.serverHello.alpnProtocol
+
+	c.scts = cloneByteVecs(hs.serverHello.scts[:])
+
+	// If the server responded with the same sessionId then it means the
+	// sessionTicket is being used to resume a TLS session.
+	sessionRef := hs.session
+	if sessionRef == nil || !bytes.Equal(hs.serverHello.sessionId[:], hs.hello.sessionId[:]) {
+		return false, nil
+	}
+	session := sessionRef.Get()
+
+	if session.version != c.vers {
+		c.sendAlert(alertHandshakeFailure)
+		return false, errors.New("tls: server resumed a session with a different version")
+	}
+
+	if session.cipherSuite != hs.suite.id {
+		c.sendAlert(alertHandshakeFailure)
+		return false, errors.New("tls: server resumed a session with a different cipher suite")
+	}
+
+	// RFC 7627, Section 5.3
+	if session.extMasterSecret != hs.serverHello.extendedMasterSecret {
+		c.sendAlert(alertHandshakeFailure)
+		return false, errors.New("tls: server resumed a session with a different EMS extension")
+	}
+
+	// Restore master secret and certificates from previous state
+	hs.masterSecret = cloneBytes(session.secret[:])
+	c.extMasterSecret = session.extMasterSecret
+	c.restorePeer(session)
+	// Let the ServerHello SCTs override the session SCTs from the original
+	// connection, if any are provided.
+	if len(c.scts) == 0 && len(session.scts) != 0 {
+		c.scts = cloneByteVecs(session.scts[:])
+	}
+	c.curveID = session.curveID
+
+	return true, nil
+}
+
+// restorePeer takes what is known of the peer from a session that is resumed.
+func (c *engine) restorePeer(session *const SessionState) {
+	c.peerCertificates = slices.Clone(session.peerCertificates[:])
+	c.verifiedChains = cloneChains(session.verifiedChains[:])
+	c.ocspResponse = cloneBytes(session.ocspResponse[:])
+}
+
+// checkALPN ensure that the server's choice of ALPN protocol is compatible with
+// the protocols that we advertised in the ClientHello.
+func checkALPN(clientProtos []const string, serverProto string) error {
+	if serverProto == "" {
+		return nil
+	}
+	if len(clientProtos) == 0 {
+		return errors.New("tls: server advertised unrequested ALPN extension")
+	}
+	for _, proto := range clientProtos {
+		if proto == serverProto {
+			return nil
+		}
+	}
+	return errors.New("tls: server selected unadvertised ALPN protocol")
+}
+
+// readFinished returns the verify_data of the server.
+async func (hs *clientHandshakeState) readFinished(c *engine, w shared.Var[wire]) (Vec[byte], error) {
+	if err := await c.readChangeCipherSpec(w); err != nil {
+		return _, err
+	}
+
+	// finishedMsg is included in the transcript, but not until after we
+	// check the client version, since the state before this message was
+	// sent is used during verification.
+	msg, err := await c.readHandshake(w)
+	if err != nil {
+		return _, err
+	}
+	var serverFinished finishedMsg
+	if err := c.accept(&msg, typeFinished, &serverFinished); err != nil {
+		return _, err
+	}
+
+	verify := hs.finishedHash.serverSum(hs.masterSecret[:])
+	if len(verify) != len(serverFinished.verifyData) ||
+		subtle.ConstantTimeCompare(verify[:], serverFinished.verifyData[:]) != 1 {
+		c.sendAlert(alertHandshakeFailure)
+		return _, errors.New("tls: server's Finished message was incorrect")
+	}
+
+	hs.finishedHash.Write(msg.data[:])
+	return verify, nil
+}
+
+async func (hs *clientHandshakeState) readSessionTicket(c *engine, w shared.Var[wire]) error {
+	if !hs.serverHello.ticketSupported {
+		return nil
+	}
+
+	if !hs.hello.ticketSupported {
+		c.sendAlert(alertIllegalParameter)
+		return errors.New("tls: server sent unrequested session ticket")
+	}
+
+	msg, err := await c.readHandshake(w)
+	if err != nil {
+		return err
+	}
+	var sessionTicketMsg newSessionTicketMsg
+	if err := c.accept(&msg, typeNewSessionTicket, &sessionTicketMsg); err != nil {
+		return err
+	}
+	hs.finishedHash.Write(msg.data[:])
+
+	hs.ticket = move sessionTicketMsg.ticket
+	return nil
+}
+
+func (hs *clientHandshakeState) saveSessionTicket(c *engine) {
+	if len(hs.ticket) == 0 {
+		return
+	}
+
+	cacheKey := c.clientSessionCacheKey()
+	if cacheKey == "" {
+		return
+	}
+
+	session := c.sessionState()
+	session.secret = cloneBytes(hs.masterSecret[:])
+	session.ticket = mem.Take(&hs.ticket)
+
+	c.putSession(cacheKey, ClientSessionState{session: sync.NewRef(move session)})
+}
+
+func (hs *clientHandshakeState) sendFinished(c *engine) error {
+	if err := c.writeChangeCipherRecord(); err != nil {
+		return err
+	}
+
+	finished := finishedMsg{verifyData: hs.finishedHash.clientSum(hs.masterSecret[:])}
+	if err := c.writeHandshake(&finished, &hs.finishedHash); err != nil {
+		return err
+	}
+	copy(c.clientFinished[:], finished.verifyData[:])
+	return nil
+}
+
+// maxRSAKeySize is the maximum RSA key size in bits that we are willing
+// to verify the signatures of during a TLS handshake.
+const maxRSAKeySize = 8192
+
+// parsePeerCertificates parses the certificates of the peer ("server" or
+// "client").
+func (c *engine) parsePeerCertificates(certificates []const Vec[byte], peer string) (Vec[sync.Ref[x509.Certificate]], error) {
+	certs := make(Vec[sync.Ref[x509.Certificate]], 0, len(certificates))
+	for _, asn1Data := range certificates {
+		cert, err := parseCertificateRef(asn1Data[:])
+		if err != nil {
+			c.sendAlert(alertDecodeError)
+			if peer == "client" {
+				return _, errors.New("tls: failed to parse client certificate: " + err.Error())
+			}
+			return _, errors.New("tls: failed to parse certificate from server: " + err.Error())
+		}
+		c509 := cert.Get()
+		if c509.PublicKey != nil {
+			if k := c509.PublicKey.(?*const rsa.PublicKey); k != nil && k.N.BitLen() > maxRSAKeySize {
+				c.sendAlert(alertBadCertificate)
+				return _, fmt.Errorf("tls: %s sent certificate containing RSA key larger than %d bits", peer, maxRSAKeySize)
+			}
+		}
+		certs = append(certs, cert)
+	}
+	return certs, nil
+}
+
+// verifyServerCertificate parses and verifies the provided chain, setting
+// c.verifiedChains and c.peerCertificates or sending the appropriate alert.
+async func (c *engine) verifyServerCertificate(w shared.Var[wire], certificates []const Vec[byte]) error {
+	configRef := c.config
+	config := configRef.Get()
+	certs, err := c.parsePeerCertificates(certificates, "server")
+	if err != nil {
+		return err
+	}
+	if len(certs) == 0 {
+		return c.sendAlert(alertInternalError)
+	}
+
+	if !config.InsecureSkipVerify {
+		intermediates := x509.NewCertPool()
+		for i := 1; i < len(certs); i++ {
+			intermediates.AddCertRef(certs[i])
+		}
+		opts := x509.VerifyOptions{
+			Roots:         config.RootCAs,
+			CurrentTime:   config.time(),
+			DNSName:       config.ServerName,
+			Intermediates: sync.NewRef(move intermediates),
+		}
+		chains, verr := await verifyChains(w, certs[0], move opts)
+		if verr != nil {
+			c.sendAlert(alertBadCertificate)
+			return Box(CertificateVerificationError{UnverifiedCertificates: move certs, Err: verr})
+		}
+		c.verifiedChains = move chains
+	}
+
+	supported := false
+	leaf := certs[0].Get()
+	if leaf.PublicKey != nil {
+		switch leaf.PublicKey.(type) {
+		case *const rsa.PublicKey, *const ecdsa.PublicKey, *const ed25519.PublicKey:
+			supported = true
+		case *const mldsa.PublicKey:
+			if c.vers < VersionTLS13 {
+				c.sendAlert(alertIllegalParameter)
+				return errors.New("tls: server's certificate uses ML-DSA, which requires TLS 1.3")
+			}
+			supported = true
+		}
+	}
+	if !supported {
+		c.sendAlert(alertUnsupportedCertificate)
+		return errors.New("tls: server's certificate contains an unsupported type of public key")
+	}
+
+	c.peerCertificates = move certs
+
+	if f := config.verifyPeerCertificate(); f != nil {
+		if err := (*f)(certificates, c.verifiedChains[:]); err != nil {
+			c.sendAlert(alertBadCertificate)
+			return err
+		}
+	}
+
+	return c.callVerifyConnection()
+}
+
+// certificateRequestInfoFromMsg generates a CertificateRequestInfo from a TLS
+// <= 1.2 CertificateRequest, making an effort to fill in missing information.
+func certificateRequestInfoFromMsg(ctx context.Context, vers uint16, certReq *const certificateRequestMsg) CertificateRequestInfo {
+	cri := CertificateRequestInfo{
+		AcceptableCAs: cloneByteVecs(certReq.certificateAuthorities[:]),
+		Version:       vers,
+		ctx:           ctx,
+	}
+
+	rsaAvail := false
+	ecAvail := false
+	for _, certType := range certReq.certificateTypes {
+		switch certType {
+		case certTypeRSASign:
+			rsaAvail = true
+		case certTypeECDSASign:
+			ecAvail = true
+		}
+	}
+
+	if !certReq.hasSignatureAlgorithm {
+		// Prior to TLS 1.2, signature schemes did not exist. In this case we
+		// make up a list based on the acceptable certificate types, to help
+		// GetClientCertificate and SupportsCertificate select the right certificate.
+		// The hash part of the SignatureScheme is a lie here, because
+		// TLS 1.0 and 1.1 always use MD5+SHA1 for RSA and SHA1 for ECDSA.
+		if ecAvail {
+			cri.SignatureSchemes = append(cri.SignatureSchemes, ECDSAWithP256AndSHA256, ECDSAWithP384AndSHA384, ECDSAWithP521AndSHA512)
+		}
+		if rsaAvail {
+			cri.SignatureSchemes = append(cri.SignatureSchemes, PKCS1WithSHA256, PKCS1WithSHA384, PKCS1WithSHA512, PKCS1WithSHA1)
+		}
+		return cri
+	}
+
+	// Filter the signature schemes based on the certificate types.
+	// See RFC 5246, Section 7.4.4 (where it calls this "somewhat complicated").
+	for _, sigScheme := range certReq.supportedSignatureAlgorithms {
+		sigType, _, err := typeAndHashFromSignatureScheme(sigScheme)
+		if err != nil {
+			continue
+		}
+		switch sigType {
+		case signatureECDSA, signatureEd25519:
+			if ecAvail {
+				cri.SignatureSchemes = append(cri.SignatureSchemes, sigScheme)
+			}
+		case signatureRSAPSS, signaturePKCS1v15:
+			if rsaAvail {
+				cri.SignatureSchemes = append(cri.SignatureSchemes, sigScheme)
+			}
+		}
+	}
+
+	return cri
+}
+
+// getClientCertificate returns the certificate to send, or one that has no
+// certificates in it.
+func (c *const engine) getClientCertificate(cri *const CertificateRequestInfo) (certHandle, error) {
+	config := c.config.Get()
+	if f := config.getClientCertificate(); f != nil {
+		cert, err := (*f)(cri)
+		if err != nil {
+			return _, err
+		}
+		return certHandle{own: cert}, nil
+	}
+
+	for i := range config.Certificates {
+		if err := cri.SupportsCertificate(&config.Certificates[i]); err != nil {
+			continue
+		}
+		return certHandle{config: c.config, index: i}, nil
+	}
+
+	// No acceptable certificate found. Don't send a certificate.
+	return certHandle{own: sync.NewRef(Certificate{})}, nil
+}
+
+// clientSessionCacheKey returns a key used to cache sessionTickets that could
+// be used to resume previously negotiated TLS sessions with a server.
+func (c *const engine) clientSessionCacheKey() string {
+	if name := c.config.Get().ServerName; len(name) > 0 {
+		return name
+	}
+	return c.remoteAddr
+}
+
+// hostnameInSNI converts name into an appropriate hostname for SNI.
+// Literal IP addresses and absolute FQDNs are not permitted as SNI values.
+// See RFC 6066, Section 3.
+func hostnameInSNI(name0 string) string {
+	name := name0
+	host := name
+	if len(host) > 0 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = host[1 : len(host)-1]
+	}
+	if i := strings.LastIndex(host, "%"); i > 0 {
+		host = host[:i]
+	}
+	if net.ParseIP(host).Len() != 0 {
+		return ""
+	}
+	for len(name) > 0 && name[len(name)-1] == '.' {
+		name = name[:len(name)-1]
+	}
+	return name
+}
+
+func computeAndUpdatePSK(m *clientHelloMsg, binderKey []const byte, transcript *Box[hash.Hash], suite cipherSuiteTLS13) error {
+	helloBytes, err := m.marshalWithoutBinders()
+	if err != nil {
+		return err
+	}
+	transcript.Write(helloBytes[:])
+	return m.updateBinders(Vec[Vec[byte]]{suite.finishedHash(binderKey, transcript)})
+}

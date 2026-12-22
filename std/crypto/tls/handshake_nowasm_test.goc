@@ -1,0 +1,263 @@
+//goc:build !wasm
+
+package tls
+
+import (
+	"bytes"
+	"crypto/internal/detrand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	mathrand "math/rand/v2"
+	"mem"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"thread"
+	"time"
+)
+
+// TLS reference tests run a connection against a reference implementation
+// (OpenSSL) of TLS and record the bytes of the resulting connection. The code,
+// during a test, is configured with deterministic randomness and so the
+// reference test can be reproduced exactly in the future.
+//
+// The recordings in the testdata directory are Go's, made with Go's client and
+// server: this package has to send the same bytes. (goc: they cannot be
+// updated here.)
+
+// testRandom is the deterministic source of a reference test: Go's
+// cryptotest.SetGlobalRandom.
+type testRandom struct{ s Box[mathrand.ChaCha8] }
+
+func (r *testRandom) Read(p []byte) (int, error) { return r.s.Read(p) }
+
+func setGlobalRandom(seed uint64) {
+	var s [32]byte
+	for i := range 8 {
+		s[i] = byte(seed >> (8 * uint(i)))
+	}
+	detrand.Set(Box(testRandom{s: mathrand.NewChaCha8(s)}))
+}
+
+// runReferenceTest runs a reference test: with the deterministic random
+// source, and the cipher suite preferences of a machine without AES
+// instructions, as in the recordings.
+func runReferenceTest(t *testing.T, name string, run func(t *testing.T)) {
+	t.Run(name, func(t *testing.T) {
+		setGlobalRandom(0)
+		ignoreAESHardware.Store(true)
+		run(t)
+		ignoreAESHardware.Store(false)
+		detrand.Clear()
+	})
+}
+
+func parseTestData(data string) (Vec[Vec[byte]], error) {
+	var flows Vec[Vec[byte]]
+	currentFlow := Vec[byte]{}
+	for _, line := range strings.Split(data, "\n") {
+		if line == "" {
+			continue
+		}
+		// If the line starts with ">>> " then it marks the beginning
+		// of a new flow.
+		if strings.HasPrefix(line, ">>> ") {
+			if len(currentFlow) > 0 || len(flows) > 0 {
+				flows = append(flows, mem.Take(&currentFlow))
+			}
+			continue
+		}
+
+		// Otherwise the line is a line of hex dump that looks like:
+		// 00000170  fc f5 06 bf (...)  |.....X{&?......!|
+		// (Some bytes have been omitted from the middle section.)
+		_, after, ok := strings.Cut(line, " ")
+		if !ok {
+			return _, errors.New("invalid test data")
+		}
+		before, _, ok2 := strings.Cut(after, "|")
+		if !ok2 {
+			return _, errors.New("invalid test data")
+		}
+		for _, hexByte := range strings.Fields(before) {
+			val, err := strconv.ParseUint(hexByte, 16, 8)
+			if err != nil {
+				return _, errors.New("invalid hex byte in test data: " + err.Error())
+			}
+			currentFlow = append(currentFlow, byte(val))
+		}
+	}
+	if len(currentFlow) > 0 {
+		flows = append(flows, move currentFlow)
+	}
+	return flows, nil
+}
+
+func loadTestData(name string) Vec[Vec[byte]] {
+	data, err := os.ReadFile("testdata/" + name)
+	if err != nil {
+		panic("failed to load data: " + err.Error())
+	}
+	flows, err := parseTestData(string(data[:]))
+	if err != nil {
+		panic(err.Error())
+	}
+	return flows
+}
+
+// replayFlows plays the peer of a recorded connection on conn: it checks what
+// arrives against the recording and answers with the recorded bytes. It
+// returns nil when everything was as recorded, up to the end of the
+// connection.
+func replayFlows(conn *net.Conn, flows []const Vec[byte], reading0 bool) error {
+	reading := reading0 // the side under test reads next
+	for i := range flows {
+		conn.SetDeadline(time.Now().Add(20 * time.Second))
+		if reading {
+			if _, err := conn.Write(flows[i][:]); err != nil {
+				return fmt.Errorf("flow %d: the connection does not take the recorded bytes: %v", i+1, err)
+			}
+		} else {
+			got := make(Vec[byte], len(flows[i]))
+			n := 0
+			for n < len(got) {
+				m, err := conn.Read(got[n:])
+				n += m
+				if !bytes.HasPrefix(flows[i][:], got[:n]) {
+					return fmt.Errorf("flow %d: write mismatch: expected %s, got %s", i+1, hex.EncodeToString(flows[i][:]), hex.EncodeToString(got[:n]))
+				}
+				if err != nil {
+					return fmt.Errorf("flow %d: closed with unfinished flows, after %d of %d bytes: %v", i+1, n, len(got), err)
+				}
+			}
+		}
+		reading = !reading
+	}
+	var more [512]byte
+	n, err := conn.Read(more[:])
+	if n > 0 {
+		return fmt.Errorf("unexpected bytes after the last flow: %s", hex.EncodeToString(more[:n]))
+	}
+	if err != io.EOF && err != nil && strings.Contains(err.Error(), "timeout") {
+		return fmt.Errorf("the connection was not closed: %v", err)
+	}
+	return nil
+}
+
+// replay runs f with a connection whose other end replays a recording.
+// reading says that the peer sends first (a server is under test).
+func replay(t *testing.T, name string, reading bool, f func(t *testing.T, move conn net.Conn)) {
+	flows := loadTestData(name)
+	l, remote := net.Pipe()
+	var local ?net.Conn = move l
+	var err error
+	thread.Both(func() {
+		err = replayFlows(&remote, flows[:], reading)
+		remote.Close()
+	}, func() {
+		f(t, taken(&local))
+	})
+	if err != nil {
+		t.Errorf("%s: %v", name, err)
+	}
+}
+
+// taken moves a connection out of a variable that a closure captured.
+func taken(c *?net.Conn) net.Conn {
+	x := mem.Take(c)
+	if x == nil {
+		panic("connection was taken before")
+	}
+	return move x
+}
+
+func testTime() time.Time { return time.Unix(1476984729, 0) }
+
+func testConfigServer() Config {
+	return Config{
+		Time: Box(testTime),
+		Certificates: Vec[Certificate]{testECDSAP256Cert(), testRSA2048Cert(), testEd25519Cert(), testSNICert(),
+			testMLDSA44Cert(), testMLDSA65Cert(), testMLDSA87Cert()},
+		ClientCAs: testClientRootCertPool(),
+	}
+}
+
+func testConfigClient() Config {
+	return Config{
+		Time: Box(testTime),
+		Certificates: Vec[Certificate]{testClientECDSAP256Cert(), testClientRSA2048Cert(), testClientEd25519Cert(),
+			testClientMLDSA44Cert(), testClientMLDSA65Cert(), testClientMLDSA87Cert()},
+		RootCAs:    testRootCertPool(),
+		ServerName: "test.golang.example",
+	}
+}
+
+// localPipe returns the two ends of a connection.
+func localPipe() (net.Conn, net.Conn) { return net.Pipe() }
+
+func testClient(move conn net.Conn, move config Config) Conn {
+	return Client(move conn, sync.NewRef(move config))
+}
+
+func testServer(move conn net.Conn, move config Config) Conn {
+	return Server(move conn, sync.NewRef(move config))
+}
+
+// testHandshake connects a client and a server with the two configurations:
+// it returns the states of both and the errors of either.
+func testHandshake(t *testing.T, move clientConfig Config, move serverConfig Config) (serverState, clientState ConnectionState, err error) {
+	return testHandshakeRef(t, sync.NewRef(move clientConfig), sync.NewRef(move serverConfig))
+}
+
+func testHandshakeRef(t *testing.T, clientConfig, serverConfig sync.Ref[Config]) (serverState, clientState ConnectionState, err error) {
+	const sentinel = "SENTINEL\n"
+	a, b := localPipe()
+	var c ?net.Conn = move a
+	var s ?net.Conn = move b
+	var cerr, serr error
+	problem := ""
+	thread.Both(func() {
+		cli := Client(taken(&c), clientConfig)
+		cerr = cli.Handshake()
+		if cerr != nil {
+			cerr = fmt.Errorf("client: %v", cerr)
+			cli.Close()
+			return
+		}
+		clientState = cli.ConnectionState()
+		buf, rerr := io.ReadAll(&cli)
+		if rerr != nil {
+			problem = "failed to call cli.Read: " + rerr.Error()
+		} else if got := string(buf[:]); got != sentinel {
+			problem = fmt.Sprintf("read %q from TLS connection, but expected %q", got, sentinel)
+		}
+		// We discard the error because after ReadAll returns the server must
+		// have already closed the connection. Sending data (the closeNotify
+		// alert) can cause a reset, that will make Close return an error.
+		cli.Close()
+	}, func() {
+		server := Server(taken(&s), serverConfig)
+		serr = server.Handshake()
+		if serr != nil {
+			serr = fmt.Errorf("server: %v", serr)
+			server.NetConn().Close()
+			return
+		}
+		serverState = server.ConnectionState()
+		if _, werr := io.WriteString(&server, sentinel); werr != nil {
+			t.Errorf("failed to call server.Write: %v", werr)
+		}
+		if werr := server.Close(); werr != nil {
+			t.Errorf("failed to call server.Close: %v", werr)
+		}
+	})
+	if problem != "" {
+		t.Errorf("%s", problem)
+	}
+	return move serverState, move clientState, errors.Join(serr, cerr)
+}

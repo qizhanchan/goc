@@ -1,0 +1,384 @@
+package tls
+
+import (
+	"crypto"
+	"crypto/ecdh"
+	"crypto/md5"
+	"crypto/rsa"
+	"crypto/sha1"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"mem"
+	"slices"
+)
+
+var errClientKeyExchange = errors.New("tls: invalid ClientKeyExchange message")
+var errServerKeyExchange = errors.New("tls: invalid ServerKeyExchange message")
+
+// A keyAgreement implements the client and server side of a TLS 1.0–1.2 key
+// agreement protocol by generating and processing key exchange messages.
+//
+// If ecdhe is set it is one where the server generates an ephemeral EC
+// public/private key pair and signs it. The pre-master secret is then
+// calculated using ECDH. The signature may be ECDSA, Ed25519 or RSA.
+//
+// Otherwise it is the standard TLS key agreement where the client encrypts the
+// pre-master secret to the server's public key.
+type keyAgreement struct {
+	ecdhe   bool
+	version uint16
+	isRSA   bool
+
+	// ckx and preMasterSecret are generated in processServerKeyExchange
+	// and returned in generateClientKeyExchange.
+	ckx             ?clientKeyExchangeMsg
+	preMasterSecret Vec[byte]
+
+	// curveID, signatureAlgorithm, and key are set by processServerKeyExchange
+	// and generateServerKeyExchange.
+	curveID            CurveID
+	signatureAlgorithm SignatureScheme
+	key                ?ecdh.PrivateKey
+}
+
+func (s cipherSuite) keyAgreement(version uint16) keyAgreement {
+	return keyAgreement{ecdhe: s.ka == kaECDHE, version: version, isRSA: s.flags&suiteECSign == 0}
+}
+
+// sha1Hash calculates a SHA1 hash over the given byte slices.
+func sha1Hash(a, b, c []const byte) Vec[byte] {
+	hsha1 := sha1.New()
+	hsha1.Write(a)
+	hsha1.Write(b)
+	hsha1.Write(c)
+	return hsha1.Sum(Vec[byte]{})
+}
+
+// md5SHA1Hash implements TLS 1.0's hybrid hash function which consists of the
+// concatenation of an MD5 and SHA1 hash.
+func md5SHA1Hash(a, b, c []const byte) Vec[byte] {
+	hmd5 := md5.New()
+	hmd5.Write(a)
+	hmd5.Write(b)
+	hmd5.Write(c)
+	s := sha1Hash(a, b, c)
+	return append(hmd5.Sum(Vec[byte]{}), s[:]...)
+}
+
+// hashForServerKeyExchange hashes the given slices and returns their digest
+// using a hash based on the sigType. It can only be used for TLS 1.0 and 1.1.
+func hashForServerKeyExchange(sigType uint8, a, b, c []const byte) Vec[byte] {
+	if sigType == signatureECDSA {
+		return sha1Hash(a, b, c)
+	}
+	return md5SHA1Hash(a, b, c)
+}
+
+// generateServerKeyExchange returns nil if the key agreement protocol doesn't
+// use a ServerKeyExchange message.
+func (ka *keyAgreement) generateServerKeyExchange(config *const Config, cert *const Certificate, clientHello *const clientHelloMsg, hello *const serverHelloMsg) (?serverKeyExchangeMsg, error) {
+	if !ka.ecdhe {
+		return nil, nil
+	}
+	for _, c := range clientHello.supportedCurves {
+		if config.supportsCurve(ka.version, c) {
+			ka.curveID = c
+			break
+		}
+	}
+
+	if ka.curveID == 0 {
+		return nil, errors.New("tls: no supported elliptic curves offered")
+	}
+	if curveForCurveID(ka.curveID) == nil {
+		return nil, errors.New("tls: internal error: supportsCurve accepted unimplemented curve")
+	}
+
+	key, err := generateECDHEKey(ka.curveID)
+	if err != nil {
+		return nil, err
+	}
+
+	// See RFC 4492, Section 5.4.
+	ecdhePublic := key.PublicKey().Bytes()
+	ka.key = move key
+	serverECDHEParams := make(Vec[byte], 0, 1+2+1+len(ecdhePublic))
+	serverECDHEParams = append(serverECDHEParams, 3) // named curve
+	serverECDHEParams = append(serverECDHEParams, byte(ka.curveID>>8), byte(ka.curveID))
+	serverECDHEParams = append(serverECDHEParams, byte(len(ecdhePublic)))
+	serverECDHEParams = append(serverECDHEParams, ecdhePublic...)
+
+	priv := newSigner(cert.PrivateKey)
+	if priv == nil {
+		return nil, errors.New("tls: certificate private key does not implement crypto.Signer")
+	}
+
+	random := config.random()
+	var sig Vec[byte]
+	if ka.version >= VersionTLS12 {
+		alg, aerr := selectSignatureScheme(ka.version, cert, clientHello.supportedSignatureAlgorithms[:], config.testing.allowSHA1)
+		if aerr != nil {
+			return nil, aerr
+		}
+		ka.signatureAlgorithm = alg
+		sigType, sigHash, terr := typeAndHashFromSignatureScheme(ka.signatureAlgorithm)
+		if terr != nil {
+			return nil, terr
+		}
+		signed := concat(clientHello.random[:], hello.random[:])
+		signed = append(signed, serverECDHEParams...)
+		if (sigType == signaturePKCS1v15 || sigType == signatureRSAPSS) != ka.isRSA {
+			return nil, errors.New("tls: certificate cannot be used with the selected cipher suite")
+		}
+		s, serr := priv.signHandshake(&random, sigType, sigHash, signed[:])
+		if serr != nil {
+			return nil, errors.New("tls: failed to sign ECDHE parameters: " + serr.Error())
+		}
+		sig = move s
+	} else {
+		sigType, sigHash, terr := legacyTypeAndHashFromPublicKey(*priv.public())
+		if terr != nil {
+			return nil, terr
+		}
+		signed := hashForServerKeyExchange(sigType, clientHello.random[:], hello.random[:], serverECDHEParams[:])
+		if (sigType == signaturePKCS1v15) != ka.isRSA {
+			return nil, errors.New("tls: certificate cannot be used with the selected cipher suite")
+		}
+		opts := sigHash
+		s, serr := priv.sign(&random, signed[:], &opts)
+		if serr != nil {
+			return nil, errors.New("tls: failed to sign ECDHE parameters: " + serr.Error())
+		}
+		sig = move s
+	}
+
+	var skx serverKeyExchangeMsg
+	skx.key = move serverECDHEParams
+	if ka.version >= VersionTLS12 {
+		skx.key = append(skx.key, byte(ka.signatureAlgorithm>>8), byte(ka.signatureAlgorithm))
+	}
+	skx.key = append(skx.key, byte(len(sig)>>8), byte(len(sig)))
+	skx.key = append(skx.key, sig...)
+
+	return skx, nil
+}
+
+func (ka *keyAgreement) processClientKeyExchange(config *const Config, cert *const Certificate, ckx *const clientKeyExchangeMsg) (Vec[byte], error) {
+	if !ka.ecdhe {
+		return processRSAClientKeyExchange(config, cert, ckx)
+	}
+	if len(ckx.ciphertext) == 0 || int(ckx.ciphertext[0]) != len(ckx.ciphertext)-1 {
+		return _, errClientKeyExchange
+	}
+
+	key := mem.Take(&ka.key)
+	if key == nil {
+		return _, errClientKeyExchange
+	}
+	peerKey, err := key.Curve().NewPublicKey(ckx.ciphertext[1:])
+	if err != nil {
+		return _, errClientKeyExchange
+	}
+	preMasterSecret, err2 := key.ECDH(&peerKey)
+	if err2 != nil {
+		return _, errClientKeyExchange
+	}
+
+	return preMasterSecret, nil
+}
+
+func processRSAClientKeyExchange(config *const Config, cert *const Certificate, ckx *const clientKeyExchangeMsg) (Vec[byte], error) {
+	if len(ckx.ciphertext) < 2 {
+		return _, errClientKeyExchange
+	}
+	ciphertextLen := int(ckx.ciphertext[0])<<8 | int(ckx.ciphertext[1])
+	if ciphertextLen != len(ckx.ciphertext)-2 {
+		return _, errClientKeyExchange
+	}
+	ciphertext := ckx.ciphertext[2:]
+
+	if cert.PrivateKey == nil {
+		return _, errors.New("tls: certificate private key does not implement crypto.Decrypter")
+	}
+	priv := cert.PrivateKey.Get().(?*const crypto.Decrypter)
+	if priv == nil {
+		return _, errors.New("tls: certificate private key does not implement crypto.Decrypter")
+	}
+	// Perform constant time RSA PKCS #1 v1.5 decryption
+	random := config.random()
+	opts := rsa.PKCS1v15DecryptOptions{SessionKeyLen: 48}
+	// We don't check the version number in the premaster secret. For one,
+	// by checking it, we would leak information about the validity of the
+	// encrypted pre-master secret. Secondly, it provides only a small
+	// benefit against a downgrade attack and some implementations send the
+	// wrong version anyway. See the discussion at the end of section
+	// 7.4.7.1 of RFC 4346.
+	return priv.Decrypt(&random, ciphertext, &opts)
+}
+
+func (ka *keyAgreement) processServerKeyExchange(config *const Config, clientHello *const clientHelloMsg, serverHello *const serverHelloMsg, cert *const x509.Certificate, skx *const serverKeyExchangeMsg) error {
+	if !ka.ecdhe {
+		return errors.New("tls: unexpected ServerKeyExchange")
+	}
+	if len(skx.key) < 4 {
+		return errServerKeyExchange
+	}
+	if skx.key[0] != 3 { // named curve
+		return errors.New("tls: server selected unsupported curve")
+	}
+	ka.curveID = CurveID(skx.key[1])<<8 | CurveID(skx.key[2])
+
+	publicLen := int(skx.key[3])
+	if publicLen+4 > len(skx.key) {
+		return errServerKeyExchange
+	}
+	serverECDHEParams := skx.key[:4+publicLen]
+	publicKey := serverECDHEParams[4:]
+
+	sig := skx.key[4+publicLen:]
+	if len(sig) < 2 {
+		return errServerKeyExchange
+	}
+	if ka.version >= VersionTLS12 {
+		ka.signatureAlgorithm = SignatureScheme(sig[0])<<8 | SignatureScheme(sig[1])
+		sig = sig[2:]
+		if len(sig) < 2 {
+			return errServerKeyExchange
+		}
+		switch ka.signatureAlgorithm {
+		case MLDSA44, MLDSA65, MLDSA87:
+			return errors.New("tls: server selected ML-DSA with TLS version < 1.3")
+		}
+	}
+	sigLen := int(sig[0])<<8 | int(sig[1])
+	if sigLen+2 != len(sig) {
+		return errServerKeyExchange
+	}
+	sig = sig[2:]
+
+	if !slices.Contains(clientHello.supportedCurves[:], ka.curveID) {
+		return errors.New("tls: server selected unoffered curve")
+	}
+
+	if curveForCurveID(ka.curveID) == nil {
+		return errors.New("tls: server selected unsupported curve")
+	}
+
+	key, err := generateECDHEKey(ka.curveID)
+	if err != nil {
+		return err
+	}
+
+	peerKey, err := key.Curve().NewPublicKey(publicKey)
+	if err != nil {
+		return errServerKeyExchange
+	}
+	secret, err := key.ECDH(&peerKey)
+	if err != nil {
+		return errServerKeyExchange
+	}
+	ka.preMasterSecret = move secret
+
+	ourPublicKey := key.PublicKey().Bytes()
+	var ckx clientKeyExchangeMsg
+	ckx.ciphertext = append(ckx.ciphertext, byte(len(ourPublicKey)))
+	ckx.ciphertext = append(ckx.ciphertext, ourPublicKey...)
+	ka.ckx = move ckx
+
+	if cert.PublicKey == nil {
+		return errors.New("tls: invalid signature by the server certificate: unsupported public key")
+	}
+	if ka.version >= VersionTLS12 {
+		if !slices.Contains(clientHello.supportedSignatureAlgorithms[:], ka.signatureAlgorithm) {
+			return errors.New("tls: certificate used with invalid signature algorithm")
+		}
+		sigType, sigHash, terr := typeAndHashFromSignatureScheme(ka.signatureAlgorithm)
+		if terr != nil {
+			return terr
+		}
+		if (sigType == signaturePKCS1v15 || sigType == signatureRSAPSS) != ka.isRSA {
+			return errServerKeyExchange
+		}
+		signed := concat(clientHello.random[:], serverHello.random[:])
+		signed = append(signed, serverECDHEParams...)
+		if err := verifyHandshakeSignature(sigType, cert.PublicKey, sigHash, signed[:], sig); err != nil {
+			return errors.New("tls: invalid signature by the server certificate: " + err.Error())
+		}
+	} else {
+		sigType, sigHash, terr := legacyTypeAndHashFromPublicKey(cert.PublicKey)
+		if terr != nil {
+			return terr
+		}
+		if (sigType == signaturePKCS1v15) != ka.isRSA {
+			return errServerKeyExchange
+		}
+		signed := hashForServerKeyExchange(sigType, clientHello.random[:], serverHello.random[:], serverECDHEParams)
+		if err := verifyLegacyHandshakeSignature(sigType, cert.PublicKey, sigHash, signed[:], sig); err != nil {
+			return errors.New("tls: invalid signature by the server certificate: " + err.Error())
+		}
+	}
+
+	return nil
+}
+
+func (ka *keyAgreement) generateClientKeyExchange(config *const Config, clientHello *const clientHelloMsg, cert *const x509.Certificate) (Vec[byte], clientKeyExchangeMsg, error) {
+	if ka.ecdhe {
+		ckx := mem.Take(&ka.ckx)
+		if ckx == nil {
+			return _, _, errors.New("tls: missing ServerKeyExchange message")
+		}
+		return mem.Take(&ka.preMasterSecret), ckx, nil
+	}
+
+	preMasterSecret := make(Vec[byte], 48)
+	preMasterSecret[0] = byte(clientHello.vers >> 8)
+	preMasterSecret[1] = byte(clientHello.vers)
+	random := config.random()
+	if _, err := io.ReadFull(&random, preMasterSecret[2:]); err != nil {
+		return _, _, err
+	}
+
+	if cert.PublicKey == nil {
+		return _, _, errors.New("tls: server certificate contains incorrect key type for selected ciphersuite")
+	}
+	rsaKey := cert.PublicKey.(?*const rsa.PublicKey)
+	if rsaKey == nil {
+		return _, _, errors.New("tls: server certificate contains incorrect key type for selected ciphersuite")
+	}
+	encrypted, err := rsa.EncryptPKCS1v15(nil, *rsaKey, preMasterSecret[:])
+	if err != nil {
+		return _, _, err
+	}
+	var ckx clientKeyExchangeMsg
+	ckx.ciphertext = append(ckx.ciphertext, byte(len(encrypted)>>8), byte(len(encrypted)))
+	ckx.ciphertext = append(ckx.ciphertext, encrypted...)
+	return preMasterSecret, ckx, nil
+}
+
+// generateECDHEKey returns a PrivateKey that implements Diffie-Hellman
+// according to RFC 8446, Section 4.2.8.2.
+func generateECDHEKey(curveID CurveID) (ecdh.PrivateKey, error) {
+	curve := curveForCurveID(curveID)
+	if curve == nil {
+		return _, errors.New("tls: internal error: unsupported curve")
+	}
+
+	return curve.GenerateKey(nil)
+}
+
+func curveForCurveID(id CurveID) ?ecdh.Curve {
+	switch id {
+	case X25519:
+		return ecdh.X25519()
+	case CurveP256:
+		return ecdh.P256()
+	case CurveP384:
+		return ecdh.P384()
+	case CurveP521:
+		return ecdh.P521()
+	default:
+		return nil
+	}
+}
