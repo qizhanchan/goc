@@ -883,6 +883,14 @@ for d in tests/modules/*/; do
     echo "goc $d: FAILED"; cat "$out/m_$name.build" "$out/m_$name.err" 2>/dev/null | head -10; status=1
   fi
 done
+# An external test that reaches its package's C file through another
+# package: the file is linked once.
+if guarded "$GOC" test -O "$O" -v tests/modules/csources/lib >"$out/csources_test.out" 2>&1 &&
+   grep -q "^--- PASS: TestThroughQ" "$out/csources_test.out"; then
+  echo "goc test tests/modules/csources/lib (C source, external test): ok"
+else
+  echo "goc test tests/modules/csources/lib (C source, external test): FAILED"; grep -v warning "$out/csources_test.out" | head -10; status=1
+fi
 # goc test of a package with //go:embed: the test copy sits in a
 # .goc-test-* directory inside the package, patterns still name its files.
 if guarded "$GOC" test -O "$O" tests/modules/goembed >"$out/goembed_test.out" 2>&1 &&
