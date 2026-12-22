@@ -3591,10 +3591,16 @@ func (g *Codegen) emitFuncLitValue(eid int) string {
 	return g.emitFuncLitValueTo(eid, TInvalid)
 }
 
-// stackEnvAllowed reports whether closures created in the function being
-// emitted may keep their environments on its stack: none of its calls
-// finishes after the statement that makes it (no defer, no await, no call
-// of an async function, not async itself).
+// stackEnvMax is the largest closure environment kept on the stack (a
+// coroutine's is a fixed 256 KB, and `move func` copies arrays in).
+const stackEnvMax = 1024
+
+// stackEnvAllowed reports whether literals passed as callbacks in the function
+// being emitted may keep their environments on its stack: none of its calls
+// finishes after the statement that makes it (no await, no call of an async
+// function, not async itself). A deferred call runs inside the function, on
+// return or while a caught panic unwinds it, and once: a defer lies on no
+// loop (20 2.1).
 func (g *Codegen) stackEnvAllowed() bool {
 	if g.stackEnv == 0 {
 		g.stackEnv = 2
@@ -3605,16 +3611,150 @@ func (g *Codegen) stackEnvAllowed() bool {
 	return g.stackEnv == 1
 }
 
-// stmtOutlivesCall: statement sid holds a defer, an await or a call of an
+// envFitsFrame reports whether the environment of literal eid, closure clID,
+// may live in the frame of the function being emitted, as far as the place it
+// flows into (type targetType) goes. A literal appears in three places only
+// (19 2.4):
+//   - called at once, `func() {…}()`, deferred or not: the value is made for
+//     that call, which ends before the frame does;
+//   - an argument for a plain callback parameter, which cannot keep it (2.2);
+//   - bound to a local: then every use of the local must be a call of it or
+//     such an argument. The variable is not copied, so one environment per
+//     literal is alive at a time, in a loop too.
+// An async literal's call is a task, and an async function's frame moves to
+// the heap when it waits: both allocate.
+func (g *Codegen) envFitsFrame(eid int, clID int, targetType int) bool {
+	if g.curFunc < 0 || g.chk.Funcs[g.curFunc].IsAsync || g.chk.Funcs[g.chk.Closures[clID].FuncID].IsAsync {
+		return false
+	}
+	if eid == g.immLit {
+		return true
+	}
+	for lid := 0; lid < len(g.chk.Funcs[g.curFunc].Locals); lid++ {
+		if g.chk.Funcs[g.curFunc].Locals[lid].Closure == clID+1 {
+			return g.localClosureStays(lid)
+		}
+	}
+	return g.isPlainCallback(targetType) && g.chk.TP.Types[targetType].Kind == TKFunc && g.stackEnvAllowed()
+}
+
+// isPlainCallback: t is `func(…)`, not `& Owned`, not async.
+func (g *const Codegen) isPlainCallback(t int) bool {
+	if t <= TInvalid || t >= len(g.chk.TP.Types) {
+		return false
+	}
+	u := g.chk.TP.Underlying(t)
+	return g.chk.TP.Types[u].Kind == TKFunc && !g.chk.TP.Types[u].FuncOwned && !g.chk.TP.Types[u].IsAsync && !g.chk.TP.Types[u].RawClosure
+}
+
+// localClosureStays: local lid, bound to a function literal, is only called
+// or lent to plain callback parameters of functions that are not async. A
+// `move f` (into a Box, a move parameter), a capture by another literal and
+// any use not known here count against it: the checker counts the uses.
+func (g *const Codegen) localClosureStays(lid int) bool {
+	for ci := 0; ci < len(g.chk.Closures); ci++ {
+		if g.chk.Closures[ci].EnclFunc != g.curFunc {
+			continue
+		}
+		for k := 0; k < len(g.chk.Closures[ci].Captures); k++ {
+			if g.chk.Closures[ci].Captures[k].OuterID == lid {
+				return false
+			}
+		}
+	}
+	return g.stayingUsesStmt(g.chk.Funcs[g.curFunc].Body, lid) == g.chk.Funcs[g.curFunc].Locals[lid].Refs
+}
+
+// isBareLocal: eid is the name of local lid, without move.
+func (g *const Codegen) isBareLocal(eid int, lid int) bool {
+	for eid != NoNode && g.chk.Prog.Tree.Exprs[eid].Kind == ExParen && !g.chk.Prog.Tree.Exprs[eid].MoveExpr {
+		eid = g.chk.Prog.Tree.Exprs[eid].X
+	}
+	if eid == NoNode || g.chk.Prog.Tree.Exprs[eid].Kind != ExIdent || g.chk.Prog.Tree.Exprs[eid].MoveExpr {
+		return false
+	}
+	r := g.resOf(eid)
+	return r.Kind == ResLocal && r.TargetID == lid
+}
+
+// stayingUsesStmt counts the uses of local lid in statement sid (outside
+// function literals) that localClosureStays allows.
+func (g *const Codegen) stayingUsesStmt(sid int, lid int) int {
+	if sid == NoNode {
+		return 0
+	}
+	var st *const StmtNode = &g.chk.Prog.Tree.Stmts[sid]
+	n := g.stayingUsesStmt(st.Init, lid) + g.stayingUsesStmt(st.Post, lid) + g.stayingUsesStmt(st.Body, lid) + g.stayingUsesStmt(st.Else, lid)
+	n += g.stayingUses(st.X, lid) + g.stayingUses(st.Cond, lid)
+	for _, s := range st.Stmts {
+		n += g.stayingUsesStmt(s, lid)
+	}
+	for ci := 0; ci < len(st.Cases); ci++ {
+		for _, x := range st.Cases[ci].Exprs {
+			n += g.stayingUses(x, lid)
+		}
+		for _, s := range st.Cases[ci].Body {
+			n += g.stayingUsesStmt(s, lid)
+		}
+	}
+	for _, x := range st.LHS {
+		n += g.stayingUses(x, lid)
+	}
+	for _, x := range st.RHS {
+		n += g.stayingUses(x, lid)
+	}
+	for _, x := range st.Exprs {
+		n += g.stayingUses(x, lid)
+	}
+	if st.Kind == StDecl && st.DeclID != NoNode {
+		for _, x := range g.chk.Prog.Tree.Decls[st.DeclID].Values {
+			n += g.stayingUses(x, lid)
+		}
+	}
+	return n
+}
+
+func (g *const Codegen) stayingUses(eid int, lid int) int {
+	if eid == NoNode {
+		return 0
+	}
+	var e *const ExprNode = &g.chk.Prog.Tree.Exprs[eid]
+	if e.Kind == ExFuncLit {
+		return 0
+	}
+	n := g.stayingUses(e.X, lid) + g.stayingUses(e.Y, lid) + g.stayingUses(e.Z, lid)
+	for _, a := range e.Args {
+		n += g.stayingUses(a, lid)
+	}
+	if e.Kind != ExCall || e.X == NoNode {
+		return n
+	}
+	if g.isBareLocal(e.X, lid) {
+		n++
+	}
+	r := g.resOf(e.X)
+	if r.Kind != ResFunc && r.Kind != ResMethod || r.TargetID < 0 || r.TargetID >= len(g.chk.Funcs) {
+		return n
+	}
+	var fn *const FuncInfo = &g.chk.Funcs[r.TargetID]
+	if fn.IsAsync || fn.IsVariadic || fn.IsPackTmpl || len(fn.ParamTypes) != len(e.Args) {
+		return n
+	}
+	for i, a := range e.Args {
+		if g.isBareLocal(a, lid) && g.isPlainCallback(fn.ParamTypes[i]) && !(i < len(fn.ParamIsVar) && fn.ParamIsVar[i] != 0) {
+			n++
+		}
+	}
+	return n
+}
+
+// stmtOutlivesCall: statement sid holds an await or a call of an
 // async function (not looking into function literals, emitted on their own).
 func (g *const Codegen) stmtOutlivesCall(sid int) bool {
 	if sid == NoNode {
 		return false
 	}
 	var st *const StmtNode = &g.chk.Prog.Tree.Stmts[sid]
-	if st.Kind == StDefer {
-		return true
-	}
 	if g.stmtOutlivesCall(st.Init) || g.stmtOutlivesCall(st.Post) || g.stmtOutlivesCall(st.Body) || g.stmtOutlivesCall(st.Else) {
 		return true
 	}
@@ -3697,10 +3837,9 @@ func (g *const Codegen) exprOutlivesCall(eid int) bool {
 }
 
 // emitFuncLitValueTo makes the value of function literal eid flowing into
-// a place of type targetType. A literal passed as a plain callback
-// (`func(...)`, not Box, not `& Owned`, 19 2.2) cannot outlive the call,
-// so when it captures nothing it must drop, its environment lives in the
-// caller's frame: no allocation (the reference count starts at a value
+// a place of type targetType. When it cannot outlive the frame
+// (envFitsFrame) and captures nothing it must drop, its environment lives
+// there: no allocation (the reference count starts at a value
 // that copies and drops never bring to zero).
 func (g *Codegen) emitFuncLitValueTo(eid int, targetType int) string {
 	clID := g.resOf(eid).TargetID
@@ -3740,9 +3879,7 @@ func (g *Codegen) emitFuncLitValueTo(eid int, targetType int) string {
 		}
 		envPtr = g.nextTmp()
 		envDrop := g.ensureEnvDrop(clID)
-		onStack := envDrop == "null" && targetType > TInvalid && targetType < len(g.chk.TP.Types) &&
-			g.chk.TP.Types[targetType].Kind == TKFunc && !g.chk.TP.Types[targetType].FuncOwned &&
-			!g.chk.TP.Types[targetType].IsAsync && os.Getenv("GOC_STACK_ENV") != "0" && g.stackEnvAllowed()
+		onStack := envDrop == "null" && envOff <= stackEnvMax && os.Getenv("GOC_STACK_ENV") != "0" && g.envFitsFrame(eid, clID, targetType)
 		if onStack {
 			// The layout goc_closure_new gives: a 32-byte header (refs,
 			// drop, base) right before the environment.
@@ -4128,6 +4265,9 @@ func (g *Codegen) emitConvert(val string, srcT int, dstT int) string {
 func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 	res := g.resOf(eid)
 	funID := g.chk.Prog.Tree.Exprs[eid].X
+	if fl := g.chk.unparenExpr(funID); fl != NoNode && g.chk.Prog.Tree.Exprs[fl].Kind == ExFuncLit {
+		g.immLit = fl
+	}
 	fres := g.resOf(funID)
 	nArgs := len(g.chk.Prog.Tree.Exprs[eid].Args)
 	if g.chk.Prog.Tree.Exprs[funID].Kind == ExCall && res.Kind != ResConst && res.Kind != ResTypeConv {
@@ -4689,6 +4829,9 @@ func (g *Codegen) emitFutureNew(eid int) (string, int) {
 		spreadT = g.resOf(args[0]).Type
 		spreadV = g.emitExprMove(args[0], spreadT)
 	}
+	params := copyIntVec(g.chk.Funcs[fnID].ParamTypes)
+	recvT := g.chk.Funcs[fnID].RecvType
+	recvEx := g.chk.Prog.Tree.Exprs[funID].X
 	pass := func(argEx int, pt int, li int) {
 		av := ""
 		if argEx >= 0 {
@@ -4707,18 +4850,18 @@ func (g *Codegen) emitFutureNew(eid int) (string, int) {
 			callArgs = append(callArgs, g.llvmType(pt)+" "+av)
 		}
 	}
-	if g.chk.Funcs[fnID].RecvType != TInvalid {
-		pass(g.chk.Prog.Tree.Exprs[funID].X, g.chk.Funcs[fnID].RecvType, 0)
+	if recvT != TInvalid {
+		pass(recvEx, recvT, 0)
 		localIdx = 1
 	}
 	if spreadT > TInvalid {
-		for i := 0; i < len(g.chk.Funcs[fnID].ParamTypes); i++ {
-			pass(-i-1, g.chk.Funcs[fnID].ParamTypes[i], localIdx)
+		for i := 0; i < len(params); i++ {
+			pass(-i-1, params[i], localIdx)
 			localIdx++
 		}
 	} else {
-		for i := 0; i < len(args) && i < len(g.chk.Funcs[fnID].ParamTypes); i++ {
-			pass(args[i], g.chk.Funcs[fnID].ParamTypes[i], localIdx)
+		for i := 0; i < len(args) && i < len(params); i++ {
+			pass(args[i], params[i], localIdx)
 			localIdx++
 		}
 	}

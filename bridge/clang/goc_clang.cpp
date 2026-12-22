@@ -266,6 +266,9 @@ static std::string cursor_file(CXCursor c) {
   CXFile file;
   unsigned line, col, off;
   clang_getSpellingLocation(loc, &file, &line, &col, &off);
+  // A name pasted together by a macro (`f_##n`) is spelled in no file: it
+  // belongs to the one that uses the macro.
+  if (!file) clang_getExpansionLocation(loc, &file, &line, &col, &off);
   if (!file) return "";
   CXString s = clang_getFileName(file);
   std::string out = clang_getCString(s) ? clang_getCString(s) : "";

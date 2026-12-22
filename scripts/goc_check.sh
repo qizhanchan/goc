@@ -883,6 +883,14 @@ for d in tests/modules/*/; do
     echo "goc $d: FAILED"; cat "$out/m_$name.build" "$out/m_$name.err" 2>/dev/null | head -10; status=1
   fi
 done
+# An external test that reaches its package's C file through another
+# package: the file is linked once.
+if guarded "$GOC" test -O "$O" -v tests/modules/csources/lib >"$out/csources_test.out" 2>&1 &&
+   grep -q "^--- PASS: TestThroughQ" "$out/csources_test.out"; then
+  echo "goc test tests/modules/csources/lib (C source, external test): ok"
+else
+  echo "goc test tests/modules/csources/lib (C source, external test): FAILED"; grep -v warning "$out/csources_test.out" | head -10; status=1
+fi
 # goc test of a package with //go:embed: the test copy sits in a
 # .goc-test-* directory inside the package, patterns still name its files.
 if guarded "$GOC" test -O "$O" tests/modules/goembed >"$out/goembed_test.out" 2>&1 &&
@@ -1029,6 +1037,16 @@ elif grep -q "^--- FAIL: TestAnswer" "$out/testfail.out" &&
   echo "goc test failure: ok"
 else
   echo "goc test failure: FAILED"; head -10 "$out/testfail.out"; status=1
+fi
+# A package one of whose two test binaries does not compile: the error names
+# the source file, the last line says what failed, and nothing says PASS.
+if guarded "$GOC" test -O "$O" tests/goc/testnobuild >"$out/testnobuild.out" 2>"$out/testnobuild.err"; then
+  echo "goc test build failure: FAILED (exit 0)"; status=1
+elif [ "$(cat "$out/testnobuild.out")" = "$(printf 'FAIL\ttests/goc/testnobuild [build failed]')" ] &&
+     grep -q "^tests/goc/testnobuild/in_test.goc:6:18: " "$out/testnobuild.err"; then
+  echo "goc test build failure: ok"
+else
+  echo "goc test build failure: FAILED"; cat "$out/testnobuild.out" "$out/testnobuild.err" | head -10; status=1
 fi
 # `goc run -o name` runs./name, not a `name` found on $PATH.
 mkdir -p "$out/fakebin" "$out/runo"

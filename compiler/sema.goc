@@ -409,6 +409,13 @@ type Checker struct {
 	unsafeStack   Vec[int]
 	unsafeNodes   map[int]int
 	unsafeOrder   Vec[int]
+	// ifaceAsserts: assertions to an interface, for warnMissedAsserts.
+	// ignoreRecv: implements passes over a writable receiver where the
+	// interface only reads (the same).
+	ifaceAsserts Vec[IfaceAssert]
+	ignoreRecv   bool
+	// cppSel: the whole path of the Cpp.a.b being checked, for its error.
+	cppSel string
 	// Warnings are printed and do not fail the build.
 	Warnings      Vec[string]
 	calleeExpr    int // the callee being checked: an unsafe func may be called there
@@ -1432,6 +1439,7 @@ func CheckProgram(prog *Program) Checker {
 	c.checkExportDecls()
 	c.checkCppNoMoveContainers()
 	c.reportNeedlessUnsafe()
+	c.warnMissedAsserts()
 	c.checkAttributes()
 	c.checkTrackCaller()
 	// Compute ABI layouts for all interned types
@@ -1621,6 +1629,136 @@ func (c *Checker) reportNeedlessUnsafe() {
 			c.warnAt(c.Prog.Tree.Exprs[u].Span, "unsafe(...) is not needed here: the C/C++ functions called inside are safe by their signatures (16 Y2)")
 		}
 	}
+}
+
+// unsafeCallWrong: why the call unsafe.X(...), which no rule for a known X
+// took, is wrong; "" when the callee is something else.
+func (c *Checker) unsafeCallWrong(funID int) string {
+	if c.Prog.Tree.Exprs[funID].Kind != ExSelector {
+		return ""
+	}
+	bx := c.Prog.Tree.Exprs[funID].X
+	if c.Prog.Tree.Exprs[bx].Kind != ExIdent || c.Prog.Tree.Exprs[bx].Text != "unsafe" || c.namesOwn("unsafe") {
+		return ""
+	}
+	switch name := c.Prog.Tree.Exprs[funID].Text; name {
+	case "Cast", "FromAddr":
+		return "unsafe." + name + " takes its type and one argument: write unsafe." + name + "[T](p)"
+	case "Adopt", "Leak", "Of", "SliceData", "ClosureOf", "FuncOf":
+		return "unsafe." + name + " takes one argument"
+	case "Ptr", "Closure", "Cell":
+		return ""
+	default:
+		if c.cIntType(name) > TInvalid {
+			return ""
+		}
+		return "undefined: unsafe." + name
+	}
+}
+
+// namesOwn: name is a local, or a package-level type or variable, here.
+func (c *const Checker) namesOwn(name string) bool {
+	if c.lookupLocal(name) >= 0 {
+		return true
+	}
+	if c.curPkg < 0 {
+		return false
+	}
+	_, isType := c.PkgTypes[c.curPkg][name]
+	_, isVar := c.PkgVars[c.curPkg][name]
+	return isType || isVar
+}
+
+// checkAdopt checks unsafe.Adopt[elem](p) (21 AC5): a Box[elem].
+func (c *Checker) checkAdopt(eid int, elem int) int {
+	if !c.unsafeOK() {
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "unsafe.Adopt outside unsafe(...): it vouches that the pointer came from unsafe.Leak and is adopted once (21 AC5)")
+	}
+	if why := c.leakableElem(elem); elem > TInvalid && why != "" {
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "unsafe.Adopt: "+why+" (21 AC5)")
+	}
+	pt := c.TP.GenUnary(TKUnsafePtr, "unsafe.Ptr", elem)
+	c.checkExprAssign(c.Prog.Tree.Exprs[eid].Args[0], pt, "argument")
+	resT := c.TP.BoxOf(elem)
+	c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: resT, Name: "unsafe.Adopt", ExtraID: elem})
+	return resT
+}
+
+// IfaceAssert is one `x.(J)`, `x.(?*J)` or `case *J`: x holds a From, J is the
+// interface To.
+type IfaceAssert struct {
+	From int
+	To   int
+	Sp   Span
+}
+
+// noteIfaceAssert records an assertion to interface t (or a pointer to it).
+// Not in std, which looks for what a user's type may have, nor in generic
+// code, where it depends on the type arguments what x holds.
+func (c *Checker) noteIfaceAssert(from int, t int, sp Span) {
+	if c.curFunc < 0 || from == TError {
+		return
+	}
+	u := c.TP.Underlying(t)
+	if c.TP.Types[u].Kind == TKPtr {
+		u = c.TP.Underlying(c.TP.Types[u].Elem)
+	}
+	var fi *const FuncInfo = &c.Funcs[c.curFunc]
+	if c.TP.Types[u].Kind != TKIface || len(c.TP.Types[u].Methods) == 0 || fi.IsMono || fi.IsDefCheck || fi.IsGeneric ||
+		fi.PkgID < 0 || fi.PkgID >= len(c.Prog.Packages) || c.Prog.Packages[fi.PkgID].IsStd {
+		return
+	}
+	c.ifaceAsserts.push(IfaceAssert{From: from, To: u, Sp: sp})
+}
+
+// warnMissedAsserts warns about an assertion to an interface that no type of
+// the program meets, while some type that x may hold has all its methods and
+// falls short only because a receiver is `*T` where the interface's method
+// reads: the assertion fails for each value, without a word (goc-ui MR9).
+// Once one type meets the interface nothing is said: the others may be left
+// out on purpose.
+func (c *Checker) warnMissedAsserts() {
+	done := map[string]string{}
+	for i := 0; i < len(c.ifaceAsserts); i++ {
+		a := c.ifaceAsserts[i]
+		key := strconv.Itoa(a.From) + ":" + strconv.Itoa(a.To)
+		msg, seen := done[key]
+		if !seen {
+			msg = c.missedAssertWhy(a.From, a.To)
+			done[key] = msg
+		}
+		if msg != "" {
+			c.warnAt(a.Sp, msg)
+		}
+	}
+}
+
+func (c *Checker) missedAssertWhy(from int, to int) string {
+	missed := TInvalid
+	first := c.TP.Types[to].Methods[0].Name
+	for tid := TInvalid + 1; tid < len(c.TP.Types); tid++ {
+		k := c.TP.Types[tid].Kind
+		if k != TKStruct && k != TKEnum && k != TKNamed || k == TKStruct && !c.promotedDone[tid] {
+			continue
+		}
+		if _, ok := c.Methods[strconv.Itoa(tid)+":"+first]; !ok || !c.implements(tid, from) {
+			continue
+		}
+		if c.implements(tid, to) {
+			return ""
+		}
+		if missed == TInvalid {
+			c.ignoreRecv = true
+			if c.implements(tid, to) {
+				missed = tid
+			}
+			c.ignoreRecv = false
+		}
+	}
+	if missed == TInvalid {
+		return ""
+	}
+	return "no type meets " + c.TP.TypeName(to) + " here, so this never matches; " + c.TP.TypeName(missed) + " nearly does" + c.readOnlyRecvWhy(missed, to)
 }
 
 func (c *Checker) softErrorAt(sp Span, msg string) {
@@ -7545,7 +7683,11 @@ func (c *Checker) checkSelectorExpr0(eid int, expected int) int {
 	baseID := c.Prog.Tree.Exprs[eid].X
 	sel := c.Prog.Tree.Exprs[eid].Text
 	// C import namespace: `Cpp.foo` resolves through the Clang manifest.
-	if cpath, isCpp := c.cppPath(eid); isCpp && c.cppNameKnown(cpath) {
+	cpath, isCpp := c.cppPath(eid)
+	if isCpp && c.selInner != eid {
+		c.cppSel = cpath
+	}
+	if isCpp && c.cppNameKnown(cpath) {
 		if fid := c.cppCallee(cpath, -1); fid >= 0 {
 			c.checkUnsafeFuncValue(eid, fid)
 			c.setRes(eid, ExprResolution{Kind: ResFunc, Type: c.Funcs[fid].FuncType, TargetID: fid})
@@ -7574,6 +7716,11 @@ func (c *Checker) checkSelectorExpr0(eid int, expected int) int {
 			}
 			c.setRes(eid, ExprResolution{Kind: ResConst, Type: t, ConstV: ConstVal{Kind: CKInt, IntVal: cst.Value}})
 			return t
+		}
+		if !c.namesOwn("Cpp") {
+			c.unsafeOK() // an unsafe(...) around it is not the mistake
+			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "Cpp."+c.cppSel+" is not imported: no header of an import Cpp here declares it, or its type has no goc form")
+			return TInvalid
 		}
 	}
 	// `Opt[int].Some(3)`: an instantiated generic type as the base, parsed
@@ -9866,19 +10013,24 @@ func (c *Checker) checkCallExpr(eid int, expected int) int {
 				c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: resT, Name: "unsafe.Leak", ExtraID: elem})
 				return resT
 			}
+			if uname == "Adopt" && nArgs == 1 && nTArgs == 0 {
+				// T from the pointer: Adopt(p) with p an unsafe.Ptr[T].
+				at := c.checkExpr(c.Prog.Tree.Exprs[eid].Args[0], TInvalid)
+				au := c.TP.Underlying(at)
+				if at <= TInvalid {
+					return TInvalid
+				}
+				if c.TP.Types[au].Kind != TKUnsafePtr {
+					c.unsafeOK()
+					c.errorAt(c.Prog.Tree.Exprs[eid].Span, "unsafe.Adopt takes an unsafe.Ptr[T], not "+c.TP.TypeName(at)+" (21 AC5)")
+					return TInvalid
+				}
+				elem := c.TP.Types[au].Elem
+				return c.checkAdopt(eid, elem)
+			}
 			if uname == "Adopt" && nArgs == 1 && nTArgs == 1 {
-				if !c.unsafeOK() {
-					c.errorAt(c.Prog.Tree.Exprs[eid].Span, "unsafe.Adopt outside unsafe(...): it vouches that the pointer came from unsafe.Leak and is adopted once (21 AC5)")
-				}
 				elem := c.resolveTypeNode(c.Prog.Tree.Exprs[eid].TypeArgs[0])
-				if why := c.leakableElem(elem); elem > TInvalid && why != "" {
-					c.errorAt(c.Prog.Tree.Exprs[eid].Span, "unsafe.Adopt: "+why+" (21 AC5)")
-				}
-				pt := c.TP.GenUnary(TKUnsafePtr, "unsafe.Ptr", elem)
-				c.checkExprAssign(c.Prog.Tree.Exprs[eid].Args[0], pt, "argument")
-				resT := c.TP.BoxOf(elem)
-				c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: resT, Name: "unsafe.Adopt", ExtraID: elem})
-				return resT
+				return c.checkAdopt(eid, elem)
 			}
 			if uname == "FromAddr" && nArgs == 1 && nTArgs == 1 {
 				// 29 AI7: an integer as a pointer; safe to make, accessed
@@ -9909,6 +10061,14 @@ func (c *Checker) checkCallExpr(eid int, expected int) int {
 				return resT
 			}
 		}
+	}
+
+	// The rest of unsafe.X(...) that is no conversion: X is unknown, or
+	// is not called this way. (It had no type, and broke the IR.)
+	if why := c.unsafeCallWrong(funID); why != "" {
+		c.unsafeOK()
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, why)
+		return TInvalid
 	}
 
 	// Special: `errors.As[T](err)` -> `?*const T`
@@ -12715,6 +12875,11 @@ func (c *const Checker) unifyTypeArg(patNode int, actual int, out *map[string]in
 			}
 		}
 		if bk, isB := builtinKind[bn]; isB {
+			if ak == TKNamed {
+				// A defined type (`type Names Vec[string]`): as above.
+				actual = c.TP.Underlying(actual)
+				ak = c.TP.Types[actual].Kind
+			}
 			if ak == bk && nTA == 1 {
 				c.unifyTypeArg(c.Prog.Tree.Types[patNode].TypeArgs[0], c.TP.Types[actual].Elem, out)
 			}
@@ -14284,6 +14449,7 @@ func (c *Checker) checkTypeSwitchCase(tagID int, tagT int, ct int, sp Span) bool
 		c.errorAt(sp, "impossible type switch case: "+c.TP.TypeName(tb)+" does not implement "+c.TP.TypeName(si))
 		return false
 	}
+	c.noteIfaceAssert(si, tb, sp)
 	switch kind {
 	case TKPtr:
 		if !c.TP.Types[ct].IsConst && c.assertSourceReadOnly(tagT) {
@@ -14431,6 +14597,7 @@ func (c *Checker) checkTypeAssert(eid int) int {
 			c.errorAt(sp, "x.("+c.TP.TypeName(t)+") would give write access through a read-only interface: assert to *const "+c.TP.TypeName(tb))
 		}
 	}
+	c.noteIfaceAssert(si, tb, sp)
 	if c.TP.Types[c.TP.Underlying(tb)].Kind != TKIface {
 		if !c.implements(tb, si) {
 			c.errorAt(sp, "impossible type assertion: "+c.TP.TypeName(tb)+" does not implement "+c.TP.TypeName(si))
@@ -14907,6 +15074,11 @@ func (c *Checker) assertCulprit(tid int, p string) string {
 	return ""
 }
 
+// addIdent adds an identifier expression the checker makes up at sp.
+func (c *Checker) addIdent(name string, sp Span) int {
+	return c.Prog.Tree.AddExpr(ExprNode{Kind: ExIdent, Span: sp, Text: name, X: NoNode, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode})
+}
+
 // rewriteIterRange (13 V6): `for x := range e` where e is an iterator (a
 // type I with `func (it *I) Next() ?E`) or a *I becomes
 //
@@ -14951,28 +15123,28 @@ func (c *Checker) rewriteIterRange(sid int) bool {
 	suffix := strconv.Itoa(sid)
 	itName := "__goc_it" + suffix
 	nName := "__goc_next" + suffix
-	mkIdent := func(name string) int {
-		return c.Prog.Tree.AddExpr(ExprNode{Kind: ExIdent, Span: sp, Text: name, X: NoNode, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode})
-	}
 	mkStmt := func(kind int) StmtNode {
 		return StmtNode{Kind: kind, Span: sp, Init: NoNode, Cond: NoNode, Post: NoNode, Body: NoNode, Else: NoNode, Key: NoNode, Val: NoNode, X: NoNode, DeclID: NoNode}
 	}
 	// it := e
 	initS := mkStmt(StAssign)
 	initS.Op = TokDefine
-	initS.LHS = append(initS.LHS, mkIdent(itName))
+	initS.LHS = append(initS.LHS, c.addIdent(itName, sp))
 	initS.RHS = append(initS.RHS, stX)
 	initID := c.Prog.Tree.AddStmt(move initS)
 	// n := it.Next()
-	sel := c.Prog.Tree.AddExpr(ExprNode{Kind: ExSelector, Span: sp, Text: "Next", X: mkIdent(itName), Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode})
+	recv := c.addIdent(itName, sp)
+	sel := c.Prog.Tree.AddExpr(ExprNode{Kind: ExSelector, Span: sp, Text: "Next", X: recv, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode})
 	call := c.Prog.Tree.AddExpr(ExprNode{Kind: ExCall, Span: sp, X: sel, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode})
 	nextS := mkStmt(StAssign)
 	nextS.Op = TokDefine
-	nextS.LHS = append(nextS.LHS, mkIdent(nName))
+	nextS.LHS = append(nextS.LHS, c.addIdent(nName, sp))
 	nextS.RHS = append(nextS.RHS, call)
 	nextID := c.Prog.Tree.AddStmt(move nextS)
 	// if n == nil { break }
-	cond := c.Prog.Tree.AddExpr(ExprNode{Kind: ExBinary, Span: sp, Op: TokEqEq, X: mkIdent(nName), Y: mkIdent("nil"), Z: NoNode, TypeID: NoNode, Body: NoNode})
+	condX := c.addIdent(nName, sp)
+	condY := c.addIdent("nil", sp)
+	cond := c.Prog.Tree.AddExpr(ExprNode{Kind: ExBinary, Span: sp, Op: TokEqEq, X: condX, Y: condY, Z: NoNode, TypeID: NoNode, Body: NoNode})
 	brk := mkStmt(StBranch)
 	brk.Op = TokBreak
 	brkID := c.Prog.Tree.AddStmt(move brk)
@@ -14989,7 +15161,7 @@ func (c *Checker) rewriteIterRange(sid int) bool {
 	if stKey != NoNode && !(c.Prog.Tree.Exprs[stKey].Kind == ExIdent && c.Prog.Tree.Exprs[stKey].Text == "_") {
 		e := c.TP.Types[c.Funcs[fid].ResultTypes[0]].Elem
 		c.TP.ComputeLayout(e)
-		rhs := mkIdent(nName)
+		rhs := c.addIdent(nName, sp)
 		if c.TP.Types[e].NeedsDrop && !c.TP.Types[e].NeedsCopy {
 			c.Prog.Tree.Exprs[rhs].MoveExpr = true
 		}
