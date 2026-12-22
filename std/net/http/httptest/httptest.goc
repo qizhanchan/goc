@@ -7,23 +7,36 @@
 //     Response value with a copy of the body. A zero-length Write marks
 //     the recorder Flushed (how http.ResponseController.Flush reaches it).
 //   - Server serves the requests of its Client in process (see Server);
-//     the handler is a Box[http.HandlerFunc]. There is no TLS: StartTLS
-//     and NewTLSServer panic, Certificate returns nil.
+//     the handler is a Box[http.HandlerFunc]. A TLS server is reached over a
+//     real connection, served on its Client's executor; Run serves other
+//     clients.
 package httptest
 
 import (
 	"bufio"
 	"bytes"
 	"context"
-	"fmt"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
+	"eventloop"
+	"exec"
+	"fmt"
+	"future"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/textproto"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // DefaultRemoteAddr is the default remote address to return in RemoteAddr if
@@ -49,7 +62,6 @@ func readAtOff(data []const byte, off *int64, p []byte) (int, error) {
 	*off += int64(n)
 	return n, err
 }
-
 
 func newBody(move data Vec[byte]) Box[io.ReadCloser] {
 	return Box(bodyRC{data: move data})
@@ -328,16 +340,6 @@ func parseContentLength(cl string) int64 {
 	return int64(n)
 }
 
-// tlsConfig stands for crypto/tls.Config (not supported).
-type tlsConfig struct {
-	unused int
-}
-
-// certificate stands for crypto/x509.Certificate (not supported).
-type certificate struct {
-	unused int
-}
-
 // A Server is an HTTP server listening on a system-chosen port on the
 // local loopback interface, for use in end-to-end HTTP tests.
 //
@@ -345,7 +347,9 @@ type certificate struct {
 // thread: its transport writes each request in wire format, parses it as
 // the server would, runs Config.Handler on it and returns the response.
 // The Listener only reserves the address in URL; a client that dials it
-// directly is not answered.)
+// directly is not answered unless Run runs. With TLS a request makes a
+// connection of its own to the Listener, which is served while the request
+// runs, on its executor.)
 type Server struct {
 	URL      string // base URL of form http://ipaddr:port with no trailing slash
 	Listener ?net.Listener
@@ -354,8 +358,10 @@ type Server struct {
 	// on the server (not supported).
 	EnableHTTP2 bool
 
-	// TLS is the optional TLS configuration (not supported).
-	TLS ?tlsConfig
+	// TLS is the optional TLS configuration, populated with a new config
+	// after TLS is started. If set on an unstarted server before StartTLS
+	// is called, existing fields are copied into the new config.
+	TLS ?sync.Ref[tls.Config]
 
 	// Config may be changed after calling NewUnstartedServer and
 	// before Start or StartTLS.
@@ -364,6 +370,8 @@ type Server struct {
 	started bool
 	closed  bool
 	host    string
+	// certificate is a parsed version of the TLS config certificate, if present.
+	certificate ?sync.Ref[x509.Certificate]
 }
 
 func newLocalListener() net.Listener {
@@ -429,15 +437,109 @@ func (s *Server) Start() {
 }
 
 // StartTLS starts TLS on a server from NewUnstartedServer.
-// (goc: TLS is not supported; StartTLS panics.)
+// (goc: the test certificate is made here, for 127.0.0.1, ::1, example.com
+// and *.example.com.)
 func (s *Server) StartTLS() {
-	panic("httptest: TLS is not supported")
+	if s.started {
+		panic("Server already started")
+	}
+	if s.Listener != nil {
+		s.host = s.Listener.Addr()
+	}
+	var config tls.Config
+	if x := s.TLS; x != nil {
+		config = tls.CloneConfig(x)
+	}
+	if len(config.NextProtos) == 0 {
+		config.NextProtos = Vec[string]{"http/1.1"}
+	}
+	if len(config.Certificates) == 0 {
+		config.Certificates = Vec[tls.Certificate]{testCertificate()}
+	}
+	leaf, err := x509.ParseCertificate(config.Certificates[0].Certificate[0][:])
+	if err != nil {
+		panic(fmt.Sprintf("httptest: NewTLSServer: %v", err))
+	}
+	s.certificate = sync.NewRef(move leaf)
+	s.TLS = sync.NewRef(move config)
+	if s.Config.Handler == nil {
+		s.Config.Handler = Box(async func(w *http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
+	}
+	s.URL = "https://" + s.host
+	s.started = true
+}
+
+// testCertificate makes a self-signed certificate for the names of Go's
+// testcert.LocalhostCert.
+func testCertificate() tls.Certificate {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), nil)
+	if err != nil {
+		panic("httptest: NewTLSServer: " + err.Error())
+	}
+	now := time.Now()
+	template := x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{Organization: Vec[string]{"httptest"}},
+		NotBefore:             now.Add(-24 * time.Hour),
+		NotAfter:              now.Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           Vec[x509.ExtKeyUsage]{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		DNSNames:              Vec[string]{"example.com", "*.example.com"},
+		IPAddresses:           Vec[net.IP]{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+	}
+	der, err := x509.CreateCertificate(nil, &template, &template, &key.PublicKey, &key)
+	if err != nil {
+		panic("httptest: NewTLSServer: " + err.Error())
+	}
+	cert, err := tls.NewCertificate(Vec[Vec[byte]]{move der}, Box(move key))
+	if err != nil {
+		panic("httptest: NewTLSServer: " + err.Error())
+	}
+	return cert
 }
 
 // NewTLSServer starts and returns a new [Server] using TLS.
-// (goc: TLS is not supported; NewTLSServer panics.)
+// The caller should call Close when finished, to shut it down.
 func NewTLSServer(move handler ?Box[http.HandlerFunc]) Server {
-	panic("httptest: TLS is not supported")
+	ts := NewUnstartedServer(move handler)
+	ts.StartTLS()
+	return ts
+}
+
+// Run serves the Listener on rt, for clients other than the one that Client
+// returns, until the task is dropped or s.Config is shut down (goc only: Go's
+// Server runs on goroutines of its own).
+async func (s *const Server) Run(rt exec.Rt) error {
+	ln, err := s.listener(rt)
+	if err != nil {
+		return err
+	}
+	if cfg := s.TLS; cfg != nil {
+		return await s.Config.ServeTLSOn(rt, move ln, cfg)
+	}
+	return await s.Config.ServeOn(rt, move ln)
+}
+
+// listener returns s.Listener's socket as a listener of rt.
+func (s *const Server) listener(rt exec.Rt) (exec.Listener, error) {
+	fd := -1
+	if s.Listener != nil {
+		raw, err := s.Listener.SyscallConn()
+		if err != nil {
+			return _, err
+		}
+		raw.Control(func(f uintptr) { fd = int(f) })
+	}
+	if fd < 0 {
+		return _, errors.New("httptest: Server has no Listener")
+	}
+	tl, err := eventloop.ListenerFromFd(fd)
+	if err != nil {
+		return _, err
+	}
+	return rt.Adopt(eventloop.Single(move tl))
 }
 
 // Close shuts down the server and blocks until all outstanding
@@ -458,14 +560,16 @@ func (s *Server) CloseClientConnections() {
 }
 
 // Certificate returns the certificate used by the server, or nil if
-// the server doesn't use TLS (always: no TLS).
-func (s *const Server) Certificate() ?certificate {
-	return nil
+// the server doesn't use TLS.
+func (s *const Server) Certificate() ?sync.Ref[x509.Certificate] {
+	return s.certificate
 }
 
 // Client returns an HTTP client configured for making requests to the server.
+// It is configured to trust the server's TLS test certificate, and connects to
+// the server for example.com and its subdomains.
 // (goc: a Client value referring to s; see Server. It needs no
-// executor: its requests are served in process.)
+// executor, unless the server uses TLS: its requests are served in process.)
 func (s *const Server) Client() http.Client {
 	var c http.Client
 	c.Transport = http.RoundTripperOf(serverTransport{addr: unsafe(unsafe.Cast[byte](unsafe.Of(s)))})
@@ -490,6 +594,9 @@ async func (t *const serverTransport) RoundTrip(req *http.Request) (http.Respons
 	if s.closed {
 		return http.Response{}, errors.New("dial tcp " + s.host + ": connect: connection refused")
 	}
+	if s.TLS != nil {
+		return await s.roundTripTLS(req)
+	}
 	var wire bytes.Buffer
 	if err := req.Write(&wire); err != nil {
 		return http.Response{}, err
@@ -505,6 +612,46 @@ async func (t *const serverTransport) RoundTrip(req *http.Request) (http.Respons
 	res := rec.Result()
 	res.Request = Box(req.Clone(req.Context()))
 	return res, nil
+}
+
+type tlsResult struct {
+	resp http.Response
+	err  error
+}
+
+// roundTripTLS sends req over a TLS connection, while serving it.
+async func (s *const Server) roundTripTLS(req *http.Request) (http.Response, error) {
+	cur := await exec.Current()
+	if cur == nil {
+		return http.Response{}, errors.New("httptest: a request to a TLS server needs an executor: run it in a task of an exec.Rt")
+	}
+	var rt exec.Rt = cur
+	pool := x509.NewCertPool()
+	if c := s.certificate; c != nil {
+		pool.AddCertRef(c)
+	}
+	var tr http.Transport
+	tr.TLSClientConfig = sync.NewRef(tls.Config{RootCAs: sync.NewRef(move pool)})
+	tr.DisableKeepAlives = true // the server goes when the request is done
+	host := s.host
+	tr.DialContext = Box(move async func(ctx context.Context, rt exec.Rt, network, addr string) (exec.Conn, error) {
+		name, _, _ := net.SplitHostPort(addr)
+		if name == "example.com" || strings.HasSuffix(name, ".example.com") {
+			return await rt.Dial(netip.MustParseAddrPort(host))
+		}
+		ap, err := netip.ParseAddrPort(addr)
+		if err != nil {
+			return _, err
+		}
+		return await rt.Dial(ap)
+	})
+	r := await future.Race[tlsResult](async func() tlsResult {
+		resp, err := await tr.RoundTrip(req)
+		return tlsResult{resp: move resp, err: err}
+	}, async func() tlsResult {
+		return tlsResult{err: await s.Run(rt)}
+	})
+	return move r.resp, r.err
 }
 
 async func (s *const Server) serve(w *ResponseRecorder, r *http.Request) {

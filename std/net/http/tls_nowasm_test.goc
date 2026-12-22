@@ -1,0 +1,831 @@
+//goc:build !wasm
+
+package http_test
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"exec"
+	"fmt"
+	"future"
+	"io"
+	"mem"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
+	"net/netip"
+	"net/url"
+	"os"
+	"shared"
+	"strings"
+	"sync"
+	"testing"
+	"thread"
+	"time"
+)
+
+// Tests of https, streamed bodies, cancellation, MaxConnsPerHost, tracing and
+// CONNECT (docs/std/net_http). The servers run on the client's executor.
+
+// run runs f as a task of a new executor, with up to 30 seconds.
+func run(f async func(rt exec.Rt)) {
+	rt, err := exec.New()
+	if err != nil {
+		panic(err.Error())
+	}
+	defer rt.Close()
+	late := false
+	if err := rt.Block(async func() {
+		late = await future.Race[bool](async func() bool {
+			await f(rt)
+			return false
+		}, async func() bool {
+			await rt.Sleep(30 * time.Second)
+			return true
+		})
+	}); err != nil {
+		panic(err.Error())
+	}
+	if late {
+		panic("the test did not end")
+	}
+}
+
+// with runs f while ts serves.
+async func with(rt exec.Rt, ts *const httptest.Server, f async func()) {
+	_ = await future.Race[bool](async func() bool {
+		_ = await ts.Run(rt)
+		return false
+	}, async func() bool {
+		await f()
+		return true
+	})
+}
+
+func trusting(ts *const httptest.Server) http.Transport {
+	var tr http.Transport
+	pool := x509.NewCertPool()
+	if c := ts.Certificate(); c != nil {
+		pool.AddCertRef(c)
+	}
+	tr.TLSClientConfig = sync.NewRef(tls.Config{RootCAs: sync.NewRef(move pool)})
+	return tr
+}
+
+func get(u string) http.Request {
+	req, err := http.NewRequest("GET", u, nil)
+	if err != nil {
+		panic(err.Error())
+	}
+	return req
+}
+
+func textOf(resp *http.Response) string {
+	if resp.Body == nil {
+		return "<nil>"
+	}
+	b, err := io.ReadAll(&resp.Body)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	return string(b[:])
+}
+
+func hello() ?Box[http.HandlerFunc] {
+	return Box(async func(w *http.ResponseWriter, r *http.Request) {
+		s := "plain"
+		if st := r.TLS; st != nil {
+			s = tls.VersionName(st.Get().Version) + " " + st.Get().NegotiatedProtocol
+		}
+		io.WriteString(w, "hello over "+s)
+	})
+}
+
+func TestTLSServerClient(t *testing.T) {
+	ts := httptest.NewTLSServer(hello())
+	defer ts.Close()
+	run(async func(rt exec.Rt) {
+		for _, u := range []string{ts.URL, "https://example.com/x"} {
+			c := ts.Client()
+			resp, err := await c.Get(u)
+			if err != nil {
+				t.Errorf("%s: %v", u, err)
+				continue
+			}
+			if got := textOf(&resp); got != "hello over TLS 1.3 " {
+				t.Errorf("%s: got %q", u, got)
+			}
+			if resp.TLS == nil {
+				t.Errorf("%s: Response.TLS is nil", u)
+			}
+		}
+	})
+}
+
+func TestTLSVerification(t *testing.T) {
+	ts := httptest.NewTLSServer(hello())
+	defer ts.Close()
+	logged := sync.NewMutex[Vec[string]](Vec[string]{})
+	l := logged
+	ts.Config.ErrorLog = Box(move func(s string) { l.With(func(v *Vec[string]) { v.push(s) }) })
+	run(async func(rt exec.Rt) {
+		await with(rt, &ts, async func() {
+			// Unknown authority, by default.
+			c := http.NewClient(rt)
+			_, err := await c.Get(ts.URL)
+			if errors.As[x509.UnknownAuthorityError](err) == nil {
+				t.Errorf("default client: got %v, want an UnknownAuthorityError", err)
+			}
+			if cve := errors.As[tls.CertificateVerificationError](err); cve == nil {
+				t.Errorf("default client: %v is not a CertificateVerificationError", err)
+			} else if len(cve.UnverifiedCertificates) != 1 {
+				t.Errorf("got %d unverified certificates", len(cve.UnverifiedCertificates))
+			}
+
+			// Another name.
+			tr := trusting(&ts)
+			cfg := tr.TLSClientConfig
+			if cfg != nil {
+				named := tls.CloneConfig(cfg)
+				named.ServerName = "wrong.example.org"
+				tr.TLSClientConfig = sync.NewRef(move named)
+			}
+			req := get(ts.URL)
+			_, err = await tr.RoundTrip(&req)
+			if errors.As[x509.HostnameError](err) == nil {
+				t.Errorf("wrong name: got %v, want a HostnameError", err)
+			}
+
+			// Skipped, with VerifyConnection to decide: how a browser accepts
+			// one certificate for one host.
+			seen := sync.NewMutex[int](0)
+			n := seen
+			var skip http.Transport
+			skip.TLSClientConfig = sync.NewRef(tls.Config{InsecureSkipVerify: true, VerifyConnection: Box(move func(cs *const tls.ConnectionState) error {
+				n.With(func(x *int) { *x = *x + len(cs.PeerCertificates) })
+				return nil
+			})})
+			req = get(ts.URL)
+			resp, err := await skip.RoundTrip(&req)
+			if err != nil {
+				t.Errorf("InsecureSkipVerify: %v", err)
+			} else if resp.StatusCode != 200 || seen.Get() != 1 {
+				t.Errorf("status %d, saw %d certificates", resp.StatusCode, seen.Get())
+			}
+		})
+	})
+	n := 0
+	logged.With(func(v *Vec[string]) { n = len(*v) })
+	if n != 2 {
+		t.Errorf("the server logged %d handshake errors, want 2", n)
+	}
+}
+
+func TestSchemeMismatch(t *testing.T) {
+	// https to an http server.
+	plain := httptest.NewServer(hello())
+	defer plain.Close()
+	secure := httptest.NewTLSServer(hello())
+	defer secure.Close()
+	run(async func(rt exec.Rt) {
+		await with(rt, &plain, async func() {
+			c := http.NewClient(rt)
+			_, err := await c.Get(strings.Replace(plain.URL, "http:", "https:", 1))
+			if !errors.Is(err, http.ErrSchemeMismatch) {
+				t.Errorf("https to http: got %v", err)
+			}
+		})
+		await with(rt, &secure, async func() {
+			c := http.NewClient(rt)
+			resp, err := await c.Get(strings.Replace(secure.URL, "https:", "http:", 1))
+			if err != nil {
+				t.Errorf("http to https: %v", err)
+				return
+			}
+			if resp.StatusCode != 400 || !strings.Contains(textOf(&resp), "Client sent an HTTP request to an HTTPS server.") {
+				t.Errorf("http to https: status %d", resp.StatusCode)
+			}
+		})
+	})
+}
+
+func TestTLSKeepAlive(t *testing.T) {
+	ts := httptest.NewTLSServer(hello())
+	defer ts.Close()
+	run(async func(rt exec.Rt) {
+		await with(rt, &ts, async func() {
+			tr := trusting(&ts)
+			for i := range 3 {
+				reused := sync.NewMutex[string]("")
+				r := reused
+				var trace httptrace.ClientTrace
+				trace.GotConn = Box(move func(info httptrace.GotConnInfo) {
+					r.With(func(s *string) { *s = fmt.Sprint(info.Reused, " ", info.RemoteAddr) })
+				})
+				req := get(ts.URL)
+				req = req.WithContext(httptrace.WithClientTrace(context.Background(), move trace))
+				resp, err := await tr.RoundTrip(&req)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				textOf(&resp)
+				if got, want := reused.Get(), fmt.Sprint(i > 0, " ", strings.TrimPrefix(ts.URL, "https://")); got != want {
+					t.Errorf("request %d: got conn %q, want %q", i, got, want)
+				}
+			}
+		})
+	})
+}
+
+func streaming(u string) http.Request {
+	req := get(u)
+	req.Stream = true
+	return req
+}
+
+func TestStreamedBody(t *testing.T) {
+	big := strings.Repeat("0123456789abcdef", 100000)
+	kept := sync.NewRef(big)
+	h := kept
+	handler := Box(move async func(w *http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/length":
+			w.Header().Set("Content-Length", fmt.Sprint(len(*h.Get())))
+			io.WriteString(w, *h.Get())
+		case "/chunked":
+			w.Header().Set("Trailer", "X-Sum")
+			rc := http.NewResponseController(w)
+			s := *h.Get()
+			for i := 0; i < len(s); i += 100000 {
+				io.WriteString(w, s[i:min(i+100000, len(s))])
+				_ = await rc.Flush()
+			}
+			w.Header().Set("X-Sum", "42")
+		case "/empty":
+			w.WriteHeader(204)
+		case "/redirect":
+			http.Redirect(w, r, "/length", http.StatusFound)
+		}
+	})
+	ts := httptest.NewTLSServer(move handler)
+	defer ts.Close()
+	run(async func(rt exec.Rt) {
+		await with(rt, &ts, async func() {
+			c := http.NewClient(rt)
+			c.Transport = http.RoundTripperOf(trusting(&ts))
+			for _, path := range []string{"/length", "/chunked", "/empty", "/redirect", "/length"} {
+				req := streaming(ts.URL + path)
+				resp, err := await c.Do(&req)
+				if err != nil {
+					t.Errorf("%s: %v", path, err)
+					continue
+				}
+				want := big
+				if path == "/empty" {
+					want = ""
+				}
+				if resp.Stream == nil {
+					t.Errorf("%s: no Stream", path)
+					continue
+				}
+				got, err := await resp.Stream.ReadAll(1 << 30)
+				if err != nil || string(got[:]) != want {
+					t.Errorf("%s: read %d bytes, %v; want %d", path, len(got), err, len(want))
+				}
+				if path == "/chunked" && resp.Stream.Trailer().Get("X-Sum") != "42" {
+					t.Errorf("trailer: %q", resp.Stream.Trailer().Get("X-Sum"))
+				}
+				if path == "/length" && resp.ContentLength != int64(len(want)) {
+					t.Errorf("ContentLength %d", resp.ContentLength)
+				}
+				if s := textOf(&resp); s != "error: http: the body of this response is read with Response.Stream" {
+					t.Errorf("%s: Body: %q", path, s)
+				}
+			}
+		})
+	})
+}
+
+// rawServer answers each connection to it with f.
+async func rawServer(ln *exec.Listener, f async func(c *const exec.Conn, i int)) {
+	for i := 0; ; i++ {
+		c, err := await ln.Accept()
+		if err != nil {
+			return
+		}
+		await f(&c, i)
+	}
+}
+
+func listen(rt exec.Rt) exec.Listener {
+	ln, err := rt.ListenTCP(netip.MustParseAddrPort("127.0.0.1:0"))
+	if err != nil {
+		panic(err.Error())
+	}
+	return ln
+}
+
+async func readHead(c *const exec.Conn) string {
+	got := Vec[byte]{}
+	var buf [4096]byte
+	for !strings.Contains(string(got[:]), "\r\n\r\n") {
+		n, err := await c.Read(buf[:])
+		if err != nil || n == 0 {
+			break
+		}
+		got = append(got, buf[:n]...)
+	}
+	return string(got[:])
+}
+
+func TestStreamMalformed(t *testing.T) {
+	for _, tt := range []struct{ name, wire, want string }{
+		{"short", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc", "abc: unexpected EOF"},
+		{"to EOF", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc", "abc: <nil>"},
+		{"chunks", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;x=y\r\nabc\r\nA\r\n0123456789\r\n0\r\n\r\n", "abc0123456789: <nil>"},
+		{"cut chunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc", "abc: unexpected EOF"},
+		{"bad size", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc", ": invalid byte in chunk length"},
+		{"bare LF", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\nabc\r\n0\r\n\r\n", ": chunked line ends with bare LF"},
+		{"long chunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcdef\r\n0\r\n\r\n", "abc: malformed chunked encoding"},
+		{"huge size", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n", ": http chunk length too large"},
+	} {
+		run(async func(rt exec.Rt) {
+			ln := listen(rt)
+			u := "http://" + ln.Addr().String()
+			_ = await future.Race[bool](async func() bool {
+				await rawServer(&ln, async func(c *const exec.Conn, i int) {
+					await readHead(c)
+					_ = await c.WriteAll([]const byte(tt.wire))
+				})
+				return true
+			}, async func() bool {
+				var tr http.Transport
+				req := streaming(u)
+				resp, err := await tr.RoundTrip(&req)
+				if err != nil || resp.Stream == nil {
+					t.Errorf("%s: %v", tt.name, err)
+					return true
+				}
+				b, err := await resp.Stream.ReadAll(1000)
+				if got := fmt.Sprint(string(b[:]), ": ", err); got != tt.want {
+					t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
+				}
+				return true
+			})
+		})
+	}
+}
+
+// TestCancel cancels a request in each of its phases, from another thread.
+func TestCancel(t *testing.T) {
+	ts := httptest.NewTLSServer(hello())
+	defer ts.Close()
+	for _, phase := range []string{"before", "handshake", "header", "body", "buffered body", "MaxConnsPerHost"} {
+		run(async func(rt exec.Rt) {
+			ln := listen(rt)
+			addr := ln.Addr().String()
+			_ = await future.Race[bool](async func() bool {
+				conns := Vec[exec.Conn]{}
+				for {
+					c, err := await ln.Accept()
+					if err != nil {
+						return false
+					}
+					if strings.Contains(phase, "body") {
+						await readHead(&c)
+						_ = await c.WriteAll([]const byte("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"))
+					}
+					conns = append(conns, move c) // and silence
+				}
+			}, async func() bool {
+				var tr http.Transport
+				u := "http://" + addr
+				if phase == "handshake" {
+					u = "https://" + addr
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				var stop ?Box[context.CancelFunc] = move cancel
+				if phase == "MaxConnsPerHost" {
+					tr.MaxConnsPerHost = 1
+				}
+				_ = await future.Join[bool, bool](async func() bool {
+					if phase == "MaxConnsPerHost" {
+						// Holds the one connection until its own deadline.
+						long, stop := context.WithTimeout(context.Background(), 400*time.Millisecond)
+						req := get(u)
+						req = req.WithContext(long)
+						_, err := await tr.RoundTrip(&req)
+						if err != context.DeadlineExceeded {
+							t.Errorf("holder: %v", err)
+						}
+						stop()
+					}
+					return true
+				}, async func() bool {
+					await rt.Sleep(20 * time.Millisecond)
+					req := get(u)
+					req.Stream = phase == "body"
+					req = req.WithContext(ctx)
+					if phase == "before" {
+						if f := mem.Take(&stop); f != nil {
+							f()
+						}
+					} else {
+						later := sync.NewMutex[?Box[context.CancelFunc]](mem.Take(&stop))
+						handle := thread.Spawn(Box(move func() {
+							time.Sleep(100 * time.Millisecond)
+							later.With(func(p *?Box[context.CancelFunc]) {
+								if f := mem.Take(p); f != nil {
+									f()
+								}
+							})
+						}))
+						handle.Detach()
+					}
+					start := time.Now()
+					resp, err := await tr.RoundTrip(&req)
+					if phase == "body" && err == nil && resp.Stream != nil {
+						var buf [10]byte
+						n, rerr := await resp.Stream.Read(buf[:])
+						if n != 3 || rerr != nil {
+							t.Errorf("body: %d, %v", n, rerr)
+						}
+						_, err = await resp.Stream.Read(buf[:])
+					}
+					if err != context.Canceled {
+						t.Errorf("%s: got %v, want context.Canceled", phase, err)
+					}
+					if d := time.Since(start); d > 350*time.Millisecond {
+						t.Errorf("%s: took %v", phase, d)
+					}
+					return true
+				})
+				return true
+			})
+		})
+	}
+}
+
+func TestClientTimeoutStream(t *testing.T) {
+	run(async func(rt exec.Rt) {
+		ln := listen(rt)
+		u := "http://" + ln.Addr().String()
+		_ = await future.Race[bool](async func() bool {
+			await rawServer(&ln, async func(c *const exec.Conn, i int) {
+				await readHead(c)
+				_ = await c.WriteAll([]const byte("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"))
+				await rt.Sleep(10 * time.Second)
+			})
+			return true
+		}, async func() bool {
+			c := http.NewClient(rt)
+			c.Timeout = 200 * time.Millisecond
+			req := streaming(u)
+			resp, err := await c.Do(&req)
+			if err != nil || resp.Stream == nil {
+				t.Errorf("%v", err)
+				return true
+			}
+			b, err := await resp.Stream.ReadAll(100)
+			if string(b[:]) != "abc" || err != context.DeadlineExceeded {
+				t.Errorf("got %q, %v; want abc and DeadlineExceeded", string(b[:]), err)
+			}
+			return true
+		})
+	})
+}
+
+async func threeRequests(tr *const http.Transport, u string) int {
+	ok := 0
+	for range 3 {
+		req := get(u)
+		resp, err := await tr.RoundTrip(&req)
+		if err == nil && textOf(&resp) == "ok" {
+			ok++
+		}
+	}
+	return ok
+}
+
+func TestMaxConnsPerHost(t *testing.T) {
+	run(async func(rt exec.Rt) {
+		now := shared.NewVar(0)
+		most := shared.NewVar(0)
+		srv := http.Server{Handler: Box(move async func(w *http.ResponseWriter, r *http.Request) {
+			now.Set(now.Get() + 1)
+			most.Set(max(most.Get(), now.Get()))
+			await rt.Sleep(10 * time.Millisecond)
+			now.Set(now.Get() - 1)
+			io.WriteString(w, "ok")
+		})}
+		ln := listen(rt)
+		u := "http://" + ln.Addr().String()
+		var lh ?exec.Listener = move ln
+		_ = await future.Race[bool](async func() bool {
+			if l := mem.Take(&lh); l != nil {
+				_ = await srv.ServeOn(rt, move l)
+			}
+			return true
+		}, async func() bool {
+			var tr http.Transport
+			tr.MaxConnsPerHost = 2
+			a, b, c, d := await future.Join4[int, int, int, int](
+				async func() int { return await threeRequests(&tr, u) }, async func() int { return await threeRequests(&tr, u) },
+				async func() int { return await threeRequests(&tr, u) }, async func() int { return await threeRequests(&tr, u) })
+			if a+b+c+d != 12 {
+				t.Errorf("%d requests of 12 succeeded", a+b+c+d)
+			}
+			if most.Get() != 2 {
+				t.Errorf("up to %d connections at once, want 2", most.Get())
+			}
+			return true
+		})
+	})
+}
+
+func TestUpgrade(t *testing.T) {
+	run(async func(rt exec.Rt) {
+		ln := listen(rt)
+		u := "http://" + ln.Addr().String()
+		_ = await future.Race[bool](async func() bool {
+			await rawServer(&ln, async func(c *const exec.Conn, i int) {
+				head := await readHead(c)
+				if !strings.Contains(head, "Upgrade: echo\r\n") {
+					t.Errorf("request: %q", head)
+				}
+				_ = await c.WriteAll([]const byte("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\nready;"))
+				var buf [1000]byte
+				for {
+					n, err := await c.Read(buf[:])
+					if n == 0 || err != nil {
+						break
+					}
+					_ = await c.WriteAll(buf[:n])
+				}
+			})
+			return true
+		}, async func() bool {
+			c := http.NewClient(rt)
+			req := get(u)
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "echo")
+			resp, err := await c.Do(&req)
+			if err != nil || resp.StatusCode != 101 || resp.Stream == nil {
+				t.Errorf("status %d, %v", resp.StatusCode, err)
+				return true
+			}
+			s := &resp.Stream
+			got, sent := await future.Join[string, error](async func() string {
+				out := ""
+				var buf [100]byte
+				for {
+					n, err := await s.Read(buf[:])
+					out += string(buf[:n])
+					if err != nil {
+						return out + err.Error()
+					}
+				}
+			}, async func() error {
+				for _, m := range []string{"one;", "two;"} {
+					if _, err := await s.Write([]const byte(m)); err != nil {
+						return err
+					}
+					await rt.Sleep(20 * time.Millisecond)
+				}
+				return await s.CloseWrite()
+			})
+			if got != "ready;one;two;EOF" || sent != nil {
+				t.Errorf("got %q, %v", got, sent)
+			}
+			return true
+		})
+	})
+}
+
+func TestTraceTLS(t *testing.T) {
+	ts := httptest.NewTLSServer(hello())
+	defer ts.Close()
+	log := sync.NewMutex[Vec[string]](Vec[string]{})
+	l := log
+	var trace httptrace.ClientTrace
+	trace.GetConn = Box(move func(hostPort string) { push(l, "GetConn "+hostPort) })
+	trace.DNSStart = Box(move func(info httptrace.DNSStartInfo) { push(l, "DNSStart "+info.Host) })
+	trace.DNSDone = Box(move func(info httptrace.DNSDoneInfo) { push(l, fmt.Sprint("DNSDone ", len(info.Addrs) > 0, " ", info.Err)) })
+	trace.ConnectDone = Box(move func(network, addr string, err error) {
+		if err == nil {
+			push(l, "ConnectDone "+network+" "+addr)
+		}
+	})
+	trace.TLSHandshakeStart = Box(move func() { push(l, "TLSHandshakeStart") })
+	trace.TLSHandshakeDone = Box(move func(state tls.ConnectionState, err error) { push(l, fmt.Sprint("TLSHandshakeDone ", state.HandshakeComplete, " ", err)) })
+	trace.GotConn = Box(move func(info httptrace.GotConnInfo) { push(l, "GotConn "+info.RemoteAddr) })
+	trace.WroteHeaderField = Box(move func(key string, value []const string) { push(l, fmt.Sprint("WroteHeaderField ", key, " ", value)) })
+	trace.WroteHeaders = Box(move func() { push(l, "WroteHeaders") })
+	trace.GotFirstResponseByte = Box(move func() { push(l, "GotFirstResponseByte") })
+	ctx := httptrace.WithClientTrace(context.Background(), move trace)
+	_, port, _ := strings.Cut(strings.TrimPrefix(ts.URL, "https://"), ":")
+	run(async func(rt exec.Rt) {
+		await with(rt, &ts, async func() {
+			tr := trusting(&ts)
+			if cfg := tr.TLSClientConfig; cfg != nil {
+				named := tls.CloneConfig(cfg)
+				named.ServerName = "example.com"
+				tr.TLSClientConfig = sync.NewRef(move named)
+			}
+			req := get("https://localhost:" + port + "/")
+			req.Header.Add("X-A", "1")
+			req.Header.Add("X-A", "2")
+			req = req.WithContext(ctx)
+			if _, err := await tr.RoundTrip(&req); err != nil {
+				t.Error(err)
+			}
+		})
+	})
+	want := []string{"GetConn localhost:P", "DNSStart localhost", "DNSDone true <nil>", "ConnectDone tcp 127.0.0.1:P", "TLSHandshakeStart", "TLSHandshakeDone true <nil>", "GotConn 127.0.0.1:P",
+		"WroteHeaderField Host [localhost:P]", "WroteHeaderField User-Agent [Go-http-client/1.1]", "WroteHeaderField X-A [1 2]", "WroteHeaderField Accept-Encoding [gzip]", "WroteHeaders", "GotFirstResponseByte"}
+	log.With(func(v *Vec[string]) {
+		got := strings.ReplaceAll(strings.Join((*v)[:], "\n"), port, "P")
+		if got != strings.Join(want, "\n") {
+			t.Errorf("events:\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
+		}
+	})
+}
+
+func push(l sync.Mutex[Vec[string]], s string) { l.With(func(v *Vec[string]) { v.push(s) }) }
+
+// tunnel is a CONNECT proxy for one connection.
+async func tunnel(rt exec.Rt, c *const exec.Conn, status string, seen shared.Var[Vec[string]]) {
+	head := await readHead(c)
+	line, _, _ := strings.Cut(head, "\r\n")
+	seen.With(func(v *Vec[string]) {
+		v.push(line)
+		for _, h := range strings.Split(head, "\r\n") {
+			if strings.HasPrefix(h, "Proxy-Authorization") || strings.HasPrefix(h, "X-Proxy") {
+				v.push(h)
+			}
+		}
+	})
+	_ = await c.WriteAll([]const byte("HTTP/1.1 " + status + "\r\n\r\n"))
+	if !strings.HasPrefix(status, "200") {
+		return
+	}
+	target := strings.Fields(line)[1]
+	up, err := await rt.Dial(netip.MustParseAddrPort(target))
+	if err != nil {
+		return
+	}
+	_ = await future.Race[bool](async func() bool { return await pump(c, &up) }, async func() bool { return await pump(&up, c) })
+}
+
+async func pump(from, to *const exec.Conn) bool {
+	buf := make(Vec[byte], 16384)
+	for {
+		n, err := await from.Read(buf[:])
+		if n == 0 || err != nil {
+			return true
+		}
+		if await to.WriteAll(buf[:n]) != nil {
+			return true
+		}
+	}
+}
+
+func TestProxyConnect(t *testing.T) {
+	ts := httptest.NewTLSServer(hello())
+	defer ts.Close()
+	for _, status := range []string{"200 Connection established", "407 Proxy Authentication Required"} {
+		run(async func(rt exec.Rt) {
+			ln := listen(rt)
+			proxy := "http://user:pw@" + ln.Addr().String()
+			seen := shared.NewVar(Vec[string]{})
+			await with(rt, &ts, async func() {
+				_ = await future.Race[bool](async func() bool {
+					await rawServer(&ln, async func(c *const exec.Conn, i int) { await tunnel(rt, c, status, seen) })
+					return true
+				}, async func() bool {
+					tr := trusting(&ts)
+					u, err := url.Parse(proxy)
+					if err != nil {
+						t.Error(err)
+						return true
+					}
+					tr.Proxy = http.ProxyURL(u)
+					tr.ProxyConnectHeader.Set("X-Proxy", "yes")
+					req := get(ts.URL)
+					resp, err := await tr.RoundTrip(&req)
+					if strings.HasPrefix(status, "200") {
+						if err != nil || textOf(&resp) != "hello over TLS 1.3 " {
+							t.Errorf("through the proxy: %v", err)
+						}
+					} else if err == nil || err.Error() != "Proxy Authentication Required" {
+						t.Errorf("refused: got %v", err)
+					}
+					return true
+				})
+			})
+			seen.With(func(v *Vec[string]) {
+				got := strings.Join((*v)[:], "|")
+				if want := "CONNECT " + strings.TrimPrefix(ts.URL, "https://") + " HTTP/1.1|Proxy-Authorization: Basic dXNlcjpwdw==|X-Proxy: yes"; got != want {
+					t.Errorf("proxy saw %q, want %q", got, want)
+				}
+			})
+		})
+	}
+}
+
+func TestTLSHandshakeTimeout(t *testing.T) {
+	run(async func(rt exec.Rt) {
+		ln := listen(rt)
+		addr := ln.Addr().String()
+		var tr http.Transport
+		tr.TLSHandshakeTimeout = 100 * time.Millisecond
+		req := get("https://" + addr)
+		_, err := await tr.RoundTrip(&req)
+		if err == nil || err.Error() != "net/http: TLS handshake timeout" {
+			t.Errorf("got %v", err)
+		}
+	})
+}
+
+// TestServeTLSBlocking has a server on a thread of its own, with the blocking
+// calls on both sides.
+func TestServeTLSBlocking(t *testing.T) {
+	made := httptest.NewTLSServer(nil)
+	defer made.Close()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := "https://" + l.Addr()
+	cfg := made.TLS
+	var lh ?net.Listener = move l
+	stop := sync.NewMutex[?http.Stopper](nil)
+	st := stop
+	var client tls.Config
+	pool := x509.NewCertPool()
+	if c := made.Certificate(); c != nil {
+		pool.AddCertRef(c)
+	}
+	client.RootCAs = sync.NewRef(move pool)
+	ref := sync.NewRef(move client)
+	served := ""
+	thread.Both(func() {
+		srv := http.Server{Handler: hello(), TLSConfig: cfg}
+		sp := srv.Stopper()
+		st.With(func(p *?http.Stopper) { *p = sp })
+		if x := mem.Take(&lh); x != nil {
+			served = srv.ServeTLS(move x, "", "").Error()
+		}
+	}, func() {
+		// With a net/http client, on this thread.
+		run(async func(rt exec.Rt) {
+			var tr http.Transport
+			tr.TLSClientConfig = ref
+			req := get(u)
+			resp, err := await tr.RoundTrip(&req)
+			if err != nil {
+				t.Error(err)
+			} else if got := textOf(&resp); got != "hello over TLS 1.3 " {
+				t.Errorf("got %q", got)
+			}
+		})
+		// And by hand on a blocking tls.Conn.
+		conn, err := tls.Dial("tcp", strings.TrimPrefix(u, "https://"), ref)
+		if err != nil {
+			t.Errorf("tls.Dial: %v", err)
+		} else {
+			io.WriteString(&conn, "GET / HTTP/1.0\r\n\r\n")
+			b, err := io.ReadAll(&conn)
+			if err != nil || !strings.HasSuffix(string(b[:]), "hello over TLS 1.3 ") {
+				t.Errorf("tls.Dial: %q, %v", string(b[:]), err)
+			}
+		}
+		stop.With(func(p *?http.Stopper) {
+			if s := *p; s != nil {
+				s.Stop()
+			}
+		})
+	})
+	if served != http.ErrServerClosed.Error() {
+		t.Errorf("ServeTLS returned %q", served)
+	}
+}
+
+// TestPublicHost talks to https://example.com with the system's roots. It
+// runs only if GOC_TEST_NETWORK=1 is set.
+func TestPublicHost(t *testing.T) {
+	if os.Getenv("GOC_TEST_NETWORK") != "1" {
+		t.Skip("set GOC_TEST_NETWORK=1 to reach https://example.com")
+	}
+	resp, err := http.Get("https://example.com/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 200 || !strings.Contains(textOf(&resp), "Example Domain") {
+		t.Errorf("status %d", resp.StatusCode)
+	}
+}

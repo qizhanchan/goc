@@ -1,0 +1,384 @@
+package http
+
+import (
+	"cell"
+	"context"
+	"crypto/tls"
+	"eventloop"
+	"exec"
+	"future"
+	"io"
+	"mem"
+	"net"
+	"net/netip"
+	"shared"
+	"sync"
+	"time"
+)
+
+// A wireConn is the connection under HTTP: TCP, or TLS over it.
+type wireConn struct {
+	c ?exec.Conn
+	t ?tls.AsyncConn
+	// slot counts the connection for MaxConnsPerHost while it is open.
+	slot ?connSlot
+}
+
+func plainConn(move c exec.Conn) wireConn    { return wireConn{c: move c} }
+func tlsConn(move t tls.AsyncConn) wireConn { return wireConn{t: move t} }
+
+// TryRead reads what has arrived, without waiting: false if nothing has.
+func (w *const wireConn) TryRead(p []byte) (int, bool, error) {
+	if w.c != nil {
+		return w.c.TryRead(p)
+	}
+	if w.t != nil {
+		n, ok, err := w.t.TryRead(p)
+		if err == io.EOF {
+			err = nil // like a TCP connection: 0 bytes
+		}
+		return n, ok, err
+	}
+	return 0, true, net.ErrClosed
+}
+
+// Read reads into p: the count, 0 at the end of the stream.
+async func (w *const wireConn) Read(p []byte) (int, error) {
+	if w.c != nil {
+		return await w.c.Read(p)
+	}
+	if w.t != nil {
+		n, err := await w.t.Read(p)
+		if err == io.EOF {
+			err = nil
+		}
+		return n, err
+	}
+	return 0, net.ErrClosed
+}
+
+// WriteAll writes all of p.
+async func (w *const wireConn) WriteAll(p []const byte) error {
+	if w.c != nil {
+		return await w.c.WriteAll(p)
+	}
+	if w.t != nil {
+		return await w.t.WriteAll(p)
+	}
+	return net.ErrClosed
+}
+
+// TryWrite writes what can be written without waiting.
+func (w *const wireConn) TryWrite(p []const byte) (int, error) {
+	if w.c != nil {
+		return w.c.TryWrite(p)
+	}
+	if w.t != nil {
+		return w.t.TryWrite(p)
+	}
+	return 0, net.ErrClosed
+}
+
+// tcp returns the TCP connection, which the hooks of a Server are shown.
+func (w *const wireConn) tcp() *const exec.Conn {
+	if w.t != nil {
+		return w.t.NetConn()
+	}
+	if w.c != nil {
+		return &w.c
+	}
+	panic("http: no connection")
+}
+
+// handshake runs the TLS handshake of a TLS connection.
+async func (w *const wireConn) handshake(ctx context.Context) error {
+	if w.t != nil {
+		return await w.t.HandshakeContext(ctx)
+	}
+	return nil
+}
+
+// CloseWrite tells the peer that nothing more will come.
+async func (w *const wireConn) CloseWrite() error {
+	if w.c != nil {
+		return w.c.CloseWrite()
+	}
+	if w.t != nil {
+		return await w.t.CloseWrite()
+	}
+	return net.ErrClosed
+}
+
+// shut ends the connection for every task that uses it; its descriptor is
+// closed when the last handle to it goes.
+func (w *const wireConn) shut() {
+	if w.t != nil {
+		_ = w.t.Close()
+	} else if w.c != nil {
+		eventloop.ShutdownFd(w.c.Fd())
+	}
+}
+
+func (w *const wireConn) LocalAddr() netip.AddrPort {
+	if w.c != nil {
+		return w.c.LocalAddr()
+	}
+	if w.t != nil {
+		return w.t.LocalAddr()
+	}
+	return netip.AddrPort{}
+}
+
+func (w *const wireConn) RemoteAddr() netip.AddrPort {
+	if w.c != nil {
+		return w.c.RemoteAddr()
+	}
+	if w.t != nil {
+		return w.t.RemoteAddr()
+	}
+	return netip.AddrPort{}
+}
+
+// tlsState returns the state of a TLS connection, nil for another.
+func (w *const wireConn) tlsState() ?sync.Ref[tls.ConnectionState] {
+	if w.t != nil {
+		return sync.NewRef(w.t.ConnectionState())
+	}
+	return nil
+}
+
+// ---- The pool -------------------------------------------------------------------
+
+// persistConn is a connection to a server and the bytes read past its
+// last response.
+type persistConn struct {
+	c         shared.Ptr[wireConn]
+	tls       ?sync.Ref[tls.ConnectionState]
+	buf       Vec[byte] // from off on: read past the last response
+	off       int
+	rbuf      Vec[byte] // what one read reads into
+	eof       bool
+	idleSince time.Time
+}
+
+func newPersistConn(move c wireConn) persistConn {
+	st := c.tlsState()
+	return persistConn{c: shared.NewPtr(move c), tls: st}
+}
+
+// poolState is a Transport's idle connections and, with MaxConnsPerHost,
+// how many are open, by connection key.
+type poolState struct {
+	idle    map[string]Vec[persistConn]
+	open    map[string]int
+	waiting Vec[future.Waker] // tasks that wait for a connection or a slot
+	closed  bool              // the Transport is gone
+	maxIdle        int
+	maxIdlePerHost int
+}
+
+// connPool is a Transport's handle on its pool, made when it is first used.
+// The pool outlives the Transport only for the response bodies still being
+// read, which find it closed.
+type connPool struct {
+	p cell.Var[?poolOwner]
+}
+
+type poolOwner struct {
+	h shared.Var[poolState]
+}
+
+drop (o *poolOwner) { closePool(o.h) }
+
+func closePool(h shared.Var[poolState]) {
+	old := map[string]Vec[persistConn]{}
+	h.With(func(s *poolState) {
+		s.closed = true
+		old = mem.Take(&s.idle)
+	})
+	old.Clear() // the connections free their slots: not under With
+}
+
+func (c *const connPool) get() shared.Var[poolState] {
+	var out ?shared.Var[poolState] = nil
+	c.p.With(func(p *?poolOwner) {
+		o := mem.Take(p)
+		if o != nil {
+			out = o.h
+			*p = move o
+			return
+		}
+		h := shared.NewVar(poolState{})
+		out = h
+		*p = poolOwner{h: h}
+	})
+	if h := out; h != nil {
+		return h
+	}
+	panic("http: no pool")
+}
+
+// takeWaiting takes the tasks that wait for the pool to change.
+func (s *poolState) takeWaiting() Vec[future.Waker] { return mem.Take(&s.waiting) }
+
+func wakeTasks(ws []const future.Waker) {
+	for i := range ws {
+		ws[i].Wake()
+	}
+}
+
+// A connSlot is one of the MaxConnsPerHost connections of a key. It is freed
+// when it is dropped, with the connection or the dialing that holds it.
+type connSlot struct {
+	h   shared.Var[poolState]
+	key string
+}
+
+drop (c *connSlot) {
+	ws := Vec[future.Waker]{}
+	key := c.key
+	c.h.With(func(s *poolState) {
+		n := s.open[key] - 1
+		if n > 0 {
+			s.open[key] = n
+		} else {
+			delete(s.open, key)
+		}
+		ws = s.takeWaiting()
+	})
+	wakeTasks(ws[:])
+}
+
+// poolWait waits once for the pool to change.
+type poolWait struct {
+	h      shared.Var[poolState]
+	waited bool
+}
+
+func (l *poolWait) Poll(cx *future.Context) future.Poll[bool] {
+	if l.waited {
+		return future.Ready[bool](true)
+	}
+	l.waited = true
+	l.h.With(func(s *poolState) { s.waiting = append(s.waiting, cx.Waker()) })
+	return future.Pending[bool]()
+}
+
+func poolChange(h shared.Var[poolState]) poolWait { return poolWait{h: h} }
+
+// takeIdle takes an idle connection for key from the pool.
+func takeIdle(h shared.Var[poolState], key string, timeout time.Duration) ?persistConn {
+	var out ?persistConn
+	stale := Vec[persistConn]{} // dropped after With: that frees their slots
+	h.With(func(s *poolState) {
+		if p := &s.idle[key]; p != nil {
+			for len(*p) > 0 {
+				pc := p.Pop()
+				if pc == nil {
+					break
+				}
+				if timeout > 0 && time.Since(pc.idleSince) > timeout {
+					stale = append(stale, move pc)
+					continue
+				}
+				out = move pc
+				break
+			}
+			if len(*p) == 0 {
+				delete(s.idle, key)
+			}
+		}
+	})
+	return out
+}
+
+// takeSlot reserves one of limit connections of key.
+func takeSlot(h shared.Var[poolState], key string, limit int) ?connSlot {
+	ok := false
+	h.With(func(s *poolState) {
+		if s.open[key] < limit {
+			s.open[key]++
+			ok = true
+		}
+	})
+	if !ok {
+		return nil
+	}
+	return connSlot{h: h, key: key}
+}
+
+// putIdle gives a connection back to the pool, or closes it if the pool does
+// not take it.
+func putIdle(h shared.Var[poolState], key string, move pc persistConn) bool {
+	pc.idleSince = time.Now()
+	var slot ?persistConn = move pc
+	ws := Vec[future.Waker]{}
+	taken := false
+	h.With(func(s *poolState) {
+		if s.closed || s.maxIdlePerHost < 0 {
+			return
+		}
+		n := 0
+		for _, v := range s.idle {
+			n += len(v)
+		}
+		if s.maxIdle != 0 && n >= s.maxIdle {
+			return
+		}
+		if len(s.idle[key]) >= s.maxIdlePerHost {
+			return
+		}
+		if x := mem.Take(&slot); x != nil {
+			s.idle[key] = append(s.idle[key], move x)
+			taken = true
+			ws = s.takeWaiting()
+		}
+	})
+	wakeTasks(ws[:])
+	return taken
+}
+
+// ---- Cancellation ---------------------------------------------------------------
+
+// recv reads into p, giving up when ctx is canceled.
+async func recv(c shared.Ptr[wireConn], rt ?exec.Rt, ctx context.Context, p []byte) (int, error) {
+	n, ok, err := c.TryRead(p)
+	if ok {
+		return n, err
+	}
+	var ex exec.Rt
+	if r := rt; r != nil && ctx.CanBeCanceled() {
+		ex = r
+	} else {
+		return await c.Read(p)
+	}
+	r := await future.Race[ioResult](async func() ioResult {
+		n, err := await c.Read(p)
+		return ioResult{n: n, err: err}
+	}, async func() ioResult {
+		_ = await ex.Done(ctx)
+		return ioResult{err: context.Cause(ctx)}
+	})
+	return r.n, r.err
+}
+
+// sendAll writes all of p, giving up when ctx is canceled.
+async func sendAll(c shared.Ptr[wireConn], rt ?exec.Rt, ctx context.Context, p []const byte) error {
+	var ex exec.Rt
+	if r := rt; r != nil && ctx.CanBeCanceled() {
+		ex = r
+	} else {
+		return await c.WriteAll(p)
+	}
+	return await future.Race[error](async func() error {
+		return await c.WriteAll(p)
+	}, async func() error {
+		_ = await ex.Done(ctx)
+		return context.Cause(ctx)
+	})
+}
+
+type ioResult struct {
+	n   int
+	err error
+}

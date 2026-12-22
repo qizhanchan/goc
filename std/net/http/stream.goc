@@ -1,0 +1,425 @@
+package http
+
+import (
+	"bytes"
+	"cell"
+	"context"
+	"crypto/tls"
+	"errors"
+	"exec"
+	"io"
+	"mem"
+	"shared"
+	"strings"
+	"sync"
+)
+
+// A BodyStream reads a response's body from the connection, as it arrives
+// (goc only). Go's Response.Body does that; here a Body is an io.ReadCloser,
+// whose Read is not async and cannot wait on an executor, so a body that is
+// not in memory is read with a method of its own:
+//
+//	req.Stream = true
+//	resp, err := await client.Do(&req)
+//	if s := &resp.Stream; *s != nil {
+//		n, err := await s.Read(buf)
+//	}
+//
+// The connection goes back to the Transport's pool when the body has been
+// read to its end. Close, or dropping the Response, before that closes the
+// connection. Canceling the request's context ends a Read, from any thread.
+//
+// After "101 Switching Protocols" the stream is the connection itself, to
+// read and to write, as Go's Body is an io.ReadWriteCloser then. One task may
+// read it while another writes.
+type BodyStream struct {
+	c      cell.Var[?shared.Ptr[wireConn]] // nil once done
+	st     shared.Var[streamState]
+	pool   ?shared.Var[poolState]
+	key    string
+	rt     ?exec.Rt
+	ctx    context.Context
+	cancel cell.Var[?Box[context.CancelFunc]] // of the Client's Timeout
+}
+
+// How the end of a body is known.
+const (
+	streamLength  = 0 // a count of bytes
+	streamChunked = 1
+	streamEOF     = 2 // the end of the connection
+	streamRaw     = 3 // no body: the connection of a 101
+)
+
+// Where a chunked body is.
+const (
+	chunkSize    = 0 // at a chunk-size line
+	chunkData    = 1
+	chunkEnd     = 2 // at the line end after a chunk's data
+	chunkTrailer = 3
+)
+
+type streamState struct {
+	mode    int
+	left    int64 // of the body, or of the chunk
+	at      int   // in a chunked body
+	excess  int64 // bytes of chunk overhead that the data does not justify
+	buf     Vec[byte]
+	off     int
+	trailer Header
+	trailerBytes int
+	reuse   bool
+	done    bool
+	err     error
+	tls     ?sync.Ref[tls.ConnectionState]
+}
+
+var errStreamClosed = errors.New("http: read on closed response body")
+
+// conn returns the connection, nil when the stream is done with it.
+func (b *const BodyStream) conn() ?shared.Ptr[wireConn] {
+	var out ?shared.Ptr[wireConn] = nil
+	b.c.With(func(p *?shared.Ptr[wireConn]) { out = *p })
+	return out
+}
+
+// Read reads into p: the count, or 0 and io.EOF at the end of the body. Data
+// is returned as soon as there is any.
+async func (b *const BodyStream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for {
+		n := 0
+		direct := 0
+		done := false
+		var err error
+		b.st.With(func(s *streamState) {
+			n, direct, err = s.take(p)
+			if err != nil && !s.done {
+				s.done = true
+				s.err = err
+				done = true
+			}
+		})
+		if done {
+			b.finish(err == io.EOF)
+		}
+		if n > 0 || err != nil {
+			return n, err
+		}
+		c := b.conn()
+		if c == nil {
+			return 0, errStreamClosed
+		}
+		if direct > 0 {
+			// The buffer is empty and data comes next: it needs no copy.
+			m, rerr := await recv(c, b.rt, b.ctx, p[:direct])
+			b.st.With(func(s *streamState) {
+				if m > 0 && s.mode != streamRaw && s.mode != streamEOF {
+					s.left -= int64(m)
+				}
+			})
+			if m > 0 {
+				return m, nil
+			}
+			if err := b.ended(rerr); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		more := make(Vec[byte], 16<<10)
+		m, rerr := await recv(c, b.rt, b.ctx, more[:])
+		if m > 0 {
+			b.st.With(func(s *streamState) {
+				if s.off == len(s.buf) {
+					s.buf.Clear()
+					s.off = 0
+				}
+				s.buf = append(s.buf, more[:m]...)
+			})
+			continue
+		}
+		if err := b.ended(rerr); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// ended is what happens when the connection has no more data.
+func (b *const BodyStream) ended(rerr error) error {
+	var out error
+	b.st.With(func(s *streamState) {
+		if s.done {
+			out = s.err
+			return
+		}
+		out = rerr
+		if rerr == nil {
+			out = io.ErrUnexpectedEOF
+			if s.mode == streamEOF || s.mode == streamRaw {
+				out = io.EOF
+			}
+		}
+		s.done = s.mode != streamRaw
+		s.reuse = false
+		s.err = out
+	})
+	raw := false
+	b.st.WithRO(func(s *const streamState) { raw = s.mode == streamRaw })
+	if !raw {
+		b.finish(false)
+	}
+	return out
+}
+
+// take copies out what the buffer holds of the body. If it returns nothing
+// more input is needed; direct is then how much of p can be read into from the
+// connection.
+func (s *streamState) take(p []byte) (n int, direct int, err error) {
+	if s.done {
+		return 0, 0, s.err
+	}
+	for {
+		avail := s.buf[s.off:]
+		inData := s.mode != streamChunked || s.at == chunkData
+		if inData {
+			limit := len(p)
+			if s.mode == streamLength || s.mode == streamChunked {
+				if s.left == 0 {
+					if s.mode == streamLength {
+						return 0, 0, io.EOF
+					}
+					s.at = chunkEnd
+					continue
+				}
+				if int64(limit) > s.left {
+					limit = int(s.left)
+				}
+			}
+			if len(avail) == 0 {
+				return 0, limit, nil
+			}
+			n := copy(p[:limit], avail)
+			s.off += n
+			if s.mode == streamLength || s.mode == streamChunked {
+				s.left -= int64(n)
+			}
+			return n, 0, nil
+		}
+		nl := bytes.IndexByte(avail, '\n')
+		limit := maxChunkLine
+		if s.at == chunkTrailer {
+			limit = maxServerTrailerBytes
+		}
+		if nl > limit || nl < 0 && len(avail) > limit {
+			return 0, 0, errChunkLine
+		}
+		if nl < 0 {
+			return 0, 0, nil
+		}
+		line := avail[:nl]
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		} else if s.at != chunkTrailer {
+			return 0, 0, errChunkBareLF
+		}
+		used := nl + 1
+		switch s.at {
+		case chunkEnd:
+			if len(line) != 0 {
+				return 0, 0, errChunkEnd
+			}
+			s.at = chunkSize
+		case chunkSize:
+			size, serr := parseChunkSize(line)
+			if serr != nil {
+				return 0, 0, serr
+			}
+			// As Go: a sender whose framing outweighs its data is not
+			// followed for ever.
+			s.excess += int64(used) + 2 - 16 - 2*size
+			if s.excess < 0 {
+				s.excess = 0
+			}
+			if s.excess > 16*1024 {
+				return 0, 0, errChunkOverhead
+			}
+			s.left = size
+			s.at = chunkData
+			if size == 0 {
+				s.at = chunkTrailer
+			}
+		case chunkTrailer:
+			if len(line) == 0 {
+				s.off += used
+				return 0, 0, io.EOF
+			}
+			k, v, ok := strings.Cut(string(line), ":")
+			if !ok || !validHeaderFieldName(k) {
+				return 0, 0, errors.New("http: malformed trailer")
+			}
+			s.trailerBytes += len(line)
+			if s.trailerBytes > 64<<10 {
+				return 0, 0, errors.New("http: suspiciously long trailer after chunked body")
+			}
+			s.trailer.Add(k, strings.TrimSpace(v))
+		}
+		s.off += used
+	}
+}
+
+const maxChunkLine = 4096
+
+var (
+	errChunkLine     = errors.New("http: chunk size line too long")
+	errChunkBareLF   = errors.New("chunked line ends with bare LF")
+	errChunkEnd      = errors.New("malformed chunked encoding")
+	errChunkOverhead = errors.New("chunked encoding contains too much non-data")
+)
+
+func parseChunkSize(line0 []const byte) (int64, error) {
+	line := line0
+	if semi := bytes.IndexByte(line, ';'); semi >= 0 {
+		line = line[:semi]
+	}
+	line = bytes.TrimRight(line, " \t")
+	if len(line) == 0 {
+		return 0, errors.New("empty hex number for chunk length")
+	}
+	if len(line) > 15 {
+		return 0, errors.New("http chunk length too large")
+	}
+	n := int64(0)
+	for _, b := range line {
+		switch {
+		case '0' <= b && b <= '9':
+			b = b - '0'
+		case 'a' <= b && b <= 'f':
+			b = b - 'a' + 10
+		case 'A' <= b && b <= 'F':
+			b = b - 'A' + 10
+		default:
+			return 0, errors.New("invalid byte in chunk length")
+		}
+		n = n<<4 | int64(b)
+	}
+	return n, nil
+}
+
+// finish lets go of the connection: back to the pool, or closed.
+func (b *const BodyStream) finish(complete bool) {
+	var c ?shared.Ptr[wireConn] = nil
+	b.c.With(func(p *?shared.Ptr[wireConn]) { c = mem.Take(p) })
+	var cancel ?Box[context.CancelFunc] = nil
+	b.cancel.With(func(p *?Box[context.CancelFunc]) { cancel = mem.Take(p) })
+	if cancel != nil {
+		cancel()
+	}
+	h := c
+	if h == nil {
+		return
+	}
+	var rest ?persistConn = nil
+	b.st.With(func(s *streamState) {
+		if complete && s.reuse {
+			rest = persistConn{c: h, tls: s.tls, buf: mem.Take(&s.buf), off: s.off}
+		}
+	})
+	pool := b.pool
+	if rest != nil && pool != nil {
+		kept := putIdle(pool, b.key, move rest)
+		tracePutIdle(b.ctx, kept)
+		return
+	}
+	h.shut()
+}
+
+// Close ends the stream. If the body has not been read to its end, that
+// closes the connection.
+func (b *const BodyStream) Close() error {
+	b.st.With(func(s *streamState) {
+		if !s.done {
+			s.done = true
+			s.err = errStreamClosed
+		}
+	})
+	b.finish(false)
+	return nil
+}
+
+drop (b *BodyStream) { _ = b.Close() }
+
+// Trailer returns the trailer of a chunked body that has been read to its
+// end.
+func (b *const BodyStream) Trailer() Header {
+	h := Header{}
+	b.st.WithRO(func(s *const streamState) { h = s.trailer.Clone() })
+	return h
+}
+
+// ReadAll reads the rest of the body, up to limit bytes.
+async func (b *const BodyStream) ReadAll(limit int) (Vec[byte], error) {
+	out := Vec[byte]{}
+	buf := make(Vec[byte], 16<<10)
+	for {
+		n, err := await b.Read(buf[:])
+		if len(out)+n > limit {
+			return out, errBodyTooLarge
+		}
+		out = append(out, buf[:n]...)
+		if err == io.EOF {
+			return out, nil
+		}
+		if err != nil {
+			return out, err
+		}
+	}
+}
+
+// IsUpgraded reports whether the stream is the connection of a "101
+// Switching Protocols" response.
+func (b *const BodyStream) IsUpgraded() bool {
+	raw := false
+	b.st.WithRO(func(s *const streamState) { raw = s.mode == streamRaw })
+	return raw
+}
+
+var errNotUpgraded = errors.New("http: write on a response body: the connection was not upgraded")
+
+// Write writes all of p to an upgraded connection. If it is given up (by
+// canceling the context, or by dropping the call) part of p may have been
+// sent.
+async func (b *const BodyStream) Write(p []const byte) (int, error) {
+	if !b.IsUpgraded() {
+		return 0, errNotUpgraded
+	}
+	c := b.conn()
+	if c == nil {
+		return 0, errStreamClosed
+	}
+	if err := await sendAll(c, b.rt, b.ctx, p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// CloseWrite tells the peer of an upgraded connection that nothing more will
+// come; it can still be read.
+async func (b *const BodyStream) CloseWrite() error {
+	if !b.IsUpgraded() {
+		return errNotUpgraded
+	}
+	c := b.conn()
+	if c == nil {
+		return errStreamClosed
+	}
+	return await c.CloseWrite()
+}
+
+// streamedBody is the Body of a response whose body is its Stream.
+type streamedBody struct{}
+
+var errStreamed = errors.New("http: the body of this response is read with Response.Stream")
+
+func (b *streamedBody) Read(p []byte) (int, error) { return 0, errStreamed }
+func (b *streamedBody) Close() error               { return nil }

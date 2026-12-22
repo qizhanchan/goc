@@ -1,0 +1,549 @@
+package http
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"exec"
+	"fmt"
+	"future"
+	"io"
+	"net"
+	"net/http/httptrace"
+	"net/netip"
+	"net/textproto"
+	"net/url"
+	"shared"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// connectMethod is how a request reaches its server (Go's connectMethod).
+type connectMethod struct {
+	proxyURL     ?url.URL // nil for no proxy, else full proxy URL
+	targetScheme string   // "http" or "https"
+	targetAddr   string   // host:port
+}
+
+// key names the connections that can serve the request.
+func (cm *const connectMethod) key() string {
+	addr := cm.targetAddr
+	proxy := ""
+	if u := cm.proxyURL; u != nil {
+		proxy = u.String()
+		if cm.targetScheme == "http" {
+			addr = "" // one connection to a proxy serves every http target
+		}
+	}
+	return proxy + "|" + cm.targetScheme + "|" + addr
+}
+
+// addr is the first hop: the address to dial.
+func (cm *const connectMethod) addr() string {
+	if u := cm.proxyURL; u != nil {
+		return canonicalAddr(&u)
+	}
+	return cm.targetAddr
+}
+
+func hostOf(addr string) string {
+	h, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	return h
+}
+
+// ---- Tracing --------------------------------------------------------------------
+
+func isTraced(ctx context.Context) bool { return httptrace.ContextClientTrace(ctx) != nil }
+
+func tracePutIdle(ctx context.Context, kept bool) {
+	if !isTraced(ctx) {
+		return
+	}
+	var err error
+	if !kept {
+		err = errNotKept
+	}
+	httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+		if tr.PutIdleConn != nil {
+			tr.PutIdleConn(err)
+		}
+	})
+}
+
+var errNotKept = errors.New("http: putIdleConn: too many idle connections for host")
+
+func traceConnectStart(ctx context.Context, addr string) {
+	if isTraced(ctx) {
+		httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+			if tr.ConnectStart != nil {
+				tr.ConnectStart("tcp", addr)
+			}
+		})
+	}
+}
+
+func traceConnectDone(ctx context.Context, addr string, err error) {
+	if isTraced(ctx) {
+		httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+			if tr.ConnectDone != nil {
+				tr.ConnectDone("tcp", addr, err)
+			}
+		})
+	}
+}
+
+// traceHeaders reports the header fields of a request as they were sent.
+func traceHeaders(ctx context.Context, head []const byte) {
+	key := ""
+	vals := Vec[string]{}
+	first := true
+	for _, line := range strings.Split(string(head), "\r\n") {
+		if first {
+			first = false // the request line
+			continue
+		}
+		k, v, ok := strings.Cut(line, ":")
+		if ok && k == key {
+			vals = append(vals, strings.TrimSpace(v))
+			continue
+		}
+		if key != "" {
+			httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+				if tr.WroteHeaderField != nil {
+					tr.WroteHeaderField(key, vals[:])
+				}
+			})
+		}
+		key = ""
+		vals.Clear()
+		if ok {
+			key = k
+			vals = append(vals, strings.TrimSpace(v))
+		}
+	}
+}
+
+// ---- Dialing --------------------------------------------------------------------
+
+type lookupResult struct {
+	addrs Vec[netip.Addr]
+	err   error
+}
+
+// lookup resolves host with the C library on a thread of its own, so the
+// executor goes on meanwhile. An IP address is not looked up.
+async func lookup(ctx context.Context, rt exec.Rt, host string) (Vec[netip.Addr], error) {
+	if host == "" {
+		return Vec[netip.Addr]{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return Vec[netip.Addr]{ip}, nil
+	}
+	if isTraced(ctx) {
+		httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+			if tr.DNSStart != nil {
+				tr.DNSStart(httptrace.DNSStartInfo{Host: host})
+			}
+		})
+	}
+	h := host
+	r := await exec.Offload[lookupResult](&rt, Box(move func() lookupResult {
+		addrs, err := net.DefaultResolver.LookupNetIP(context.Background(), "ip", h)
+		return lookupResult{addrs: move addrs, err: err}
+	}))
+	if isTraced(ctx) {
+		info := httptrace.DNSDoneInfo{Err: r.err}
+		for _, a := range r.addrs {
+			info.Addrs = append(info.Addrs, net.IPAddr{IP: net.ParseIP(a.Unmap().WithZone("").String()), Zone: a.Zone()})
+		}
+		httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+			if tr.DNSDone != nil {
+				tr.DNSDone(info)
+			}
+		})
+	}
+	if r.err != nil {
+		return _, r.err
+	}
+	return move r.addrs, nil
+}
+
+type dialResult struct {
+	c   ?exec.Conn
+	err error
+}
+
+// dialSerial connects to the first address of addrs that answers.
+async func dialSerial(ctx context.Context, rt exec.Rt, addrs []const netip.Addr, port uint16) dialResult {
+	var first error
+	for _, a := range addrs {
+		ap := netip.AddrPortFrom(a.Unmap(), port)
+		name := ap.String()
+		traceConnectStart(ctx, name)
+		c, err := await rt.Dial(ap)
+		if err != nil {
+			traceConnectDone(ctx, name, err)
+			if first == nil {
+				first = err
+			}
+			continue
+		}
+		traceConnectDone(ctx, name, nil)
+		return dialResult{c: move c}
+	}
+	if first == nil {
+		first = errors.New("http: no addresses for host")
+	}
+	return dialResult{err: first}
+}
+
+// fallbackDelay is how long the addresses of the preferred family have before
+// the others are tried too (RFC 8305; net.Dialer's FallbackDelay).
+const fallbackDelay = 300 * time.Millisecond
+
+// dialAddr connects to addr, "host:port".
+async func dialAddr(ctx context.Context, rt exec.Rt, addr string) (exec.Conn, error) {
+	host, portName, err := net.SplitHostPort(addr)
+	if err != nil {
+		return _, err
+	}
+	port, err := net.LookupPort("tcp", portName)
+	if err != nil {
+		return _, err
+	}
+	ips, err := await lookup(ctx, rt, host)
+	if err != nil {
+		return _, err
+	}
+	primaries := Vec[netip.Addr]{}
+	fallbacks := Vec[netip.Addr]{}
+	for i := range ips {
+		if ips[i].Is4() == ips[0].Is4() {
+			primaries = append(primaries, ips[i])
+		} else {
+			fallbacks = append(fallbacks, ips[i])
+		}
+	}
+	p := uint16(port)
+	var r dialResult
+	if len(fallbacks) == 0 {
+		r = await dialSerial(ctx, rt, primaries[:], p)
+	} else {
+		// Each side that fails leaves the result to the other.
+		failed := shared.NewVar(0)
+		var firstErr error
+		r = await future.Race[dialResult](async func() dialResult {
+			r := await dialSerial(ctx, rt, primaries[:], p)
+			if r.err != nil {
+				firstErr = r.err
+				failed.Set(failed.Get() + 1)
+				for failed.Get() < 2 {
+					await rt.Sleep(5 * time.Millisecond)
+				}
+				r.err = firstErr
+			}
+			return r
+		}, async func() dialResult {
+			for waited := time.Duration(0); waited < fallbackDelay && failed.Get() == 0; waited += 5 * time.Millisecond {
+				await rt.Sleep(5 * time.Millisecond)
+			}
+			r := await dialSerial(ctx, rt, fallbacks[:], p)
+			if r.err != nil {
+				failed.Set(failed.Get() + 1)
+				for {
+					await rt.Sleep(time.Second)
+				}
+			}
+			return r
+		})
+	}
+	if r.err != nil {
+		return _, r.err
+	}
+	c := move r.c
+	if c == nil {
+		return _, errors.New("http: no connection")
+	}
+	return move c, nil
+}
+
+// dial makes the TCP connection to addr.
+async func (t *const Transport) dial(ctx context.Context, rt exec.Rt, network, addr string) (exec.Conn, error) {
+	if t.DialContext != nil || t.Dial != nil {
+		traceConnectStart(ctx, addr)
+		var r dialResult
+		if t.DialContext != nil {
+			c, err := await t.DialContext(ctx, rt, network, addr)
+			if err != nil {
+				r.err = err
+			} else {
+				r.c = move c
+			}
+		} else if t.Dial != nil {
+			c, err := await t.Dial(rt, network, addr)
+			if err != nil {
+				r.err = err
+			} else {
+				r.c = move c
+			}
+		}
+		traceConnectDone(ctx, addr, r.err)
+		if r.err != nil {
+			return _, r.err
+		}
+		c := move r.c
+		if c == nil {
+			return _, errors.New("net/http: Transport.DialContext returned no connection")
+		}
+		return move c, nil
+	}
+	return await dialAddr(ctx, rt, addr)
+}
+
+var (
+	errTLSHandshakeTimeout error = Box(timeoutError{"net/http: TLS handshake timeout"})
+	errH2                        = errors.New("net/http: the server chose HTTP/2, which is not supported: remove h2 from TLSClientConfig.NextProtos")
+	errTLSInTLS                  = errors.New("net/http: an https proxy for an https URL is not supported")
+)
+
+// addTLS runs a TLS handshake with host on c.
+async func (t *const Transport) addTLS(ctx context.Context, rt exec.Rt, move c exec.Conn, host string) (wireConn, error) {
+	// Initiate TLS and check remote host name against certificate.
+	var cfg ?sync.Ref[tls.Config] = t.TLSClientConfig
+	if x := cfg; x == nil {
+		cfg = sync.NewRef(tls.Config{ServerName: host})
+	} else if x.Get().ServerName == "" {
+		named := tls.CloneConfig(x)
+		named.ServerName = host
+		cfg = sync.NewRef(move named)
+	}
+	config := cfg
+	if config == nil {
+		return _, errors.New("net/http: no TLS configuration")
+	}
+	return await t.handshake(ctx, rt, tls.AsyncClient(move c, config))
+}
+
+async func (t *const Transport) handshake(ctx context.Context, rt exec.Rt, move conn tls.AsyncConn) (wireConn, error) {
+	traced := isTraced(ctx)
+	if traced {
+		httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+			if tr.TLSHandshakeStart != nil {
+				tr.TLSHandshakeStart()
+			}
+		})
+	}
+	var err error
+	if limit := t.tlsHandshakeTimeout(); limit > 0 {
+		err = await future.Race[error](async func() error {
+			return await conn.HandshakeContext(ctx)
+		}, async func() error {
+			await rt.Sleep(limit)
+			return errTLSHandshakeTimeout
+		})
+	} else {
+		err = await conn.HandshakeContext(ctx)
+	}
+	if traced {
+		var cs tls.ConnectionState
+		if err == nil {
+			cs = conn.ConnectionState()
+		}
+		httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+			if tr.TLSHandshakeDone != nil {
+				tr.TLSHandshakeDone(cs, err)
+			}
+		})
+	}
+	if err != nil {
+		return _, err
+	}
+	if conn.ConnectionState().NegotiatedProtocol == "h2" {
+		return _, errH2
+	}
+	return tlsConn(move conn), nil
+}
+
+func (t *const Transport) tlsHandshakeTimeout() time.Duration {
+	if t.TLSHandshakeTimeout == 0 && t.isDefault {
+		return DefaultTransportTLSHandshakeTimeout
+	}
+	return t.TLSHandshakeTimeout
+}
+
+// DefaultTransportTLSHandshakeTimeout is the TLSHandshakeTimeout of the
+// Transport that a Client without one uses (goc only).
+const DefaultTransportTLSHandshakeTimeout = 10 * time.Second
+
+// dialConn makes a new connection for cm.
+async func (t *const Transport) dialConn(ctx context.Context, rt exec.Rt, cm *const connectMethod) (wireConn, error) {
+	if cm.targetScheme == "https" && cm.proxyURL == nil && (t.DialTLSContext != nil || t.DialTLS != nil) {
+		if t.DialTLSContext != nil {
+			conn, err := await t.DialTLSContext(ctx, rt, "tcp", cm.addr())
+			if err != nil {
+				return _, err
+			}
+			return await t.handshake(ctx, rt, move conn)
+		}
+		if t.DialTLS != nil {
+			conn, err := await t.DialTLS(rt, "tcp", cm.addr())
+			if err != nil {
+				return _, err
+			}
+			return await t.handshake(ctx, rt, move conn)
+		}
+	}
+	var proxy ?url.URL = cm.proxyURL
+	if u := proxy; u != nil {
+		switch u.Scheme {
+		case "http":
+		case "https":
+			if cm.targetScheme == "https" {
+				return _, errTLSInTLS
+			}
+		default:
+			return _, errors.New("net/http: unsupported proxy scheme " + u.Scheme)
+		}
+	}
+	raw, err := await t.dial(ctx, rt, "tcp", cm.addr())
+	if err != nil {
+		if proxy != nil {
+			return _, fmt.Errorf("proxyconnect tcp: %w", err)
+		}
+		return _, err
+	}
+	if u := proxy; u != nil {
+		if u.Scheme == "https" {
+			return await t.addTLS(ctx, rt, move raw, u.Hostname())
+		}
+		if cm.targetScheme == "https" {
+			if err := await t.proxyConnect(ctx, rt, &raw, u, cm.targetAddr); err != nil {
+				return _, err
+			}
+		}
+	}
+	if cm.targetScheme == "https" {
+		return await t.addTLS(ctx, rt, move raw, hostOf(cm.targetAddr))
+	}
+	return plainConn(move raw), nil
+}
+
+// proxyConnectTimeout is how long a proxy has to answer a CONNECT if the
+// request has no deadline.
+const proxyConnectTimeout = time.Minute
+
+// proxyConnect asks the proxy at the other end of c for a tunnel to target.
+async func (t *const Transport) proxyConnect(ctx context.Context, rt exec.Rt, c *const exec.Conn, proxyURL url.URL, target string) error {
+	var hdr Header
+	if t.GetProxyConnectHeader != nil {
+		h, err := t.GetProxyConnectHeader(ctx, &proxyURL, target)
+		if err != nil {
+			return err
+		}
+		hdr = move h
+	} else {
+		hdr = t.ProxyConnectHeader.Clone()
+	}
+	if e := validateHeaders(hdr); e != "" {
+		return errors.New("net/http: invalid proxy header " + e)
+	}
+	if u := proxyURL.User; u != nil && hdr.Get("Proxy-Authorization") == "" {
+		hdr.Set("Proxy-Authorization", "Basic "+basicAuth(u.Username(), u.Password() ?? ""))
+	}
+	wire := Vec[byte]("CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n")
+	keys := Vec[string]{}
+	for k, _ := range hdr {
+		if k != "Host" && k != "Content-Length" && k != "Transfer-Encoding" {
+			keys = append(keys, k)
+		}
+	}
+	if hdr.Get("User-Agent") == "" {
+		wire = append(wire, "User-Agent: "+defaultUserAgent+"\r\n"...)
+	}
+	slices.Sort(keys[:])
+	for _, k := range keys {
+		for _, v := range hdr.Values(k) {
+			wire = append(wire, k+": "+headerNewlineToSpace(v)+"\r\n"...)
+		}
+	}
+	wire = append(wire, "\r\n"...)
+
+	limit := proxyConnectTimeout
+	if _, ok := ctx.Deadline(); ok {
+		limit = 0
+	}
+	maxHeader := int(t.maxHeaderResponseSize())
+	var head Vec[byte]
+	exchange := async func() error {
+		if err := await c.WriteAll(wire[:]); err != nil {
+			return err
+		}
+		buf := make(Vec[byte], 4096)
+		for headerEnd(head[:]) < 0 {
+			if len(head) > maxHeader {
+				return fmt.Errorf("net/http: proxy response headers exceeded %d bytes; aborted", maxHeader)
+			}
+			n, err := await c.Read(buf[:])
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return io.ErrUnexpectedEOF
+			}
+			head = append(head, buf[:n]...)
+		}
+		return nil
+	}
+	var err error
+	if limit > 0 {
+		err = await future.Race[error](exchange, async func() error {
+			await rt.Sleep(limit)
+			return context.DeadlineExceeded
+		})
+	} else {
+		err = await exchange()
+	}
+	if err != nil {
+		return err
+	}
+	end := headerEnd(head[:])
+	var resp Response
+	{
+		hr := bytes.NewReader(head[:end])
+		hb := bufio.NewReader(&hr)
+		tp := textproto.NewReader(&hb)
+		if herr := readResponseHead(&tp, &resp); herr != nil {
+			return herr
+		}
+	}
+	if t.OnProxyConnectResponse != nil {
+		var creq Request
+		creq.Method = "CONNECT"
+		creq.URL = url.URL{Opaque: target}
+		creq.Host = target
+		creq.Header = move hdr
+		creq.ctx = ctx
+		if herr := t.OnProxyConnectResponse(ctx, &proxyURL, &creq, &resp); herr != nil {
+			return herr
+		}
+	}
+	if resp.StatusCode != 200 {
+		_, text, ok := strings.Cut(resp.Status, " ")
+		if !ok {
+			return errors.New("unknown status code")
+		}
+		return errors.New(text)
+	}
+	if len(head) > end {
+		// The server behind the tunnel waits for our ClientHello.
+		return errors.New("net/http: proxy sent data before the tunnel was used")
+	}
+	return nil
+}
