@@ -1038,6 +1038,16 @@ elif grep -q "^--- FAIL: TestAnswer" "$out/testfail.out" &&
 else
   echo "goc test failure: FAILED"; head -10 "$out/testfail.out"; status=1
 fi
+# A package one of whose two test binaries does not compile: the error names
+# the source file, the last line says what failed, and nothing says PASS.
+if guarded "$GOC" test -O "$O" tests/goc/testnobuild >"$out/testnobuild.out" 2>"$out/testnobuild.err"; then
+  echo "goc test build failure: FAILED (exit 0)"; status=1
+elif [ "$(cat "$out/testnobuild.out")" = "$(printf 'FAIL\ttests/goc/testnobuild [build failed]')" ] &&
+     grep -q "^tests/goc/testnobuild/in_test.goc:6:18: " "$out/testnobuild.err"; then
+  echo "goc test build failure: ok"
+else
+  echo "goc test build failure: FAILED"; cat "$out/testnobuild.out" "$out/testnobuild.err" | head -10; status=1
+fi
 # `goc run -o name` runs./name, not a `name` found on $PATH.
 mkdir -p "$out/fakebin" "$out/runo"
 printf '#!/bin/sh\necho HIJACKED\n' >"$out/fakebin/gocrun_o"
