@@ -82,6 +82,11 @@ type LocalInfo struct {
 	// ReadOnlyBind: the payload v of `switch v := e.(type)` on an enum
 	// value (not a pointer, not consumed): a read-only place (08 2.9).
 	ReadOnlyBind bool
+	// ReadOnlyPlace: another variable whose value is only a view of a
+	// read-only place: what a `move func` captured (19 2.4), a closure's
+	// capture of such a variable, the element variable of a range over a
+	// read-only container, the payload of a read-only enum (12 2.1).
+	ReadOnlyPlace bool
 }
 
 type FuncInfo struct {
@@ -3515,7 +3520,10 @@ func (c *Checker) resolveTypeNodeInner(tnID int) int {
 			return t
 		}
 		typeNode := c.resolveTypeNode(c.Prog.Tree.Types[tnID].Elem)
-		return c.TP.Slice(typeNode, true)
+		// `...*T`: each argument is reborrowed into an array made for the
+		// call, and is written through there: the view is writable (18 2.1).
+		ro := c.readOnlyBorrow(typeNode) == typeNode
+		return c.TP.Slice(typeNode, ro)
 	case TyInterface:
 		// Only a named interface is a type; a literal one is a constraint.
 		c.noteAnyNode(tnID)
@@ -4654,11 +4662,64 @@ func (c *Checker) addLocal(name string, ty int, isParam bool, isVar bool, isRecv
 	return lid
 }
 
+// localReadOnly: local lid of function fid is a read-only place.
+func (c *const Checker) localReadOnly(fid int, lid int) bool {
+	var li *const LocalInfo = &c.Funcs[fid].Locals[lid]
+	if li.IsParam && strings.Contains(li.Name, "#") {
+		return true // an element of a type pack (01 B7)
+	}
+	return li.ReadOnlyPlace || (li.IsParam || li.IsRecv) && !li.IsVar && c.TP.OwnsResource(li.Type)
+}
+
+// holdsWritable: a value of type t holds a pointer or view that can be
+// written through, so a copy of it is a second way to write.
+func (c *const Checker) holdsWritable(t int) bool {
+	visited := map[int]bool{}
+	return c.writableIn(t, &visited)
+}
+
+func (c *const Checker) writableIn(t int, visited *map[int]bool) bool {
+	if t <= TInvalid || (*visited)[t] {
+		return false
+	}
+	(*visited)[t] = true
+	var ti *const TypeInfo = &c.TP.Types[c.TP.Underlying(t)]
+	switch ti.Kind {
+	case TKPtr, TKSlice:
+		return !ti.IsConst
+	case TKOpt, TKArray, TKVec, TKBox:
+		return c.writableIn(ti.Elem, visited)
+	case TKMap:
+		return c.writableIn(ti.Key, visited) || c.writableIn(ti.Elem, visited)
+	case TKStruct:
+		for i := 0; i < len(ti.Fields); i++ {
+			if c.writableIn(ti.Fields[i].Type, visited) {
+				return true
+			}
+		}
+	case TKEnum:
+		for i := 0; i < len(ti.Variants); i++ {
+			if c.writableIn(ti.Variants[i].Payload, visited) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // markWritten records that the place `eid` is changed: assigned, incremented,
 // mutably borrowed, or the receiver of a mutating method. It follows fields,
 // array elements and owned containers (Vec, map) to the root local, and stops
 // at an indirection (pointer, slice view), which changes some other storage.
-func (c *const Checker) isConstPlace(eid int) bool {
+func (c *const Checker) isConstPlace(eid int) bool { return c.constPlaceIn(c.curFunc, eid, true) }
+
+// readsReadOnly: a borrow read from place eid of function fid is read-only
+// (12 2.1). As isConstPlace, except for an element of a type pack: its slot
+// is read-only, but the borrow it is, or holds, is the callee's for the
+// call, like a value parameter's (`*int` in `Sscan(s, &n)`; 15 2.2, 18 3.4).
+func (c *const Checker) readsReadOnly(fid int, eid int) bool { return c.constPlaceIn(fid, eid, false) }
+
+func (c *const Checker) constPlaceIn(fid int, eid int, packs bool) bool {
 	for eid != NoNode {
 		var e *const ExprNode = &c.Prog.Tree.Exprs[eid]
 		switch e.Kind {
@@ -4667,7 +4728,7 @@ func (c *const Checker) isConstPlace(eid int) bool {
 			continue
 		case ExUnary:
 			if e.Op == TokStar {
-				pt := c.getRes(e.X).Type
+				pt := c.getResIn(fid, e.X).Type
 				if pt > TInvalid {
 					pu := c.TP.Underlying(pt) // a named `type P *const T` too
 					if c.TP.Types[pu].Kind == TKPtr {
@@ -4685,9 +4746,9 @@ func (c *const Checker) isConstPlace(eid int) bool {
 			}
 			return false
 		case ExSelector:
-			r := c.getRes(eid)
+			r := c.getResIn(fid, eid)
 			if (r.Kind == ResField || r.Kind == ResCppField) && r.AutoDeref {
-				pt := c.getRes(e.X).Type
+				pt := c.getResIn(fid, e.X).Type
 				if pt > TInvalid {
 					pu := c.TP.Underlying(pt)
 					if c.TP.Types[pu].Kind == TKPtr {
@@ -4705,15 +4766,23 @@ func (c *const Checker) isConstPlace(eid int) bool {
 			}
 			eid = e.X
 			continue
+		case ExOptChain:
+			// `a?.b`: b is a part of what a holds, or behind its pointer.
+			bt := c.getResIn(fid, e.X).Type
+			if bt > TInvalid && c.TP.Types[c.TP.Underlying(bt)].Kind == TKOpt {
+				pu := c.TP.Underlying(c.TP.Types[c.TP.Underlying(bt)].Elem)
+				if c.TP.Types[pu].Kind == TKPtr {
+					return c.TP.Types[pu].IsConst
+				}
+			}
+			eid = e.X
+			continue
 		case ExIndex:
-			bt := c.getRes(e.X).Type
+			bt := c.getResIn(fid, e.X).Type
 			if bt > TInvalid {
 				u := c.TP.Underlying(bt)
-				if c.TP.Types[u].Kind == TKSlice && c.TP.Types[u].IsConst {
-					return true
-				}
-				if c.TP.Types[u].Kind == TKPtr && c.TP.Types[u].IsConst {
-					return true
+				if k := c.TP.Types[u].Kind; k == TKSlice || k == TKPtr {
+					return c.TP.Types[u].IsConst
 				}
 			}
 			eid = e.X
@@ -4721,13 +4790,12 @@ func (c *const Checker) isConstPlace(eid int) bool {
 		case ExIdent:
 			// A non-`var` parameter of an owning type borrows its argument
 			// `v[:]` of it is a read-only view.
-			r := c.getRes(eid)
-			if r.Kind == ResLocal && c.curFunc >= 0 && r.TargetID >= 0 && r.TargetID < len(c.Funcs[c.curFunc].Locals) {
-				li := c.Funcs[c.curFunc].Locals[r.TargetID]
-				if li.IsParam && strings.Contains(li.Name, "#") {
-					return true // an element of a type pack (01 B7)
+			r := c.getResIn(fid, eid)
+			if r.Kind == ResLocal && fid >= 0 && r.TargetID >= 0 && r.TargetID < len(c.Funcs[fid].Locals) {
+				if c.packElemOf(fid, r.TargetID) && !packs {
+					return c.TP.OwnsResource(c.Funcs[fid].Locals[r.TargetID].Type)
 				}
-				return (li.IsParam || li.IsRecv) && !li.IsVar && c.TP.OwnsResource(li.Type)
+				return c.localReadOnly(fid, r.TargetID)
 			}
 			return false
 		default:
@@ -6333,6 +6401,14 @@ func (c *const Checker) isRuneConst(eid int) bool {
 	return false
 }
 
+// elemsReadOnly: the elements of x, a container of type t, are read-only
+// places (12 2.1).
+func (c *const Checker) elemsReadOnly(x int, t int) bool {
+	u := c.TP.Underlying(t)
+	k := c.TP.Types[u].Kind
+	return (k == TKSlice || k == TKPtr) && c.TP.Types[u].IsConst || k != TKSlice && k != TKPtr && c.readsReadOnly(c.curFunc, x)
+}
+
 func (c *Checker) checkForRangeStmt(sid int) {
 	c.pushScope()
 	xt0 := c.checkExpr(c.Prog.Tree.Stmts[sid].X, TInvalid)
@@ -6372,6 +6448,9 @@ func (c *Checker) checkForRangeStmt(sid int) {
 	if c.Prog.Tree.Stmts[sid].Val != NoNode && (c.TP.IsInt(xt) || xt == TUntypedInt) {
 		c.errorAt(c.Prog.Tree.Stmts[sid].Span, "range over "+c.TP.TypeName(xt0)+" permits only one iteration variable")
 	}
+	if rt := c.readOnlyBorrow(valT); rt != valT && c.elemsReadOnly(c.Prog.Tree.Stmts[sid].X, xt0) {
+		valT = rt
+	}
 	keyEx := c.Prog.Tree.Stmts[sid].Key
 	valEx := c.Prog.Tree.Stmts[sid].Val
 	first := len(c.Funcs[c.curFunc].Locals)
@@ -6391,6 +6470,9 @@ func (c *Checker) checkForRangeStmt(sid int) {
 	if valEx != NoNode {
 		if c.Prog.Tree.Stmts[sid].IsDefine {
 			c.bindDefineLHS(valEx, valT)
+			if r := c.getRes(valEx); r.Kind == ResLocal && c.holdsWritable(valT) && c.elemsReadOnly(c.Prog.Tree.Stmts[sid].X, xt0) {
+				c.Funcs[c.curFunc].Locals[r.TargetID].ReadOnlyPlace = true
+			}
 		} else {
 			c.condLHS = c.Prog.Tree.Exprs[valEx].Kind == ExIdent
 			c.blankOK = c.condLHS
@@ -6548,6 +6630,9 @@ func (c *Checker) checkSwitchStmt(sid int) {
 							c.CaseBindLocal[c.subKey(c.curFunc, sid, ci)] = lid
 							if !enumTagViaPtr && !c.ConsumingEnumSwitch(c.curFunc, sid) {
 								c.Funcs[c.curFunc].Locals[lid].ReadOnlyBind = true
+								if c.holdsWritable(pt) && c.readsReadOnly(c.curFunc, tagID) {
+									c.Funcs[c.curFunc].Locals[lid].ReadOnlyPlace = true
+								}
 							}
 						}
 					} else {
@@ -6700,11 +6785,79 @@ func (c *const Checker) findStructField(structTID int, name string) int {
 
 // ---- Expression type checking -----------------------------------------------
 
+// readOnlyRead: a borrow read out of a read-only place is read-only
+// (12 2.1). eid, checked as type t, gets the type it has as a read.
+func (c *Checker) readOnlyRead(eid int, t int) int {
+	if t <= TInvalid || c.curFunc < 0 {
+		return t
+	}
+	r := c.getRes(eid)
+	switch c.Prog.Tree.Exprs[eid].Kind {
+	case ExIdent:
+		if r.Kind != ResLocal {
+			return t
+		}
+	case ExSelector:
+		if r.Kind != ResField {
+			return t
+		}
+	case ExUnary:
+		if c.Prog.Tree.Exprs[eid].Op != TokStar {
+			return t
+		}
+	case ExIndex:
+	default:
+		return t
+	}
+	rt := c.readOnlyBorrow(t)
+	if rt == t || !c.readsReadOnly(c.curFunc, eid) {
+		return t
+	}
+	r.Type = rt
+	c.setRes(eid, r)
+	return rt
+}
+
+func (c *const Checker) packElemOf(fid int, lid int) bool {
+	var li *const LocalInfo = &c.Funcs[fid].Locals[lid]
+	return li.IsParam && strings.Contains(li.Name, "#")
+}
+
+// readOnlyBorrow is the type a pointer or view of type t (or an optional
+// one) has when it is read through a read-only borrow: `*T` gives
+// `*const T`, `[]T` gives `[]const T`. Other types are unchanged: what they
+// hold is reached through a place of theirs.
+func (c *Checker) readOnlyBorrow(t int) int {
+	if t <= TInvalid {
+		return t
+	}
+	u := c.TP.Underlying(t)
+	switch c.TP.Types[u].Kind {
+	case TKPtr:
+		if !c.TP.Types[u].IsConst {
+			e := c.TP.Types[u].Elem
+			return c.TP.Ptr(e, true)
+		}
+	case TKSlice:
+		if !c.TP.Types[u].IsConst {
+			e := c.TP.Types[u].Elem
+			return c.TP.Slice(e, true)
+		}
+	case TKOpt:
+		e := c.TP.Types[u].Elem
+		if re := c.readOnlyBorrow(e); re != e {
+			return c.TP.OptOf(re)
+		}
+	}
+	return t
+}
+
 func (c *Checker) checkExpr(eid int, expected int) int {
 	if eid == NoNode {
 		return TVoid
 	}
-	t := c.checkExprKind(eid, expected)
+	t0 := c.checkExprKind(eid, expected)
+	t := c.readOnlyRead(eid, t0)
 	if c.Prog.Tree.Exprs[eid].MoveExpr {
 		c.checkMoveOperand(eid, eid)
 		if c.unparenExpr(eid) != c.retSelf {
@@ -8657,8 +8810,15 @@ func (c *Checker) checkOptChainExpr(eid int) int {
 		c.errorAt(c.Prog.Tree.Exprs[eid].Span, "'?.' requires optional type, got "+c.TP.TypeName(baseT))
 		return TInvalid
 	}
+	readOnly := false // the field is read through a read-only path (12 2.1)
 	if k := c.TP.Types[c.TP.Underlying(innerT)].Kind; k == TKPtr || k == TKBox {
+		readOnly = c.TP.Types[c.TP.Underlying(innerT)].IsConst
+		if k == TKBox {
+			readOnly = c.readsReadOnly(c.curFunc, baseID)
+		}
 		innerT = c.TP.Types[c.TP.Underlying(innerT)].Elem // `?.` looks through *X and Box[X] (08 L6)
+	} else {
+		readOnly = c.readsReadOnly(c.curFunc, baseID)
 	}
 	fIdx := c.findStructField(innerT, sel)
 	if fIdx < 0 {
@@ -8672,6 +8832,9 @@ func (c *Checker) checkOptChainExpr(eid int) int {
 		return TInvalid
 	}
 	ft := c.TP.Types[innerT].Fields[fIdx].Type
+	if readOnly {
+		ft = c.readOnlyBorrow(ft)
+	}
 	resT := ft
 	if c.TP.Types[resT].Kind != TKOpt {
 		resT = c.TP.OptOf(resT)
@@ -11236,11 +11399,14 @@ func (c *Checker) checkBuiltinCall(eid int, name string, extra int, expected int
 		// then have two owners, each freeing it (02 P0-11).
 		if extra > TInvalid {
 			c.TP.ComputeLayout(extra)
-			if c.TP.Types[extra].NeedsDrop && !c.TP.Types[extra].NeedsCopy {
-				shown := name
-				if name == "RefCell.Get" {
-					shown = "Var.Get"
-				}
+			shown := name
+			if name == "RefCell.Get" {
+				shown = "Var.Get"
+			}
+			if c.holdsWritable(extra) {
+				// Two Gets would give two writable borrows of one place.
+				c.errorAt(c.Prog.Tree.Exprs[eid].Span, shown+" would copy "+c.TP.TypeName(extra)+", which can be written through: only one may be alive (12 2.1); keep it in a cell.Var and use With, or store a *const")
+			} else if c.TP.Types[extra].NeedsDrop && !c.TP.Types[extra].NeedsCopy {
 				c.errorAt(c.Prog.Tree.Exprs[eid].Span, shown+" would copy a value of move-only type "+c.TP.TypeName(extra)+": borrow it instead (With, WithRO)")
 			}
 		}
@@ -11315,6 +11481,9 @@ func (c *Checker) checkBuiltinCall(eid int, name string, extra int, expected int
 						c.errorAt(c.Prog.Tree.Exprs[sx].Span, "cannot append "+c.TP.TypeName(st)+"... to "+c.TP.TypeName(vt))
 					} else if elemT > TInvalid {
 						c.TP.ComputeLayout(elemT)
+						if c.elemsReadOnly(sx, st) && c.holdsWritable(elemT) {
+							c.errorAt(c.Prog.Tree.Exprs[sx].Span, "append(v, s...) would copy "+c.TP.TypeName(elemT)+", which can be written through, out of a read-only place (12 2.1)")
+						}
 						if c.TP.Types[elemT].NeedsDrop && !c.TP.Types[elemT].NeedsCopy {
 							c.errorAt(c.Prog.Tree.Exprs[sx].Span, "append(v, s...) copies the elements of s, and "+c.TP.TypeName(elemT)+" cannot be copied; append them one by one, moving each")
 						}
@@ -11344,7 +11513,11 @@ func (c *Checker) checkBuiltinCall(eid int, name string, extra int, expected int
 			} else if dstT > TInvalid && (c.TP.Types[dstT].Kind == TKVec || c.TP.Types[dstT].Kind == TKArray) {
 				c.markWritten(c.Prog.Tree.Exprs[eid].Args[0]) // `copy(p.vec, src)` changes p.vec
 			}
-			c.checkExpr(c.Prog.Tree.Exprs[eid].Args[1], TInvalid)
+			sx := c.Prog.Tree.Exprs[eid].Args[1]
+			srcT := c.checkExpr(sx, TInvalid)
+			if dstT > TInvalid && srcT > TInvalid && c.elemsReadOnly(sx, srcT) && c.holdsWritable(c.TP.Types[dstT].Elem) {
+				c.errorAt(c.Prog.Tree.Exprs[sx].Span, "copy would copy "+c.TP.TypeName(c.TP.Types[dstT].Elem)+", which can be written through, out of a read-only place (12 2.1)")
+			}
 		}
 		c.setRes(eid, ExprResolution{Kind: ResBuiltin, Type: TInt, Name: "copy"})
 		return TInt
@@ -13116,6 +13289,16 @@ func (c *Checker) noteSelectorCapture(eid int) {
 	c.noteCaptureUse(r.TargetID, move path, false)
 }
 
+// isImmLit: function literal lit is called right where it is written.
+func (c *const Checker) isImmLit(lit int) bool {
+	for i := 0; i < len(c.immLits); i++ {
+		if c.immLits[i] == lit {
+			return true
+		}
+	}
+	return false
+}
+
 // checkMoveFuncCaptures: a `move func` holds copies of what it captures
 // and may run many times, so its body only reads them (19 2.4), unless it
 // is called right where it is written; and it cannot take a callback,
@@ -13125,12 +13308,7 @@ func (c *Checker) checkMoveFuncCaptures(clID int, fnID int, enclFn int) {
 		return
 	}
 	lit := c.Closures[clID].ExprID
-	imm := false
-	for i := 0; i < len(c.immLits); i++ {
-		if c.immLits[i] == lit {
-			imm = true
-		}
-	}
+	imm := c.isImmLit(lit)
 	sp := c.Prog.Tree.Exprs[lit].Span
 	msgs := Vec[string]{}
 	for ci := 0; ci < len(c.Closures[clID].Captures); ci++ {
@@ -13322,6 +13500,9 @@ func (c *Checker) checkClosureBody(clID int, fnID int, enclFn int, bodyStmt int)
 				}
 				c.curScope = paramSc
 				c.Funcs[fnID].Locals[capLid].IsCapture = true
+				if isMove && !c.isImmLit(c.Closures[clID].ExprID) && c.holdsWritable(oty) || c.localReadOnly(enclFn, olid) && c.holdsWritable(oty) && !c.packElemOf(enclFn, olid) {
+					c.Funcs[fnID].Locals[capLid].ReadOnlyPlace = true
+				}
 			}
 		}
 	}
