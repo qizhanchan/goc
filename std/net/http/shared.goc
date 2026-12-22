@@ -1,0 +1,985 @@
+package http
+
+import (
+	"compress/gzip"
+	"context"
+	"crypto/tls"
+	"errors"
+	"exec"
+	"future"
+	"io"
+	"mem"
+	"meta"
+	"net/url"
+	"queue"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"thread"
+)
+
+// A SharedClient is an HTTP client for ordinary threads (goc only): what Go's
+// Client is for goroutines. Any number of threads may use it at once, its
+// calls block, and all of them share one pool of connections.
+//
+//	client := http.NewSharedClient(nil)
+//	resp, err := client.Get("https://example.com/")
+//
+// It is a handle: copies are the same client, and may go to other threads.
+//
+// A Client belongs to one executor. A SharedClient has a thread of its own
+// that runs one, with the Client on it, and carries the requests there and
+// the responses back. The thread starts with the first request. It ends when
+// Close is called, or when the last handle is gone and the responses still
+// being read have ended.
+//
+// A response is returned when its header is in. Its Body is read from the
+// connection by a Read that blocks; up to SharedBodyBuffer bytes are read
+// ahead, and then the sender has to wait. A Body belongs to the thread that
+// has the Response; [Response.SharedBody] gives a handle for others. Dropping
+// a response that has not been read to its end closes its connection.
+//
+// The hooks of the Client and its Transport run on the client's thread. They
+// must not use the SharedClient, which waits for that thread.
+type SharedClient struct {
+	core sync.Ref[sharedCore]
+}
+
+// ErrClientClosed is the error of a request, or of reading a response, that a
+// SharedClient.Close has ended.
+var ErrClientClosed = errors.New("http: SharedClient closed")
+
+// SharedBodyBuffer is the most a SharedClient holds of a response body that
+// is not being read.
+const SharedBodyBuffer = sharedChunk * sharedChunks
+
+const (
+	sharedChunk  = 32 << 10
+	sharedChunks = 8
+)
+
+// NewSharedClient returns a client for threads. mk, if not nil, makes the
+// [Client] that carries out the requests, on the client's own thread: this is
+// where its settings go (proxies, MaxConnsPerHost, TLSClientConfig, Timeout,
+// Jar, CheckRedirect). What it makes stays on that thread and need not be
+// Sendable. NewTransportClient makes a Client of a Transport:
+//
+//	client := http.NewSharedClient(Box(func(rt exec.Rt) http.Client {
+//		return http.NewTransportClient(rt, http.Transport{MaxConnsPerHost: 6})
+//	}))
+func NewSharedClient(move mk ?Box[func(rt exec.Rt) Client & Sendable]) SharedClient {
+	in := sync.NewMutex[sharedInbox](sharedInbox{mk: move mk})
+	return SharedClient{core: sync.NewRef(sharedCore{in: in, ended: queue.New[bool](1)})}
+}
+
+type sharedCore struct {
+	in    sync.Mutex[sharedInbox]
+	ended queue.Queue[bool] // closed when the thread has ended
+}
+
+drop (c *sharedCore) {
+	c.in.With(func(s *sharedInbox) {
+		s.finishing = true
+		s.wake()
+	})
+}
+
+// sharedInbox is what the threads and the client's thread share.
+type sharedInbox struct {
+	mk        ?Box[func(rt exec.Rt) Client & Sendable]
+	started   bool
+	finishing bool // no handle is left
+	closed    bool
+	closeIdle bool
+	jobs      Vec[sharedJob]
+	sig       ?exec.Signal // something has changed
+	stop      ?exec.Signal // closed
+}
+
+func (s *const sharedInbox) wake() {
+	if sg := s.sig; sg != nil {
+		sg.Fire()
+	}
+}
+
+// Close ends the client: requests in progress and responses being read fail
+// with ErrClientClosed, connections are closed, and the client's thread has
+// ended when Close returns. Closing twice does nothing.
+func (c *const SharedClient) Close() {
+	jobs := Vec[sharedJob]{} // dropped after With: that answers them
+	running := false
+	c.core.Get().in.With(func(s *sharedInbox) {
+		s.closed = true
+		running = s.started
+		jobs = mem.Take(&s.jobs)
+		if sg := s.stop; sg != nil {
+			sg.Fire()
+		}
+	})
+	jobs.Clear()
+	if running {
+		_ = c.core.Get().ended.Recv()
+	}
+}
+
+// CloseIdleConnections closes the connections that are not in use (see
+// [Client.CloseIdleConnections]). It returns before that is done.
+func (c *const SharedClient) CloseIdleConnections() {
+	c.core.Get().in.With(func(s *sharedInbox) {
+		s.closeIdle = s.started
+		s.wake()
+	})
+}
+
+// Get issues a GET to the specified URL, following redirects, as
+// [Client.Get].
+@blocking
+func (c *const SharedClient) Get(u string) (Response, error) {
+	return c.simple("GET", u, "", nil)
+}
+
+// Head issues a HEAD to the specified URL, as [Client.Head].
+@blocking
+func (c *const SharedClient) Head(u string) (Response, error) {
+	return c.simple("HEAD", u, "", nil)
+}
+
+// Post issues a POST to the specified URL, as [Client.Post].
+@blocking
+func (c *const SharedClient) Post(u, contentType string, body ?*io.Reader) (Response, error) {
+	return c.simple("POST", u, contentType, body)
+}
+
+// PostForm issues a POST to the specified URL, with data's keys and values
+// URL-encoded as the request body, as [Client.PostForm].
+@blocking
+func (c *const SharedClient) PostForm(u string, data url.Values) (Response, error) {
+	sr := strings.NewReader(data.Encode())
+	return c.simple("POST", u, "application/x-www-form-urlencoded", &sr)
+}
+
+func (c *const SharedClient) simple(method, u, contentType string, body ?*io.Reader) (Response, error) {
+	req, err := NewRequest(method, u, body)
+	if err != nil {
+		return Response{}, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	return c.Do(&req)
+}
+
+// Do sends an HTTP request and returns its response, following policy (such
+// as redirects, cookies, auth) as configured on the client: see [Client.Do].
+// It blocks until the response's header is in. Canceling the request's
+// context, from any thread, ends the request and the reading of its response.
+//
+// (goc: the request's body is read before it is sent, by this thread.)
+@blocking
+func (c *const SharedClient) Do(req *Request) (Response, error) {
+	return c.send(req, false)
+}
+
+// RoundTrip carries out one transaction with the client's Transport, without
+// following redirects or handling cookies: see [Transport.RoundTrip].
+@blocking
+func (c *const SharedClient) RoundTrip(req *Request) (Response, error) {
+	return c.send(req, true)
+}
+
+func (c *const SharedClient) send(req *Request, direct bool) (Response, error) {
+	const if meta.Arch == "wasm" {
+		return Response{}, errors.New("http: a SharedClient needs threads")
+	}
+	body := Vec[byte]{}
+	hasBody := false
+	if b := take(&req.Body); b != nil {
+		data, err := io.ReadAll(&b)
+		b.Close()
+		if err != nil {
+			return Response{}, err
+		}
+		hasBody = true
+		body = move data
+	}
+	answer := queue.New[sharedAnswer](1)
+	var job ?sharedJob = sharedJob{
+		direct: direct,
+		req: plainRequest{
+			method:           req.Method,
+			url:              req.URL,
+			header:           req.Header.Clone(),
+			host:             req.Host,
+			trailer:          req.Trailer.Clone(),
+			transferEncoding: slices_clone(req.TransferEncoding[:]),
+			contentLength:    req.ContentLength,
+			close:            req.Close,
+			ctx:              req.ctx,
+			body:             sync.NewRef(move body),
+			hasBody:          hasBody,
+			noBody:           req.noBody,
+		},
+		answer: sharedReply{q: answer},
+	}
+	core := c.core.Get()
+	in := core.in
+	ended := core.ended
+	start := false
+	in.With(func(s *sharedInbox) {
+		if s.closed {
+			return
+		}
+		if j := mem.Take(&job); j != nil {
+			s.jobs = append(s.jobs, move j)
+		}
+		start = !s.started
+		s.started = true
+		s.wake()
+	})
+	if start {
+		h := thread.Spawn(Box(move func() { runSharedClient(in, ended) }))
+		h.Detach()
+	}
+	job = nil // if the client is closed: that answers it
+	a := answer.Recv()
+	if a == nil {
+		return Response{}, ErrClientClosed
+	}
+	if a.err != nil {
+		return Response{}, a.err
+	}
+	return a.response(req.ctx), nil
+}
+
+// ---- What crosses the threads ---------------------------------------------------
+
+type plainRequest struct {
+	method           string
+	url              url.URL
+	header           Header
+	host             string
+	trailer          Header
+	transferEncoding Vec[string]
+	contentLength    int64
+	close            bool
+	ctx              context.Context
+	body             sync.Ref[Vec[byte]]
+	hasBody          bool
+	noBody           bool
+}
+
+type sharedJob struct {
+	req    plainRequest
+	direct bool
+	answer sharedReply
+}
+
+// A sharedReply answers a request once. If it is dropped before, the waiting
+// thread finds its queue closed.
+type sharedReply struct {
+	q queue.Queue[sharedAnswer]
+}
+
+drop (r *sharedReply) { r.q.Close() }
+
+type sharedAnswer struct {
+	err              error
+	status           string
+	statusCode       int
+	proto            string
+	protoMajor       int
+	protoMinor       int
+	header           Header
+	contentLength    int64
+	transferEncoding Vec[string]
+	close            bool
+	uncompressed     bool
+	trailer          Header
+	tls              ?sync.Ref[tls.ConnectionState]
+	pipe             ?bodyPipe
+
+	// The request that got the response: the last one after redirects.
+	reqMethod string
+	reqURL    url.URL
+	reqHost   string
+	reqHeader Header
+}
+
+// refBody reads a request's body that several requests may send.
+type refBody struct {
+	data sync.Ref[Vec[byte]]
+	off  int
+}
+
+func (b *refBody) Read(p []byte) (int, error) {
+	d := b.data.Get()[b.off:]
+	if len(d) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, d)
+	b.off += n
+	return n, nil
+}
+
+func (b *refBody) Close() error { return nil }
+
+func (p *const plainRequest) request() Request {
+	r := Request{
+		Method:           p.method,
+		URL:              p.url,
+		Proto:            "HTTP/1.1",
+		ProtoMajor:       1,
+		ProtoMinor:       1,
+		Header:           p.header.Clone(),
+		Host:             p.host,
+		Trailer:          p.trailer.Clone(),
+		TransferEncoding: slices_clone(p.transferEncoding[:]),
+		ContentLength:    p.contentLength,
+		Close:            p.close,
+		Stream:           true,
+		ctx:              p.ctx,
+		noBody:           p.noBody,
+		gzipStream:       true,
+	}
+	if p.hasBody {
+		data := p.body
+		r.Body = Box(refBody{data: data})
+		r.GetBody = Box(move func() (Box[io.ReadCloser], error) { return Box(refBody{data: data}), nil })
+	}
+	return r
+}
+
+func (a *sharedAnswer) response(ctx context.Context) Response {
+	r := Response{
+		Status:           a.status,
+		StatusCode:       a.statusCode,
+		Proto:            a.proto,
+		ProtoMajor:       a.protoMajor,
+		ProtoMinor:       a.protoMinor,
+		Header:           mem.Take(&a.header),
+		ContentLength:    a.contentLength,
+		TransferEncoding: mem.Take(&a.transferEncoding),
+		Close:            a.close,
+		Uncompressed:     a.uncompressed,
+		Trailer:          mem.Take(&a.trailer),
+		TLS:              a.tls,
+	}
+	r.Request = Box(Request{Method: a.reqMethod, URL: a.reqURL, Host: a.reqHost, Header: mem.Take(&a.reqHeader), ctx: ctx, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1})
+	p := mem.Take(&a.pipe)
+	if p == nil {
+		r.Body = emptyBody()
+		return r
+	}
+	b := SharedBody{core: sync.NewRef(bodyCore{pipe: p, in: sync.NewMutex[pipeReader](pipeReader{pipe: p, ctx: ctx, gzip: a.uncompressed})})}
+	r.Body = Box(sharedBodyReader{b: b})
+	r.shared = b
+	return r
+}
+
+// ---- The client's thread --------------------------------------------------------
+
+// sharedEnd says that the thread has ended, however it does.
+type sharedEnd struct {
+	in    sync.Mutex[sharedInbox]
+	ended queue.Queue[bool]
+}
+
+drop (e *sharedEnd) {
+	jobs := Vec[sharedJob]{}
+	e.in.With(func(s *sharedInbox) {
+		s.closed = true
+		s.sig = nil
+		s.stop = nil
+		jobs = mem.Take(&s.jobs)
+	})
+	jobs.Clear()
+	e.ended.Close()
+}
+
+func runSharedClient(in sync.Mutex[sharedInbox], ended queue.Queue[bool]) {
+	end := sharedEnd{in: in, ended: ended}
+	rt, err := exec.New()
+	if err != nil {
+		failJobs(in, err)
+		return
+	}
+	err = serveShared(in, rt)
+	rt.Close()
+	if err != nil {
+		failJobs(in, err)
+	}
+	_ = end.ended
+}
+
+// serveShared makes the Client and serves requests with it; the Client and
+// its connections are gone when it returns.
+func serveShared(in sync.Mutex[sharedInbox], rt exec.Rt) error {
+	sig, err := rt.NewSignal()
+	if err != nil {
+		return err
+	}
+	stop, err := rt.NewSignal()
+	if err != nil {
+		return err
+	}
+	var mk ?Box[func(rt exec.Rt) Client & Sendable] = nil
+	in.With(func(s *sharedInbox) {
+		s.sig = sig
+		s.stop = stop
+		mk = mem.Take(&s.mk)
+		if s.closed {
+			stop.Fire()
+		}
+	})
+	c := NewClient(rt)
+	if mk != nil {
+		c = mk(rt)
+	}
+	c.rt = rt
+	c.t.isDefault = !c.own
+	return rt.Block(async func() {
+		ts := newTaskSet()
+		// SAFETY: the tasks use c and ts, which outlive them: cancel destroys
+		// the tasks before either goes. They all run on this thread, and
+		// nothing changes c's fields once the first has started.
+		ts.spawn(future.New(takeJobs(in, sig, rt, unsafe.Of(&c).Addr(), unsafe.Of(&ts).Addr())))
+		_ = await future.Race[bool](async func() bool {
+			await ts.run()
+			return true
+		}, async func() bool {
+			await stop.Wait(rt)
+			return true
+		})
+		ts.cancel()
+	})
+}
+
+func failJobs(in sync.Mutex[sharedInbox], err error) {
+	jobs := Vec[sharedJob]{}
+	in.With(func(s *sharedInbox) { jobs = mem.Take(&s.jobs) })
+	for i := range jobs {
+		_ = jobs[i].answer.q.TrySend(sharedAnswer{err: err})
+	}
+}
+
+// takeJobs starts a task for each request, until no handle is left to send
+// any.
+async func takeJobs(in sync.Mutex[sharedInbox], sig exec.Signal, rt exec.Rt, ca uintptr, tsa uintptr) {
+	ts := unsafe(unsafe.FromAddr[taskSet](tsa).Raw())
+	for {
+		jobs := Vec[sharedJob]{}
+		finishing, closeIdle := false, false
+		in.With(func(s *sharedInbox) {
+			jobs = mem.Take(&s.jobs)
+			finishing = s.finishing
+			closeIdle = s.closeIdle
+			s.closeIdle = false
+		})
+		if closeIdle {
+			unsafe(unsafe.FromAddr[Client](ca).Raw()).CloseIdleConnections()
+		}
+		for len(jobs) > 0 {
+			if j := jobs.Remove(0); j.answer.q.Cap() > 0 {
+				ts.spawn(future.New(runJob(move j, rt, ca)))
+			}
+		}
+		if finishing {
+			return
+		}
+		await sig.Wait(rt)
+	}
+}
+
+// runJob carries out a request, answers it and carries its body.
+async func runJob(move j sharedJob, rt exec.Rt, ca uintptr) {
+	req := j.req.request()
+	ctx := j.req.ctx
+	req.rt = rt
+	c := unsafe(unsafe.FromAddr[Client](ca).Raw())
+	var resp Response
+	var err error
+	if !j.direct {
+		resp, err = await c.Do(&req)
+	} else if c.Transport != nil {
+		resp, err = await c.Transport(&req)
+	} else {
+		resp, err = await c.t.RoundTrip(&req)
+	}
+	if err != nil {
+		_ = j.answer.q.TrySend(sharedAnswer{err: err})
+		return
+	}
+	a := sharedAnswer{
+		status:           resp.Status,
+		statusCode:       resp.StatusCode,
+		proto:            resp.Proto,
+		protoMajor:       resp.ProtoMajor,
+		protoMinor:       resp.ProtoMinor,
+		header:           mem.Take(&resp.Header),
+		contentLength:    resp.ContentLength,
+		transferEncoding: mem.Take(&resp.TransferEncoding),
+		close:            resp.Close,
+		uncompressed:     resp.Uncompressed,
+		trailer:          mem.Take(&resp.Trailer),
+		tls:              resp.TLS,
+	}
+	a.reqMethod, a.reqURL, a.reqHost = req.Method, req.URL, req.Host
+	if resp.Request != nil {
+		a.reqMethod, a.reqURL, a.reqHost = resp.Request.Method, resp.Request.URL, resp.Request.Host
+		a.reqHeader = resp.Request.Header.Clone()
+	}
+	if resp.gzipped {
+		a.header.Del("Content-Encoding")
+		a.header.Del("Content-Length")
+		a.contentLength = -1
+		a.uncompressed = true
+	}
+	sg, serr := rt.NewSignal()
+	if serr != nil {
+		_ = j.answer.q.TrySend(sharedAnswer{err: serr})
+		return
+	}
+	osg, serr := rt.NewSignal()
+	if serr != nil {
+		_ = j.answer.q.TrySend(sharedAnswer{err: serr})
+		return
+	}
+	stream := mem.Take(&resp.Stream)
+	upgraded := false
+	if stream != nil {
+		upgraded = stream.IsUpgraded()
+	}
+	pipe := bodyPipe{
+		chunks:   queue.New[bodyChunk](sharedChunks - 2), // one more waits for room, one is being read
+		st:       sync.NewRef(pipeFlags{}),
+		sig:      sg,
+		out:      sync.NewMutex[outbox](outbox{}),
+		outSig:   osg,
+		upgraded: upgraded,
+	}
+	end := pipeEnd{pipe: pipe}
+	a.pipe = pipe
+	_ = j.answer.q.TrySend(move a)
+	if stream == nil {
+		// A RoundTripFunc that does not stream: its Body is in memory.
+		data := Vec[byte]{}
+		var rerr error = io.EOF
+		if resp.Body != nil {
+			d, e := io.ReadAll(&resp.Body)
+			if e != nil {
+				rerr = e
+			}
+			data = move d
+		}
+		for off := 0; off < len(data); off += sharedChunk {
+			if !await pipe.put(rt, ctx, bodyChunk{data: cloneSlice(data[off:min(off+sharedChunk, len(data))])}) {
+				return
+			}
+		}
+		_ = await pipe.put(rt, ctx, bodyChunk{err: rerr})
+	} else if upgraded {
+		_ = await pipe.both(rt, ctx, &stream)
+	} else {
+		_ = await pipe.fillFrom(rt, ctx, &stream)
+	}
+	_ = end.pipe.upgraded
+}
+
+func cloneSlice(b []const byte) Vec[byte] {
+	out := Vec[byte]{}
+	out = append(out, b...)
+	return out
+}
+
+// ---- Bodies ---------------------------------------------------------------------
+
+type bodyChunk struct {
+	data    Vec[byte]
+	err     error // the last chunk: io.EOF or what went wrong
+	trailer Header
+}
+
+type pipeFlags struct {
+	closed  atomic.Bool  // by the reader
+	waiting atomic.Bool  // the client's thread waits for room
+	held    atomic.Int64 // bytes in chunks
+}
+
+// A bodyPipe carries a body from the client's thread to the readers, and for
+// an upgraded connection data the other way.
+type bodyPipe struct {
+	chunks   queue.Queue[bodyChunk]
+	st       sync.Ref[pipeFlags]
+	sig      exec.Signal // there is room, or the body was closed
+	out      sync.Mutex[outbox]
+	outSig   exec.Signal // there is something in out, or the body was closed
+	upgraded bool
+}
+
+type outbox struct {
+	items Vec[outItem]
+	ended bool
+}
+
+type outItem struct {
+	data       Vec[byte]
+	closeWrite bool
+	done       writeDone
+}
+
+type writeResult struct{ err error }
+
+// writeDone tells a writer how it went; dropped before, that the connection
+// is gone.
+type writeDone struct {
+	q queue.Queue[writeResult]
+}
+
+drop (d *writeDone) { d.q.Close() }
+
+// pipeEnd is the client thread's side of a pipe: when it goes, readers and
+// writers that wait are told.
+type pipeEnd struct{ pipe bodyPipe }
+
+drop (e *pipeEnd) {
+	e.pipe.chunks.Close()
+	items := Vec[outItem]{}
+	e.pipe.out.With(func(o *outbox) {
+		o.ended = true
+		items = mem.Take(&o.items)
+	})
+	items.Clear()
+}
+
+func (p *const bodyPipe) isClosed() bool { return p.st.Get().closed.Load() }
+
+// put gives a chunk to the readers, waiting for room: false if nobody will
+// read it, as the body was closed or the request canceled.
+async func (p *const bodyPipe) put(rt exec.Rt, ctx context.Context, move c bodyChunk) bool {
+	n := int64(len(c.data))
+	st := p.st.Get()
+	st.held.Add(n)
+	var left ?bodyChunk = move c
+	for {
+		if p.isClosed() {
+			return false
+		}
+		if x := mem.Take(&left); x != nil {
+			left = p.chunks.TrySend(move x)
+		}
+		if left == nil {
+			return true
+		}
+		if !st.waiting.Swap(true) {
+			continue // look again: room may have been made just before
+		}
+		if !ctx.CanBeCanceled() {
+			await p.sig.Wait(rt)
+			continue
+		}
+		if canceled := await future.Race[bool](async func() bool {
+			await p.sig.Wait(rt)
+			return false
+		}, async func() bool {
+			_ = await rt.Done(ctx)
+			return true
+		}); canceled {
+			return false
+		}
+	}
+}
+
+async func (p *const bodyPipe) untilClosed(rt exec.Rt) {
+	for !p.isClosed() {
+		await p.sig.Wait(rt)
+	}
+}
+
+// fillFrom carries the body until its end, or until it is closed.
+async func (p *const bodyPipe) fillFrom(rt exec.Rt, ctx context.Context, s *const BodyStream) bool {
+	for {
+		buf := make(Vec[byte], sharedChunk)
+		r := await future.Race[ioResult](async func() ioResult {
+			n, err := await s.Read(buf[:])
+			return ioResult{n: n, err: err}
+		}, async func() ioResult {
+			await p.untilClosed(rt)
+			return ioResult{err: errStreamClosed}
+		})
+		if p.isClosed() {
+			return false
+		}
+		if r.n > 0 {
+			buf.Truncate(r.n)
+			if !await p.put(rt, ctx, bodyChunk{data: move buf}) {
+				return false
+			}
+		}
+		if r.err != nil {
+			last := bodyChunk{err: r.err}
+			if r.err == io.EOF {
+				last.trailer = s.Trailer()
+			}
+			return await p.put(rt, ctx, move last)
+		}
+	}
+}
+
+// sendTo sends what is written to an upgraded connection until it is closed.
+async func (p *const bodyPipe) sendTo(rt exec.Rt, s *const BodyStream) bool {
+	for {
+		items := Vec[outItem]{}
+		p.out.With(func(o *outbox) { items = mem.Take(&o.items) })
+		if p.isClosed() {
+			return true // what is left is dropped: that tells the writers
+		}
+		if len(items) == 0 {
+			await p.outSig.Wait(rt)
+			continue
+		}
+		for i := range items {
+			var err error
+			if items[i].closeWrite {
+				err = await s.CloseWrite()
+			} else {
+				_, err = await s.Write(items[i].data[:])
+			}
+			_ = items[i].done.q.TrySend(writeResult{err: err})
+		}
+	}
+}
+
+// both carries an upgraded connection's data, each way until it ends there.
+async func (p *const bodyPipe) both(rt exec.Rt, ctx context.Context, s *const BodyStream) bool {
+	_, _ = await future.Join[bool, bool](async func() bool {
+		return await p.fillFrom(rt, ctx, s)
+	}, async func() bool {
+		return await p.sendTo(rt, s)
+	})
+	return true
+}
+
+// close ends a pipe from the reader's side.
+func (p *const bodyPipe) close() {
+	if !p.st.Get().closed.Swap(true) {
+		p.sig.Fire()
+		if p.upgraded {
+			p.outSig.Fire()
+		}
+	}
+}
+
+// pipeReader is the reading end: what the threads that read a body take turns
+// with.
+type pipeReader struct {
+	pipe    bodyPipe
+	ctx     context.Context
+	cur     Vec[byte]
+	off     int
+	err     error
+	trailer Header
+	gzip    bool
+	dec     ?gunzip
+}
+
+// stopped returns why nothing more is to be read, or nil.
+func (r *const pipeReader) stopped() error {
+	if r.pipe.isClosed() {
+		return errStreamClosed
+	}
+	return r.ctx.Err()
+}
+
+// Read blocks until there is data.
+func (r *pipeReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	st := r.pipe.st.Get()
+	if r.err == nil {
+		if err := r.stopped(); err != nil {
+			return 0, err
+		}
+	}
+	for r.off == len(r.cur) {
+		if r.err != nil {
+			return 0, r.err
+		}
+		if err := r.stopped(); err != nil {
+			return 0, err
+		}
+		c := r.pipe.chunks.Recv()
+		if st.waiting.Load() && st.waiting.Swap(false) {
+			r.pipe.sig.Fire()
+		}
+		if c == nil {
+			r.err = r.stopped()
+			if r.err == nil {
+				r.err = ErrClientClosed
+			}
+			continue
+		}
+		r.cur = mem.Take(&c.data)
+		r.off = 0
+		if c.err != nil {
+			r.err = c.err
+			r.trailer = mem.Take(&c.trailer)
+		}
+	}
+	n := copy(p, r.cur[r.off:])
+	r.off += n
+	st.held.Add(-int64(n))
+	if r.off == len(r.cur) {
+		r.cur = Vec[byte]{}
+		r.off = 0
+	}
+	return n, nil
+}
+
+// gunzip decompresses a body as it is read, on the reader's thread. Like
+// gzipBody it keeps a gzip.Reader, which borrows its source, in raw storage.
+// SAFETY: src is in a box, which does not move, and goes after the reader
+// (the destructor drops that first).
+type gunzip struct {
+	raw Vec[uint64]
+	err error
+	src Box[pipeReader]
+}
+
+drop (g *gunzip) {
+	zr := unsafe(unsafe.Cast[gzip.Reader](unsafe.SliceData(g.raw[:])).Load())
+	_ = move zr
+}
+
+func newGunzip(move from pipeReader) gunzip {
+	src := Box(move from)
+	var r *io.Reader = unsafe(unsafe.Cast[pipeReader](unsafe.Of(&src)).Raw())
+	zr, err := gzip.NewReader(r)
+	raw := make(Vec[uint64], int(unsafe.Sizeof(zr))/8+1)
+	unsafe(unsafe.Cast[gzip.Reader](unsafe.SliceData(raw[:])).Store(move zr))
+	return gunzip{raw: move raw, err: err, src: move src}
+}
+
+func (g *gunzip) Read(p []byte) (int, error) {
+	if g.err != nil {
+		return 0, g.err
+	}
+	return unsafe(unsafe.Cast[gzip.Reader](unsafe.SliceData(g.raw[:])).Raw()).Read(p)
+}
+
+// A SharedBody is a response body that a [SharedClient] receives, for any
+// thread (goc only): see [Response.SharedBody]. It is a handle: copies read
+// the same body, one Read at a time. When the last one is gone, with the
+// Response's Body, a body not read to its end is given up and its connection
+// closed.
+//
+// After "101 Switching Protocols" it is the connection, to read and to write;
+// one thread may read while others write.
+type SharedBody struct {
+	core sync.Ref[bodyCore]
+}
+
+type bodyCore struct {
+	pipe bodyPipe
+	in   sync.Mutex[pipeReader]
+}
+
+drop (b *bodyCore) { b.pipe.close() }
+
+// SharedBody returns a handle on the body of a response of a [SharedClient],
+// which other threads may read, or nil for a response of anything else. Drop
+// the Response or not: the body lives as long as a handle does.
+func (r *const Response) SharedBody() ?SharedBody { return r.shared }
+
+// Read reads into p, blocking until there is data: the count, or 0 and io.EOF
+// at the end of the body.
+func (b *const SharedBody) Read(p []byte) (int, error) {
+	n := 0
+	var err error
+	b.core.Get().in.With(func(r *pipeReader) {
+		if !r.gzip {
+			n, err = r.Read(p)
+			return
+		}
+		if r.dec == nil {
+			r.dec = newGunzip(pipeReader{pipe: r.pipe, ctx: r.ctx})
+		}
+		d := mem.Take(&r.dec)
+		if d != nil {
+			n, err = d.Read(p)
+			r.dec = move d
+		}
+	})
+	return n, err
+}
+
+// Close gives the body up: a Read in progress, and later ones, fail, and the
+// connection is closed if there was more to read.
+func (b *const SharedBody) Close() error {
+	b.core.Get().pipe.close()
+	return nil
+}
+
+// Buffered returns how many bytes have been received and not read, before
+// they are decompressed.
+func (b *const SharedBody) Buffered() int {
+	return int(b.core.Get().pipe.st.Get().held.Load())
+}
+
+// Trailer returns the trailer of a body that has been read to its end.
+func (b *const SharedBody) Trailer() Header {
+	h := Header{}
+	b.core.Get().in.With(func(r *pipeReader) {
+		if r.dec != nil {
+			h = r.dec.src.trailer.Clone()
+		} else {
+			h = r.trailer.Clone()
+		}
+	})
+	return h
+}
+
+// Write writes all of p to an upgraded connection, blocking until the system
+// has taken it.
+func (b *const SharedBody) Write(p []const byte) (int, error) {
+	if err := b.put(cloneSlice(p), false); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// CloseWrite tells the peer of an upgraded connection that nothing more will
+// come; it can still be read.
+func (b *const SharedBody) CloseWrite() error { return b.put(Vec[byte]{}, true) }
+
+func (b *const SharedBody) put(move data Vec[byte], closeWrite bool) error {
+	p := &b.core.Get().pipe
+	if !p.upgraded {
+		return errNotUpgraded
+	}
+	q := queue.New[writeResult](1)
+	var item ?outItem = outItem{data: move data, closeWrite: closeWrite, done: writeDone{q: q}}
+	p.out.With(func(o *outbox) {
+		if o.ended || p.isClosed() {
+			return
+		}
+		if x := mem.Take(&item); x != nil {
+			o.items = append(o.items, move x)
+		}
+	})
+	item = nil // not taken: that closes q
+	p.outSig.Fire()
+	r := q.Recv()
+	if r == nil {
+		return errStreamClosed
+	}
+	return r.err
+}
+
+// sharedBodyReader is the Body of a SharedClient's response.
+type sharedBodyReader struct {
+	b SharedBody
+}
+
+func (r *sharedBodyReader) Read(p []byte) (int, error) { return r.b.Read(p) }
+func (r *sharedBodyReader) Close() error               { return r.b.Close() }

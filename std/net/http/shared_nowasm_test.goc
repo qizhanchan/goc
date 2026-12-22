@@ -1,0 +1,712 @@
+//goc:build !wasm
+
+package http_test
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"exec"
+	"fmt"
+	"io"
+	"mem"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"queue"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"thread"
+	"time"
+)
+
+// Tests of SharedClient (goc only). The server is a blocking one on threads.
+
+const bigBody = 32 << 20
+
+type sharedServer struct {
+	url  string
+	seen sync.Ref[seenByServer]
+	stop net.Stopper
+}
+
+drop (s *sharedServer) { s.stop.Stop() }
+
+type seenByServer struct {
+	conns  atomic.Int64 // accepted
+	open   atomic.Int64
+	hits   atomic.Int64
+	sent   atomic.Int64 // bytes of /big
+	busy   atomic.Int64 // requests in progress
+	most   atomic.Int64 // the most at once
+	gone   atomic.Int64 // connections the client closed in the middle of a body
+	header sync.Mutex[string]
+}
+
+func gzipOf(s string) string {
+	var b bytes.Buffer
+	w := gzip.NewWriter(&b)
+	w.Write([]const byte(s))
+	w.Close()
+	return b.String()
+}
+
+func startShared() sharedServer {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err.Error())
+	}
+	stop, err := ln.Stopper()
+	if err != nil {
+		panic(err.Error())
+	}
+	seen := sync.NewRef(seenByServer{header: sync.NewMutex[string]("")})
+	u := "http://" + ln.Addr()
+	var lh ?net.Listener = move ln
+	given := sync.NewMutex[?net.Listener](mem.Take(&lh))
+	st := seen
+	h := thread.Spawn(Box(move func() {
+		var l ?net.Listener
+		given.With(func(p *?net.Listener) { l = mem.Take(p) })
+		if x := move l; x != nil {
+			acceptShared(move x, st)
+		}
+	}))
+	h.Detach()
+	return sharedServer{url: u, seen: seen, stop: stop}
+}
+
+func acceptShared(move ln net.Listener, st sync.Ref[seenByServer]) {
+	for {
+		{
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			st.Get().conns.Add(1)
+			var ch ?net.Conn = move c
+			box := sync.NewMutex[?net.Conn](mem.Take(&ch))
+			thread.Go(Box(move func() {
+				var c ?net.Conn
+				box.With(func(p *?net.Conn) { c = mem.Take(p) })
+				s := st.Get()
+				s.open.Add(1)
+				if x := move c; x != nil {
+					serveShared(&x, s)
+				}
+				s.open.Add(-1)
+			}))
+		}
+	}
+}
+
+func sharedOf(resp *const http.Response) http.SharedBody {
+	b := resp.SharedBody()
+	if b == nil {
+		panic("no SharedBody")
+	}
+	return b
+}
+
+// serveShared answers requests on c until it is closed.
+func serveShared(c *net.Conn, s *const seenByServer) {
+	var buf [4096]byte
+	head := ""
+	for {
+		for !strings.Contains(head, "\r\n\r\n") {
+			n, err := c.Read(buf[:])
+			if n == 0 || err != nil {
+				return
+			}
+			head += string(buf[:n])
+		}
+		i := strings.Index(head, "\r\n\r\n")
+		req := head[:i]
+		head = head[i+4:]
+		s.header.With(func(p *string) { *p = req })
+		s.hits.Add(1)
+		n := s.busy.Add(1)
+		for {
+			m := s.most.Load()
+			if n <= m || s.most.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		_, rest, _ := strings.Cut(req, " ")
+		path, _, _ := strings.Cut(rest, " ")
+		ok := true
+		switch path {
+		case "/big":
+			chunk := strings.Repeat("0123456789abcdef", 4096)
+			io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 33554432\r\n\r\n")
+			for sent := 0; sent < bigBody && ok; sent += len(chunk) {
+				m, err := io.WriteString(c, chunk)
+				s.sent.Add(int64(m))
+				ok = err == nil
+			}
+		case "/part": // a part of a body, then nothing
+			io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart")
+			n, err := c.Read(buf[:])
+			ok = n > 0 && err == nil
+		case "/silent":
+			n, err := c.Read(buf[:])
+			ok = n > 0 && err == nil
+		case "/slow":
+			time.Sleep(50 * time.Millisecond)
+			io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nslow")
+		case "/gzip":
+			z := gzipOf(strings.Repeat("compressed ", 10000))
+			io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n")
+			for i := range len(z) {
+				if i%50 == 0 {
+					p := z[i:min(i+50, len(z))]
+					io.WriteString(c, hex(len(p))+"\r\n"+p+"\r\n")
+				}
+			}
+			io.WriteString(c, "0\r\nX-Sum: 42\r\n\r\n")
+		case "/moved":
+			io.WriteString(c, "HTTP/1.1 302 Found\r\nLocation: /hello\r\nSet-Cookie: a=1\r\nContent-Length: 5\r\n\r\nmoved")
+		case "/upgrade":
+			io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\nready;")
+			for {
+				n, err := c.Read(buf[:])
+				if n == 0 || err != nil {
+					break
+				}
+				c.Write(buf[:n])
+			}
+			io.WriteString(c, "bye")
+			ok = false
+			s.gone.Add(-1)
+		default:
+			body := "hello"
+			if k := strings.Index(strings.ToLower(req), "content-length: "); k >= 0 {
+				l, _, _ := strings.Cut(req[k+16:], "\r\n")
+				want := 0
+				for _, d := range []const byte(l) {
+					want = want*10 + int(d-'0')
+				}
+				for len(head) < want {
+					n, err := c.Read(buf[:])
+					if n == 0 || err != nil {
+						return
+					}
+					head += string(buf[:n])
+				}
+				body = head[:want]
+				head = head[want:]
+			}
+			io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: "+decimal(len(body))+"\r\n\r\n"+body)
+		}
+		s.busy.Add(-1)
+		if !ok {
+			s.gone.Add(1)
+			return
+		}
+	}
+}
+
+func decimal(n int) string {
+	if n < 10 {
+		return string([]const byte{byte('0' + n)})
+	}
+	return decimal(n/10) + decimal(n%10)
+}
+
+func hex(n int) string {
+	const digits = "0123456789abcdef"
+	if n < 16 {
+		return digits[n : n+1]
+	}
+	return hex(n/16) + hex(n%16)
+}
+
+// within waits up to five seconds for f.
+func within(f func() bool) bool {
+	for range 500 {
+		if f() {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
+func TestSharedClientThreads(t *testing.T) {
+	s := startShared()
+	c := http.NewSharedClient(Box(func(rt exec.Rt) http.Client {
+		return http.NewTransportClient(rt, http.Transport{MaxIdleConnsPerHost: 16})
+	}))
+	bad := atomic.Int64{}
+	thread.Parallel(16, func(i int) {
+		for j := range 20 {
+			want := "hello"
+			var resp http.Response
+			var err error
+			if j%2 == 0 {
+				resp, err = c.Get(s.url + "/")
+			} else {
+				want = strings.Repeat("x", 1+i*1000)
+				r := strings.NewReader(want)
+				resp, err = c.Post(s.url+"/", "text/plain", &r)
+			}
+			if err != nil || resp.StatusCode != 200 || resp.ContentLength != int64(len(want)) || textOf(&resp) != want {
+				bad.Add(1)
+			}
+		}
+	})
+	if bad.Load() != 0 {
+		t.Errorf("%d requests went wrong", bad.Load())
+	}
+	seen := s.seen.Get()
+	if seen.hits.Load() != 320 || seen.conns.Load() > 16 {
+		t.Errorf("%d requests on %d connections", seen.hits.Load(), seen.conns.Load())
+	}
+	c.CloseIdleConnections()
+	if !within(func() bool { return seen.open.Load() == 0 }) {
+		t.Errorf("%d connections open after CloseIdleConnections", seen.open.Load())
+	}
+	resp, err := c.Get(s.url + "/")
+	if err != nil || textOf(&resp) != "hello" {
+		t.Errorf("after CloseIdleConnections: %v", err)
+	}
+	c.Close()
+	if !within(func() bool { return seen.open.Load() == 0 }) {
+		t.Errorf("%d connections open after Close", seen.open.Load())
+	}
+	c.Close()
+	if _, err := c.Get(s.url + "/"); err != http.ErrClientClosed {
+		t.Errorf("Get after Close: %v", err)
+	}
+}
+
+// TestSharedClientBackPressure: a body nobody reads holds the sender back, and
+// arrives whole.
+func TestSharedClientBackPressure(t *testing.T) {
+	s := startShared()
+	c := http.NewSharedClient(nil)
+	resp, err := c.Get(s.url + "/big")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := sharedOf(&resp)
+	seen := s.seen.Get()
+	time.Sleep(200 * time.Millisecond)
+	sent := seen.sent.Load()
+	time.Sleep(200 * time.Millisecond)
+	if n := seen.sent.Load(); n != sent || n >= bigBody {
+		t.Errorf("the sender went on: %d, then %d bytes", sent, n)
+	}
+	if n := b.Buffered(); n == 0 || n > http.SharedBodyBuffer {
+		t.Errorf("%d bytes buffered", n)
+	}
+	// Another request is not held up by it.
+	if r2, err := c.Get(s.url + "/"); err != nil || textOf(&r2) != "hello" {
+		t.Errorf("a request beside it: %v", err)
+	}
+	total, most := 0, 0
+	var buf [50000]byte
+	for {
+		most = max(most, b.Buffered())
+		n, err := b.Read(buf[:])
+		for i := range n {
+			if buf[i] != "0123456789abcdef"[(total+i)%16] {
+				t.Fatalf("byte %d is wrong", total+i)
+			}
+		}
+		total += n
+		if err != nil {
+			if err != io.EOF {
+				t.Error(err)
+			}
+			break
+		}
+	}
+	if total != bigBody {
+		t.Errorf("read %d bytes", total)
+	}
+	if most > http.SharedBodyBuffer {
+		t.Errorf("%d bytes buffered", most)
+	}
+}
+
+// TestSharedClientOtherThread reads a body on other threads than the one that
+// sent the request, after the client's and the response's handles are gone.
+func TestSharedClientOtherThread(t *testing.T) {
+	s := startShared()
+	bodies := queue.New[http.SharedBody](1)
+	{
+		c := http.NewSharedClient(nil)
+		resp, err := c.Get(s.url + "/big")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bodies.Send(sharedOf(&resp))
+	}
+	b := bodies.Recv()
+	if b == nil {
+		t.Fatal("no body")
+	}
+	total := atomic.Int64{}
+	eof := atomic.Int64{}
+	thread.Parallel(3, func(i int) {
+		buf := make(Vec[byte], 30000)
+		for {
+			n, err := b.Read(buf[:])
+			total.Add(int64(n))
+			if err != nil {
+				if err == io.EOF {
+					eof.Add(1)
+				}
+				return
+			}
+		}
+	})
+	if total.Load() != bigBody || eof.Load() != 3 {
+		t.Errorf("read %d bytes, %d ends", total.Load(), eof.Load())
+	}
+	// That was the last of the client: its thread ends.
+	if !within(func() bool { return s.seen.Get().open.Load() == 0 }) {
+		t.Error("the connection is still open")
+	}
+}
+
+// TestSharedClientDrop: a response dropped half-read takes its connection with
+// it, and the client goes on.
+func TestSharedClientDrop(t *testing.T) {
+	s := startShared()
+	c := http.NewSharedClient(nil)
+	seen := s.seen.Get()
+	for i, path := range []string{"/part", "/big", "/part", "/big"} {
+		{
+			resp, err := c.Get(s.url + path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := sharedOf(&resp)
+			var buf [4]byte
+			if n, err := io.ReadFull(&b, buf[:]); n != 4 || err != nil {
+				t.Errorf("%s: %d, %v", path, n, err)
+			}
+			if i >= 2 {
+				if resp.Body != nil {
+					resp.Body.Close()
+				}
+				if n, err := b.Read(buf[:]); n != 0 || err == nil || err == io.EOF {
+					t.Errorf("Read after Close: %d, %v", n, err)
+				}
+			}
+		}
+		if !within(func() bool { return seen.gone.Load() == int64(i+1) }) {
+			t.Errorf("%s: %d connections closed, want %d", path, seen.gone.Load(), i+1)
+		}
+	}
+	// A response not looked at at all.
+	_, _ = c.Get(s.url + "/part")
+	if !within(func() bool { return seen.gone.Load() == 5 }) {
+		t.Error("a response not looked at keeps its connection")
+	}
+	if resp, err := c.Get(s.url + "/"); err != nil || textOf(&resp) != "hello" {
+		t.Errorf("the client after that: %v", err)
+	}
+}
+
+// TestSharedClientClose ends what is in progress.
+func TestSharedClientClose(t *testing.T) {
+	s := startShared()
+	c := http.NewSharedClient(nil)
+	var getErr, afterErr, readErr error
+	thread.Both(func() {
+		time.Sleep(100 * time.Millisecond)
+		c.Close()
+		_, afterErr = c.Get(s.url + "/")
+	}, func() {
+		_, getErr = c.Get(s.url + "/silent")
+	})
+	if getErr != http.ErrClientClosed || afterErr != http.ErrClientClosed {
+		t.Errorf("Get: %v; after Close: %v", getErr, afterErr)
+	}
+	c = http.NewSharedClient(nil)
+	resp, err := c.Get(s.url + "/part")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc := c
+	b := sharedOf(&resp)
+	thread.Both(func() {
+		time.Sleep(100 * time.Millisecond)
+		cc.Close()
+	}, func() {
+		data, err := io.ReadAll(&b)
+		readErr = err
+		_ = data
+	})
+	if readErr != http.ErrClientClosed {
+		t.Errorf("Read: %v", readErr)
+	}
+	if !within(func() bool { return s.seen.Get().open.Load() == 0 }) {
+		t.Error("a connection is still open")
+	}
+}
+
+func TestSharedClientCancel(t *testing.T) {
+	s := startShared()
+	c := http.NewSharedClient(nil)
+	seen := s.seen.Get()
+	for i, path := range []string{"/silent", "/part", "/big"} {
+		ctx, cancel := context.WithCancel(context.Background())
+		req := get(s.url + path)
+		req = req.WithContext(ctx)
+		start := time.Now()
+		th := thread.Spawn(Box(move func() {
+			time.Sleep(100 * time.Millisecond)
+			cancel()
+		}))
+		resp, err := c.Do(&req)
+		if err == nil && path == "/big" {
+			// Canceled while the buffer is full and nobody reads.
+			if !within(func() bool { return seen.gone.Load() == int64(i+1) }) {
+				t.Error("/big: the connection is open while nobody reads")
+			}
+		}
+		if err == nil {
+			b := sharedOf(&resp)
+			_, err = io.ReadAll(&b)
+		}
+		th.Join()
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: %v", path, err)
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Errorf("%s: took %v", path, d)
+		}
+		if !within(func() bool { return seen.gone.Load() == int64(i+1) }) {
+			t.Errorf("%s: the connection is open", path)
+		}
+		hits := seen.hits.Load()
+		if _, err := c.Do(&req); !errors.Is(err, context.Canceled) || seen.hits.Load() != hits {
+			t.Errorf("%s, canceled before: %v", path, err)
+		}
+	}
+}
+
+// TestSharedClientSettings: the Client is made on the client's thread, with
+// hooks that are not Sendable.
+func TestSharedClientSettings(t *testing.T) {
+	s := startShared()
+	base := s.url
+	c := http.NewSharedClient(Box(move func(rt exec.Rt) http.Client {
+		return http.NewTransportClient(rt, http.Transport{MaxConnsPerHost: 2})
+	}))
+	thread.Parallel(8, func(i int) {
+		resp, err := c.Get(base + "/slow")
+		if err == nil {
+			textOf(&resp)
+		}
+	})
+	seen := s.seen.Get()
+	if seen.most.Load() != 2 || seen.conns.Load() != 2 || seen.hits.Load() != 8 {
+		t.Errorf("%d requests at once, %d connections, %d requests", seen.most.Load(), seen.conns.Load(), seen.hits.Load())
+	}
+
+	// A proxy: the server sees the absolute URL.
+	addr := strings.TrimPrefix(base, "http://")
+	c = http.NewSharedClient(Box(move func(rt exec.Rt) http.Client {
+		tr := http.Transport{}
+		tr.Proxy = http.ProxyURL(parsed("http://" + addr))
+		return http.NewTransportClient(rt, move tr)
+	}))
+	resp, err := c.Get("http://upstream.invalid/x")
+	if err != nil || textOf(&resp) != "hello" {
+		t.Errorf("through a proxy: %v", err)
+	}
+	line := ""
+	seen.header.With(func(p *string) { line = *p })
+	if !strings.HasPrefix(line, "GET http://upstream.invalid/x HTTP/1.1\r\n") {
+		t.Errorf("the proxy got %q", line)
+	}
+
+	// Client.Timeout, for the header and for the body.
+	c = http.NewSharedClient(Box(move func(rt exec.Rt) http.Client {
+		cl := http.NewClient(rt)
+		cl.Timeout = 150 * time.Millisecond
+		return cl
+	}))
+	if _, err := c.Get(base + "/silent"); err == nil || !strings.Contains(err.Error(), "Client.Timeout") {
+		t.Errorf("Timeout: %v", err)
+	}
+	resp, err = c.Get(base + "/part")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := sharedOf(&resp)
+	if _, err := io.ReadAll(&b); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Timeout in the body: %v", err)
+	}
+}
+
+func TestSharedClientSemantics(t *testing.T) {
+	s := startShared()
+	c := http.NewSharedClient(nil)
+
+	// Redirects are followed by Do, not by RoundTrip.
+	resp, err := c.Get(s.url + "/moved")
+	if err != nil || resp.StatusCode != 200 || textOf(&resp) != "hello" || resp.Request == nil || resp.Request.URL.Path != "/hello" {
+		t.Errorf("redirect: %d, %v", resp.StatusCode, err)
+	}
+	req := get(s.url + "/moved")
+	resp, err = c.RoundTrip(&req)
+	if err != nil || resp.StatusCode != 302 || textOf(&resp) != "moved" || resp.Header.Get("Set-Cookie") != "a=1" {
+		t.Errorf("RoundTrip: %d, %v", resp.StatusCode, err)
+	}
+
+	// gzip that the transport asked for is undone; what the caller asked for
+	// is not. The trailer is there at the end.
+	plain := strings.Repeat("compressed ", 10000)
+	resp, err = c.Get(s.url + "/gzip")
+	if err != nil || !resp.Uncompressed || resp.Header.Get("Content-Encoding") != "" || resp.ContentLength != -1 {
+		t.Errorf("gzip: %v", err)
+	}
+	b := sharedOf(&resp)
+	if got := textOf(&resp); got != plain {
+		t.Errorf("gzip: %d bytes, want %d", len(got), len(plain))
+	}
+	if got := b.Trailer().Get("X-Sum"); got != "42" {
+		t.Errorf("trailer %q", got)
+	}
+	req = get(s.url + "/gzip")
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err = c.Do(&req)
+	if err != nil || resp.Uncompressed || textOf(&resp) != gzipOf(plain) {
+		t.Errorf("gzip asked for by the caller: %v", err)
+	}
+
+	// HEAD, an error, an https server that is http.
+	resp, err = c.Head(s.url + "/")
+	if err != nil || resp.StatusCode != 200 {
+		t.Errorf("HEAD: %v", err)
+	}
+	if _, err = c.Get("http://127.0.0.1:1/"); err == nil || !strings.Contains(err.Error(), "connection refused") {
+		t.Errorf("no server: %v", err)
+	}
+	if _, err = c.Get("nonsense://x"); err == nil {
+		t.Error("no error for an unknown scheme")
+	}
+}
+
+func TestSharedClientUpgrade(t *testing.T) {
+	s := startShared()
+	c := http.NewSharedClient(nil)
+	req := get(s.url + "/upgrade")
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "echo")
+	resp, err := c.Do(&req)
+	if err != nil || resp.StatusCode != 101 {
+		t.Fatalf("%d, %v", resp.StatusCode, err)
+	}
+	b := sharedOf(&resp)
+	want := "ready;" + strings.Repeat("ping", 100000) + "bye"
+	got := ""
+	thread.Both(func() {
+		// Writes while the other thread waits in Read.
+		for range 100 {
+			if _, err := b.Write([]const byte(strings.Repeat("ping", 1000))); err != nil {
+				return
+			}
+		}
+		_ = b.CloseWrite()
+	}, func() {
+		got = textOf(&resp)
+	})
+	if got != want {
+		t.Errorf("got %d bytes, want %d", len(got), len(want))
+	}
+	if _, err := b.Write([]const byte("late")); err == nil {
+		t.Error("no error for a write after the end")
+	}
+	resp, _ = c.Get(s.url + "/")
+	if _, err := sharedOf(&resp).Write([]const byte("x")); err == nil {
+		t.Error("an ordinary body can be written")
+	}
+}
+
+func TestSharedClientTLS(t *testing.T) {
+	made := httptest.NewTLSServer(nil)
+	defer made.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := "https://" + ln.Addr()
+	cfg := made.TLS
+	pool := x509.NewCertPool()
+	if c := made.Certificate(); c != nil {
+		pool.AddCertRef(c)
+	}
+	trust := sync.NewRef(tls.Config{RootCAs: sync.NewRef(move pool)})
+	var lh ?net.Listener = move ln
+	stop := sync.NewMutex[?http.Stopper](nil)
+	st := stop
+	thread.Both(func() {
+		srv := http.Server{Handler: hello(), TLSConfig: cfg}
+		sp := srv.Stopper()
+		st.With(func(p *?http.Stopper) { *p = sp })
+		if x := mem.Take(&lh); x != nil {
+			_ = srv.ServeTLS(move x, "", "")
+		}
+	}, func() {
+		c := http.NewSharedClient(Box(move func(rt exec.Rt) http.Client {
+			return http.NewTransportClient(rt, http.Transport{TLSClientConfig: trust})
+		}))
+		resp, err := c.Get(u)
+		if err != nil || resp.TLS == nil || textOf(&resp) != "hello over TLS 1.3 " {
+			t.Errorf("trusting: %v", err)
+		}
+		// Without the certificate it fails closed, and says how.
+		strict := http.NewSharedClient(nil)
+		_, err = strict.Get(u)
+		if errors.As[tls.CertificateVerificationError](err) == nil {
+			t.Errorf("not trusting: %v", err)
+		}
+		stop.With(func(p *?http.Stopper) {
+			if s := *p; s != nil {
+				s.Stop()
+			}
+		})
+	})
+}
+
+func parsed(s string) url.URL {
+	u, err := url.Parse(s)
+	if err != nil {
+		panic(err.Error())
+	}
+	return u
+}
+
+// Two threads use one client; what it is made with stays on its own thread.
+func ExampleSharedClient() {
+	s := startShared()
+	client := http.NewSharedClient(Box(func(rt exec.Rt) http.Client {
+		return http.NewTransportClient(rt, http.Transport{MaxConnsPerHost: 6})
+	}))
+	defer client.Close()
+	first, second := "", ""
+	thread.Both(func() {
+		if resp, err := client.Get(s.url + "/slow"); err == nil {
+			first = textOf(&resp)
+		}
+	}, func() {
+		if resp, err := client.Get(s.url + "/"); err == nil {
+			second = textOf(&resp)
+		}
+	})
+	fmt.Println(first, second)
+	// Output: slow hello
+}

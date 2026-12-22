@@ -125,6 +125,13 @@
 - **服务端**：`Server.ServeTLS` 与 `ListenAndServeTLS` 同 `Serve` 一样阻塞；异步形式是 `Server.ServeTLSOn(rt, ln, config)`。`Request.TLS` 与 `Response.TLS` 是连接的状态。
 - **尚未提供**：HTTP/2、Encrypted Client Hello、QUIC，以及用 `https://` 代理访问 `https://` 地址。
 
+### 4.7 `http.SharedClient`：多线程共用的客户端
+
+- **用途**：`Client` 属于一个执行器，包级的 `http.Get` 每次调用都新建连接。许多线程都要发请求的程序，用一个 `http.SharedClient`：它是可复制、`Sendable` 的句柄，`Do`、`Get`、`Post`、`RoundTrip` 都阻塞，底下是同一个连接池。请求与响应就是 `Client` 用的类型。
+- **实现**：客户端有一个自己的线程，上面跑一个执行器和一个普通的 `Client`。线程随第一个请求启动；调用 `Close`，或者最后一个句柄消失且仍在读取的响应都已结束时，线程退出。`Close` 之后，进行中的一切都以 `http.ErrClientClosed` 失败。
+- **设置**：`NewSharedClient(mk)` 在该线程上运行 `mk` 来创建 `Client`，所以 `Transport` 的回调、`Jar`、`CheckRedirect` 都不必是 `Sendable`；`NewTransportClient(rt, transport)` 由一个 `Transport` 创建 `Client`。这些回调里不能再使用这个 `SharedClient`。
+- **响应体**：收到响应头就返回响应。读取是阻塞的；每个响应最多缓存 `http.SharedBodyBuffer`（256 KiB），之后发送方必须等待。`Response.SharedBody()` 是一个句柄，可以在别的线程上读取（客户端的句柄都消失后也可以），`101` 之后还可以写。没读完就丢弃的响应会关闭其连接；取消请求的 context 也会，不论有没有人在读。
+
 ## 5. 异步泛型 `database/sql` 与驱动体系
 
 `database/sql` 同样面向每核异步执行器模型重构，成为验证泛型 `async` 约束（`Spec27.3.1`）、类型包（`Spec18.3`）与 `drop` 清理（`Spec16.2.4`）的核心实践样本。

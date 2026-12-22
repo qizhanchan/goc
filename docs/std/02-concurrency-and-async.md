@@ -125,6 +125,13 @@ For high-concurrency network and database services, goc's primary model is **one
 - **Servers**: `Server.ServeTLS` and `ListenAndServeTLS` block, as `Serve` does; `Server.ServeTLSOn(rt, ln, config)` is the async form. `Request.TLS` and `Response.TLS` hold the connection's state.
 - **Not there yet**: HTTP/2, Encrypted Client Hello, QUIC, and an `https://` proxy for an `https://` URL.
 
+### 4.7 `http.SharedClient`: One Client for Many Threads
+
+- **What it is for**: a `Client` belongs to one executor, and the package-level `http.Get` opens a connection per call. A program whose threads all make requests uses one `http.SharedClient`: a copyable, `Sendable` handle whose `Do`, `Get`, `Post` and `RoundTrip` block, over one pool of connections. Requests and responses are the types of `Client`.
+- **How it works**: the client has one thread of its own with an executor and an ordinary `Client` on it. The thread starts with the first request, and ends on `Close` or when the last handle is gone and the responses still being read have ended. After `Close`, everything in progress fails with `http.ErrClientClosed`.
+- **Settings**: `NewSharedClient(mk)` runs `mk` on that thread to make the `Client`, so `Transport` hooks, a `Jar` or `CheckRedirect` need not be `Sendable`; `NewTransportClient(rt, transport)` makes one from a `Transport`. The hooks must not use the `SharedClient` itself.
+- **Bodies**: a response is returned with its header. Reading blocks; at most `http.SharedBodyBuffer` (256 KiB) is held per response, then the sender waits. `Response.SharedBody()` is a handle for reading it on another thread, also after the client's handles are gone, and for writing after a `101`. Dropping a response half-read closes its connection; canceling the request's context does too, whether or not anybody reads.
+
 ## 5. Async Generic `database/sql` and Driver Ecosystem
 
 `database/sql` was likewise redesigned for the per-core async executor model, serving as a flagship proving ground for generic `async` constraints (`Spec27.3.1`), type packs (`Spec18.3`), and `drop` cleanup (`Spec16.2.4`).
