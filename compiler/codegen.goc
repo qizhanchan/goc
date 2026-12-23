@@ -135,6 +135,17 @@ type Codegen struct {
 	// `[]T{...}` literal): dropped before each reuse and at every return.
 	frameTemps     Vec[string]
 	frameTempTypes Vec[int]
+	// The expressions being emitted, outermost first: what a temporary is
+	// used in says how long it lives (tempEndsWithStmt). heldTag: a range or
+	// switch operand is being emitted, which later statements read.
+	exprStack      Vec[ExprUse]
+	heldTag        bool
+	// callTemps: argument temporaries dropped after their call, which a
+	// panic before that drops too; how many hold a value now is liveTemps.
+	callTemps      map[string]bool
+	liveTemps      int
+	pendSlots      Vec[string] // pendValue
+	pendTypes      Vec[int]
 	// Globals and functions placed in a named section (@section): kept in
 	// @llvm.used, as nothing in the module may refer to them (a vector
 	// table, a linker-script entry) and GlobalDCE would delete them.
@@ -444,6 +455,14 @@ func alignTail(al int) string {
 	return "[0 x <" + strconv.Itoa(al) + " x i8>]"
 }
 
+// ExprUse is an expression being emitted (exprStack): as the type Target
+// (TInvalid: its own), its value taken (Move) or only read.
+type ExprUse struct {
+	Expr   int
+	Target int
+	Move   bool
+}
+
 // addStmtTemp stores the owned temporary v of type t in a slot dropped at
 // the end of the statement and returns the slot.
 func (g *Codegen) addStmtTemp(v string, t int) string {
@@ -529,10 +548,16 @@ func (g *Codegen) withFrameDrops(body string) string {
 
 // flushStmtTemps drops the statement's temporaries (addStmtTemp).
 func (g *Codegen) flushStmtTemps() {
-	if len(g.stmtTemps) == 0 {
+	g.flushStmtTempsFrom(0)
+}
+
+// flushStmtTempsFrom drops the temporaries made since there were mark of
+// them: those of the right side of `&&` and `||` end with it (16 2.2).
+func (g *Codegen) flushStmtTempsFrom(mark int) {
+	if len(g.stmtTemps) <= mark {
 		return
 	}
-	for i := len(g.stmtTemps) - 1; i >= 0; i-- {
+	for i := len(g.stmtTemps) - 1; i >= mark; i-- {
 		if !g.blockClosed {
 			t := g.stmtTempTypes[i]
 			dropHelper := g.ensureDropHelper(t)
@@ -543,8 +568,8 @@ func (g *Codegen) flushStmtTemps() {
 			}
 		}
 	}
-	g.stmtTemps = Vec[string]{}
-	g.stmtTempTypes = Vec[int]{}
+	g.stmtTemps.Truncate(mark)
+	g.stmtTempTypes.Truncate(mark)
 	g.maybeDeactivateEh()
 }
 
@@ -702,7 +727,7 @@ func (g *const Codegen) llvmType(tid int) string {
 		return g.llvmType(ti.Elem)
 	case TKRefCell:
 		return "{ i64, ptr, " + g.llvmType(ti.Elem) + " }" // Spec34.4.6: state, holder, value
-	case TKRefGuard, TKRefMutGuard, TKRc, TKWeak, TKMutex:
+	case TKRefGuard, TKRefMutGuard:
 		return "ptr"
 	case TKStruct:
 		return "%T." + strconv.Itoa(u)
@@ -1707,7 +1732,7 @@ func (g *Codegen) activateEh() {
 }
 
 func (g *Codegen) maybeDeactivateEh() {
-	if g.ehLazy && len(g.stmtTemps) == 0 && g.ehGuardDepth == 0 && len(g.frameTemps) == 0 && !g.ehHasRangeDrop && len(g.ehLeafSlots) == 0 {
+	if g.ehLazy && len(g.stmtTemps) == 0 && g.liveTemps == 0 && g.ehGuardDepth == 0 && len(g.frameTemps) == 0 && !g.ehHasRangeDrop && len(g.ehLeafSlots) == 0 {
 		g.ehLabel = ""
 	}
 }
@@ -1848,6 +1873,12 @@ func (g *Codegen) emitFunc(fid int, clID int) {
 	g.stmtTempTypes = Vec[int]{}
 	g.frameTemps = Vec[string]{}
 	g.frameTempTypes = Vec[int]{}
+	g.exprStack = Vec[ExprUse]{}
+	g.heldTag = false
+	g.callTemps = map[string]bool{}
+	g.liveTemps = 0
+	g.pendSlots = Vec[string]{}
+	g.pendTypes = Vec[int]{}
 	g.rangeStates = Vec[RangeState]{}
 	g.switchStates = Vec[SwitchState]{}
 	g.retVal = ""
@@ -3931,6 +3962,7 @@ func (g *Codegen) emitAssignStmt(sid int) {
 	}
 	vals := Vec[string]{}
 	valTypes := Vec[int]{}
+	pend := g.pendMark()
 	for i := 0; i < nL; i++ {
 		lhsID := g.chk.Prog.Tree.Stmts[sid].LHS[i]
 		lt := g.resOf(lhsID).Type
@@ -3970,7 +4002,11 @@ func (g *Codegen) emitAssignStmt(sid int) {
 		g.viewNoOwn = false
 		vals = append(vals, v)
 		valTypes = append(valTypes, lt)
+		if !view && !g.isPlaceExpr(rhsID) && g.anyMayPanic(g.chk.Prog.Tree.Stmts[sid].RHS[i+1:]) {
+			g.pendOwned(v, lt)
+		}
 	}
+	g.releasePending(pend)
 	// Every right-hand value is read: now clear the places moved from.
 	for i := 0; i < len(g.zeroPendingSlots); i++ {
 		g.emitZeroMovedSlot(g.zeroPendingSlots[i], g.zeroPendingTypes[i])
@@ -4370,7 +4406,9 @@ func (g *Codegen) emitMirStmt(ms MirStmt) {
 	case MirReturnPrep:
 		g.emitReturnPrep(ms.SID)
 	case MirRangeInit:
+		g.heldTag = true
 		g.emitRangeInit(ms)
+		g.heldTag = false
 	case MirRangeBind:
 		g.emitRangeBind(ms)
 	case MirRangePost:
@@ -4385,7 +4423,9 @@ func (g *Codegen) emitMirStmt(ms MirStmt) {
 			}
 		}
 	case MirSwitchInit:
+		g.heldTag = true
 		g.emitSwitchInit(ms)
+		g.heldTag = false
 	case MirSwitchBind:
 		g.emitSwitchBind(ms)
 	}
@@ -4529,9 +4569,14 @@ func (g *Codegen) emitReturnPrep(sid int) {
 			}
 		} else if nE > 0 {
 			vals := Vec[string]{}
+			pend := g.pendMark()
 			for i := 0; i < nE && i < nR; i++ {
 				vals = append(vals, g.emitExprMove(g.chk.Prog.Tree.Stmts[sid].Exprs[i], g.chk.Funcs[fnID].ResultTypes[i]))
+				if g.anyMayPanic(g.chk.Prog.Tree.Stmts[sid].Exprs[i+1:]) {
+					g.pendOwned(vals[i], g.chk.Funcs[fnID].ResultTypes[i])
+				}
 			}
+			g.releasePending(pend)
 			for i := 0; i < len(vals); i++ {
 				g.storeResultLocal(i, vals[i])
 			}
@@ -4559,15 +4604,20 @@ func (g *Codegen) emitReturnPrep(sid int) {
 	}
 	cur := "undef"
 	retLL := g.funcReturnLLVM(g.curFunc)
+	pend := g.pendMark()
 	for i := 0; i < nR; i++ {
 		ev := "zeroinitializer"
 		if i < nE {
 			ev = g.emitExprMove(g.chk.Prog.Tree.Stmts[sid].Exprs[i], g.chk.Funcs[fnID].ResultTypes[i])
+			if g.anyMayPanic(g.chk.Prog.Tree.Stmts[sid].Exprs[i+1:]) {
+				g.pendOwned(ev, g.chk.Funcs[fnID].ResultTypes[i])
+			}
 		}
 		nxt := g.nextTmp()
 		g.emit(nxt + " = insertvalue " + retLL + " " + cur + ", " + g.llvmType(g.chk.Funcs[fnID].ResultTypes[i]) + " " + ev + ", " + strconv.Itoa(i))
 		cur = nxt
 	}
+	g.releasePending(pend)
 	g.retVal = cur
 	g.saveEhRetVal(cur)
 }

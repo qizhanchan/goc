@@ -208,6 +208,8 @@ type BorrowFunc struct {
 	f22On    bool
 	f22NoZero bool // the assignment's target has no zero value (14 1.4)
 	f22Global int  // `g = f(g)` on a package-level place: the target expression (else NoNode)
+	f22Expr  int   // `*g = f(*g)` through a guard: the target expression (else NoNode)
+	swapExprs Vec[int] // the same for the targets of `*g, *h = *h, *g`
 	// Parallel assignment (`a.x, a.y = a.y, a.x`): every target is set
 	// again by the statement, so moving one out is allowed.
 	swapLocals Vec[int]
@@ -2411,8 +2413,72 @@ func (b *const BorrowFunc) samePlaceExpr(x int, y int) bool {
 		return ex.Text == ey.Text && b.samePlaceExpr(ex.X, ey.X)
 	case ExIndex:
 		return b.samePlaceExpr(ex.X, ey.X) && b.sameIndexExpr(ex.Y, ey.Y)
+	case ExUnary:
+		return ex.Op == TokStar && ey.Op == TokStar && b.samePlaceExpr(ex.X, ey.X)
+	case ExCall:
+		// `*g`, `g.f` of a guard g: the pointer it gives (guardPtrCall).
+		return b.isGuardPtr(x) && b.isGuardPtr(y) && b.samePlaceExpr(ex.X, ey.X)
 	}
 	return false
+}
+
+// isGuardPtr: eid is the call that gives the pointer a guard holds.
+func (b *const BorrowFunc) isGuardPtr(eid int) bool {
+	n := b.resOf(b.chk.Prog.Tree.Exprs[eid].X).Name
+	return n == "RefGuard.Ptr" || n == "RefMutGuard.Ptr"
+}
+
+// behindCall: eid, which has no place of its own here (placeOf), is reached
+// through a pointer or a view that a call gave: `*f()`, `f().x`, `f()[i]`,
+// and `*g`, `g.x` of a guard g. What a call returned by value it owns.
+func (b *const BorrowFunc) behindCall(eid int) bool {
+	for eid != NoNode {
+		var e *const ExprNode = &b.chk.Prog.Tree.Exprs[eid]
+		switch e.Kind {
+		case ExParen, ExUnsafe:
+			eid = e.X
+			continue
+		case ExSelector:
+			if b.resOf(eid).Kind != ResField && b.resOf(eid).Kind != ResCppField {
+				return false
+			}
+		case ExIndex:
+		case ExUnary:
+			if e.Op != TokStar {
+				return false
+			}
+		default:
+			return false
+		}
+		t := b.resOf(e.X).Type
+		if t <= TInvalid {
+			return false
+		}
+		if k := b.chk.TP.Types[b.underlying(t)].Kind; k == TKPtr || k == TKSlice || k == TKRc {
+			return b.globalMoveRoot(eid) == NoNode // that has its own error
+		}
+		eid = e.X
+	}
+	return false
+}
+
+// checkMoveBehindCall reports taking the move-only value eid out of what a
+// call's pointer reaches (12 T1): its owner would be left empty.
+func (b *BorrowFunc) checkMoveBehindCall(eid int) {
+	if b.noMoves || !b.behindCall(eid) || b.f22Expr != NoNode && b.samePlaceExpr(eid, b.f22Expr) {
+		return
+	}
+	for i := 0; i < len(b.swapExprs); i++ {
+		if b.samePlaceExpr(eid, b.swapExprs[i]) {
+			return
+		}
+	}
+	msg := "cannot move out of a value behind a borrow (12 T1): " + b.chk.TP.TypeName(b.resOf(eid).Type) + " is move-only, and its owner would be left empty; borrow it, copy it with Clone, or take it with mem.Take or mem.Replace"
+	if b.f22Expr != NoNode && b.behindCall(b.f22Expr) && b.resOf(b.f22Expr).Type == b.resOf(eid).Type {
+		// `f().v = append(f().v, x)`: a call is no repeatable place.
+		msg = "cannot take the value out and write it back here (14 1.4): the place is reached through a call, which may give another place the second time; put the pointer in a variable first (`p := f(); p.v = append(p.v, x)`)"
+	}
+	b.reportOnce(b.chk.exprStartSpan(eid), "callmove:"+strconv.Itoa(eid), msg)
 }
 
 func (b *const BorrowFunc) sameIndexExpr(x int, y int) bool {
@@ -2591,6 +2657,8 @@ func (b *BorrowFunc) collectValueKind(eid int, mv bool) BorrowInfo {
 			if mv && b.isMoveOnlyType(res.Type) {
 				if p.Ok {
 					b.moveOut(eid, p.Local, p.Path, p.Behind, at)
+				} else {
+					b.checkMoveBehindCall(eid)
 				}
 				return info
 			}
@@ -2634,6 +2702,9 @@ func (b *BorrowFunc) collectValueKind(eid int, mv bool) BorrowInfo {
 			}
 			return info
 		}
+		if mv && b.isMoveOnlyType(res.Type) {
+			b.checkMoveBehindCall(eid)
+		}
 		bi := b.collectValue(e.X, false)
 		if b.isBorrowType(res.Type) {
 			return bi
@@ -2641,6 +2712,9 @@ func (b *BorrowFunc) collectValueKind(eid int, mv bool) BorrowInfo {
 		return info
 	case ExIndex:
 		p := b.placeOf(eid)
+		if !p.Ok && mv && b.isMoveOnlyType(res.Type) {
+			b.checkMoveBehindCall(eid)
+		}
 		if p.Ok && mv && b.isMoveOnlyType(res.Type) {
 			// Moving out of an element behind a slice moves out of memory
 			// the slice only borrows: reported as a move behind a borrow.
@@ -3369,8 +3443,11 @@ func (b *BorrowFunc) collectCall(eid int) BorrowInfo {
 		// Any other: a result that borrows (`Box(Hold{p})`) carries what the
 		// arguments borrow, but for a raw pointer, which is not tracked.
 		keeps := !strings.HasPrefix(name, "unsafe.") && !strings.HasPrefix(name, "UnsafePtr.") && b.isBorrowType(res.Type)
+		// Box(x) (and an error made of a Box's value), a raw pointer's Store
+		// and Leak take the value they are given (12 T1).
+		takes := name == "new" || name == "new_error" || name == "UnsafePtr.Store" || name == "unsafe.Leak"
 		for i := 0; i < nArgs; i++ {
-			ai := b.collectValue(e.Args[i], false)
+			ai := b.collectValue(e.Args[i], takes && b.isMoveOnlyType(b.resOf(e.Args[i]).Type))
 			if at := b.resOf(e.Args[i]).Type; keeps && b.isBorrowType(at) {
 				b.addReborrow(e.Args[i], at, false)
 				info = mergeBorrowInfo(info, ai)
@@ -4245,6 +4322,8 @@ func (b *BorrowFunc) collectAssign(sid int) {
 			if sp := b.placeOf(st.LHS[i]); sp.Ok {
 				b.swapLocals = append(b.swapLocals, sp.Local)
 				b.swapPaths = append(b.swapPaths, cloneBorrowPath(sp.Path))
+			} else {
+				b.swapExprs = append(b.swapExprs, st.LHS[i])
 			}
 		}
 	}
@@ -4266,8 +4345,12 @@ func (b *BorrowFunc) collectAssign(sid int) {
 		b.f22On = false
 		b.f22NoZero = false
 		b.f22Global = NoNode
-		if !p.Ok && b.hasZeroValue(lt) && b.globalMoveRoot(lhs) != NoNode {
-			b.f22Global = lhs
+		b.f22Expr = NoNode
+		if !p.Ok && b.hasZeroValue(lt) {
+			if b.globalMoveRoot(lhs) != NoNode {
+				b.f22Global = lhs
+			}
+			b.f22Expr = lhs
 		}
 		if p.Ok && b.hasZeroValue(lt) {
 			b.f22On = true
@@ -4284,7 +4367,9 @@ func (b *BorrowFunc) collectAssign(sid int) {
 		b.f22On = false
 		b.f22NoZero = false
 		b.f22Global = NoNode
+		b.f22Expr = NoNode
 	}
+	b.swapExprs = Vec[int]{}
 	b.swapLocals = Vec[int]{}
 	b.swapPaths = Vec[BorrowPath]{}
 	if nL > 1 {
@@ -5569,7 +5654,7 @@ func newBorrowFunc(chk *const Checker, out *BorrowOut, mp *const MirProgram, fid
 	onlyConst := chk.Funcs[fid].IsMono && (len(chk.Funcs[fid].TypeParams) > 0 || len(chk.Funcs[fid].RecvTypeParams) > 0)
 	// One literal (the pointer fields have no zero value), built last:
 	// a stage-0 seed treats b.chk as a mutable borrow of chk.
-	return BorrowFunc{fid: fid, mp: mp, body: &mp.Bodies[fid], reported: map[string]bool{}, curBlock: -1, switchTag: -1, resultHolder: -1, f22Global: NoNode, locals: locals, chk: chk, out: out, tempLocals: map[int]int{}, rangeHolders: map[int]int{}, onlyConstRegions: onlyConst}
+	return BorrowFunc{fid: fid, mp: mp, body: &mp.Bodies[fid], reported: map[string]bool{}, curBlock: -1, switchTag: -1, resultHolder: -1, f22Global: NoNode, f22Expr: NoNode, locals: locals, chk: chk, out: out, tempLocals: map[int]int{}, rangeHolders: map[int]int{}, onlyConstRegions: onlyConst}
 }
 
 // checkMoveParamKinds: outside methods, `move` on a copyable parameter that

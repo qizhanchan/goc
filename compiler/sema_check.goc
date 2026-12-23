@@ -1877,52 +1877,168 @@ func (c *Checker) checkMissingReturn(fnID int) {
 	}
 }
 
-// checkConstAssign: a constant is not assignable.
-func (c *Checker) checkConstAssign(lhsID int) {
-	for lhsID != NoNode && c.Prog.Tree.Exprs[lhsID].Kind == ExParen {
-		lhsID = c.Prog.Tree.Exprs[lhsID].X
-	}
-	if lhsID == NoNode {
+// checkPlaceAssign: what is assigned to (`=`, `op=`, `++`, a range clause
+// without `:=`) names a place (12 2.2): a variable, `*p`, or a field or an
+// element of one. A write to anything else would go to a copy that nobody
+// sees: `f() = 2`, `g().n = 3`, `(a ?? b).n = 4`, `T{}.n = 5`, `x + 1 = 6`.
+// `unsafe(p.At(i)) = x` is one: At gives the element's value (Store writes
+// it). What a temporary owns goes with it, the elements of a Vec and the
+// value in a Box included; through a pointer or a view that a call returns is
+// fine.
+//
+// The map elements on the way (`m[k].f = v`, 07 1.7) are the ones the write
+// inserts; everywhere else m[k] is a read, or a lookup (MapWrites).
+func (c *Checker) checkPlaceAssign(lhsID int) {
+	eid := lhsID
+	viaBox := false // from there on in, the path is only read (07 1.4)
+	for eid != NoNode {
+		var e *const ExprNode = &c.Prog.Tree.Exprs[eid]
+		sp := c.Prog.Tree.Exprs[lhsID].Span
+		r := c.getRes(eid)
+		what := "a value"
+		switch e.Kind {
+		case ExParen, ExUnsafe:
+			eid = e.X
+			continue
+		case ExIdent:
+			if e.Text == "_" && eid == lhsID || r.Kind == ResLocal || r.Kind == ResGlobal || r.Kind != ResConst && r.Type <= TInvalid {
+				return // a place, or an error told already
+			}
+			c.errorAt(sp, "cannot assign to "+e.Text+" (neither addressable nor a map index expression)")
+			return
+		case ExSelector:
+			if r.Kind == ResGlobal || r.Kind != ResConst && r.Type <= TInvalid {
+				return
+			}
+			if r.Kind != ResField && r.Kind != ResCppField {
+				c.errorAt(sp, "cannot assign to "+e.Text+" (neither addressable nor a map index expression)")
+				return
+			}
+			if !c.ownsParts(e.X) {
+				return
+			}
+			viaBox = viaBox || r.AutoDeref
+			eid = e.X
+			continue
+		case ExIndex:
+			t := c.getRes(e.X).Type
+			if t > TInvalid && (t == TUntypedString || c.TP.Underlying(t) == TString) {
+				c.errorAt(sp, "cannot assign to a byte of a string: strings are immutable")
+				return
+			}
+			if !viaBox && c.isMapIndex(eid) {
+				c.MapWrites[eid] = true
+			}
+			if !c.ownsParts(e.X) {
+				return
+			}
+			eid = e.X
+			continue
+		case ExUnary:
+			if e.Op == TokStar {
+				if !c.ownsParts(e.X) {
+					return
+				}
+				viaBox = true
+				eid = e.X
+				continue
+			}
+		case ExCall:
+			if r.Type <= TInvalid {
+				return
+			}
+			what = "the result of a call"
+			if r.Kind == ResTypeConv {
+				what = "a converted value"
+			}
+		case ExCompLit:
+			what = "a literal"
+		case ExTypeAssert:
+			what = "the result of a type assertion"
+		case ExOptChain:
+			what = "the result of ?."
+		case ExSlice:
+			what = "a view"
+		}
+		c.errorAt(sp, "cannot assign to "+what+": it is a copy, and the write would be lost")
 		return
 	}
-	if c.Prog.Tree.Exprs[lhsID].Kind == ExIdent && c.getRes(lhsID).Kind == ResConst && c.Prog.Tree.Exprs[lhsID].Text != "_" {
-		c.errorAt(c.Prog.Tree.Exprs[lhsID].Span, "cannot assign to "+c.Prog.Tree.Exprs[lhsID].Text+" (neither addressable nor a map index expression)")
-	}
-	c.checkCallAssign(lhsID)
 }
 
-// checkCallAssign: what a call returns by value is no place to assign to, nor
-// are the fields and array elements of it: the write would go to a copy that
-// nobody sees. `unsafe(p.At(i)) = x` is one: At gives the element's value
-// (Store writes it). Through a pointer that a call returns is fine.
-func (c *Checker) checkCallAssign(lhsID int) {
-	eid := lhsID
-	for eid != NoNode {
-		x := c.Prog.Tree.Exprs[eid].X
-		switch c.Prog.Tree.Exprs[eid].Kind {
-		case ExParen, ExUnsafe:
-			eid = x
-			continue
-		case ExSelector, ExIndex:
-			t := c.getRes(x).Type
-			if t <= TInvalid {
-				return // a package's name, or an error told already
-			}
-			if k := c.TP.Types[c.TP.Underlying(t)].Kind; k != TKStruct && k != TKArray {
+// checkUnusedValue: an expression statement is a call (or an await); any
+// other value is computed for nothing, and is nearly always a mistake: `x ==
+// 1` for `x = 1`, `f` for `f()` (01 1.1: as in Go).
+func (c *Checker) checkUnusedValue(eid int) {
+	e := eid
+	for e != NoNode && (c.Prog.Tree.Exprs[e].Kind == ExParen || c.Prog.Tree.Exprs[e].Kind == ExUnsafe) {
+		e = c.Prog.Tree.Exprs[e].X
+	}
+	if e == NoNode || c.Prog.Tree.Exprs[e].Kind == ExAwait {
+		return
+	}
+	r := c.getRes(e)
+	if c.Prog.Tree.Exprs[e].Kind == ExCall {
+		switch r.Kind {
+		case ResTypeConv, ResEnumVariant:
+			// Below: a conversion, a variant's constructor.
+		case ResBuiltin:
+			fx := c.unparenExpr(c.Prog.Tree.Exprs[e].X)
+			n := c.Prog.Tree.Exprs[fx].Text
+			if c.Prog.Tree.Exprs[fx].Kind != ExIdent || n != "append" && n != "cap" && n != "len" && n != "make" && n != "min" && n != "max" && n != "Box" {
 				return
 			}
-			eid = x
-			continue
-		case ExCall:
-			if t := c.getRes(eid).Type; t <= TInvalid {
-				return
-			}
-			c.errorAt(c.Prog.Tree.Exprs[lhsID].Span, "cannot assign to the result of a call: it is a copy, and the write would be lost")
-			return
 		default:
 			return
 		}
 	}
+	if r.Type <= TInvalid && r.Kind != ResTypeRef {
+		return // an error told already
+	}
+	c.errorAt(c.exprStartSpan(eid), "this value is not used: an expression statement is a call; assign the value, or write _ = … to discard it")
+}
+
+// checkRepeatedConst reports the constant eid if an equal one is in seen.
+func (c *Checker) checkRepeatedConst(eid int, seen *map[string]bool, what string) {
+	if !c.isConstExpr(eid) {
+		return
+	}
+	v, _ := c.evalConstExpr(eid, 0)
+	key := ""
+	switch v.Kind {
+	case CKInt:
+		key = strconv.FormatInt(v.IntVal, 10)
+		if v.IsU64 || v.Exact != "" {
+			key = strconv.FormatUint(uint64(v.IntVal), 10) + v.Exact
+		}
+	case CKString:
+		key = "\"" + v.StrVal
+	case CKBool:
+		key = "f"
+		if v.BoolVal {
+			key = "t"
+		}
+	default:
+		return
+	}
+	if seen[key] {
+		c.errorAt(c.Prog.Tree.Exprs[eid].Span, what+" "+strings.TrimPrefix(key, "\"")+": an earlier one is the same")
+	}
+	seen[key] = true
+}
+
+// ownsParts: a field, an element or the value inside x belongs to x itself
+// (a struct, an array, a Vec, a map, a Box), so that it is a place only if x
+// is one; not what x points to.
+func (c *const Checker) ownsParts(x int) bool {
+	t := c.getRes(x).Type
+	if t <= TInvalid {
+		return false // a package's name, or an error told already
+	}
+	switch c.TP.Types[c.TP.Underlying(t)].Kind {
+	case TKStruct, TKArray, TKVec, TKMap, TKBox, TKOpt, TKOpaque:
+		return true
+	}
+	return false
 }
 
 // hasMethods reports whether type t declares any method.
@@ -1975,6 +2091,7 @@ func (c *const Checker) isMapIndex(e int) bool {
 	if bt <= TInvalid {
 		return false
 	}
+	bt = c.TP.Underlying(bt)
 	if c.TP.Types[bt].Kind == TKPtr {
 		bt = c.TP.Types[bt].Elem
 	}
@@ -2004,6 +2121,31 @@ func (c *const Checker) pathRootIsMapElem(eid int) bool {
 			return false // the path leaves the map through a pointer
 		}
 		e = base
+	}
+	return false
+}
+
+// readsAbsent: e is a part, held in place, of a map element that is read
+// where it is (07 1.5): when the key is absent, e is part of a temporary
+// zero value.
+func (c *const Checker) readsAbsent(eid int) bool {
+	e := c.unparenExpr(eid)
+	for e != NoNode {
+		if c.isMapIndex(e) {
+			return true
+		}
+		k := c.Prog.Tree.Exprs[e].Kind
+		if k != ExSelector && k != ExIndex {
+			return false
+		}
+		e = c.unparenExpr(c.Prog.Tree.Exprs[e].X)
+		bt := c.getRes(e).Type
+		if bt <= TInvalid {
+			return false
+		}
+		if bk := c.TP.Types[c.TP.Underlying(bt)].Kind; bk != TKStruct && bk != TKArray && bk != TKMap {
+			return false
+		}
 	}
 	return false
 }

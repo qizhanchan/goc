@@ -41,7 +41,9 @@ func (g *Codegen) emitExprImpl(eid int, targetType int, isMove bool) string {
 		}
 	}
 	savedSite := g.awaitSite
+	g.exprStack = append(g.exprStack, ExprUse{Expr: eid, Target: targetType, Move: isMove})
 	v := g.emitExprInner(eid, targetType, isMove)
+	g.exprStack.Truncate(len(g.exprStack) - 1)
 	g.awaitSite = savedSite
 	g.checkSpan = saved
 	g.dbg.curLoc = savedLoc
@@ -1295,13 +1297,113 @@ func (g *const Codegen) lendsWrite(t int) bool {
 // channel or mutex operated on, a callback called, an error read): a place
 // is read where it is, without taking a reference, and a temporary is
 // dropped at the end of the statement.
-// keepForFrame stores the owned temporary v, which a view refers to, in a
-// slot that owns it until the function returns; the same code run again (a
-// loop) drops the previous value first.
+// keepForFrame is keepTemp for a temporary that a view refers to.
 func (g *Codegen) keepForFrame(v string, t int) {
+	g.keepTemp(v, t)
+}
+
+// keepTemp gives the owned temporary v, which is used where it is (a field
+// or an element read, a method called, a view taken), a slot, and returns
+// it. It is dropped at the end of the statement (16 2.2), or, where a borrow
+// of it may be kept in a variable (`p := &mk().f`, `w := mk()[1:]`), when the
+// function returns; the same code run again (a loop) drops the previous
+// value first.
+func (g *Codegen) keepTemp(v string, t int) string {
+	if g.tempEndsWithStmt() {
+		return g.addStmtTemp(v, t)
+	}
 	slot := g.newFrameSlot(t)
 	g.emitDropSlot(slot, t)
 	g.emit("store " + g.llvmType(t) + " " + v + ", ptr " + slot)
+	return slot
+}
+
+// tempEndsWithStmt: no borrow of a temporary made for the expression being
+// emitted outlives the statement. Outwards from it, some expression reads a
+// value that borrows nothing, and no call on the way can store a borrow: only
+// a `move` parameter may be kept (15 2.4).
+func (g *const Codegen) tempEndsWithStmt() bool {
+	if g.viewNoOwn || g.curFunc >= 0 && g.chk.Funcs[g.curFunc].IsAsync {
+		return false
+	}
+	for i := len(g.exprStack) - 1; i >= 0; i-- {
+		use := g.exprStack[i]
+		eid := use.Expr
+		if eid == NoNode {
+			return false
+		}
+		t := g.resOf(eid).Type
+		if t <= TInvalid || t >= len(g.chk.TP.Types) {
+			return false
+		}
+		if g.chk.Prog.Tree.Exprs[eid].Kind == ExCall && g.callMayKeep(eid) {
+			return false
+		}
+		if u := g.chk.TP.Underlying(t); u == TUintptr || g.chk.TP.Types[u].Kind == TKUnsafePtr {
+			continue // may point into the temporary (`p := unsafe.Of(&mk()[0])`)
+		}
+		if t > TInvalid && g.chk.TP.Types[t].NeedsDrop && !g.chk.TP.Types[t].NeedsCopy && !use.Move && g.chk.Prog.Tree.Exprs[eid].Kind != ExCall {
+			continue // a move-only value read where it is (`mk().v[:]`)
+		}
+		if use.Target > TInvalid && use.Target != TVoid && !g.chk.isOwnedType(use.Target) {
+			continue // converted to a view, a pointer or an interface of it
+		}
+		if t == TVoid || g.chk.isOwnedType(t) {
+			// A range or switch operand is read in place later on.
+			return !g.heldTag || !g.chk.TP.Types[t].NeedsDrop
+		}
+	}
+	return false
+}
+
+// callMayKeep: call may store a borrow it is given.
+func (g *const Codegen) callMayKeep(call int) bool {
+	fx := g.chk.stripParens(g.chk.Prog.Tree.Exprs[call].X)
+	fr := g.resOf(fx)
+	args := g.chk.Prog.Tree.Exprs[call].Args[:]
+	for i := 0; i < len(args); i++ {
+		at := g.resOf(args[i]).Type
+		if at > TInvalid && (g.chk.TP.IsUntyped(at) || g.chk.isOwnedType(at)) {
+			continue
+		}
+		switch fr.Kind {
+		case ResFunc, ResMethod:
+			var fn *const FuncInfo = &g.chk.Funcs[fr.TargetID]
+			if len(args) == 1 && len(fn.ParamTypes) > 1 {
+				return true // `f(g())`
+			}
+			if i < len(fn.ParamIsVar) && fn.ParamIsVar[i] != 0 {
+				return true
+			}
+		case ResIfaceMethod:
+			var m *const IfaceMethodInfo = &g.chk.TP.Types[fr.TargetID].Methods[fr.ExtraID]
+			if i < len(m.VarParams) && m.VarParams[i] != 0 {
+				return true
+			}
+		case ResBuiltin:
+			if fr.Name != "len" && fr.Name != "cap" {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// emitPtrTo evaluates eid, a pointer or a Box that is read through. A Box
+// that is a temporary (`mkBox().n`, `mkBox().M()`) is dropped after.
+func (g *Codegen) emitPtrTo(eid int, t int) string {
+	bt := g.resOf(eid).Type
+	if bt > TInvalid && bt < len(g.chk.TP.Types) && g.chk.TP.Types[g.chk.TP.Underlying(bt)].Kind == TKBox && !g.hasDeferSnap(eid) && !g.isReadPlace(eid) && g.yieldsOwned(eid, bt) {
+		v := g.emitExpr(eid, bt)
+		g.keepTemp(v, bt)
+		if t == TInvalid || t == bt {
+			return v
+		}
+		return g.emitConvert(v, bt, t)
+	}
+	return g.emitExpr(eid, t)
 }
 
 // isFrozenPlace reports whether the place eid reads cannot change while a
@@ -1535,7 +1637,7 @@ func (g *const Codegen) yieldsOwned(eid int, t int) bool {
 	}
 	var e *const ExprNode = &g.chk.Prog.Tree.Exprs[eid]
 	switch e.Kind {
-	case ExParen:
+	case ExParen, ExUnsafe:
 		return g.yieldsOwned(e.X, t)
 	case ExCompLit:
 		return true
@@ -1629,7 +1731,7 @@ func (g *const Codegen) isReadPlace(eid int) bool {
 	}
 	var e *const ExprNode = &g.chk.Prog.Tree.Exprs[eid]
 	switch e.Kind {
-	case ExParen:
+	case ExParen, ExUnsafe:
 		return g.isReadPlace(e.X)
 	case ExUnary:
 		return e.Op == TokStar && g.isReadPlace(e.X)
@@ -1668,7 +1770,7 @@ func (g *const Codegen) isPureIndex(eid int) bool {
 func (g *const Codegen) isOwnedTemp(eid int) bool {
 	var e *const ExprNode = &g.chk.Prog.Tree.Exprs[eid]
 	switch e.Kind {
-	case ExParen:
+	case ExParen, ExUnsafe:
 		return g.isOwnedTemp(e.X)
 	case ExCall, ExBinary, ExStringLit, ExFuncLit, ExAwait:
 		return true
@@ -1759,7 +1861,104 @@ func (g *Codegen) emitDropSlot(slot string, t int) {
 	if slot != "" && !g.blockClosed {
 		dropHelper := g.ensureDropHelper(t)
 		g.emit("call void " + dropHelper + "(ptr " + slot + ")")
+		if g.callTemps[slot] {
+			if !g.skipDropZero {
+				zs := g.zeroStore(t, slot)
+				g.emit(zs)
+			}
+			g.liveTemps--
+			g.maybeDeactivateEh()
+		}
 	}
+}
+
+// pendMark, pendValue and releasePending keep the parts of a value being put
+// together (a literal's elements, `move` arguments): v, made already, is
+// dropped if one evaluated after it (whole's operands from `from` on)
+// panics (22 1.5).
+// Once all are made, the whole owns them and releasePending lets go.
+func (g *const Codegen) pendMark() int { return len(g.pendSlots) }
+
+func (g *Codegen) pendValue(v string, t int, whole int, from int) {
+	if g.anyMayPanic(g.chk.Prog.Tree.Exprs[whole].Args[from:]) {
+		g.pendOwned(v, t)
+	}
+}
+
+func (g *Codegen) pendOwned(v string, t int) {
+	if t <= TInvalid || !g.chk.TP.Types[t].NeedsDrop || !g.unwindOn || g.blockClosed || g.curFunc < 0 || g.chk.Funcs[g.curFunc].IsAsync {
+		return
+	}
+	slot := g.newAllocaForType(t)
+	g.emit("store " + g.llvmType(t) + " " + v + ", ptr " + slot)
+	g.guardCallTemp(slot, t)
+	g.pendSlots = append(g.pendSlots, slot)
+	g.pendTypes = append(g.pendTypes, t)
+}
+
+func (g *const Codegen) anyMayPanic(xs []const int) bool {
+	for _, x := range xs {
+		if g.mayPanic(x) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Codegen) releasePending(mark int) {
+	for i := len(g.pendSlots) - 1; i >= mark; i-- {
+		zs := g.zeroStore(g.pendTypes[i], g.pendSlots[i])
+		g.emit(zs)
+		g.liveTemps--
+	}
+	if len(g.pendSlots) > mark {
+		g.pendSlots.Truncate(mark)
+		g.pendTypes.Truncate(mark)
+		g.maybeDeactivateEh()
+	}
+}
+
+// mayPanic: evaluating x may panic (or call something that does); false
+// for names, literals, field paths of variables and what is made of them.
+func (g *const Codegen) mayPanic(x int) bool {
+	if x == NoNode {
+		return false
+	}
+	var e *const ExprNode = &g.chk.Prog.Tree.Exprs[x]
+	switch e.Kind {
+	case ExIdent, ExIntLit, ExFloatLit, ExRuneLit, ExStringLit, ExFuncLit, ExTypeExpr:
+		return false
+	case ExParen, ExUnsafe, ExSelector:
+		return g.mayPanic(e.X)
+	case ExUnary:
+		return e.Op == TokStar || g.mayPanic(e.X)
+	case ExKeyValue:
+		return g.mayPanic(e.X) || g.mayPanic(e.Y)
+	case ExCompLit:
+		for _, a := range e.Args {
+			if g.mayPanic(a) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// guardCallTemp makes slot, which holds an argument temporary of type t that
+// is dropped after the call (emitDropSlot), one that a panic drops too: in a
+// later argument or in the call, under a runtime.Catch (22 1.5).
+func (g *Codegen) guardCallTemp(slot string, t int) {
+	if !g.unwindOn || g.blockClosed || g.callTemps[slot] {
+		return
+	}
+	zs := g.zeroStore(t, slot)
+	g.entryBuf.WriteString("  " + zs + "\n")
+	g.allStmtTemps = append(g.allStmtTemps, slot)
+	g.allStmtTempTypes = append(g.allStmtTempTypes, t)
+	g.callTemps[slot] = true
+	g.liveTemps++
+	g.activateEh()
 }
 
 // movesOutOfOpt reports whether reading the narrowed optional `optT` as a
@@ -1944,6 +2143,9 @@ func (g *Codegen) emitOptChainValue(eid int) string {
 	baseID := g.chk.Prog.Tree.Exprs[eid].X
 	baseT := g.resOf(baseID).Type
 	bv := g.emitExpr(baseID, baseT)
+	if baseT > TInvalid && g.chk.TP.Types[baseT].NeedsDrop && !g.isReadPlace(baseID) && g.isOwnedTemp(baseID) {
+		g.keepTemp(bv, baseT) // `find(k)?.n`
+	}
 
 	if g.chk.TP.Types[baseT].Kind != TKOpt {
 		// The base was narrowed to its value: it is not nil here.
@@ -2145,7 +2347,7 @@ func (g *Codegen) emitLValue(eid int) string {
 			if pv, pre := g.preIdx[baseID]; pre && res.AutoDeref {
 				bp = pv
 			} else if res.AutoDeref {
-				bp = g.emitExpr(baseID, TInvalid)
+				bp = g.emitPtrTo(baseID, TInvalid)
 			} else {
 				bp = g.emitLValue(baseID)
 			}
@@ -2157,7 +2359,7 @@ func (g *Codegen) emitLValue(eid int) string {
 		if pv, pre := g.preIdx[baseID]; pre && res.AutoDeref {
 			basePtr = pv // evaluated before the right-hand side (01 1.2)
 		} else if res.AutoDeref {
-			basePtr = g.emitExpr(baseID, TInvalid)
+			basePtr = g.emitPtrTo(baseID, TInvalid)
 		} else {
 			basePtr = g.emitLValue(baseID)
 		}
@@ -2178,7 +2380,9 @@ func (g *Codegen) emitLValue(eid int) string {
 		}
 		bk := g.chk.TP.Types[bt].Kind
 		if bk == TKMap {
-			// Lvalue map index inserts zero value if absent!
+			// Written to (`m[k].f = v`), an absent key is inserted with a
+			// zero value; read (`m[k].f`), it reads as a temporary zero
+			// value and the map stays as it is (07 1.4).
 			kt := g.chk.TP.Types[bt].Key
 			var mapSlot string
 			if isPtr {
@@ -2189,6 +2393,21 @@ func (g *Codegen) emitLValue(eid int) string {
 			kslot, kDrop := g.emitMapKey(idxID, kt)
 			desc := g.ensureMapDesc(bt)
 			vp := g.nextTmp()
+			if !g.chk.MapWrites[eid] {
+				mv := g.nextTmp()
+				g.emit(mv + " = load ptr, ptr " + mapSlot)
+				g.emit(vp + " = call ptr @goc_map_get(ptr " + mv + ", ptr " + desc + ", ptr " + kslot + ")")
+				g.emitDropSlot(kDrop, kt)
+				vt := g.chk.TP.Types[bt].Elem
+				zslot := g.newAllocaForType(vt)
+				zs := g.zeroStore(vt, zslot)
+				g.emit(zs)
+				hit := g.nextTmp()
+				g.emit(hit + " = icmp ne ptr " + vp + ", null")
+				ep := g.nextTmp()
+				g.emit(ep + " = select i1 " + hit + ", ptr " + vp + ", ptr " + zslot)
+				return ep
+			}
 			g.emit(vp + " = call ptr @goc_map_get_or_insert(ptr " + mapSlot + ", ptr " + desc + ", ptr " + kslot + ")")
 			g.emitDropSlot(kDrop, kt)
 			return vp
@@ -2242,16 +2461,13 @@ func (g *Codegen) emitLValue(eid int) string {
 		return ep
 	}
 	// Fallback: materialize rvalue in temporary alloca. A temporary the
-	// expression owns (`getPair().name`, `makeVec()[1:]`) is kept until
-	// the function returns, as a view or borrow taken of it may be
-	// (`p := getPair().first()`); run again, it drops the previous value.
+	// expression owns (`getPair().name`, `makeVec()[1:]`) is dropped at the
+	// end of the statement, or kept as long as a borrow of it may be
+	// (keepTemp).
 	vt := res.Type
 	v := g.emitExpr(eid, vt)
 	if g.chk.TP.Types[vt].NeedsDrop && g.yieldsOwned(eid, vt) {
-		slot := g.newFrameSlot(vt)
-		g.emitDropSlot(slot, vt)
-		g.emit("store " + g.llvmType(vt) + " " + v + ", ptr " + slot)
-		return slot
+		return g.keepTemp(v, vt)
 	}
 	slot := g.newAllocaForType(vt)
 	g.emit("store " + g.llvmType(vt) + " " + v + ", ptr " + slot)
@@ -2491,7 +2707,9 @@ func (g *Codegen) emitBinaryValue(eid int, targetType int, isMove bool) (string,
 		g.blockClosed = true
 		g.emitLabel(rhsBB)
 		g.enterCond()
+		mark := len(g.stmtTemps)
 		rv := g.emitExpr(rx, TBool)
+		g.flushStmtTempsFrom(mark)
 		g.leaveCond()
 		g.emit("store i8 " + rv + ", ptr " + outSlot)
 		g.emit("br label %" + endBB)
@@ -3135,6 +3353,7 @@ func (g *Codegen) emitCompLitValue(eid int) string {
 		// 27 3.7: fields already made are destroyed if the task is
 		// cancelled at an await in a later one.
 		cancelMark := len(g.cancelTemps)
+		pend := g.pendMark()
 		awaitLater := g.curFunc >= 0 && g.chk.Funcs[g.curFunc].IsAsync && g.argsAwaitFrom(eid, 0)
 		for i := 0; i < nA; i++ {
 			elt := g.chk.Prog.Tree.Exprs[eid].Args[i]
@@ -3156,7 +3375,9 @@ func (g *Codegen) emitCompLitValue(eid int) string {
 				g.cancelTemps.push(fp)
 				g.cancelTempTypes.push(ft)
 			}
+			g.pendValue(fv, ft, eid, i+1)
 		}
+		g.releasePending(pend)
 		if awaitLater {
 			g.cancelTemps.Truncate(cancelMark)
 			g.cancelTempTypes.Truncate(cancelMark)
@@ -3184,7 +3405,7 @@ func (g *Codegen) emitCompLitValue(eid int) string {
 				return v
 			}
 		}
-		g.emitCompLitElems(eid, elemT, slot)
+		g.emitCompLitElems(eid, elemT, slot, false)
 		v := g.nextTmp()
 		g.emit(v + " = load " + llT + ", ptr " + slot)
 		return v
@@ -3246,7 +3467,7 @@ func (g *Codegen) emitCompLitValue(eid int) string {
 		} else if cs != "" {
 			g.emitCopyConstTable(slot, elemT, nE, cs)
 		} else {
-			g.emitCompLitElems(eid, elemT, slot)
+			g.emitCompLitElems(eid, elemT, slot, true)
 		}
 		s0 := g.nextTmp()
 		g.emit(s0 + " = insertvalue %GocSlice undef, ptr " + slot + ", 0")
@@ -3275,7 +3496,10 @@ func (g *Codegen) emitCompLitValue(eid int) string {
 		if cs := g.constElems(eid, elemT, keyed); cs != "" {
 			g.emitCopyConstTable(dp, elemT, nE, cs)
 		} else {
-			g.emitCompLitElems(eid, elemT, dp)
+			pend := g.pendMark()
+			g.pendValue(vv, tid, eid, 0) // its buffer, still empty
+			g.emitCompLitElems(eid, elemT, dp, false)
+			g.releasePending(pend)
 		}
 		lp := g.nextTmp()
 		g.emit(lp + " = getelementptr %GocVec, ptr " + vslot + ", i32 0, i32 1")
@@ -3293,6 +3517,7 @@ func (g *Codegen) emitCompLitValue(eid int) string {
 		mslot := g.newAlloca("ptr")
 		g.emit("store ptr null, ptr " + mslot)
 		desc := g.ensureMapDesc(tid)
+		pend := g.pendMark()
 		for i := 0; i < nA; i++ {
 			elt := g.chk.Prog.Tree.Exprs[eid].Args[i]
 			kslot, kDrop := g.emitMapKey(g.chk.Prog.Tree.Exprs[elt].X, kt)
@@ -3307,7 +3532,13 @@ func (g *Codegen) emitCompLitValue(eid int) string {
 				g.emit("call void " + dropHelper + "(ptr " + vp + ")")
 			}
 			g.emit("store " + g.llvmType(vt) + " " + vv + ", ptr " + vp)
+			// Later entries may panic: the map so far is dropped then.
+			g.releasePending(pend)
+			sofar := g.nextTmp()
+			g.emit(sofar + " = load ptr, ptr " + mslot)
+			g.pendValue(sofar, tid, eid, i+1)
 		}
+		g.releasePending(pend)
 		mv := g.nextTmp()
 		g.emit(mv + " = load ptr, ptr " + mslot)
 		return mv
@@ -3431,9 +3662,20 @@ func (g *const Codegen) argsAwaitFrom(eid int, i int) bool {
 // cancelled at an await (27 3.7), innermost first.
 func (g *Codegen) emitCancelTemps() {
 	for i := len(g.cancelTemps) - 1; i >= 0; i-- {
-		h := g.ensureDropHelper(g.cancelTempTypes[i])
-		g.emit("call void " + h + "(ptr " + g.cancelTemps[i] + ")")
+		g.emitCancelTemp(g.cancelTemps[i], g.cancelTempTypes[i])
 	}
+	for i := len(g.stmtTemps) - 1; i >= 0; i-- {
+		g.emitCancelTemp(g.stmtTemps[i], g.stmtTempTypes[i])
+	}
+}
+
+// emitCancelTemp drops the temporary in slot and leaves it zero: a deferred
+// call that panics during the cancellation drops the frame's slots again.
+func (g *Codegen) emitCancelTemp(slot string, t int) {
+	h := g.ensureDropHelper(t)
+	g.emit("call void " + h + "(ptr " + slot + ")")
+	zs := g.zeroStore(t, slot)
+	g.emit(zs)
 }
 
 // hasViewParam: function fid takes a view ([]T, []const T), which a C
@@ -4425,6 +4667,7 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 		tempDropSlots := Vec[string]{}
 		tempDropTypes := Vec[int]{}
 		cppCleanup := Vec[string]{}
+		pend := g.pendMark()
 		localIdx := 0
 
 		// Receiver
@@ -4435,7 +4678,7 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 			recvBorrowRef := len(sum.Locals) > 0 && sum.Locals[0].IsBorrowRef
 			if g.chk.Funcs[fnID].RecvIsPtr {
 				if fres.AutoDeref {
-					rv = g.emitExpr(recvEx, g.chk.Funcs[fnID].RecvType)
+					rv = g.emitPtrTo(recvEx, g.chk.Funcs[fnID].RecvType)
 				} else {
 					rv = g.emitLValue(recvEx)
 				}
@@ -4447,7 +4690,7 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 				// isFrozenPlace): its address, not a copy.
 				if fres.AutoDeref {
 					cpT := g.chk.TP.Ptr(g.chk.Funcs[fnID].RecvType, true)
-					rv = g.emitExpr(recvEx, cpT)
+					rv = g.emitPtrTo(recvEx, cpT)
 				} else {
 					rv = g.emitLValue(recvEx)
 				}
@@ -4458,7 +4701,7 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 				} else {
 					if fres.AutoDeref {
 						ptrT4 := g.chk.TP.Ptr(g.chk.Funcs[fnID].RecvType, true)
-						p := g.emitExpr(recvEx, ptrT4)
+						p := g.emitPtrTo(recvEx, ptrT4)
 						rv = g.nextTmp()
 						g.emit(rv + " = load " + g.llvmType(g.chk.Funcs[fnID].RecvType) + ", ptr " + p)
 						g.emitCopyRetain(p, g.chk.Funcs[fnID].RecvType)
@@ -4471,12 +4714,13 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 					if g.chk.TP.Types[g.chk.Funcs[fnID].RecvType].NeedsDrop {
 						tempDropSlots = append(tempDropSlots, slot)
 						tempDropTypes = append(tempDropTypes, g.chk.Funcs[fnID].RecvType)
+						g.guardCallTemp(tempDropSlots[len(tempDropSlots)-1], g.chk.Funcs[fnID].RecvType)
 					}
 				}
 			} else if recvConstRef || recvBorrowRef {
 				if fres.AutoDeref {
 					ptrT3 := g.chk.TP.Ptr(g.chk.Funcs[fnID].RecvType, true)
-					rv = g.emitExpr(recvEx, ptrT3)
+					rv = g.emitPtrTo(recvEx, ptrT3)
 				} else {
 					rv = g.emitLValue(recvEx)
 				}
@@ -4485,11 +4729,12 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 				// A `move` receiver (18 AA6): the method takes the value
 				// (the caller's place is left moved-out).
 				rv = g.emitExprMove(recvEx, g.chk.Funcs[fnID].RecvType)
+				g.pendValue(rv, g.chk.Funcs[fnID].RecvType, eid, 0)
 				callArgs = append(callArgs, g.llvmType(g.chk.Funcs[fnID].RecvType)+" "+rv)
 			} else {
 				if fres.AutoDeref {
 					ptrT2 := g.chk.TP.Ptr(g.chk.Funcs[fnID].RecvType, true)
-					p := g.emitExpr(recvEx, ptrT2)
+					p := g.emitPtrTo(recvEx, ptrT2)
 					rv = g.nextTmp()
 					g.emit(rv + " = load " + g.llvmType(g.chk.Funcs[fnID].RecvType) + ", ptr " + p)
 				} else {
@@ -4500,6 +4745,7 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 					if d != "" {
 						tempDropSlots = append(tempDropSlots, d)
 						tempDropTypes = append(tempDropTypes, g.chk.Funcs[fnID].RecvType)
+						g.guardCallTemp(tempDropSlots[len(tempDropSlots)-1], g.chk.Funcs[fnID].RecvType)
 					}
 				}
 				callArgs = append(callArgs, g.llvmType(g.chk.Funcs[fnID].RecvType)+" "+rv)
@@ -4539,6 +4785,7 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 					if g.chk.TP.Types[pt].NeedsDrop {
 						tempDropSlots = append(tempDropSlots, slot)
 						tempDropTypes = append(tempDropTypes, pt)
+						g.guardCallTemp(tempDropSlots[len(tempDropSlots)-1], pt)
 					}
 				} else {
 					callArgs = append(callArgs, g.llvmType(pt)+" "+spread[i])
@@ -4549,6 +4796,7 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 						g.emit("store " + g.llvmType(pt) + " " + spread[i] + ", ptr " + slot)
 						tempDropSlots = append(tempDropSlots, slot)
 						tempDropTypes = append(tempDropTypes, pt)
+						g.guardCallTemp(tempDropSlots[len(tempDropSlots)-1], pt)
 					}
 				}
 				localIdx++
@@ -4598,6 +4846,7 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 					if g.chk.TP.Types[pt].NeedsDrop {
 						tempDropSlots = append(tempDropSlots, slot)
 						tempDropTypes = append(tempDropTypes, pt)
+						g.guardCallTemp(tempDropSlots[len(tempDropSlots)-1], pt)
 					}
 				}
 			} else if isConstRef && !g.chk.TP.Types[pt].NeedsDrop && (g.chk.Funcs[fnID].RecvIsPtr || g.constRefMayAlias(eid, argEx)) {
@@ -4637,6 +4886,7 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 						if dropSlot != "" {
 							tempDropSlots = append(tempDropSlots, dropSlot)
 							tempDropTypes = append(tempDropTypes, pt)
+							g.guardCallTemp(tempDropSlots[len(tempDropSlots)-1], pt)
 						}
 					} else {
 						av = g.emitExpr(argEx, pt)
@@ -4646,6 +4896,10 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 			}
 			if !isVar {
 				g.boxCallScoped--
+			}
+			if isVar {
+				last := callArgs[len(callArgs)-1]
+				g.pendValue(last[len(g.llvmType(pt))+1:], pt, eid, i+1)
 			}
 			if awaitLater && isVar && g.chk.TP.Types[pt].NeedsDrop && g.argsAwaitFrom(eid, i+1) {
 				// A value handed over: until the call it is still ours.
@@ -4668,6 +4922,8 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 			localIdx++
 		}
 
+		g.releasePending(pend)
+
 		if g.chk.Funcs[fnID].TrackCaller {
 			loc := g.callerLocArg(eid)
 			callArgs = append(callArgs, "ptr "+loc)
@@ -4685,8 +4941,7 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 				g.emit(cppCleanup[ci])
 			}
 			for di := len(tempDropSlots) - 1; di >= 0; di-- {
-				dropHelper2 := g.ensureDropHelper(tempDropTypes[di])
-				g.emit("call void " + dropHelper2 + "(ptr " + tempDropSlots[di] + ")")
+				g.emitDropSlot(tempDropSlots[di], tempDropTypes[di])
 			}
 			return "0", TVoid
 		}
@@ -4696,8 +4951,7 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 			g.emit(cppCleanup[ci])
 		}
 		for di := len(tempDropSlots) - 1; di >= 0; di-- {
-			dropHelper := g.ensureDropHelper(tempDropTypes[di])
-			g.emit("call void " + dropHelper + "(ptr " + tempDropSlots[di] + ")")
+			g.emitDropSlot(tempDropSlots[di], tempDropTypes[di])
 		}
 		return rv, res.Type
 	}
@@ -4727,6 +4981,7 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 		// As for a direct call: a `var` parameter takes the argument (moved
 		// out of a variable); any other is borrowed for the call, and a
 		// temporary made for it is dropped after.
+		pend := g.pendMark()
 		ifDrops := Vec[string]{}
 		ifDropTypes := Vec[int]{}
 		for i := 0; i < nArgs && i < len(g.chk.TP.Types[ifaceT].Methods[miID].Params); i++ {
@@ -4736,18 +4991,21 @@ func (g *Codegen) emitCallValue(eid int, targetType int) (string, int) {
 			var av string
 			if isVar {
 				av = g.emitExprMove(argEx, pt)
+				g.pendValue(av, pt, eid, i+1)
 			} else if g.chk.TP.Types[pt].NeedsDrop && !g.hasDeferSnap(argEx) {
 				v, dropSlot := g.emitReadBeside(argEx, pt, g.callRivals(eid, argEx))
 				av = v
 				if dropSlot != "" {
 					ifDrops = append(ifDrops, dropSlot)
 					ifDropTypes = append(ifDropTypes, pt)
+					g.guardCallTemp(dropSlot, pt)
 				}
 			} else {
 				av = g.emitExpr(argEx, pt)
 			}
 			callArgs = append(callArgs, g.llvmType(pt)+" "+av)
 		}
+		g.releasePending(pend)
 		// A copy: TupleOf may add types, moving what a view of Types holds.
 		retTs := append(Vec[int]{}, g.chk.TP.Types[ifaceT].Methods[miID].Results...)
 		retT := g.chk.TP.TupleOf(retTs)
@@ -4795,6 +5053,11 @@ func (g *Codegen) emitAsyncCall(fnID int, callArgs Vec[string], cppCleanup Vec[s
 	}
 	for di := len(drops) - 1; di >= 0; di-- {
 		after = append(after, "call void "+g.ensureDropHelper(dropTypes[di])+"(ptr "+drops[di]+")")
+		if g.callTemps[drops[di]] {
+			zs := g.zeroStore(dropTypes[di], drops[di])
+			after = append(after, zs)
+			g.liveTemps--
+		}
 	}
 	g.emitAwaitHandle(h, after)
 	for _, line := range after {
@@ -5019,6 +5282,7 @@ func (g *Codegen) emitIndirectCall(eid int) (string, int) {
 	}
 	dropSlots := Vec[string]{}
 	dropTypes := Vec[int]{}
+	pend := g.pendMark()
 	nP := len(g.chk.TP.Types[ft].Params)
 	if nArgs == 1 && nP > 1 {
 		// `f(g())`: g's results are f's arguments. They are owned values:
@@ -5038,6 +5302,7 @@ func (g *Codegen) emitIndirectCall(eid int) (string, int) {
 					if g.chk.TP.Types[pt].NeedsDrop {
 						dropSlots = append(dropSlots, slot)
 						dropTypes = append(dropTypes, pt)
+						g.guardCallTemp(dropSlots[len(dropSlots)-1], pt)
 					}
 					callArgs = append(callArgs, "ptr "+slot)
 					continue
@@ -5047,6 +5312,7 @@ func (g *Codegen) emitIndirectCall(eid int) (string, int) {
 					g.emit("store " + g.llvmType(pt) + " " + ev + ", ptr " + slot)
 					dropSlots = append(dropSlots, slot)
 					dropTypes = append(dropTypes, pt)
+					g.guardCallTemp(dropSlots[len(dropSlots)-1], pt)
 				}
 				callArgs = append(callArgs, g.llvmType(pt)+" "+ev)
 			}
@@ -5065,16 +5331,19 @@ func (g *Codegen) emitIndirectCall(eid int) (string, int) {
 		var av string
 		if isVar {
 			av = g.emitExprMove(argEx, pt)
+			g.pendValue(av, pt, eid, i+1)
 		} else {
 			v, d := g.emitReadBeside(argEx, pt, g.callRivals(eid, argEx))
 			av = v
 			if d != "" {
 				dropSlots = append(dropSlots, d)
 				dropTypes = append(dropTypes, pt)
+				g.guardCallTemp(dropSlots[len(dropSlots)-1], pt)
 			}
 		}
 		callArgs = append(callArgs, g.llvmType(pt)+" "+av)
 	}
+	g.releasePending(pend)
 	// A copy: TupleOf may add types, moving what a view of Types holds.
 	retTs := append(Vec[int]{}, g.chk.TP.Types[ft].Results...)
 	retT := g.chk.TP.TupleOf(retTs)
@@ -5099,6 +5368,11 @@ func (g *Codegen) emitIndirectCall(eid int) (string, int) {
 		after := Vec[string]{}
 		for di := len(dropSlots) - 1; di >= 0; di-- {
 			after = append(after, "call void "+g.ensureDropHelper(dropTypes[di])+"(ptr "+dropSlots[di]+")")
+			if g.callTemps[dropSlots[di]] {
+				zs := g.zeroStore(dropTypes[di], dropSlots[di])
+				after = append(after, zs)
+				g.liveTemps--
+			}
 		}
 		if fnDrop != "" && g.chk.TP.Types[fvT].NeedsDrop {
 			after = append(after, "call void "+g.ensureDropHelper(fvT)+"(ptr "+fnDrop+")")
@@ -5292,9 +5566,12 @@ func (g *Codegen) emitBuiltinCallValue(eid int, name string, extra int, targetTy
 		// Evaluate appended element expressions BEFORE moving/zeroing `v`, so
 		// `v = append(v, len(v))` or `v = append(v, v[0])` reads the live `v`.
 		argVals := Vec[string]{}
+		pend := g.pendMark()
 		for i := 1; i < nArgs; i++ {
 			argVals = append(argVals, g.emitExprMove(g.chk.Prog.Tree.Exprs[eid].Args[i], elemT))
+			g.pendValue(argVals[i-1], elemT, eid, i+1)
 		}
+		g.releasePending(pend)
 		vv := g.emitExprMove(vecEx, vecT)
 		vslot := g.newAlloca("%GocVec")
 		g.emit("store %GocVec " + vv + ", ptr " + vslot)
@@ -5640,7 +5917,7 @@ func (g *Codegen) emitBuiltinCallValue(eid int, name string, extra int, targetTy
 		eAl := g.chk.TP.Types[elemT].Align
 		var vp string
 		if g.resOf(funID).AutoDeref {
-			vp = g.emitExpr(recvEx, TInvalid)
+			vp = g.emitPtrTo(recvEx, TInvalid)
 		} else {
 			vp = g.emitLValue(recvEx)
 		}
@@ -5668,7 +5945,7 @@ func (g *Codegen) emitBuiltinCallValue(eid int, name string, extra int, targetTy
 		rcT := g.chk.TP.GenUnary(TKRefCell, "cell.RefCell", extra)
 		var rp string
 		if g.resOf(funID).AutoDeref {
-			rp = g.emitExpr(recvEx, TInvalid)
+			rp = g.emitPtrTo(recvEx, TInvalid)
 		} else {
 			rp = g.emitLValue(recvEx)
 		}
@@ -5685,7 +5962,7 @@ func (g *Codegen) emitBuiltinCallValue(eid int, name string, extra int, targetTy
 		rcT := g.chk.TP.GenUnary(TKRefCell, "cell.RefCell", extra)
 		var rp string
 		if g.resOf(funID).AutoDeref {
-			rp = g.emitExpr(recvEx, TInvalid)
+			rp = g.emitPtrTo(recvEx, TInvalid)
 		} else {
 			rp = g.emitLValue(recvEx)
 		}
@@ -5705,7 +5982,7 @@ func (g *Codegen) emitBuiltinCallValue(eid int, name string, extra int, targetTy
 		rcT := g.chk.TP.GenUnary(TKRefCell, "cell.RefCell", extra)
 		var rp string
 		if g.resOf(funID).AutoDeref {
-			rp = g.emitExpr(recvEx, TInvalid)
+			rp = g.emitPtrTo(recvEx, TInvalid)
 		} else {
 			rp = g.emitLValue(recvEx)
 		}
@@ -5758,7 +6035,7 @@ func (g *Codegen) emitBuiltinCallValue(eid int, name string, extra int, targetTy
 		recvEx := g.chk.Prog.Tree.Exprs[funID].X
 		var rp string
 		if g.resOf(funID).AutoDeref {
-			rp = g.emitExpr(recvEx, TInvalid)
+			rp = g.emitPtrTo(recvEx, TInvalid)
 		} else {
 			rp = g.emitLValue(recvEx)
 		}
@@ -5780,7 +6057,7 @@ func (g *Codegen) emitBuiltinCallValue(eid int, name string, extra int, targetTy
 		recvEx := g.chk.Prog.Tree.Exprs[funID].X
 		var rp string
 		if g.resOf(funID).AutoDeref {
-			rp = g.emitExpr(recvEx, TInvalid)
+			rp = g.emitPtrTo(recvEx, TInvalid)
 		} else {
 			rp = g.emitLValue(recvEx)
 		}
@@ -6038,7 +6315,7 @@ func (g *Codegen) emitDerefBase(xid int, xt int) string {
 		g.emit(dp + " = call ptr @goc_rc_data(ptr " + rv + ")")
 		return dp
 	}
-	return g.emitExpr(xid, xt)
+	return g.emitPtrTo(xid, xt)
 }
 
 func (g *Codegen) emitBorrowPtr(eid int) string {
@@ -6230,8 +6507,9 @@ func (g *Codegen) emitCopyConstTable(dst string, elemT int, n int, cs string) {
 
 // emitCompLitElems stores the elements of a slice/Vec/array literal into
 // the element array at base, each at its (possibly keyed) index.
-func (g *Codegen) emitCompLitElems(eid int, elemT int, base string) {
+func (g *Codegen) emitCompLitElems(eid int, elemT int, base string, ownedBase bool) {
 	next := 0
+	pend := g.pendMark()
 	nA := len(g.chk.Prog.Tree.Exprs[eid].Args)
 	for i := 0; i < nA; i++ {
 		ex := g.chk.Prog.Tree.Exprs[eid].Args[i]
@@ -6243,8 +6521,12 @@ func (g *Codegen) emitCompLitElems(eid int, elemT int, base string) {
 		ep := g.nextTmp()
 		g.emit(ep + " = getelementptr " + g.llvmType(elemT) + ", ptr " + base + ", i64 " + strconv.Itoa(next))
 		g.emit("store " + g.llvmType(elemT) + " " + ev + ", ptr " + ep)
+		if !ownedBase {
+			g.pendValue(ev, elemT, eid, i+1)
+		}
 		next++
 	}
+	g.releasePending(pend)
 }
 
 // emitEqualI1 compares two values of type t with Go's ==, giving an i1:
@@ -6892,7 +7174,7 @@ func (g *Codegen) emitVecMethod(eid int, funID int, name string, elemT int) (str
 	eAl := strconv.Itoa(g.chk.TP.Types[elemT].Align)
 	var vp string
 	if g.resOf(funID).AutoDeref {
-		vp = g.emitExpr(recvEx, TInvalid)
+		vp = g.emitPtrTo(recvEx, TInvalid)
 	} else {
 		vp = g.emitLValue(recvEx)
 	}
@@ -6949,7 +7231,7 @@ func (g *Codegen) emitMapMethod(eid int, funID int, name string, mt int) (string
 	recvEx := g.chk.Prog.Tree.Exprs[funID].X
 	var mp string
 	if g.resOf(funID).AutoDeref {
-		pp := g.emitExpr(recvEx, TInvalid)
+		pp := g.emitPtrTo(recvEx, TInvalid)
 		mp = g.nextTmp()
 		g.emit(mp + " = load ptr, ptr " + pp)
 	} else {

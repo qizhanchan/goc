@@ -82,6 +82,9 @@ type LocalInfo struct {
 	// ReadOnlyBind: the payload v of `switch v := e.(type)` on an enum
 	// value (not a pointer, not consumed): a read-only place (08 2.9).
 	ReadOnlyBind bool
+	// RangeElem: the element variable of a range over move-only values: a
+	// read-only borrow of the element (21 2.3).
+	RangeElem bool
 	// ReadOnlyPlace: another variable whose value is only a view of a
 	// read-only place: what a `move func` captured (19 2.4), a closure's
 	// capture of such a variable, the element variable of a range over a
@@ -455,6 +458,9 @@ type Checker struct {
 	// interface is returned or kept past that, as the borrow pass found).
 	// Absent: not checked, the heap.
 	IfaceTempSlot map[int]bool
+	// MapWrites: the map index expressions a write goes through (`m[k].f =
+	// v`, `m[k]++`), which insert an absent key (07 1.7).
+	MapWrites map[int]bool
 	// ConstChoice: the branch sema took of a `const if` (1: the body, 0:
 	// else, -1: none) or the case of a `const switch` (-1: none), by
 	// constChoiceKey(function, statement); MIR lowers that one.
@@ -1267,6 +1273,7 @@ func CheckProgram(prog *Program) Checker {
 		CppImpls:        map[string]int{},
 		CppArgConvs:     map[int]CppArgConv{},
 		IfaceTempSlot:   map[int]bool{},
+		MapWrites:       map[int]bool{},
 		ConstChoice:     map[int]int{},
 		CppCStrsType:    TInvalid,
 		CppMethodOverloads: map[string]Vec[int]{},
@@ -1330,8 +1337,14 @@ func CheckProgram(prog *Program) Checker {
 	for pid := 0; pid < nPkgs; pid++ {
 		c.registerPackageConsts(pid)
 	}
+	for t := 0; t < len(c.Prog.Tree.Types); t++ {
+		if i, n := repeatedField(c.Prog.Tree.Types[t].Fields); i >= 0 {
+			c.errorAt(c.Prog.Tree.Types[t].Fields[i].Span, "field "+n+" is declared twice")
+		}
+	}
 	for pid := 0; pid < nPkgs; pid++ {
 		c.checkImportNameClashes(pid)
+		c.checkRedeclared(pid)
 	}
 	// Every package's aliases are known before any package's types are
 	// resolved: an importer checked first names `p.Items` before p's own
@@ -4657,6 +4670,19 @@ func (c *Checker) addLocal(name string, ty int, isParam bool, isVar bool, isRecv
 		ID: lid, Name: name, Type: ty, IsParam: isParam, IsVar: isVar, IsRecv: isRecv, Span: sp, ScopeID: c.curScope,
 	})
 	if name != "" && name != "_" && c.curScope >= 0 {
+		if _, dup := c.scopes[c.curScope].Vars[name]; dup {
+			// `func f(x, x int)`, `var x, x int`. A parameter has no position
+			// of its own: its function's is reported.
+			at := sp
+			if at.Line == 0 {
+				if did := c.Funcs[c.curFunc].DeclID; did != NoNode {
+					at = c.Prog.Tree.Decls[did].Span
+				} else if bid := c.Funcs[c.curFunc].Body; bid != NoNode {
+					at = c.Prog.Tree.Stmts[bid].Span
+				}
+			}
+			c.errorAt(at, name+" redeclared in this block")
+		}
 		c.scopes[c.curScope].Vars[name] = lid
 	}
 	return lid
@@ -4668,7 +4694,7 @@ func (c *const Checker) localReadOnly(fid int, lid int) bool {
 	if li.IsParam && strings.Contains(li.Name, "#") {
 		return true // an element of a type pack (01 B7)
 	}
-	return li.ReadOnlyPlace || (li.IsParam || li.IsRecv) && !li.IsVar && c.TP.OwnsResource(li.Type)
+	return li.ReadOnlyPlace || li.RangeElem || (li.IsParam || li.IsRecv) && !li.IsVar && c.TP.OwnsResource(li.Type)
 }
 
 // holdsWritable: a value of type t holds a pointer or view that can be
@@ -5003,6 +5029,12 @@ func (c *Checker) markWritten(eid int) {
 			if !c.syncRecvWrite {
 				c.Funcs[c.curFunc].Locals[r.TargetID].RaceWritten = true
 			}
+			if li.RangeElem && !c.addrOnly {
+				// It would change the container, even one that is only read
+				// (a parameter of another function).
+				c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot change `"+li.Name+"`: the element variable of a range over move-only values is a read-only borrow of the element (21 2.3); loop over the indexes, for i := range v, and change v[i]")
+				return
+			}
 			if li.ReadOnlyBind && !c.addrOnly && !viaBox && c.TP.Types[c.TP.Underlying(li.Type)].Kind != TKBox {
 				// Changing it would change a copy, silently (08 2.9).
 				c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot change `"+li.Name+"`: the payload bound by a type switch on an enum value is read-only (08 2.9); switch on a pointer to change it in place, switch v := (&x).(type), or consume it, switch v := (move x).(type)")
@@ -5323,13 +5355,14 @@ func (c *Checker) checkStmt(sid int) {
 		}
 	case StExpr:
 		c.checkExpr(c.Prog.Tree.Stmts[sid].X, TInvalid)
+		c.checkUnusedValue(c.Prog.Tree.Stmts[sid].X)
 	case StIncDec:
 		if it := c.checkExpr(c.Prog.Tree.Stmts[sid].X, TInvalid); it > TInvalid && !c.TP.IsNumeric(c.TP.Underlying(it)) {
 			// ++ and -- are arithmetic: not on an enum (06 J4) nor an
 			// unnarrowed ?T (08 L2).
 			c.errorAt(c.Prog.Tree.Stmts[sid].Span, "invalid operation: ++ and -- need a number, not "+c.TP.TypeName(it))
 		}
-		c.checkConstAssign(c.Prog.Tree.Stmts[sid].X)
+		c.checkPlaceAssign(c.Prog.Tree.Stmts[sid].X)
 		c.markWritten(c.Prog.Tree.Stmts[sid].X)
 		c.countStore(c.Prog.Tree.Stmts[sid].X)
 	case StDefer:
@@ -5738,7 +5771,7 @@ func (c *Checker) checkAssignStmt(sid int) {
 			if op == TokAssign {
 				c.condAssigned(lhsID)
 			}
-			c.checkConstAssign(lhsID)
+			c.checkPlaceAssign(lhsID)
 			c.checkImmovableAssign(lhsID)
 			c.assigningWhole = true
 			c.markWritten(lhsID)
@@ -5798,7 +5831,7 @@ func (c *Checker) assignFromMulti(lhsID int, t int, rhsID int) {
 		lt = c.checkExpr(lhsID, TInvalid)
 	}
 	c.condLHS = false
-	c.checkConstAssign(lhsID)
+	c.checkPlaceAssign(lhsID)
 	c.checkImmovableAssign(lhsID)
 	c.assigningWhole = true
 	c.markWritten(lhsID)
@@ -6472,6 +6505,8 @@ func (c *Checker) checkForRangeStmt(sid int) {
 			c.bindDefineLHS(valEx, valT)
 			if r := c.getRes(valEx); r.Kind == ResLocal && c.holdsWritable(valT) && c.elemsReadOnly(c.Prog.Tree.Stmts[sid].X, xt0) {
 				c.Funcs[c.curFunc].Locals[r.TargetID].ReadOnlyPlace = true
+			} else if r.Kind == ResLocal && valT > TInvalid && c.TP.OwnsResource(valT) {
+				c.Funcs[c.curFunc].Locals[r.TargetID].RangeElem = true
 			}
 		} else {
 			c.condLHS = c.Prog.Tree.Exprs[valEx].Kind == ExIdent
@@ -6507,6 +6542,7 @@ func (c *Checker) markRangeTarget(ex int) {
 	if e.Kind == ExIdent && e.Text == "_" {
 		return
 	}
+	c.checkPlaceAssign(ex)
 	c.markWritten(ex)
 }
 
@@ -6585,11 +6621,15 @@ func (c *Checker) checkSwitchStmt(sid int) {
 	enumCovered := map[int]bool{}
 	hasDefault := false
 	enumSwitchT := TInvalid
+	caseConsts := map[string]bool{}
 	caseLogs := Vec[int]{} // narrowLog range of each case's expressions (06 2.4)
 	for ci := 0; ci < nCases; ci++ {
 		c.pushScope()
 		caseLog0 := len(c.narrowLog)
 		if c.Prog.Tree.Stmts[sid].Cases[ci].IsDefault {
+			if hasDefault {
+				c.errorAt(c.Prog.Tree.Stmts[sid].Cases[ci].Span, "a switch has at most one default case")
+			}
 			hasDefault = true
 		}
 		if isTypeSw && bindName != "" && bindName != "_" {
@@ -6701,6 +6741,8 @@ func (c *Checker) checkSwitchStmt(sid int) {
 					// an enum is not) (02 P1-10).
 					if tagT > TInvalid && ct > TInvalid && !c.assignableTo(ce, ct, tagT) && !c.assignableTo(tagID, tagT, ct) {
 						c.errorAt(c.Prog.Tree.Exprs[ce].Span, "case value of type "+c.TP.TypeName(ct)+" does not match the switch value of type "+c.TP.TypeName(tagT))
+					} else if tagID != NoNode {
+						c.checkRepeatedConst(ce, &caseConsts, "duplicate case")
 					}
 				}
 			}
@@ -9649,6 +9691,10 @@ func (c *Checker) checkSliceExpr(eid int) int {
 	} else if c.isConstPlace(baseID) {
 		// `p.arr[:]`, `p.vec[:]` with p *const: a read-only view (02 P0-8).
 		ptrIsConst = true
+	} else if c.TP.Types[c.TP.Underlying(bt)].Kind == TKArray && c.readsAbsent(baseID) {
+		// `m[k].arr[:]` reads m[k] (07 1.4): with no such key the view is of
+		// a temporary zero value, where a write would be lost.
+		ptrIsConst = true
 	}
 	// A named slice type slices to itself (Go); named Vec and array types
 	// slice to plain slices.
@@ -9695,10 +9741,15 @@ func (c *Checker) checkCompLitExpr(eid int, expected int) int {
 		return tid
 	}
 	if tk == TKStruct {
+		fieldSeen := map[string]bool{}
 		for i := 0; i < nA; i++ {
 			elt := c.Prog.Tree.Exprs[eid].Args[i]
 			if c.Prog.Tree.Exprs[elt].Kind == ExKeyValue {
 				fname := c.Prog.Tree.Exprs[c.Prog.Tree.Exprs[elt].X].Text
+				if fieldSeen[fname] {
+					c.errorAt(c.Prog.Tree.Exprs[elt].Span, "field "+fname+" is given twice in struct literal of type "+c.TP.TypeName(tid))
+				}
+				fieldSeen[fname] = true
 				// A defined type (`type MyPoint Point`) has its fields in the
 				// underlying struct.
 				fIdx := c.findStructField(ut, fname)
@@ -9771,6 +9822,8 @@ func (c *Checker) checkCompLitExpr(eid int, expected int) int {
 		// index in TargetID; the length is the largest index + 1.
 		next := 0
 		n := 0
+		keyed := false
+		idxSeen := map[int]bool{}
 		// `[...]T{...}` takes its length from the elements; any other
 		// array literal holds at most its length (02 P2-5).
 		dotsArr := tk == TKArray && tyNode != NoNode && c.Prog.Tree.Types[tyNode].Kind == TyArray && c.Prog.Tree.Types[tyNode].LenExpr == NoNode
@@ -9789,6 +9842,18 @@ func (c *Checker) checkCompLitExpr(eid int, expected int) int {
 			}
 			if boundArr && next >= c.TP.Types[ut].ArrayLen {
 				c.errorAt(c.Prog.Tree.Exprs[ex].Span, "index "+strconv.Itoa(next)+" out of bounds [0:"+strconv.Itoa(c.TP.Types[ut].ArrayLen)+"] in array literal")
+			}
+			if c.Prog.Tree.Exprs[ex].Kind == ExKeyValue && !keyed {
+				keyed = true
+				for j := 0; j < i; j++ {
+					idxSeen[j] = true // the unkeyed ones before
+				}
+			}
+			if keyed {
+				if idxSeen[next] {
+					c.errorAt(c.Prog.Tree.Exprs[ex].Span, "duplicate index "+strconv.Itoa(next)+" in array or slice literal")
+				}
+				idxSeen[next] = true
 			}
 			if c.Prog.Tree.Exprs[ex].Kind == ExKeyValue {
 				vx := c.Prog.Tree.Exprs[ex].Y
@@ -9815,6 +9880,7 @@ func (c *Checker) checkCompLitExpr(eid int, expected int) int {
 	} else if tk == TKMap {
 		kt := c.TP.Types[ut].Key
 		vt := c.TP.Types[ut].Elem
+		keySeen := map[string]bool{}
 		for i := 0; i < nA; i++ {
 			elt := c.Prog.Tree.Exprs[eid].Args[i]
 			if c.Prog.Tree.Exprs[elt].Kind == ExKeyValue {
@@ -9823,6 +9889,7 @@ func (c *Checker) checkCompLitExpr(eid int, expected int) int {
 				kt2 := c.checkExpr(kx, kt)
 				vt2 := c.checkExpr(vx, vt)
 				c.checkAssign(kx, kt2, kt, "map literal key")
+				c.checkRepeatedConst(kx, &keySeen, "duplicate key")
 				c.checkAssign(vx, vt2, vt, "map literal value")
 			} else {
 				c.checkExpr(elt, vt)
@@ -13503,6 +13570,11 @@ func (c *Checker) checkClosureBody(clID int, fnID int, enclFn int, bodyStmt int)
 				if isMove && !c.isImmLit(c.Closures[clID].ExprID) && c.holdsWritable(oty) || c.localReadOnly(enclFn, olid) && c.holdsWritable(oty) && !c.packElemOf(enclFn, olid) {
 					c.Funcs[fnID].Locals[capLid].ReadOnlyPlace = true
 				}
+				if !isMove {
+					// The place itself, as read-only as it is outside.
+					c.Funcs[fnID].Locals[capLid].RangeElem = c.Funcs[enclFn].Locals[olid].RangeElem
+					c.Funcs[fnID].Locals[capLid].ReadOnlyBind = c.Funcs[enclFn].Locals[olid].ReadOnlyBind
+				}
 			}
 		}
 	}
@@ -15736,6 +15808,102 @@ func (c *Checker) registerPackageConsts(pid int) {
 			}
 		}
 	}
+}
+
+// checkRedeclared reports a package-level name declared twice where either
+// declaration is a type (the last one silently won) or the two are of
+// different kinds; two functions, variables or constants of one name are
+// reported where they are registered. Also a repeated field, type
+// parameter, and method of a generic type.
+func (c *Checker) checkRedeclared(pid int) {
+	kindOf := map[string]int{}
+	methods := map[string]bool{}
+	for fi := 0; fi < len(c.Prog.Packages[pid].FileIDs); fi++ {
+		fid := c.Prog.Packages[pid].FileIDs[fi]
+		for di := 0; di < len(c.Prog.Tree.Files[fid].Decls); di++ {
+			did := c.Prog.Tree.Files[fid].Decls[di]
+			kind := c.Prog.Tree.Decls[did].Kind
+			sp := c.Prog.Tree.Decls[did].Span
+			c.checkRepeatedParts(did)
+			if kind == DcImport {
+				continue
+			}
+			if kind == DcFunc && (c.Prog.Tree.Decls[did].RecvName != "" || c.Prog.Tree.Decls[did].RecvType != NoNode) {
+				if g := c.genericRecvName(pid, did); g != "" && c.Prog.Tree.Decls[did].Name != "_" {
+					key := g + "." + c.Prog.Tree.Decls[did].Name
+					if methods[key] {
+						c.errorAt(sp, "method "+key+" is declared twice")
+					}
+					methods[key] = true
+				}
+				continue
+			}
+			names := append(Vec[string]{}, c.Prog.Tree.Decls[did].Names...)
+			if kind == DcType || kind == DcFunc {
+				names = Vec[string]{c.Prog.Tree.Decls[did].Name}
+			}
+			for _, name := range names {
+				if name == "" || name == "_" || kind == DcFunc && name == "init" {
+					continue
+				}
+				if c.Prog.Tree.Decls[did].Redeclared {
+					if at := strings.Index(name, "·"); at > 0 {
+						name = name[:at]
+					}
+					c.errorAt(sp, name+" redeclared in this block")
+					continue
+				}
+				if k, dup := kindOf[name]; dup && (k != kind || kind == DcType) {
+					c.errorAt(sp, name+" is declared twice in this package")
+				}
+				kindOf[name] = kind
+			}
+		}
+	}
+}
+
+// genericRecvName is the name of the generic type that method did is
+// declared on, "" for a method of another type.
+func (c *const Checker) genericRecvName(pid int, did int) string {
+	t := c.Prog.Tree.Decls[did].RecvType
+	for t != NoNode && (c.Prog.Tree.Types[t].Kind == TyPtr || c.Prog.Tree.Types[t].Kind == TyConstPtr) {
+		t = c.Prog.Tree.Types[t].Elem
+	}
+	if t == NoNode || c.Prog.Tree.Types[t].Kind != TyGeneric || c.Prog.Tree.Types[t].Base == NoNode {
+		return ""
+	}
+	return c.Prog.Tree.Types[c.Prog.Tree.Types[t].Base].Name
+}
+
+// checkRepeatedParts reports a type parameter or a struct field named twice
+// in one declaration.
+func (c *Checker) checkRepeatedParts(did int) {
+	seen := map[string]bool{}
+	for i := 0; i < len(c.Prog.Tree.Decls[did].TypeParams); i++ {
+		n := c.Prog.Tree.Decls[did].TypeParams[i].Name
+		if seen[n] && n != "_" {
+			c.errorAt(c.Prog.Tree.Decls[did].TypeParams[i].Span, n+" redeclared: a type parameter's name is used once")
+		}
+		seen[n] = true
+	}
+	if i, n := repeatedField(c.Prog.Tree.Decls[did].Fields); i >= 0 {
+		c.errorAt(c.Prog.Tree.Decls[did].Fields[i].Span, "field "+n+" is declared twice")
+	}
+}
+
+// repeatedField is the first field that repeats a name of an earlier one,
+// and the name; -1 if none does.
+func repeatedField(fields []const Field) (int, string) {
+	seen := map[string]bool{}
+	for i := 0; i < len(fields); i++ {
+		for _, n := range fields[i].Names {
+			if seen[n] && n != "_" {
+				return i, n
+			}
+			seen[n] = true
+		}
+	}
+	return -1, ""
 }
 
 // checkImportNameClashes reports a package-level name that is also the
