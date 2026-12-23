@@ -6,7 +6,8 @@ where got and want differ, numbered from 1:
     scripts/example_diff.py OUT [PREFIX]
 
 At most 8 lines per example; PREFIX starts every line printed. Exits 1 when
-OUT holds a failure without got/want blocks (a panic, a timeout), so the
+OUT holds a failure without got/want blocks (a panic, a timeout) or no
+failure at all (the binary died before it could report one), so the
 caller can show the raw output instead. Used by scripts/stdlib_check.sh.
 """
 import re, sys
@@ -51,8 +52,10 @@ def main():
         sys.exit(__doc__)
     text = open(sys.argv[1], errors="replace").read()
     prefix = sys.argv[2] if len(sys.argv) > 2 else ""
-    raw = False
-    for name, got, want in blocks(text):
+    failed = blocks(text)
+    # None at all: the binary died, or a test outside the examples failed.
+    raw = not failed
+    for name, got, want in failed:
         if got is None:
             print(f"{prefix}{name}: no got/want (see the output)")
             raw = True

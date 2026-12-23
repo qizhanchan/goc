@@ -24,12 +24,8 @@ trap 'rm -rf "$tmp"' EXIT
 xz -dc bootstrap/seed.ll.xz >"$tmp/seed.ll"
 
 cxxlib=-lstdc++
-extra_ldflags=
 if [ "$(uname -s)" = Darwin ]; then
   cxxlib=-lc++
-elif [ "$(uname -s)" = Linux ]; then
-  # Match std/os/sys.goc's //goc:ldflags linux directive.
-  extra_ldflags="-Wl,--defsym=__error=__errno_location -Wl,--defsym=_NSGetEnviron=__errno_location"
 fi
 # clang fills in the host's target for IR that names none.
 "$CC" -O2 -Wno-override-module -c "$tmp/seed.ll" -o "$tmp/seed.o"
@@ -37,6 +33,6 @@ mkdir -p bin
 # shellcheck disable=SC2046,SC2086
 "$CXX" "$tmp/seed.o" runtime/cabi/libgoc_rt.a bridge/llvm/libgoc_llvm_bridge.a \
   $(PKG_CONFIG_PATH=bridge/llvm pkg-config --libs goc-llvm) \
-  $extra_ldflags $cxxlib -lm -lpthread -o bin/goc-seed.new
+  $cxxlib -lm -lpthread -o bin/goc-seed.new
 mv -f bin/goc-seed.new bin/goc-seed
 echo "built bin/goc-seed from bootstrap/seed.ll.xz"

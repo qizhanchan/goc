@@ -11,4 +11,5 @@ static inline int prepare(sqlite3* db, const char* sql, sqlite3_stmt** stmt) {
 typedef int (*sqlite_exec_callback)(void*, int, char**, char**);
 static const sqlite_exec_callback kNoCallback = 0;
 static void* const kNoArg = 0;
-static char** const kNoErrmsg = 0;
+// signed: plain char is unsigned on arm64 Linux, and main.goc says int8.
+static signed char** const kNoErrmsg = 0;

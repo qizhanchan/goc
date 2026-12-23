@@ -5,7 +5,8 @@
 //     system (the identity, and C's environ, elsewhere);
 //   - the libc functions package os binds with @extern that wasi-libc does
 //     not have (a module has no users, processes or signals): they fail
-//     with ENOSYS, as Go's wasip1 port does. readdir_r is readdir.
+//     with ENOSYS, as Go's wasip1 port does. readdir_r is readdir;
+//   - __error and _NSGetEnviron, on Linux too.
 #include "goc_rt.h"
 #include "rt_internal.h"
 
@@ -24,6 +25,13 @@ extern "C" {
 extern char** environ;
 
 uintptr_t goc_os_environ(void) { return reinterpret_cast<uintptr_t>(environ); }
+
+#if defined(__linux__)
+// Darwin's errno and environ accessors, which package os and net name on
+// every system (WASI's are below).
+int* __error(void) { return &errno; }
+char*** _NSGetEnviron(void) { return &environ; }
+#endif
 
 // errno as Linux numbers it: std/os's constants are Linux's (and Darwin's
 // below 35). wasi-libc numbers errno as WASI does.

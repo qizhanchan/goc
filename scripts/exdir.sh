@@ -1,5 +1,5 @@
 # exdir NAME: the directory of the example the scripts know as NAME
-# (sourced by goc_check.sh, sanitize.sh, quantify.sh and linux/selfhost.sh).
+# (sourced by goc_check.sh, sanitize.sh, quantify.sh and linux/test.sh).
 exdir() {
   case $1 in
     wasi | module) echo "examples/19-webassembly/$1" ;;

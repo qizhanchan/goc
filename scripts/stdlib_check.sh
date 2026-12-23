@@ -40,6 +40,8 @@ SANITIZE=${SANITIZE:-}
 # to compile; then the cpu column is not comparable with Go's.
 if [ -n "${BENCH:-}" ]; then GOC_O=${STDLIB_O:-2}; else GOC_O=${STDLIB_O:-${CHECK_O:-0}}; fi
 STDLIB_GO=${STDLIB_GO:-1}
+# Packages whose tests take minutes at -O0 (thousands of signatures): -O2.
+SLOW_AT_O0=" crypto/x509 "
 # Packages whose `// Output:` is what Go prints on arm64 only. goc's
 # std/math follows Go's arm64 code (the FMAs its compiler fuses there, and
 # exp_arm64.s: std/math/arch.goc), goc never fuses on its own (Spec4.1.5)
@@ -107,7 +109,7 @@ usage() {
 
 # go_side PKG: whether the Go side of PKG runs here.
 go_side() {
-  [ "$STDLIB_GO" = 1 ] || return 1
+  [ "$STDLIB_GO" = 1 ] && [ -f "std/$1/example_test.go" ] || return 1
   case "$GO_ARM64_ONLY" in *" $1 "*) return 1 ;; esac
 }
 
@@ -117,9 +119,10 @@ build_one() {
     (cd std && go test -c -o "$out/$key.go.test" "./$pkg") >"$out/$key.go.build" 2>&1 ||
       echo fail >"$out/$key.go.buildfail"
   fi
-  local san=()
+  local san=() o=$GOC_O
+  case "$SLOW_AT_O0" in *" $pkg "*) [ "$o" != 0 ] || o=2 ;; esac
   [ -n "$SANITIZE" ] && san=(-sanitize="$SANITIZE")
-  "$GOC" test -O "$GOC_O" "${san[@]}" -o "$out/$key.goc.test" -run '^$' "std/$pkg" >"$out/$key.goc.build" 2>&1 ||
+  "$GOC" test -O "$o" "${san[@]}" -o "$out/$key.goc.test" -run '^$' "std/$pkg" >"$out/$key.goc.build" 2>&1 ||
     echo fail >"$out/$key.goc.buildfail"
 }
 export -f build_one go_side
@@ -132,6 +135,19 @@ run_one() {
   [ -e "$out/$key.go.buildfail" ] || [ -e "$out/$key.goc.buildfail" ] && return 0
   (cd "std/$pkg" && guarded "$out/$key.goc.time" "$out/$key.goc.test" -test.count=1 >"$out/$key.goc.out" 2>&1 </dev/null)
   echo $? >"$out/$key.goc.rc"
+  # The package's own tests, when it has external ones (the examples) too:
+  # goc test -o builds them beside those, with -internal.
+  if [ -x "$out/$key.goc.test-internal" ]; then
+    (cd "std/$pkg" && guarded "$out/$key.goci.time" "$out/$key.goc.test-internal" -test.count=1 >"$out/$key.goci.out" 2>&1 </dev/null)
+    local irc=$?
+    if [ $irc -ne 0 ]; then
+      echo $irc >"$out/$key.goc.rc"
+      echo "the package's own tests: exit $irc" >>"$out/$key.goc.out"
+      cat "$out/$key.goci.time.guard" >>"$out/$key.goc.time.guard" 2>/dev/null
+      [ -s "$out/$key.goc.time.guard" ] || rm -f "$out/$key.goc.time.guard"
+    fi
+    grep -v '^PASS$' "$out/$key.goci.out" >>"$out/$key.goc.out"
+  fi
   if go_side "$pkg"; then
     (cd "std/$pkg" && guarded "$out/$key.go.time" "$out/$key.go.test" -test.count=1 >"$out/$key.go.out" 2>&1 </dev/null)
     echo $? >"$out/$key.go.rc"
@@ -140,26 +156,29 @@ run_one() {
   fi
 }
 export -f run_one guarded guard_rss
-export out GOC SANITIZE STDLIB_GO GO_ARM64_ONLY TIMEFLAG GUARD_SECS GUARD_MB GOC_O
+export SLOW_AT_O0 out GOC SANITIZE STDLIB_GO GO_ARM64_ONLY TIMEFLAG GUARD_SECS GUARD_MB GOC_O
 
+# Every package with tests; those without an example_test.go (goc's own, and
+# internal ones) have no Go side.
 pkgs=()
 while IFS= read -r f; do
   pkg=${f#std/}
-  pkg=${pkg%/example_test.go}
   if [ -n "${STDLIB_PKGS:-}" ]; then
     case " $STDLIB_PKGS " in *" $pkg "*) pkgs+=("$pkg") ;; esac
   else
     case "$pkg" in *"$filter"*) pkgs+=("$pkg") ;; esac
   fi
 # A `goc test` running meanwhile copies packages into .goc-test-* dirs.
-done < <(find std -name '.goc-test-*' -prune -o -name example_test.go -print | sort)
+done < <(find std -name '.goc-test-*' -prune -o -name '*_test.goc' -print | sed 's|/[^/]*$||' | sort -u)
 [ ${#pkgs[@]} -eq 0 ] && { echo "no packages match '$filter'"; exit 1; }
 printf '%s\0' "${pkgs[@]}" | xargs -0 -n 1 -P "$JOBS" bash -c 'build_one "$1"' _
 printf '%s\0' "${pkgs[@]}" | xargs -0 -n 1 -P "$JOBS" bash -c 'run_one "$1"' _
 
 status=0
 # The .go and .goc files must expect the same output.
-if ! python3 -I scripts/example_output.py --compare "${pkgs[@]}"; then
+withgo=()
+for pkg in "${pkgs[@]}"; do [ -f "std/$pkg/example_test.go" ] && withgo+=("$pkg"); done
+if [ ${#withgo[@]} -gt 0 ] && ! python3 -I scripts/example_output.py --compare "${withgo[@]}"; then
   echo "example_test.go and example_test.goc disagree (above)"; status=1
 fi
 
@@ -191,7 +210,7 @@ for pkg in "${pkgs[@]}"; do
   fi
   printf '%-22s %-6s %9s %9s %7s %7s\n' "$pkg" "$result" "$gcpu" "$ocpu" "$grss" "$orss"
   if [ "$STDLIB_GO" = 1 ] && ! go_side "$pkg"; then
-    echo "  (goc side only: its Output is Go's on arm64, see GO_ARM64_ONLY)"
+    [ ! -f "std/$pkg/example_test.go" ] || echo "  (goc side only: its Output is Go's on arm64, see GO_ARM64_ONLY)"
   fi
   if [ "$result" != ok ]; then
     status=1

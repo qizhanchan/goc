@@ -313,7 +313,8 @@ Linux:   clang seed.ll + libgoc_rt.a + bridge  ->  seed compiler
          seed compiler -> stage 1 -> stage 2 -> stage 3   (stage 2 == stage 3)
 ```
 
-`scripts/linux/selfhost.sh` still runs this, in an amd64 Ubuntu container.
+`scripts/linux/test.sh` still does this in an Ubuntu container, from the seed
+in `bootstrap/`.
 That was the first time goc bootstrapped on a platform where stage 0 had
 never run. A seed that is the compiler's own IR turned out to be enough.
 

@@ -1130,7 +1130,7 @@ if [ -f runtime/cabi/libgoc_rt_asan.a ]; then
      grep -q "AddressSanitizer: heap-use-after-free" "$out/uaf_asan.out"; then
     echo "goc test -sanitize=address: ok"
   else
-    echo "goc test -sanitize=address: FAILED"; tail -5 "$out/uaf_plain.out" "$out/uaf_asan.out"; status=1
+    echo "goc test -sanitize=address: FAILED"; cat "$out/uaf_plain.out" "$out/uaf_asan.out" | tail -10; status=1
   fi
 else
   echo "goc test -sanitize=address: skipped (no runtime/cabi/libgoc_rt_asan.a)"

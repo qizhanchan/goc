@@ -134,7 +134,7 @@ scripts/spec_check.sh         # 按规范条款编号的一致性测试（goc_ch
 scripts/stdlib_check.sh       # std 各包 Example 的输出、CPU 和 RSS 与 Go 对比
 scripts/sanitize.sh           # demo、sqlite 和编译器自身在 ASan/UBSan/TSan 下跑
 scripts/wasm_std_check.sh     # std 各包的测试在 wasm32-wasip1 上跑一遍
-scripts/linux/selfhost.sh     # 在 podman 的 amd64 Linux 容器里自举并跑回归
+scripts/linux/test.sh         # 在 podman 或 docker 的 Linux 容器里构建并跑以上检查（不需要装别的）
 ```
 
 `tests/lang/x.goc` 的输出要和 `x.out` 一致；`fail_x.goc` 里每个标了 `// ERROR` 的行报一个错。

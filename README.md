@@ -134,7 +134,7 @@ scripts/spec_check.sh         # Spec-indexed conformance tests (fast subset of g
 scripts/stdlib_check.sh       # Compare std package Example output, CPU, and RSS against Go
 scripts/sanitize.sh           # Run demos, sqlite, and the compiler itself under ASan/UBSan/TSan
 scripts/wasm_std_check.sh     # Run std package tests on wasm32-wasip1
-scripts/linux/selfhost.sh     # Self-host and run regressions in an amd64 Linux podman container
+scripts/linux/test.sh         # Build and run all of these on Linux, in a podman or docker container (needs nothing else)
 ```
 
 `tests/lang/x.goc` must match `x.out`; `fail_x.goc` must report one error per line marked `// ERROR`.

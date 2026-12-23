@@ -57,6 +57,9 @@
 	GOC_SYM(f):
 #define GOC_END(f) end_function
 #else
+/* ELF: a file symbol. Without one GNU ld names the object by its path, which
+ * is the build cache's or a temporary one: builds would differ. */
+.file "goc_asm"
 /* ELF: the stack is not executable (without this note, ld warns and makes
  * it so). Assembled once, where the .S file includes this header. */
 #if defined(__ELF__)

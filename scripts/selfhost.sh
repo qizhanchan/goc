@@ -34,8 +34,8 @@ GUARD_SECS=${GUARD_SECS:-600}
 GUARD_MB=${GUARD_MB:-4096}
 . scripts/guard.sh
 
-# GOC_SEED names a ready seed compiler (scripts/linux/selfhost.sh builds one
-# from the IR that bin/goc emits; scripts/build_seed.sh from bootstrap/).
+# GOC_SEED names a ready seed compiler (scripts/build_seed.sh builds one
+# from bootstrap/).
 seed=${GOC_SEED:-}
 # GOC_SKIP_CABI=1: the runtime and bridges are built already (CI builds
 # them, and the seed, in the step before).

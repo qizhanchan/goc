@@ -16,7 +16,7 @@ previous stage of the compiler, Go, C/C++, or a sanitizer.
 | Memory safety of the implementation | AddressSanitizer, UBSan, ThreadSanitizer | `scripts/sanitize.sh`, `scripts/rt_stress.sh` |
 | The checks themselves | A build that must fail | `scripts/sanitize_selftest.sh` |
 | `fmt` and `vet` | `gofmt` and `go vet` on Go's source tree | `scripts/fmt_check.sh`, `scripts/vet_check.sh` |
-| Other targets | wasmtime; amd64 Linux under emulation | `scripts/wasm_std_check.sh`, `scripts/linux/selfhost.sh` |
+| Other targets | wasmtime; Linux (arm64, x86-64) in a container | `scripts/wasm_std_check.sh`, `scripts/linux/test.sh` |
 | Performance | Go and C/C++ versions of the same benchmarks | `scripts/bench_compare.py`, `bench/`, `scripts/quantify.sh` |
 
 ## 2. Self-host
