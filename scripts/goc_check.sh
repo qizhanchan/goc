@@ -1113,6 +1113,19 @@ if guarded "$GOC" test -O "$O" -v -count 2 tests/goc/testmode2 >"$out/testmode2.
 else
   echo "goc test (parsed test functions, -count): FAILED"; head -20 "$out/testmode2.out"; status=1
 fi
+# -run and -bench split their pattern at `/` for subtests (HC8), and a
+# pattern that names no test says so.
+if guarded "$GOC" test -O "$O" -v -run 'TestA/one/x|TestB/one' tests/goc/testsub >"$out/testsub.out" 2>&1 &&
+   [ "$(sed -n 's/^=== RUN *//p' "$out/testsub.out" | tr '\n' ' ')" = "TestA TestA/one TestA/one/x TestB TestB/one " ] &&
+   guarded "$GOC" test -O "$O" -isolate -run '/one' tests/goc/testsub >"$out/testsub2.out" 2>&1 &&
+   guarded "$GOC" test -O "$O" -run 'TestA/none' tests/goc/testsub >"$out/testsub3.out" 2>&1 &&
+   grep -q "no tests to run" "$out/testsub3.out" &&
+   guarded "$GOC" bench -O "$O" -benchtime=5x -bench 'S/q' tests/goc/testsub >"$out/testsub4.out" 2>&1 &&
+   [ "$(grep -c '^BenchmarkS/' "$out/testsub4.out")" = 1 ]; then
+  echo "goc test (-run and -bench with subtests): ok"
+else
+  echo "goc test (-run and -bench with subtests): FAILED"; head -20 "$out"/testsub*.out; status=1
+fi
 if guarded "$GOC" test -O "$O" -v tests/goc/testmixed >"$out/testmixed.out" 2>&1 &&
    grep -q '^--- PASS: TestTwo' "$out/testmixed.out" &&
    grep -q '^--- PASS: TestOutside' "$out/testmixed.out"; then
