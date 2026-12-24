@@ -333,3 +333,11 @@ async func handle(rt *const exec.Rt, …) error {
 5. **遇到像编译器 bug 的情况**（同一个写法在这里能编过、换个位置就报很远处的类型不匹配；或者报错明显不对），
    先缩成十几行的最小复现。goc 的回归测试就是这种形式：`tests/goc/` 放单文件程序和期望输出，
    `tests/modules/` 放多包用例。
+
+---
+
+## 5. Go 生态 ↔ goc `std` 选型
+
+Go 社区常用库（`yaml`、`toml`、`config`、`router`、`client`、`websocket`、`jsonrpc2`、`jwt`、`validator`、`cli`、`postgres`、`sqlx`、`orm`、`cron`、`fsnotify`、`metrics`、`lz4`/`zstd`/`snappy` 等）与 goc `std` 的对照一览表、四类迁移套路和实测性能基准已拆出至独立文档：
+
+→ [Go 生态 ↔ goc `std` 一览表与迁移方案](ecosystem.zh.md)

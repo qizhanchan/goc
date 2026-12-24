@@ -362,3 +362,13 @@ The process that worked for q-search.
    away somewhere else, or a diagnostic that is plainly wrong), cut it down to a dozen-line reproduction first.
    goc's regression tests take that shape: single-file programs with expected output in `tests/goc/`,
    multi-package cases in `tests/modules/`.
+
+---
+
+## 5. Go Ecosystem ↔ goc `std` Mapping
+
+For the domain-by-domain mapping from popular Go ecosystem libraries (`yaml`, `toml`, `config`, `router`,
+`client`, `websocket`, `jsonrpc2`, `jwt`, `validator`, `cli`, `postgres`, `sqlx`, `orm`, `cron`, `fsnotify`,
+`metrics`, `lz4`/`zstd`/`snappy`, etc.) to goc `std`, recurring migration patterns, and benchmark snapshots:
+
+→ [Go Ecosystem ↔ goc `std` Matrix & Migration Solutions](ecosystem.md)

@@ -87,3 +87,4 @@ goc 对 Go 标准库目标范围内 140 个包的 API 实现与测试覆盖率�
 - [01-ownership-and-patterns.md](01-ownership-and-patterns.zh.md) — 所有权、内部可变、函数值、动态接口、无零值出错路径与静态表等标准库核心工程模式。
 - [02-concurrency-and-async.md](02-concurrency-and-async.zh.md) — OS 线程、`queue`/`sync`/`time`/`context`、`Stopper` 跨线程停止模式、每核事件循环与 `std/exec`、异步 `net/http` 与泛型 `database/sql` 架构设计。
 - [03-spec-feedback.md](03-spec-feedback.zh.md) — 标准库实践中暴露出的规则痛点、裸指针绕路清单与向 `docs/spec/` 及编译器反馈的演进议题。
+- [04-ecosystem-plan.md](04-ecosystem-plan.zh.md) — 面向 Go 社区事实标准库的扩展计划、`goc-leap/open-pkg` 迁入评估、`log/slog` 差异盘点与分阶段路线图。

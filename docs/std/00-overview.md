@@ -87,3 +87,4 @@ goc's API implementation and test coverage across the 140 target Go standard lib
 - [01-ownership-and-patterns.md](01-ownership-and-patterns.md) — Core standard library engineering patterns: ownership, interior mutability, function values, dynamic interfaces, zero-valueless error paths, and static tables.
 - [02-concurrency-and-async.md](02-concurrency-and-async.md) — Architectural design of OS threads, `queue`/`sync`/`time`/`context`, the `Stopper` cross-thread cancellation pattern, per-core event loops and `std/exec`, async `net/http`, and generic `database/sql`.
 - [03-spec-feedback.md](03-spec-feedback.md) — Rule friction, raw-pointer workarounds, and evolution topics fed back to `docs/spec/` and the compiler from standard library practice.
+- [04-ecosystem-plan.md](04-ecosystem-plan.md) — Ecosystem expansion plan covering Go de facto standard libraries, `goc-leap/open-pkg` migration assessment, `log/slog` gap audit, and phased roadmap.
