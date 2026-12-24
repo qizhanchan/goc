@@ -1,0 +1,173 @@
+//goc:build !wasm
+
+package jsonrpc2_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/jsonrpc2"
+	"queue"
+	"strings"
+	"testing"
+	"thread"
+	"time"
+)
+
+func TestHandlerInvalidJSONResult(t *testing.T) {
+	ca, cb := peerPair()
+	defer ca.Close()
+	defer cb.Close()
+	for _, raw := range []const string{"{bad", "1 2"} {
+		cb.Handle("f", move func(ctx context.Context, req *const jsonrpc2.Request) (json.Raw, error) {
+			return json.Raw(raw), nil
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err := ca.CallRaw(ctx, "f", nil)
+		cancel()
+		if e := errors.As[jsonrpc2.Error](err); e == nil || e.Code != jsonrpc2.CodeInternalError {
+			t.Errorf("result %q: err = %v, want an internal error", raw, err)
+		}
+	}
+}
+
+func TestBatchInvalidJSONResult(t *testing.T) {
+	// One bad result must not lose the other responses of its batch.
+	m := newMockTransport()
+	c := jsonrpc2.NewConn(Box(m))
+	defer c.Close()
+	c.Handle("bad", func(ctx context.Context, req *const jsonrpc2.Request) (json.Raw, error) { return json.Raw("{"), nil })
+	c.Handle("ok", func(ctx context.Context, req *const jsonrpc2.Request) (json.Raw, error) { return json.Raw("1"), nil })
+	c.Start()
+	m.feed(`[{"jsonrpc":"2.0","id":1,"method":"bad"},{"jsonrpc":"2.0","id":2,"method":"ok"}]`)
+	msgs, err := jsonrpc2.DecodeBatch(m.expectOut(t)[:])
+	if err != nil || len(msgs) != 2 {
+		t.Errorf("batch reply: %d messages, %v", len(msgs), err)
+	}
+}
+
+func TestLineStreamRawNewline(t *testing.T) {
+	// Raw JSON may be indented; a line stream needs it on one line.
+	w := newCaptureWriter()
+	ls := jsonrpc2.NewLineStream(Box(memReader{}), Box(w))
+	c := jsonrpc2.NewConn(Box(ls))
+	if err := c.NotifyRaw("m", json.Raw("{\n  \"a\": 1\r\n}")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ls.WriteMessage([]const byte("{\n\"b\":\r\n2}")); err != nil {
+		t.Fatal(err)
+	}
+	out := w.String()
+	if n := strings.Count(out, "\n"); n != 2 {
+		t.Errorf("2 messages on %d lines: %q", n, out)
+	}
+}
+
+func TestHugeContentLength(t *testing.T) {
+	r := memReader{data: Vec[byte]("Content-Length: 4611686018427387904\r\n\r\n{}")}
+	hs := jsonrpc2.NewHeaderStream(Box(move r), Box(newCaptureWriter()))
+	if _, err := hs.ReadMessage(); err != io.ErrUnexpectedEOF {
+		t.Errorf("err = %v, want unexpected EOF", err)
+	}
+}
+
+func TestLongLineIsLinear(t *testing.T) {
+	const size = 32 << 20
+	data := make(Vec[byte], size)
+	for i := 0; i < size; i++ {
+		data[i] = 'a'
+	}
+	data[size-1] = '\n'
+	ls := jsonrpc2.NewLineStream(Box(memReader{data: move data}), Box(newCaptureWriter()))
+	start := time.Now()
+	line, err := ls.ReadMessage()
+	if err != nil || len(line) != size-1 {
+		t.Fatalf("line of %d bytes, %v", len(line), err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("reading a %d MiB line took %v", size>>20, d)
+	}
+}
+
+// failWriter fails its first write half way and accepts the rest.
+type failWriter struct {
+	n   int
+	got queue.Queue[int]
+}
+
+func (w *failWriter) Write(p []const byte) (int, error) {
+	w.n++
+	if w.n == 1 {
+		return len(p) / 2, io.ErrShortWrite
+	}
+	_ = w.got.TrySend(len(p))
+	return len(p), nil
+}
+
+func TestWriteErrorIsSticky(t *testing.T) {
+	got := queue.New[int](4)
+	hs := jsonrpc2.NewHeaderStream(Box(memReader{}), Box(failWriter{got: got}))
+	if err := hs.WriteMessage([]const byte("{}")); err == nil {
+		t.Fatalf("failed write reported no error")
+	}
+	if err := hs.WriteMessage([]const byte("{}")); err == nil {
+		t.Errorf("write after a partial message succeeded")
+	}
+	if got.TryRecv() != nil {
+		t.Errorf("a message was sent into the middle of another")
+	}
+}
+
+func TestSameMethodReentry(t *testing.T) {
+	// a.f(2) calls b.f(1) calls a.f(0), while the first a.f still runs.
+	ca, cb := peerPair()
+	defer ca.Close()
+	defer cb.Close()
+	cac, cbc := ca, cb
+	ca.HandleTyped("f", move func(ctx context.Context, n *const int) (int, error) {
+		if *n == 0 {
+			return 1, nil
+		}
+		m := *n - 1
+		return cac.Call[int, int](ctx, "f", &m)
+	})
+	cb.HandleTyped("f", move func(ctx context.Context, n *const int) (int, error) {
+		m := *n - 1
+		return cbc.Call[int, int](ctx, "f", &m)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	three := 3
+	r, err := ca.Call[int, int](ctx, "f", &three)
+	if err != nil || r != 1 {
+		t.Errorf("nested call = %d, %v", r, err)
+	}
+}
+
+// parkedReader never returns, like an idle standard input.
+type parkedReader struct {
+	q queue.Queue[bool]
+}
+
+func (r *parkedReader) Read(p []byte) (int, error) {
+	_ = r.q.Recv()
+	return 0, io.EOF
+}
+
+func TestCloseWithParkedReader(t *testing.T) {
+	q := queue.New[bool](1)
+	c := jsonrpc2.NewConn(Box(jsonrpc2.NewLineStream(Box(parkedReader{q: q}), Box(newCaptureWriter()))))
+	c.Start()
+	time.Sleep(20 * time.Millisecond)
+	done := queue.New[bool](1)
+	cc := c
+	thread.Go(Box(move func() {
+		_ = cc.Close()
+		done.Send(true)
+	}))
+	if _, ok := done.RecvTimeout(3 * time.Second); !ok {
+		t.Errorf("Close waits for a read that nothing can end")
+	}
+	q.Close()
+}

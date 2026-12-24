@@ -1,0 +1,499 @@
+// Package fsnotify provides a cross-platform interface for file system
+// notifications.
+//
+// Ported from github.com/fsnotify/fsnotify v1.10.1 (BSD license); see
+// LICENSE in this directory. The macOS backend uses kqueue (EVFILT_VNODE)
+// and the Linux backend uses inotify. On other targets, including
+// WebAssembly, NewWatcher returns ErrUnsupported.
+//
+// goc has no channels (docs/spec 26), so a Watcher delivers events through
+// blocking queues instead of Go's Events and Errors channels:
+//
+//   - NextEvent blocks until an event arrives and returns (Event, true), or
+//     returns (Event{}, false) once the Watcher is closed and drained.
+//   - NextEventTimeout waits at most d and returns (?Event, error): an event
+//     and nil, nil and ErrTimeout at the time limit, or nil and ErrClosed
+//     after Close.
+//   - ErrQueue returns the error queue handle for callers that want to wait
+//     on errors with queue.Queue.RecvTimeout; LastError drains whatever
+//     errors are queued and returns the most recent one (or nil).
+//
+// A Watcher is a copyable handle: copies share the same watches and queues,
+// so one thread can wait in NextEvent while another calls Close. Close wakes
+// the background thread, waits for it to finish, closes the kernel fds and
+// then closes the queues, so a waiting NextEvent returns false. Call Close
+// when done (dropping the last handle also calls it).
+package fsnotify
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"queue"
+	"sync"
+	"time"
+)
+
+// Op describes a set of file operations.
+type Op uint32
+
+// The operations fsnotify can trigger; check them with Op.Has or Event.Has.
+const (
+	// A new pathname was created.
+	Create Op = 1 << iota
+
+	// The pathname was written to. On kqueue a Write on a directory means
+	// its contents changed; see the package and platform notes.
+	Write
+
+	// The path was removed; any watch on it is removed too.
+	Remove
+
+	// The path was renamed to something else; any watch on it is removed.
+	Rename
+
+	// File attributes were changed (chmod, truncate, and on Linux an unlink
+	// may report Chmod before Remove).
+	Chmod
+)
+
+// Has reports whether o includes the operation h.
+func (o Op) Has(h Op) bool { return o&h != 0 }
+
+// String returns a comma-free "|"-separated list of the operations in o,
+// as in fsnotify: "CREATE|WRITE", or "[no events]" for zero.
+func (o Op) String() string {
+	s := ""
+	if o.Has(Create) {
+		s += "|CREATE"
+	}
+	if o.Has(Remove) {
+		s += "|REMOVE"
+	}
+	if o.Has(Write) {
+		s += "|WRITE"
+	}
+	if o.Has(Rename) {
+		s += "|RENAME"
+	}
+	if o.Has(Chmod) {
+		s += "|CHMOD"
+	}
+	if s == "" {
+		return "[no events]"
+	}
+	return s[1:]
+}
+
+// Event represents a file system notification.
+type Event struct {
+	// Name is the path of the file or directory, as it was given to Add
+	// (cleaned) or built from a watched directory plus the entry name.
+	Name string
+
+	// Op is the bitmask of operations that triggered the event.
+	Op Op
+}
+
+// Has reports whether the event has the given operation.
+func (e Event) Has(op Op) bool { return e.Op.Has(op) }
+
+// String returns a string representation of the event with its path.
+func (e Event) String() string {
+	return fmt.Sprintf("%-13s %q", e.Op.String(), e.Name)
+}
+
+var (
+	// ErrNonExistentWatch is returned by Remove for a path that was not added.
+	ErrNonExistentWatch = errors.New("fsnotify: can't remove non-existent watch")
+
+	// ErrClosed is returned by operations on a closed Watcher or by
+	// NextEventTimeout once the Watcher is closed.
+	ErrClosed = errors.New("fsnotify: watcher already closed")
+
+	// ErrEventOverflow is queued on the error queue when an internal queue
+	// was full and an event had to be dropped (inotify's IN_Q_OVERFLOW is
+	// reported the same way).
+	ErrEventOverflow = errors.New("fsnotify: queue or buffer overflow")
+
+	// ErrUnsupported is returned by NewWatcher on platforms without a
+	// filesystem notification backend (including WebAssembly).
+	ErrUnsupported = errors.New("fsnotify: not supported on this platform")
+
+	// ErrTimeout is returned by NextEventTimeout when d passes with no event.
+	ErrTimeout = errors.New("fsnotify: timeout")
+)
+
+// A Watcher watches a set of paths and delivers events in order.
+// Copies of a Watcher are handles to the same watcher and may be used from
+// other threads.
+type Watcher struct {
+	core sync.Ref[watcherCore]
+}
+
+// watch is one watched path: kqueue watches it through an open fd, inotify
+// through a watch descriptor; wd is that descriptor.
+type watch struct {
+	wd       int32
+	name     string
+	isDir    bool
+	byUser   bool
+	dirFlags uint32 // kqueue: fflags currently registered for a directory
+	id       uint   // kqueue: tells events of an earlier use of the fd apart
+}
+
+// watchState is the mutable state shared by the Watcher's methods and its
+// background thread, protected by watcherCore.st.
+type watchState struct {
+	closed  bool
+	started bool
+
+	// Platform descriptors. Darwin uses kq + wakeR/wakeW and one open fd
+	// per watch; Linux uses ifd + wakeR/wakeW and inotify watch descriptors.
+	kq    int32
+	ifd   int32
+	wakeR int32
+	wakeW int32
+
+	watches map[int32]watch
+	paths   map[string]int32
+	seen    map[string]bool // kqueue: paths already known to exist
+
+	// kqueue: the seen paths that have no watch of their own (pipes,
+	// sockets, unreadable files), so nothing tells when they go.
+	unwatched map[string]bool
+	lastID    uint
+}
+
+// coreHandles are the copyable handles shared by the Watcher methods, the
+// last-handle destructor and the background thread. Keeping them separate
+// from Watcher's sync.Ref lets the last Watcher handle drop and close the
+// watcher even while the worker still holds these handles.
+//
+// unsafe @assume: all mutable fields live behind the sync.Mutex or in the
+// thread-safe queues; Watcher never exposes a pointer into the core.
+unsafe @assume(Sendable, Shareable)
+type coreHandles struct {
+	st     sync.Mutex[watchState]
+	events queue.Queue[Event]
+	errs   queue.Queue[error]
+	ended  queue.Queue[bool] // closed when the background thread has exited
+}
+
+// watcherCore is behind a sync.Ref in Watcher so copies share it and the
+// last handle closes it.
+//
+// unsafe @assume: the handles are copyable and thread-safe; no pointer into
+// the core escapes.
+unsafe @assume(Sendable, Shareable)
+type watcherCore struct {
+	h coreHandles
+}
+
+drop (c *watcherCore) { _ = c.h.Close() }
+
+// makeCore builds a core with initialized maps and queues, plus a copy of
+// its handles for the backend/worker. The platform fields are filled in by
+// the backend before the thread starts.
+func makeCore() (watcherCore, coreHandles) {
+	st := watchState{
+		kq:      -1,
+		ifd:     -1,
+		wakeR:   -1,
+		wakeW:   -1,
+		watches: map[int32]watch{},
+		paths:   map[string]int32{},
+		seen:    map[string]bool{},
+
+		unwatched: map[string]bool{},
+	}
+	h := coreHandles{
+		st:     sync.NewMutex[watchState](move st),
+		events: queue.New[Event](4096),
+		errs:   queue.New[error](64),
+		ended:  queue.New[bool](1),
+	}
+	return watcherCore{h: h}, h
+}
+
+// NewWatcher creates a new Watcher. On unsupported targets it returns
+// ErrUnsupported.
+func NewWatcher() (Watcher, error) {
+	const if meta.OS == "darwin" {
+		return newWatcherDarwin()
+	} else {
+		const if meta.OS == "linux" {
+			return newWatcherLinux()
+		} else {
+			return _, ErrUnsupported
+		}
+	}
+}
+
+// Add starts monitoring the path for changes. The path must exist, and a
+// path can only be watched once (watching it again is a no-op). Watching a
+// directory is non-recursive: events for entries directly inside it are
+// reported, including entries created after Add.
+//
+// On macOS (kqueue) a watch on a directory opens every entry in it to watch
+// that entry's events too; new entries are picked up when the directory
+// changes. On Linux (inotify) the kernel delivers child events for a
+// watched directory directly.
+func (w *const Watcher) Add(name string) error {
+	h := w.core.Get().h
+	const if meta.OS == "darwin" {
+		return darwinAdd(h, name)
+	} else {
+		const if meta.OS == "linux" {
+			return linuxAdd(h, name)
+		} else {
+			return ErrUnsupported
+		}
+	}
+}
+
+// Remove stops monitoring the path. Removing a path that was not added
+// returns an error wrapping ErrNonExistentWatch. Removing a directory also
+// removes the internal kqueue watches on its entries (user-added watches on
+// those entries stay). Removing after Close returns nil.
+func (w *const Watcher) Remove(name string) error {
+	h := w.core.Get().h
+	const if meta.OS == "darwin" {
+		return darwinRemove(h, name)
+	} else {
+		const if meta.OS == "linux" {
+			return linuxRemove(h, name)
+		} else {
+			return ErrUnsupported
+		}
+	}
+}
+
+// WatchList returns the paths explicitly added with Add and not removed.
+// The order is unspecified. It returns an empty Vec after Close.
+func (w *const Watcher) WatchList() Vec[string] {
+	out := Vec[string]{}
+	h := w.core.Get().h
+	h.st.With(func(s *watchState) {
+		if s.closed {
+			return
+		}
+		for _, info := range s.watches {
+			if info.byUser {
+				out = append(out, info.name)
+			}
+		}
+	})
+	return out
+}
+
+// NextEvent blocks until an event is available. It returns (Event{}, false)
+// after Close once all events queued before Close have been delivered.
+// This replaces receiving from Go's Events channel.
+@blocking
+func (w *const Watcher) NextEvent() (Event, bool) {
+	ev := w.core.Get().h.events.Recv()
+	if ev == nil {
+		return Event{}, false
+	}
+	return ev, true
+}
+
+// NextEventTimeout waits at most d for an event. It returns (ev, nil) when
+// an event arrives, (nil, ErrTimeout) when d passes first, and (nil,
+// ErrClosed) after the Watcher has closed and drained. d <= 0 checks
+// without waiting.
+@blocking
+func (w *const Watcher) NextEventTimeout(d time.Duration) (?Event, error) {
+	ev, ok := w.core.Get().h.events.RecvTimeout(d)
+	if !ok {
+		return nil, ErrTimeout
+	}
+	if ev == nil {
+		return nil, ErrClosed
+	}
+	return ev, nil
+}
+
+// NextError blocks until an error is available. It returns (nil, false)
+// after Close once all queued errors have been delivered.
+@blocking
+func (w *const Watcher) NextError() (error, bool) {
+	err := w.core.Get().h.errs.Recv()
+	if err == nil {
+		return nil, false
+	}
+	return err, true
+}
+
+// LastError returns the most recent queued error without waiting, draining
+// the queue; it returns nil when no error is queued.
+func (w *const Watcher) LastError() error {
+	var last error
+	for {
+		err := w.core.Get().h.errs.TryRecv()
+		if err == nil {
+			return last
+		}
+		last = err
+	}
+}
+
+// ErrQueue returns the error queue handle. Reading from it (Recv,
+// RecvTimeout, TryRecv) waits for errors reported by the backend or by an
+// event overflow; Close closes and drains it like the event queue. It
+// replaces receiving from Go's Errors channel.
+func (w *const Watcher) ErrQueue() queue.Queue[error] {
+	return w.core.Get().h.errs
+}
+
+// Close stops the background thread, closes the kernel descriptors and
+// closes the event and error queues once the thread has stopped. A
+// NextEvent waiting on another thread then returns false. Close waits for
+// the thread and the descriptor cleanup to finish; closing twice is safe
+// and returns nil.
+@blocking
+func (w *const Watcher) Close() error {
+	return w.core.Get().h.Close()
+}
+
+// Close stops the worker and closes the queues; watcherCore's drop calls it
+// for the last Watcher handle.
+@blocking
+func (h *const coreHandles) Close() error {
+	started := false
+	first := false
+	h.st.With(func(s *watchState) {
+		started = s.started
+		if s.closed {
+			return
+		}
+		s.closed = true
+		first = true
+		if s.wakeW >= 0 {
+			fd := s.wakeW
+			s.wakeW = -1
+			closeWake(fd, s.wakeR >= 0)
+		}
+	})
+	if !started {
+		if first {
+			h.events.Close()
+			h.errs.Close()
+			h.ended.Close()
+		}
+		return nil
+	}
+	// The worker closes ended when it has stopped and cleaned up.
+	_ = h.ended.Recv()
+	if first {
+		h.events.Close()
+		h.errs.Close()
+		h.ended.Close()
+	}
+	return nil
+}
+
+// emit queues an event without blocking the background thread. If the
+// event queue is full the event is dropped and ErrEventOverflow reported.
+func (h *const coreHandles) emit(ev Event) {
+	if ev.Op == 0 {
+		return
+	}
+	if left := h.events.TrySend(ev); left != nil {
+		h.emitErr(ErrEventOverflow)
+	}
+}
+
+// emitErr queues an error without blocking. If the error queue is full the
+// new error is dropped.
+func (h *const coreHandles) emitErr(err error) {
+	if err == nil {
+		return
+	}
+	_ = h.errs.TrySend(err)
+}
+
+// ---- Small cross-platform helpers -------------------------------------------
+
+// cbytes returns s with a terminating NUL, for libc paths.
+func cbytes(s string) Vec[byte] {
+	b := make(Vec[byte], len(s)+1)
+	for i := 0; i < len(s); i++ {
+		b[i] = s[i]
+	}
+	return b
+}
+
+// cleanPath is filepath.Clean, applied before any path is stored or matched.
+func cleanPath(name string) string {
+	return filepath.Clean(name)
+}
+
+// joinPath appends an entry name to a cleaned directory path, as
+// filepath.Join does.
+func joinPath(dir string, name string) string {
+	if dir == "." {
+		return name
+	}
+	if len(dir) > 0 && dir[len(dir)-1] == '/' {
+		return dir + name
+	}
+	return dir + "/" + name
+}
+
+unsafe @extern("close")
+func c_close(fd int32) int32
+
+unsafe @extern("write")
+func c_write(fd int32, buf *const byte, n uint) int
+
+// fcntl is variadic in C; the runtime's fixed-arity entry calls it (30 3.1).
+@runtime("goc_sys_fcntl")
+func c_fcntl3(fd int32, cmd int32, arg int64) int32
+
+// newWakePipe makes the pipe that wakes the worker, not inherited by children.
+func newWakePipe(fds *[2]int32) error {
+	const if meta.OS == "darwin" || meta.OS == "linux" {
+		if c_pipe(fds) != 0 {
+			return sysErr("pipe", getErrno())
+		}
+		c_fcntl3(fds[0], 2, 1) // F_SETFD FD_CLOEXEC
+		c_fcntl3(fds[1], 2, 1)
+		return nil
+	} else {
+		return ErrUnsupported
+	}
+}
+
+// closeWake wakes the worker and closes the pipe's write end. It writes a
+// byte: closing alone does not wake the reader while a child process forked
+// at the wrong moment has the write end open too. A worker that has ended
+// already closed the read end (no reader), and a write would raise SIGPIPE.
+func closeWake(fd int32, reader bool) {
+	const if meta.OS == "darwin" || meta.OS == "linux" {
+		if reader {
+			b := byte(1)
+			_ = c_write(fd, &b, 1)
+		}
+		c_close(fd)
+	}
+}
+
+unsafe @extern("__error")
+unsafe func c_errnoLocation() unsafe.Ptr[int32]
+
+// getErrno reads the calling thread's errno.
+func getErrno() int {
+	const if meta.OS == "darwin" || meta.OS == "linux" {
+		return int(unsafe(c_errnoLocation().Load()))
+	} else {
+		return 0
+	}
+}
+
+// sysErr wraps an errno from a backend system call.
+func sysErr(op string, e int) error {
+	return fmt.Errorf("fsnotify: %s: errno %d", op, e)
+}

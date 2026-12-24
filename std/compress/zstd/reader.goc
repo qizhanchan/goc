@@ -1,0 +1,269 @@
+// Streaming Zstandard reader (an io.Reader).
+
+package zstd
+
+import "io"
+
+// Reader decompresses a stream of Zstandard frames (including concatenated
+// and skippable frames) from the io.Reader it was made with. It decodes one
+// block at a time and holds about twice the frame's window in memory. The
+// content checksum is verified at the end of each frame, after its data was
+// returned.
+type Reader struct {
+	dec      Decoder
+	r        ?*io.Reader
+	out      Vec[byte] // history, then unread output at outPos
+	outPos   int
+	in       Vec[byte] // frame header or block payload
+	inFrame  bool
+	hdr      frameHeaderInfo
+	produced uint64 // content of the current frame so far
+	room     uint64 // output still allowed for the stream
+	digest   xxh64Digest
+	done     bool
+	err      error
+}
+
+// NewReader returns a Reader decompressing from r. r may be nil if the
+// Reader is used only for DecodeAll.
+func NewReader(r ?*io.Reader, opts ...DOption) (Reader, error) from r {
+	dec, err := NewDecoder(opts...)
+	if err != nil {
+		return _, err
+	}
+	var z Reader
+	z.dec = move dec
+	z.r = r
+	z.room = z.dec.streamRoom()
+	return move z, nil
+}
+
+// DecodeAll is Decoder.DecodeAll. It must not be called while a stream is
+// being read.
+func (z *Reader) DecodeAll(src []const byte, move dst Vec[byte]) (Vec[byte], error) {
+	return z.dec.DecodeAll(src, move dst)
+}
+
+// Reset makes z read a new stream from r.
+func (z *Reader) Reset(move r ?*io.Reader) error {
+	z.r = r
+	z.out.Clear()
+	z.outPos = 0
+	z.in.Clear()
+	z.inFrame = false
+	z.room = z.dec.streamRoom()
+	z.done = false
+	z.err = nil
+	return nil
+}
+
+// Close is provided for io.Closer compatibility; it does not close the
+// underlying reader.
+func (z *Reader) Close() {}
+
+func readFullFrame(r *io.Reader, p []byte) error {
+	_, err := io.ReadFull(r, p)
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		return ErrUnexpectedEOF
+	}
+	return err
+}
+
+// readMore appends n bytes from r to in.
+func readMore(r *io.Reader, in *Vec[byte], n int) error {
+	old := len(*in)
+	growTo(in, old+n)
+	return readFullFrame(r, (*in)[old:old+n])
+}
+
+// startFrame reads the next frame header, skipping skippable frames. It
+// returns io.EOF when the stream ends before one.
+func (z *Reader) startFrame() error {
+	r := z.r
+	if r == nil {
+		return ErrNoDestination
+	}
+	for {
+		z.in.Clear()
+		growTo(&z.in, 4)
+		if _, err := io.ReadFull(r, z.in[:4]); err != nil {
+			if err == io.ErrUnexpectedEOF {
+				return ErrUnexpectedEOF
+			}
+			return err
+		}
+		magic := loadLe32(z.in[:], 0)
+		if magic >= skippableMagicLo && magic <= skippableMagicHi {
+			if err := readMore(r, &z.in, 4); err != nil {
+				return err
+			}
+			skip := uint64(loadLe32(z.in[:], 4))
+			var tmp [4096]byte
+			for skip > 0 {
+				k := int(min(skip, uint64(len(tmp))))
+				if err := readFullFrame(r, tmp[:k]); err != nil {
+					return err
+				}
+				skip -= uint64(k)
+			}
+			continue
+		}
+		if magic != frameMagic {
+			return ErrMagicMismatch
+		}
+		if err := readMore(r, &z.in, 1); err != nil {
+			return err
+		}
+		fhd := z.in[4]
+		single := fhd&(1<<5) != 0
+		n := 0
+		if !single {
+			n = 1 // window descriptor
+		}
+		if fhd&3 != 0 {
+			n += 1 << uint(fhd&3-1) // dictionary ID
+		}
+		if fhd>>6 != 0 {
+			n += 1 << uint(fhd>>6) // content size
+		} else if single {
+			n++
+		}
+		if err := readMore(r, &z.in, n); err != nil {
+			return err
+		}
+		h, _ := parseFrameHeader(z.in[:], 4)
+		if h.err != nil {
+			return h.err
+		}
+		if err := z.dec.startFrame(&h, z.room); err != nil {
+			return err
+		}
+		z.hdr = move h
+		z.out.Clear()
+		z.outPos = 0
+		z.produced = 0
+		z.digest.reset()
+		z.inFrame = true
+		return nil
+	}
+}
+
+// loadBlock decodes the next block into z.out, whose data has all been read.
+func (z *Reader) loadBlock() error {
+	if !z.inFrame {
+		if err := z.startFrame(); err != nil {
+			return err
+		}
+	}
+	r := z.r
+	if r == nil {
+		return ErrNoDestination
+	}
+	z.in.Clear()
+	if err := readMore(r, &z.in, 3); err != nil {
+		return err
+	}
+	bi, err := parseBlockHeader(z.in[:3], z.hdr.blockMax)
+	if err != nil {
+		return err
+	}
+	z.in.Clear()
+	if err := readMore(r, &z.in, bi.payload); err != nil {
+		return err
+	}
+	// Drop history beyond the window once there is as much of it again.
+	keep := int(z.hdr.windowSize)
+	if len(z.out) >= 2*keep+maxBlockSize {
+		drop := len(z.out) - keep
+		copy(z.out[:keep], z.out[drop:])
+		z.out.Truncate(keep)
+	}
+	start := len(z.out)
+	z.outPos = start
+	if err := z.dec.decodeBlock(bi, z.in[:bi.payload], &z.out, 0, z.hdr.windowSize, z.room); err != nil {
+		return err
+	}
+	n := uint64(len(z.out) - start)
+	z.room -= n
+	z.produced += n
+	if z.hdr.hasFCS && (z.produced > z.hdr.frameContent || bi.last && z.produced != z.hdr.frameContent) {
+		z.outPos = len(z.out)
+		return ErrCorrupt
+	}
+	if z.hdr.checksum {
+		z.digest.write(z.out[start:])
+	}
+	if bi.last {
+		z.inFrame = false
+		if z.hdr.checksum {
+			z.in.Clear()
+			if err := readMore(r, &z.in, 4); err != nil {
+				return err
+			}
+			if uint32(z.digest.sum64()&0xffffffff) != loadLe32(z.in[:], 0) {
+				return ErrChecksumMismatch
+			}
+		}
+	}
+	return nil
+}
+
+// streamRoom is the output limit of one stream.
+func (d *const Decoder) streamRoom() uint64 {
+	if d.o.maxMemory == maxMemoryDefault {
+		return ^uint64(0)
+	}
+	return d.o.maxMemory
+}
+
+// Read decompresses into p. It returns io.EOF at the end of the stream, and
+// as soon as it has data does not wait for more input.
+func (z *Reader) Read(p []byte) (int, error) {
+	if len(p) == 0 && z.err == nil {
+		return 0, nil
+	}
+	if z.r == nil {
+		return 0, ErrNoDestination
+	}
+	for z.outPos == len(z.out) {
+		if z.err != nil {
+			return 0, z.err
+		}
+		if z.done {
+			return 0, io.EOF
+		}
+		if err := z.loadBlock(); err == io.EOF {
+			z.done = true
+		} else if err != nil {
+			z.err = err
+		}
+	}
+	n := copy(p, z.out[z.outPos:])
+	z.outPos += n
+	return n, nil
+}
+
+// WriteTo writes the whole decompressed stream to w.
+func (z *Reader) WriteTo(w *io.Writer) (int64, error) {
+	buf := make(Vec[byte], 32<<10)
+	total := int64(0)
+	for {
+		n, err := z.Read(buf[:])
+		if n > 0 {
+			m, werr := w.Write(buf[:n])
+			total += int64(m)
+			if werr != nil {
+				return total, werr
+			}
+			if m != n {
+				return total, io.ErrShortWrite
+			}
+		}
+		if err == io.EOF {
+			return total, nil
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+}

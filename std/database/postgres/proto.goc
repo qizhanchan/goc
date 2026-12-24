@@ -1,0 +1,816 @@
+// PostgreSQL v3 wire protocol helpers and type encoding/decoding.
+//
+// Portions of the wire protocol layout and authentication flows are based on
+// jackc/pgx (MIT license; see LICENSE.pgx).
+
+package postgres
+
+import (
+	"database/sql/driver"
+	"encoding/hex"
+	"errors"
+	"math"
+	"strconv"
+	"time"
+)
+
+// ProtocolVersion30 is PostgreSQL protocol version 3.0 (196608).
+const ProtocolVersion30 uint32 = 196608
+
+const sslRequestCode uint32 = 80877103
+
+// Maximum accepted backend message body (1 GiB, as PostgreSQL's limit).
+const maxMessageLen = 1 << 30
+
+// PostgreSQL type OIDs.
+const (
+	OIDBool        uint32 = 16
+	OIDBytea       uint32 = 17
+	OIDChar        uint32 = 18
+	OIDName        uint32 = 19
+	OIDInt8        uint32 = 20
+	OIDInt2        uint32 = 21
+	OIDInt4        uint32 = 23
+	OIDText        uint32 = 25
+	OIDOID         uint32 = 26
+	OIDJSON        uint32 = 114
+	OIDFloat4      uint32 = 700
+	OIDFloat8      uint32 = 701
+	OIDUnknown     uint32 = 705
+	OIDBpchar      uint32 = 1042
+	OIDVarchar     uint32 = 1043
+	OIDDate        uint32 = 1082
+	OIDTimestamp   uint32 = 1114
+	OIDTimestamptz uint32 = 1184
+	OIDNumeric     uint32 = 1700
+	OIDUUID        uint32 = 2950
+	OIDJSONB       uint32 = 3802
+)
+
+// AuthType constants in Authentication ('R') messages.
+const (
+	authOK                uint32 = 0
+	authCleartextPassword uint32 = 3
+	authMD5Password       uint32 = 5
+	authSASL              uint32 = 10
+	authSASLContinue      uint32 = 11
+	authSASLFinal         uint32 = 12
+)
+
+var errProto = errors.New("postgres: malformed message")
+
+// Column describes one field of a RowDescription.
+type Column struct {
+	Name         string
+	TableOID     uint32
+	ColumnAttr   uint16
+	TypeOID      uint32
+	TypeSize     int16
+	TypeModifier int32
+	Format       int16 // 0 = text, 1 = binary
+}
+
+// --- big-endian encoding -----------------------------------------------------
+
+func be16(b []const byte) uint16 {
+	return uint16(b[0])<<8 | uint16(b[1])
+}
+
+func be32(b []const byte) uint32 {
+	return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+}
+
+func be64(b []const byte) uint64 {
+	return uint64(be32(b[0:4]))<<32 | uint64(be32(b[4:8]))
+}
+
+func putBE16(out *Vec[byte], v uint16) {
+	*out = append(*out, byte(v>>8), byte(v))
+}
+
+func putBE32(out *Vec[byte], v uint32) {
+	*out = append(*out, byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+}
+
+func putI32(out *Vec[byte], v int32) { putBE32(out, uint32(v)) }
+
+func setBE32(out []byte, pos int, v uint32) {
+	out[pos] = byte(v >> 24)
+	out[pos+1] = byte(v >> 16)
+	out[pos+2] = byte(v >> 8)
+	out[pos+3] = byte(v)
+}
+
+// startMsg appends a typed message header ('type' + 4-byte length placeholder)
+// and returns the offset of the length field.
+func startMsg(out *Vec[byte], typ byte) int {
+	*out = append(*out, typ)
+	sp := len(*out)
+	*out = append(*out, 0, 0, 0, 0)
+	return sp
+}
+
+// endMsg fills in the length of a message begun with startMsg. The length
+// includes the 4 length bytes but not the type byte.
+func endMsg(out *Vec[byte], sp int) {
+	n := uint32(len(*out) - sp)
+	setBE32(out[:], sp, n)
+}
+
+// --- frontend message builders ----------------------------------------------
+
+func appendStartup(move out Vec[byte], params []const string) Vec[byte] {
+	// params is alternating key, value pairs.
+	sp := len(out)
+	out = append(out, 0, 0, 0, 0)
+	putBE32(&out, ProtocolVersion30)
+	for i := 0; i+1 < len(params); i += 2 {
+		out = append(out, []const byte(params[i])...)
+		out = append(out, 0)
+		out = append(out, []const byte(params[i+1])...)
+		out = append(out, 0)
+	}
+	out = append(out, 0)
+	setBE32(out[:], sp, uint32(len(out)-sp))
+	return out
+}
+
+func appendSSLRequest(move out Vec[byte]) Vec[byte] {
+	putBE32(&out, 8)
+	putBE32(&out, sslRequestCode)
+	return out
+}
+
+func appendParse(move out Vec[byte], name string, query string, paramOIDs []const uint32) Vec[byte] {
+	sp := startMsg(&out, 'P')
+	out = append(out, []const byte(name)...)
+	out = append(out, 0)
+	out = append(out, []const byte(query)...)
+	out = append(out, 0)
+	putBE16(&out, uint16(len(paramOIDs)))
+	for i := 0; i < len(paramOIDs); i++ {
+		putBE32(&out, paramOIDs[i])
+	}
+	endMsg(&out, sp)
+	return out
+}
+
+func appendBind(move out Vec[byte], portal string, stmt string, oids []const uint32, args []const driver.Value) (Vec[byte], error) {
+	sp := startMsg(&out, 'B')
+	out = append(out, []const byte(portal)...)
+	out = append(out, 0)
+	out = append(out, []const byte(stmt)...)
+	out = append(out, 0)
+	// Parameter format codes: zero entries means all text.
+	putBE16(&out, 0)
+	if len(args) > 65535 {
+		return out, errors.New("postgres: too many parameters")
+	}
+	putBE16(&out, uint16(len(args)))
+	for i := 0; i < len(args); i++ {
+		v := args[i]
+		if v == driver.Value.NullV {
+			putI32(&out, -1)
+			continue
+		}
+		lenPos := len(out)
+		out = append(out, 0, 0, 0, 0)
+		start := len(out)
+		oid := uint32(0)
+		if i < len(oids) {
+			oid = oids[i]
+		}
+		if err := appendParam(&out, oid, v); err != nil {
+			return out, err
+		}
+		setBE32(out[:], lenPos, uint32(len(out)-start))
+	}
+	// Result format codes: zero entries means all text.
+	putBE16(&out, 0)
+	endMsg(&out, sp)
+	return out, nil
+}
+
+func appendDescribe(out *Vec[byte], objectType byte, name string) {
+	sp := startMsg(out, 'D')
+	*out = append(*out, objectType)
+	*out = append(*out, []const byte(name)...)
+	*out = append(*out, 0)
+	endMsg(out, sp)
+}
+
+func appendExecute(out *Vec[byte], portal string, maxRows uint32) {
+	sp := startMsg(out, 'E')
+	*out = append(*out, []const byte(portal)...)
+	*out = append(*out, 0)
+	putBE32(out, maxRows)
+	endMsg(out, sp)
+}
+
+func appendSync(out *Vec[byte]) {
+	sp := startMsg(out, 'S')
+	endMsg(out, sp)
+}
+
+func appendClose(out *Vec[byte], objectType byte, name string) {
+	sp := startMsg(out, 'C')
+	*out = append(*out, objectType)
+	*out = append(*out, []const byte(name)...)
+	*out = append(*out, 0)
+	endMsg(out, sp)
+}
+
+func appendQuery(out *Vec[byte], query string) {
+	sp := startMsg(out, 'Q')
+	*out = append(*out, []const byte(query)...)
+	*out = append(*out, 0)
+	endMsg(out, sp)
+}
+
+func appendPassword(out *Vec[byte], password string) {
+	sp := startMsg(out, 'p')
+	*out = append(*out, []const byte(password)...)
+	*out = append(*out, 0)
+	endMsg(out, sp)
+}
+
+func appendSASLInitialResponse(out *Vec[byte], mechanism string, data string) {
+	sp := startMsg(out, 'p')
+	*out = append(*out, []const byte(mechanism)...)
+	*out = append(*out, 0)
+	putI32(out, int32(len(data)))
+	*out = append(*out, []const byte(data)...)
+	endMsg(out, sp)
+}
+
+func appendSASLResponse(out *Vec[byte], data string) {
+	sp := startMsg(out, 'p')
+	*out = append(*out, []const byte(data)...)
+	endMsg(out, sp)
+}
+
+// --- backend message parsers -------------------------------------------------
+
+func parseRowDescription(body []const byte) (Vec[Column], error) {
+	if len(body) < 2 {
+		return Vec[Column]{}, errProto
+	}
+	n := int(be16(body[0:2]))
+	pos := 2
+	cols := make(Vec[Column], 0, n)
+	for i := 0; i < n; i++ {
+		j := pos
+		for j < len(body) && body[j] != 0 {
+			j++
+		}
+		if j >= len(body) {
+			return Vec[Column]{}, errProto
+		}
+		name := string(body[pos:j])
+		pos = j + 1
+		if pos+18 > len(body) {
+			return Vec[Column]{}, errProto
+		}
+		col := Column{
+			Name:         name,
+			TableOID:     be32(body[pos : pos+4]),
+			ColumnAttr:   be16(body[pos+4 : pos+6]),
+			TypeOID:      be32(body[pos+6 : pos+10]),
+			TypeSize:     int16(be16(body[pos+10 : pos+12])),
+			TypeModifier: int32(be32(body[pos+12 : pos+16])),
+			Format:       int16(be16(body[pos+16 : pos+18])),
+		}
+		cols = append(cols, col)
+		pos += 18
+	}
+	if pos != len(body) {
+		return Vec[Column]{}, errProto
+	}
+	return move cols, nil
+}
+
+func parseParameterDescription(body []const byte) (Vec[uint32], error) {
+	if len(body) < 2 {
+		return Vec[uint32]{}, errProto
+	}
+	n := int(be16(body[0:2]))
+	if len(body) < 2+4*n {
+		return Vec[uint32]{}, errProto
+	}
+	oids := make(Vec[uint32], 0, n)
+	pos := 2
+	for i := 0; i < n; i++ {
+		oids = append(oids, be32(body[pos:pos+4]))
+		pos += 4
+	}
+	return move oids, nil
+}
+
+func parseCommandComplete(body []const byte) string {
+	for i := 0; i < len(body); i++ {
+		if body[i] == 0 {
+			return string(body[:i])
+		}
+	}
+	return string(body)
+}
+
+// parseCommandTag extracts the affected-row count from a command tag
+// ("UPDATE 5", "INSERT 0 1", "SELECT 3"). Commands without a count give 0.
+func parseCommandTag(tag string) int64 {
+	i := len(tag) - 1
+	for i >= 0 && tag[i] != ' ' {
+		i--
+	}
+	if i < 0 || i+1 >= len(tag) {
+		return 0
+	}
+	n, err := strconv.ParseInt(tag[i+1:], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+func commandResult(tag string) driver.Result {
+	return driver.RowsAffected(parseCommandTag(tag))
+}
+
+// PgError is an error reported by the PostgreSQL server. The fields mirror
+// the ErrorResponse fields of the v3 protocol.
+type PgError struct {
+	Severity            string
+	SeverityUnlocalized string
+	Code                string
+	Message             string
+	Detail              string
+	Hint                string
+	Position            int32
+	InternalPosition    int32
+	InternalQuery       string
+	Where               string
+	Schema              string
+	Table               string
+	Column              string
+	DataTypeName        string
+	Constraint          string
+	File                string
+	Line                int32
+	Routine             string
+}
+
+// Error implements the error interface.
+func (e PgError) Error() string {
+	if e.Severity != "" {
+		return e.Severity + ": " + e.Message + " (SQLSTATE " + e.Code + ")"
+	}
+	return "postgres: " + e.Message + " (SQLSTATE " + e.Code + ")"
+}
+
+// SQLState returns the SQLSTATE error code.
+func (e PgError) SQLState() string { return e.Code }
+
+func parseErrorResponse(body []const byte) (PgError, error) {
+	var e PgError
+	pos := 0
+	for {
+		if pos >= len(body) {
+			return PgError{}, errProto
+		}
+		k := body[pos]
+		pos++
+		if k == 0 {
+			if pos != len(body) {
+				return PgError{}, errProto
+			}
+			return e, nil
+		}
+		j := pos
+		for j < len(body) && body[j] != 0 {
+			j++
+		}
+		if j >= len(body) {
+			return PgError{}, errProto
+		}
+		v := string(body[pos:j])
+		pos = j + 1
+		switch k {
+		case 'S':
+			e.Severity = v
+		case 'V':
+			e.SeverityUnlocalized = v
+		case 'C':
+			e.Code = v
+		case 'M':
+			e.Message = v
+		case 'D':
+			e.Detail = v
+		case 'H':
+			e.Hint = v
+		case 'P':
+			n, _ := strconv.ParseInt(v, 10, 32)
+			e.Position = int32(n)
+		case 'p':
+			n, _ := strconv.ParseInt(v, 10, 32)
+			e.InternalPosition = int32(n)
+		case 'q':
+			e.InternalQuery = v
+		case 'W':
+			e.Where = v
+		case 's':
+			e.Schema = v
+		case 't':
+			e.Table = v
+		case 'c':
+			e.Column = v
+		case 'd':
+			e.DataTypeName = v
+		case 'n':
+			e.Constraint = v
+		case 'F':
+			e.File = v
+		case 'L':
+			n, _ := strconv.ParseInt(v, 10, 32)
+			e.Line = int32(n)
+		case 'R':
+			e.Routine = v
+		}
+	}
+}
+
+// --- value encoding ----------------------------------------------------------
+
+// appendParam appends one non-NULL parameter in text format.
+func appendParam(out *Vec[byte], oid uint32, v driver.Value) error {
+	switch x := v.(type) {
+	case NullV:
+		return nil
+	case Int64V:
+		if oid == OIDBool {
+			if x != 0 {
+				*out = append(*out, 't')
+			} else {
+				*out = append(*out, 'f')
+			}
+			return nil
+		}
+		*out = strconv.AppendInt(*out, x, 10)
+	case Float64V:
+		*out = strconv.AppendFloat(*out, x, 'g', -1, 64)
+	case BoolV:
+		if x {
+			*out = append(*out, 't')
+		} else {
+			*out = append(*out, 'f')
+		}
+	case StringV:
+		*out = append(*out, []const byte(x)...)
+	case BytesV:
+		if oid == OIDBytea || oid == 0 || oid == OIDUnknown {
+			*out = append(*out, '\\', 'x')
+			*out = hex.AppendEncode(*out, []const byte(x))
+		} else {
+			*out = append(*out, []const byte(x)...)
+		}
+	case TimeV:
+		t := x
+		switch oid {
+		case OIDDate:
+			*out = append(*out, []const byte(t.Format("2006-01-02"))...)
+		case OIDTimestamp:
+			*out = append(*out, []const byte(t.UTC().Format("2006-01-02 15:04:05.999999999"))...)
+		default:
+			*out = append(*out, []const byte(t.Format(time.RFC3339Nano))...)
+		}
+	}
+	return nil
+}
+
+// encodeParam returns a parameter value encoded in text format.
+func encodeParam(oid uint32, v driver.Value) (Vec[byte], error) {
+	out := Vec[byte]{}
+	if err := appendParam(&out, oid, v); err != nil {
+		return Vec[byte]{}, err
+	}
+	return out, nil
+}
+
+// --- value decoding ----------------------------------------------------------
+
+func parseBoolText(data []const byte) (bool, error) {
+	if len(data) == 1 {
+		switch data[0] {
+		case 't', 'T', '1', 'y', 'Y':
+			return true, nil
+		case 'f', 'F', '0', 'n', 'N':
+			return false, nil
+		}
+	}
+	if equalBytes(data, "true") || equalBytes(data, "TRUE") || equalBytes(data, "yes") || equalBytes(data, "on") {
+		return true, nil
+	}
+	if equalBytes(data, "false") || equalBytes(data, "FALSE") || equalBytes(data, "no") || equalBytes(data, "off") {
+		return false, nil
+	}
+	return false, errors.New("postgres: invalid bool")
+}
+
+func equalBytes(data []const byte, s string) bool {
+	if len(data) != len(s) {
+		return false
+	}
+	for i := 0; i < len(data); i++ {
+		if data[i] != s[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// parseIntText parses a base-10 signed integer directly from its wire bytes,
+// avoiding the temporary string conversion strconv would need.
+func parseIntText(data []const byte) (int64, error) {
+	if len(data) == 0 {
+		return 0, errors.New("postgres: invalid integer")
+	}
+	neg := false
+	i := 0
+	if data[0] == '-' {
+		neg = true
+		i = 1
+	} else if data[0] == '+' {
+		i = 1
+	}
+	if i >= len(data) {
+		return 0, errors.New("postgres: invalid integer")
+	}
+	limit := uint64(math.MaxInt64)
+	if neg {
+		limit = uint64(math.MaxInt64) + 1
+	}
+	var u uint64
+	for ; i < len(data); i++ {
+		c := data[i]
+		if c < '0' || c > '9' {
+			return 0, errors.New("postgres: invalid integer")
+		}
+		d := uint64(c - '0')
+		if u > (limit-d)/10 {
+			return 0, errors.New("postgres: integer out of range")
+		}
+		u = u*10 + d
+	}
+	if neg {
+		if u == uint64(math.MaxInt64)+1 {
+			return math.MinInt64, nil
+		}
+		return -int64(u), nil
+	}
+	return int64(u), nil
+}
+
+func parseTimestampText(s string) (time.Time, error) {
+	layouts := []const string{
+		time.RFC3339Nano,
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999-0700",
+		"2006-01-02 15:04:05.999999999-07",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		t, err := time.Parse(layout, s)
+		if err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, errors.New("postgres: invalid timestamp " + strconv.Quote(s))
+}
+
+func decodeByteaText(data []const byte) (Vec[byte], error) {
+	if len(data) >= 2 && data[0] == '\\' && data[1] == 'x' {
+		hexLen := len(data) - 2
+		if hexLen%2 != 0 {
+			return Vec[byte]{}, errors.New("postgres: invalid bytea hex length")
+		}
+		out := make(Vec[byte], hexLen/2)
+		if _, err := hex.Decode(out[:], data[2:]); err != nil {
+			return Vec[byte]{}, err
+		}
+		return out, nil
+	}
+	out := make(Vec[byte], 0, len(data))
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			out = append(out, data[i])
+			continue
+		}
+		if i+1 >= len(data) {
+			return Vec[byte]{}, errProto
+		}
+		if data[i+1] == '\\' {
+			out = append(out, '\\')
+			i++
+			continue
+		}
+		if i+3 < len(data) && data[i+1] >= '0' && data[i+1] <= '7' &&
+			data[i+2] >= '0' && data[i+2] <= '7' &&
+			data[i+3] >= '0' && data[i+3] <= '7' {
+			v := (int(data[i+1]-'0') << 6) | (int(data[i+2]-'0') << 3) | int(data[i+3]-'0')
+			out = append(out, byte(v))
+			i += 3
+			continue
+		}
+		return Vec[byte]{}, errProto
+	}
+	return out, nil
+}
+
+func formatUUID(data []const byte) (string, error) {
+	if len(data) != 16 {
+		return "", errProto
+	}
+	out := make(Vec[byte], 0, 36)
+	out = hex.AppendEncode(out, data[0:4])
+	out = append(out, '-')
+	out = hex.AppendEncode(out, data[4:6])
+	out = append(out, '-')
+	out = hex.AppendEncode(out, data[6:8])
+	out = append(out, '-')
+	out = hex.AppendEncode(out, data[8:10])
+	out = append(out, '-')
+	out = hex.AppendEncode(out, data[10:16])
+	return string(out), nil
+}
+
+func decodeText(oid uint32, data []const byte) (driver.Value, error) {
+	switch oid {
+	case OIDBool:
+		b, err := parseBoolText(data)
+		if err != nil {
+			return driver.Value.NullV, err
+		}
+		return driver.Value.BoolV(b), nil
+	case OIDInt2, OIDInt4, OIDInt8, OIDOID:
+		n, err := parseIntText(data)
+		if err != nil {
+			return driver.Value.NullV, err
+		}
+		return driver.Value.Int64V(n), nil
+	case OIDFloat4, OIDFloat8:
+		s := string(data)
+		switch s {
+		case "NaN":
+			return driver.Value.Float64V(math.NaN()), nil
+		case "Infinity":
+			return driver.Value.Float64V(math.Inf(1)), nil
+		case "-Infinity":
+			return driver.Value.Float64V(math.Inf(-1)), nil
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return driver.Value.NullV, err
+		}
+		return driver.Value.Float64V(f), nil
+	case OIDBytea:
+		b, err := decodeByteaText(data)
+		if err != nil {
+			return driver.Value.NullV, err
+		}
+		return driver.Value.BytesV(string(b[:])), nil
+	case OIDDate, OIDTimestamp, OIDTimestamptz:
+		t, err := parseTimestampText(string(data))
+		if err != nil {
+			return driver.Value.NullV, err
+		}
+		return driver.Value.TimeV(t.UTC()), nil
+	case OIDNumeric, OIDUUID, OIDText, OIDVarchar, OIDBpchar, OIDChar, OIDName, OIDJSON, OIDJSONB, OIDUnknown:
+		return driver.Value.StringV(string(data)), nil
+	default:
+		return driver.Value.StringV(string(data)), nil
+	}
+}
+
+func pgTimeFromMicros(us int64) time.Time {
+	const pgEpochUnix int64 = 946684800 // 2000-01-01T00:00:00Z
+	sec := us / 1000000
+	frac := us % 1000000
+	if frac < 0 {
+		frac += 1000000
+		sec--
+	}
+	return time.Unix(pgEpochUnix+sec, frac*1000).UTC()
+}
+
+func decodeBinary(oid uint32, data []const byte) (driver.Value, error) {
+	switch oid {
+	case OIDBool:
+		if len(data) != 1 {
+			return driver.Value.NullV, errProto
+		}
+		return driver.Value.BoolV(data[0] != 0), nil
+	case OIDInt2:
+		if len(data) != 2 {
+			return driver.Value.NullV, errProto
+		}
+		return driver.Value.Int64V(int64(int16(be16(data)))), nil
+	case OIDInt4, OIDOID:
+		if len(data) != 4 {
+			return driver.Value.NullV, errProto
+		}
+		return driver.Value.Int64V(int64(int32(be32(data)))), nil
+	case OIDInt8:
+		if len(data) != 8 {
+			return driver.Value.NullV, errProto
+		}
+		return driver.Value.Int64V(int64(be64(data))), nil
+	case OIDFloat4:
+		if len(data) != 4 {
+			return driver.Value.NullV, errProto
+		}
+		return driver.Value.Float64V(float64(math.Float32frombits(be32(data)))), nil
+	case OIDFloat8:
+		if len(data) != 8 {
+			return driver.Value.NullV, errProto
+		}
+		return driver.Value.Float64V(math.Float64frombits(be64(data))), nil
+	case OIDBytea:
+		return driver.Value.BytesV(string(data)), nil
+	case OIDUUID:
+		s, err := formatUUID(data)
+		if err != nil {
+			return driver.Value.NullV, err
+		}
+		return driver.Value.StringV(s), nil
+	case OIDDate:
+		if len(data) != 4 {
+			return driver.Value.NullV, errProto
+		}
+		days := int32(be32(data))
+		t := time.Date(2000, time.Month(1), 1+int(days), 0, 0, 0, 0, time.UTC)
+		return driver.Value.TimeV(t), nil
+	case OIDTimestamp, OIDTimestamptz:
+		if len(data) != 8 {
+			return driver.Value.NullV, errProto
+		}
+		us := int64(be64(data))
+		return driver.Value.TimeV(pgTimeFromMicros(us)), nil
+	case OIDJSONB:
+		if len(data) < 1 || data[0] != 1 {
+			return driver.Value.NullV, errProto
+		}
+		return driver.Value.StringV(string(data[1:])), nil
+	case OIDText, OIDVarchar, OIDBpchar, OIDChar, OIDName, OIDJSON, OIDNumeric, OIDUnknown:
+		return driver.Value.StringV(string(data)), nil
+	default:
+		return driver.Value.BytesV(string(data)), nil
+	}
+}
+
+// decodeField decodes one DataRow field.
+func decodeField(oid uint32, format int16, null bool, data []const byte) (driver.Value, error) {
+	if null {
+		return driver.Value.NullV, nil
+	}
+	if format == 1 {
+		return decodeBinary(oid, data)
+	}
+	return decodeText(oid, data)
+}
+
+func decodeDataRow(body []const byte, cols []const Column, dest []driver.Value) error {
+	if len(body) < 2 {
+		return errProto
+	}
+	n := int(be16(body[0:2]))
+	if n != len(cols) || len(dest) < n {
+		return errProto
+	}
+	pos := 2
+	for i := 0; i < n; i++ {
+		if pos+4 > len(body) {
+			return errProto
+		}
+		ln := int32(be32(body[pos : pos+4]))
+		pos += 4
+		if ln == -1 {
+			dest[i] = driver.Value.NullV
+			continue
+		}
+		if ln < 0 || pos+int(ln) > len(body) {
+			return errProto
+		}
+		v, err := decodeField(cols[i].TypeOID, cols[i].Format, false, body[pos:pos+int(ln)])
+		if err != nil {
+			return err
+		}
+		dest[i] = v
+		pos += int(ln)
+	}
+	if pos != len(body) {
+		return errProto
+	}
+	return nil
+}

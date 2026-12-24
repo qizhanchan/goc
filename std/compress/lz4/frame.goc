@@ -1,0 +1,469 @@
+// LZ4 frame format (magic 0x184D2204) support: FrameHeader, one-shot frame
+// compression/decompression, and shared frame helpers.
+
+package lz4
+
+import "io"
+
+const (
+	frameMagic          uint32 = 0x184D2204
+	frameSkipMagicFirst uint32 = 0x184D2A50
+	frameSkipMagicLast  uint32 = 0x184D2A5F
+)
+
+// Block sizes accepted by the frame format and FrameHeader.BlockMaxSize.
+const (
+	Block64Kb  = 64 << 10
+	Block256Kb = 256 << 10
+	Block1Mb   = 1 << 20
+	Block4Mb   = 4 << 20
+)
+
+// FrameHeader describes an LZ4 frame's header fields.
+//
+// BlockMaxSize is one of Block64Kb, Block256Kb, Block1Mb or Block4Mb (0
+// means Block4Mb when writing). BlockIndependence (default true), ContentChecksum
+// (default true), BlockChecksum (default false) and ContentSize (0 means omit
+// the field; a non-zero value sets it and is checked when decoding) map to
+// the frame descriptor flags. A frame written with BlockIndependence false
+// still contains independently decodable blocks; the flag only tells readers
+// they may depend on preceding blocks.
+type FrameHeader struct {
+	BlockMaxSize      int
+	BlockIndependence bool
+	ContentChecksum   bool
+	BlockChecksum     bool
+	ContentSize       uint64
+}
+
+// DefaultFrameHeader returns the header used by CompressFrame and NewWriter:
+// 4 MiB blocks, independent blocks and a content checksum.
+func DefaultFrameHeader() FrameHeader {
+	return FrameHeader{
+		BlockMaxSize:      Block4Mb,
+		BlockIndependence: true,
+		ContentChecksum:   true,
+	}
+}
+
+func blockSizeIndexFor(n int) int {
+	switch n {
+	case Block64Kb:
+		return 4
+	case Block256Kb:
+		return 5
+	case Block1Mb:
+		return 6
+	case Block4Mb:
+		return 7
+	}
+	return 0
+}
+
+func blockMaxSizeFromIndex(idx int) int {
+	switch idx {
+	case 4:
+		return Block64Kb
+	case 5:
+		return Block256Kb
+	case 6:
+		return Block1Mb
+	case 7:
+		return Block4Mb
+	}
+	return 0
+}
+
+func normalizeHeader(hdr FrameHeader) FrameHeader {
+	if blockSizeIndexFor(hdr.BlockMaxSize) == 0 {
+		hdr.BlockMaxSize = Block4Mb
+	}
+	return hdr
+}
+
+func appendU32(move b Vec[byte], v uint32) Vec[byte] {
+	b = append(b, byte(v), byte(v>>8), byte(v>>16), byte(v>>24))
+	return move b
+}
+
+func appendU64(move b Vec[byte], v uint64) Vec[byte] {
+	b = append(b, byte(v), byte(v>>8), byte(v>>16), byte(v>>24),
+		byte(v>>32), byte(v>>40), byte(v>>48), byte(v>>56))
+	return move b
+}
+
+func writeFull(w *io.Writer, p []const byte) error {
+	for len(p) > 0 {
+		n, err := w.Write(p)
+		if err != nil {
+			return err
+		}
+		if n <= 0 || n > len(p) {
+			return io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return nil
+}
+
+// frameHeaderBytes appends magic, descriptor and descriptor checksum.
+func frameHeaderBytes(move dst Vec[byte], hdr FrameHeader) Vec[byte] {
+	idx := blockSizeIndexFor(hdr.BlockMaxSize)
+	if idx == 0 {
+		idx = 7
+	}
+	flg := byte(1 << 6) // version 01
+	if hdr.BlockIndependence {
+		flg |= 1 << 5
+	}
+	if hdr.BlockChecksum {
+		flg |= 1 << 4
+	}
+	if hdr.ContentSize > 0 {
+		flg |= 1 << 3
+	}
+	if hdr.ContentChecksum {
+		flg |= 1 << 2
+	}
+	bd := byte(idx << 4)
+	var desc [10]byte
+	desc[0] = flg
+	desc[1] = bd
+	n := 2
+	if hdr.ContentSize > 0 {
+		v := hdr.ContentSize
+		desc[2] = byte(v)
+		desc[3] = byte(v >> 8)
+		desc[4] = byte(v >> 16)
+		desc[5] = byte(v >> 24)
+		desc[6] = byte(v >> 32)
+		desc[7] = byte(v >> 40)
+		desc[8] = byte(v >> 48)
+		desc[9] = byte(v >> 56)
+		n = 10
+	}
+	hc := byte(xxh32Checksum(desc[:n]) >> 8)
+	dst = appendU32(dst, frameMagic)
+	dst = append(dst, desc[:n]...)
+	dst = append(dst, hc)
+	return move dst
+}
+
+// frameBlockBytes appends one data block and its optional checksum, using a
+// temporary buffer. If the block does not compress to strictly fewer bytes
+// it is stored uncompressed.
+func frameBlockBytes(move dst Vec[byte], data []const byte, hdr FrameHeader, level CompressionLevel) Vec[byte] {
+	if len(data) == 0 {
+		return move dst
+	}
+	tmp := make(Vec[byte], CompressBlockBound(len(data)))
+	return frameBlockBytesTmp(move dst, data, hdr, level, tmp[:])
+}
+
+// frameBlockBytesTmp is frameBlockBytes with a caller-provided scratch buffer
+// (len >= CompressBlockBound(len(data))) so blocks can reuse one allocation.
+func frameBlockBytesTmp(move dst Vec[byte], data []const byte, hdr FrameHeader, level CompressionLevel, tmp []byte) Vec[byte] {
+	if len(data) == 0 {
+		return move dst
+	}
+	bound := CompressBlockBound(len(data))
+	var n int
+	var err error
+	if level == Fast {
+		n, err = CompressBlock(data, tmp[:bound])
+	} else {
+		n, err = CompressBlockHC(data, tmp[:bound], level)
+	}
+	if err == nil && n > 0 && n < len(data) {
+		dst = appendU32(dst, uint32(n))
+		dst = append(dst, tmp[:n]...)
+		if hdr.BlockChecksum {
+			dst = appendU32(dst, xxh32Checksum(tmp[:n]))
+		}
+	} else {
+		dst = appendU32(dst, uint32(len(data))|0x80000000)
+		dst = append(dst, data...)
+		if hdr.BlockChecksum {
+			dst = appendU32(dst, xxh32Checksum(data))
+		}
+	}
+	return move dst
+}
+
+func appendZeros(move dst Vec[byte], n int, zeroPad []byte) Vec[byte] {
+	for n > 0 {
+		k := n
+		if k > len(zeroPad) {
+			k = len(zeroPad)
+		}
+		dst = append(dst, zeroPad[:k]...)
+		n -= k
+	}
+	return move dst
+}
+
+// frameBlockAppend compresses one block into dst directly: it reserves the
+// 4-byte block header plus the worst-case block bound at the end of dst,
+// compresses in place, and keeps the compressed bytes or replaces them with
+// an uncompressed block.
+func frameBlockAppend(move dst Vec[byte], data []const byte, hdr FrameHeader, level CompressionLevel, c *Compressor, zeroPad []byte) Vec[byte] {
+	if len(data) == 0 {
+		return move dst
+	}
+	bound := CompressBlockBound(len(data))
+	blockStart := len(dst)
+	dst = appendZeros(move dst, 4+bound, zeroPad)
+	dataStart := blockStart + 4
+	var n int
+	var err error
+	if level == Fast {
+		n, err = c.CompressBlock(data, dst[dataStart:dataStart+bound])
+	} else {
+		n, err = c.CompressBlockHC(data, dst[dataStart:dataStart+bound], level)
+	}
+	if err == nil && n > 0 && n < len(data) {
+		v := uint32(n)
+		dst[blockStart] = byte(v)
+		dst[blockStart+1] = byte(v >> 8)
+		dst[blockStart+2] = byte(v >> 16)
+		dst[blockStart+3] = byte(v >> 24)
+		dst.Truncate(dataStart + n)
+		if hdr.BlockChecksum {
+			ck := xxh32Checksum(dst[dataStart : dataStart+n])
+			dst = appendU32(move dst, ck)
+		}
+	} else {
+		dst.Truncate(blockStart)
+		dst = appendU32(move dst, uint32(len(data))|0x80000000)
+		dst = append(dst, data...)
+		if hdr.BlockChecksum {
+			dst = appendU32(move dst, xxh32Checksum(data))
+		}
+	}
+	return move dst
+}
+
+func appendHistory(move hist Vec[byte], data []const byte) Vec[byte] {
+	if len(data) >= winSize {
+		hist.Clear()
+		hist = append(hist, data[len(data)-winSize:]...)
+		return move hist
+	}
+	if len(hist)+len(data) <= winSize {
+		hist = append(hist, data...)
+		return move hist
+	}
+	keep := winSize - len(data)
+	start := len(hist) - keep
+	nh := make(Vec[byte], winSize)
+	copy(nh[:keep], hist[start:])
+	copy(nh[keep:], data)
+	return move nh
+}
+
+// CompressFrame compresses src into a complete LZ4 frame with the default
+// header (4 MiB blocks, independent blocks, content checksum, fast level).
+func CompressFrame(src []const byte) Vec[byte] {
+	return CompressFrameWithHeaderLevel(src, DefaultFrameHeader(), Fast)
+}
+
+// CompressFrameWithLevel is CompressFrame using the given compression level.
+func CompressFrameWithLevel(src []const byte, level CompressionLevel) Vec[byte] {
+	if !validLevel(level) {
+		level = Fast
+	}
+	return CompressFrameWithHeaderLevel(src, DefaultFrameHeader(), level)
+}
+
+// CompressFrameWithHeader compresses src with a custom FrameHeader at the
+// fast level.
+func CompressFrameWithHeader(src []const byte, hdr FrameHeader) Vec[byte] {
+	return CompressFrameWithHeaderLevel(src, hdr, Fast)
+}
+
+// CompressFrameWithHeaderLevel compresses src with a custom FrameHeader and
+// compression level.
+func CompressFrameWithHeaderLevel(src []const byte, hdr FrameHeader, level CompressionLevel) Vec[byte] {
+	if !validLevel(level) {
+		level = Fast
+	}
+	hdr = normalizeHeader(hdr)
+	blockMax := hdr.BlockMaxSize
+	nBlocks := 0
+	if len(src) > 0 {
+		nBlocks = (len(src) + blockMax - 1) / blockMax
+	}
+	// Enough for the frame header, all block headers/checksums, the
+	// transient worst-case block bound while compressing in place, and the
+	// trailing end mark and content checksum.
+	capHint := 15 + len(src) + len(src)/255 + nBlocks*24 + 8
+	dst := make(Vec[byte], 0, capHint)
+	var zeroPad [4096]byte
+	var comp Compressor
+	dst = frameHeaderBytes(move dst, hdr)
+	off := 0
+	for off < len(src) {
+		end := off + blockMax
+		if end > len(src) {
+			end = len(src)
+		}
+		dst = frameBlockAppend(move dst, src[off:end], hdr, level, &comp, zeroPad[:])
+		off = end
+	}
+	dst = appendU32(dst, 0) // end mark
+	if hdr.ContentChecksum {
+		dst = appendU32(dst, xxh32Checksum(src))
+	}
+	return move dst
+}
+
+// DecompressFrame decompresses one or more concatenated LZ4 frames (skippable
+// frames are ignored). It returns the concatenated uncompressed content.
+func DecompressFrame(src []const byte) (Vec[byte], error) {
+	if len(src) == 0 {
+		return Vec[byte]{}, ErrInvalidFrame
+	}
+	out := Vec[byte]{}
+	off := 0
+	frames := 0
+	for off < len(src) {
+		if len(src)-off < 4 {
+			return Vec[byte]{}, ErrCorrupt
+		}
+		magic := loadLe32(src, off)
+		off += 4
+		if magic >= frameSkipMagicFirst && magic <= frameSkipMagicLast {
+			if len(src)-off < 4 {
+				return Vec[byte]{}, ErrCorrupt
+			}
+			skip := loadLe32(src, off)
+			off += 4
+			if uint64(skip) > uint64(len(src)-off) {
+				return Vec[byte]{}, ErrCorrupt
+			}
+			off += int(skip)
+			continue
+		}
+		if magic != frameMagic {
+			return Vec[byte]{}, ErrInvalidFrame
+		}
+		frames++
+
+		descStart := off
+		if len(src)-off < 2 {
+			return Vec[byte]{}, ErrCorrupt
+		}
+		flg := src[off]
+		bd := src[off+1]
+		off += 2
+		if (flg>>6)&3 != 1 {
+			return Vec[byte]{}, ErrInvalidFrame
+		}
+		if flg&0x03 != 0 { // reserved bit and dictionary ID unsupported
+			return Vec[byte]{}, ErrInvalidFrame
+		}
+		if bd&0x8F != 0 {
+			return Vec[byte]{}, ErrInvalidFrame
+		}
+		idx := int((bd >> 4) & 7)
+		maxSize := blockMaxSizeFromIndex(idx)
+		if maxSize == 0 {
+			return Vec[byte]{}, ErrInvalidFrame
+		}
+		independent := flg&(1<<5) != 0
+		hasBlockChecksum := flg&(1<<4) != 0
+		hasSize := flg&(1<<3) != 0
+		hasContentChecksum := flg&(1<<2) != 0
+		contentSize := uint64(0)
+		if hasSize {
+			if len(src)-off < 8 {
+				return Vec[byte]{}, ErrCorrupt
+			}
+			contentSize = loadLe64(src, off)
+			off += 8
+		}
+		descEnd := off
+		if len(src)-off < 1 {
+			return Vec[byte]{}, ErrCorrupt
+		}
+		hc := src[off]
+		off++
+		if hc != byte(xxh32Checksum(src[descStart:descEnd])>>8) {
+			return Vec[byte]{}, ErrChecksumMismatch
+		}
+
+		digest := newXXH32()
+		contentLen := uint64(0)
+		history := Vec[byte]{}
+		blockBuf := Vec[byte]{}
+		initSize := initialBlockBufSize(maxSize, hasSize, contentSize)
+		for {
+			if len(src)-off < 4 {
+				return Vec[byte]{}, ErrCorrupt
+			}
+			raw := loadLe32(src, off)
+			off += 4
+			if raw == 0 {
+				if hasContentChecksum {
+					if len(src)-off < 4 {
+						return Vec[byte]{}, ErrCorrupt
+					}
+					want := loadLe32(src, off)
+					off += 4
+					if digest.Sum32() != want {
+						return Vec[byte]{}, ErrChecksumMismatch
+					}
+				}
+				if hasSize && contentLen != contentSize {
+					return Vec[byte]{}, ErrCorrupt
+				}
+				break
+			}
+
+			uncompressed := raw&0x80000000 != 0
+			size := int(raw & 0x7FFFFFFF)
+			if size <= 0 || size > maxSize {
+				return Vec[byte]{}, ErrCorrupt
+			}
+			if len(src)-off < size {
+				return Vec[byte]{}, ErrCorrupt
+			}
+			block := src[off : off+size]
+			off += size
+			if hasBlockChecksum {
+				if len(src)-off < 4 {
+					return Vec[byte]{}, ErrCorrupt
+				}
+				want := loadLe32(src, off)
+				off += 4
+				if xxh32Checksum(block) != want {
+					return Vec[byte]{}, ErrChecksumMismatch
+				}
+			}
+
+			if uncompressed {
+				out = append(out, block...)
+				digest.Write(block)
+				contentLen += uint64(size)
+				if !independent {
+					history = appendHistory(move history, block)
+				}
+			} else {
+				n, derr := decodeBlockGrowing(&blockBuf, block, history[:], maxSize, initSize)
+				if derr != nil {
+					return Vec[byte]{}, ErrCorrupt
+				}
+				out = append(out, blockBuf[:n]...)
+				digest.Write(blockBuf[:n])
+				contentLen += uint64(n)
+				if !independent {
+					history = appendHistory(move history, blockBuf[:n])
+				}
+			}
+		}
+	}
+	if frames == 0 {
+		return Vec[byte]{}, ErrInvalidFrame
+	}
+	return move out, nil
+}

@@ -1,0 +1,509 @@
+// macOS kqueue backend for fsnotify. Modeled after fsnotify's
+// backend_kqueue.go (BSD license): each watched path has an open descriptor
+// registered with EVFILT_VNODE, and a directory watch opens the entries
+// inside it so their changes are reported too. A pipe registered for
+// EVFILT_READ wakes the worker on Close.
+package fsnotify
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"thread"
+)
+
+// Darwin kqueue constants (sys/event.h and fcntl.h).
+const (
+	evAdd    uint16 = 0x0001
+	evDelete uint16 = 0x0002
+	evEnable uint16 = 0x0004
+	evOneshot uint16 = 0x0010
+	evClear  uint16 = 0x0020
+	evError  uint16 = 0x4000
+	evEOF    uint16 = 0x8000
+
+	filtRead  int16 = -1
+	filtVnode int16 = -4
+
+	noteDelete uint32 = 0x00000001
+	noteWrite  uint32 = 0x00000002
+	noteExtend uint32 = 0x00000004
+	noteAttrib uint32 = 0x00000008
+	noteLink   uint32 = 0x00000010
+	noteRename uint32 = 0x00000020
+	noteRevoke uint32 = 0x00000040
+
+	noteAll    = noteDelete | noteWrite | noteExtend | noteAttrib | noteLink | noteRename | noteRevoke
+	noteSubdir = noteDelete | noteRename
+
+	oEvtonly int32 = 0x8000
+	oCloexec int32 = 0x1000000
+	oNonblock int32 = 0x4 // a symlink may lead to a pipe
+	eIntr    = 4
+)
+
+// struct kevent on 64-bit Darwin: ident is uintptr_t, filter and flags are
+// 16-bit, fflags is 32-bit, data is intptr_t, udata is a pointer. goc's
+// `int` maps to intptr_t, so the field layout matches the C struct.
+type kevent struct {
+	ident  uintptr
+	filter int16
+	flags  uint16
+	fflags uint32
+	data   int
+	udata  uintptr
+}
+
+type timespec struct {
+	tvSec  int
+	tvNsec int
+}
+
+unsafe @extern("kqueue")
+func c_kqueue() int32
+
+unsafe @extern("kevent")
+func c_kevent(kq int32, changes ?*const kevent, nchanges int32, events ?*kevent, nevents int32, timeout ?*const timespec) int32
+
+unsafe @extern("pipe")
+func c_pipe(fds *[2]int32) int32
+
+@runtime("goc_sys_open")
+func sysOpen(path *byte, flags int32, mode int64) int32
+
+// darwinOpenWatch opens path for kqueue. O_EVTONLY avoids keeping a volume
+// busy; a plain read-only open is the fallback.
+func darwinOpenWatch(path string) int32 {
+	const if meta.OS == "darwin" {
+		p := cbytes(path)
+		fd := sysOpen(&p[0], oEvtonly|oCloexec|oNonblock, 0)
+		if fd < 0 {
+			fd = sysOpen(&p[0], oCloexec|oNonblock, 0)
+		}
+		return fd
+	} else {
+		return -1
+	}
+}
+
+func darwinChange(kq int32, fd int32, filter int16, flags uint16, fflags uint32, id uint) error {
+	const if meta.OS == "darwin" {
+		var ch kevent
+		ch.ident = uintptr(fd)
+		ch.filter = filter
+		ch.flags = flags
+		ch.fflags = fflags
+		ch.udata = uintptr(id)
+		for {
+			n := c_kevent(kq, &ch, 1, nil, 0, nil)
+			if n >= 0 {
+				return nil
+			}
+			e := getErrno()
+			if e == eIntr {
+				continue
+			}
+			return sysErr("kevent", e)
+		}
+	} else {
+		return ErrUnsupported
+	}
+}
+
+// darwinAddWatchLocked opens path and registers it with kq. The caller
+// holds h.st.
+func darwinAddWatchLocked(s *watchState, path string, isDir bool, byUser bool, flags uint32) error {
+	const if meta.OS == "darwin" {
+		fd := darwinOpenWatch(path)
+		if fd < 0 {
+			return sysErr("open", getErrno())
+		}
+		s.lastID++
+		if err := darwinChange(s.kq, fd, filtVnode, evAdd|evClear|evEnable, flags, s.lastID); err != nil {
+			c_close(fd)
+			return err
+		}
+		s.watches[fd] = watch{wd: fd, name: path, isDir: isDir, byUser: byUser, dirFlags: flags, id: s.lastID}
+		s.paths[path] = fd
+		return nil
+	} else {
+		return ErrUnsupported
+	}
+}
+
+// darwinSpecial reports a pipe or socket. They are not watched, as in
+// fsnotify: opening a pipe blocks until it has a writer.
+func darwinSpecial(mode os.FileMode) bool {
+	return mode&(os.ModeNamedPipe|os.ModeSocket) != 0
+}
+
+// darwinEntryLocked watches path, an entry of a watched directory that is not
+// in s.seen, and optionally emits Create for it. The caller holds h.st.
+func darwinEntryLocked(h coreHandles, s *watchState, path string, mode os.FileMode, emitCreate bool) {
+	const if meta.OS == "darwin" {
+		isDir := mode.IsDir()
+		flags := noteAll
+		if isDir {
+			flags = noteSubdir
+		}
+		if _, exists := s.paths[path]; !exists {
+			// A dangling symlink or an unreadable entry is not fatal for a
+			// directory watch.
+			if darwinSpecial(mode) || darwinAddWatchLocked(s, path, isDir, false, flags) != nil {
+				s.unwatched[path] = true
+			}
+		}
+		s.seen[path] = true
+		// Install the entry's watch before announcing it, so a caller
+		// that writes to the new file as soon as it sees Create does not
+		// race the watch setup.
+		if emitCreate {
+			h.emit(Event{Name: path, Op: Create})
+		}
+	}
+}
+
+// darwinScanLocked watches entries in dir that are not in s.seen, and
+// optionally emits Create for each new one. The caller holds h.st.
+func darwinScanLocked(h coreHandles, s *watchState, dir string, emitCreates bool) error {
+	const if meta.OS == "darwin" {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		darwinDropUnwatchedLocked(s, dir, false)
+		for i := 0; i < len(entries); i++ {
+			path := joinPath(dir, entries[i].Name())
+			if !s.seen[path] {
+				darwinEntryLocked(h, s, path, entries[i].Type(), emitCreates)
+			}
+		}
+		return nil
+	} else {
+		return ErrUnsupported
+	}
+}
+
+// darwinDropUnwatchedLocked forgets the unwatched entries of dir that are
+// gone, or all of them.
+func darwinDropUnwatchedLocked(s *watchState, dir string, all bool) {
+	gone := Vec[string]{}
+	for path := range s.unwatched {
+		if filepath.Dir(path) != dir {
+			continue
+		}
+		if !all {
+			if _, err := os.Lstat(path); err == nil {
+				continue
+			}
+		}
+		gone = append(gone, path)
+	}
+	for _, path := range gone {
+		delete(s.unwatched, path)
+		delete(s.seen, path)
+	}
+}
+
+// darwinParentWatchedLocked reports whether the directory holding path is
+// watched for its entries.
+func darwinParentWatchedLocked(s *watchState, path string) bool {
+	fd, ok := s.paths[filepath.Dir(path)]
+	if !ok {
+		return false
+	}
+	p := s.watches[fd]
+	return p.isDir && p.dirFlags&noteWrite != 0
+}
+
+func newWatcherDarwin() (Watcher, error) {
+	const if meta.OS == "darwin" {
+		kq := c_kqueue()
+		if kq < 0 {
+			return _, sysErr("kqueue", getErrno())
+		}
+		var pipeFds [2]int32
+		if err := newWakePipe(&pipeFds); err != nil {
+			c_close(kq)
+			return _, err
+		}
+		core, h := makeCore()
+		h.st.With(func(s *watchState) {
+			s.kq = kq
+			s.wakeR = pipeFds[0]
+			s.wakeW = pipeFds[1]
+		})
+		if err := darwinChange(kq, pipeFds[0], filtRead, evAdd|evEnable|evOneshot, 0, 0); err != nil {
+			c_close(kq)
+			c_close(pipeFds[0])
+			c_close(pipeFds[1])
+			h.st.With(func(s *watchState) {
+				s.kq = -1
+				s.wakeR = -1
+				s.wakeW = -1
+			})
+			return _, err
+		}
+		h.st.With(func(s *watchState) { s.started = true })
+		ref := sync.NewRef(move core)
+		t := thread.Spawn(Box(move func() { darwinWorker(h) }))
+		t.Detach()
+		return Watcher{core: ref}, nil
+	} else {
+		return _, ErrUnsupported
+	}
+}
+
+func darwinAdd(h coreHandles, name string) error {
+	const if meta.OS == "darwin" {
+		path := cleanPath(name)
+		fi, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if darwinSpecial(fi.Mode()) {
+			return nil
+		}
+		isDir := fi.IsDir()
+		var addErr error
+		h.st.With(func(s *watchState) {
+			if s.closed {
+				addErr = ErrClosed
+				return
+			}
+			if wd, ok := s.paths[path]; ok {
+				info := s.watches[wd]
+				if info.byUser {
+					return
+				}
+				// Promote an internal entry watch to a user watch and
+				// register all flags; promote a directory's file scanning.
+				if err := darwinChange(s.kq, info.wd, filtVnode, evAdd|evClear|evEnable, noteAll, info.id); err != nil {
+					addErr = err
+					return
+				}
+				info.byUser = true
+				if info.isDir {
+					info.dirFlags = noteAll
+				}
+				s.watches[wd] = info
+				if info.isDir {
+					if err := darwinScanLocked(h, s, path, false); err != nil {
+						addErr = err
+					}
+				}
+				return
+			}
+			if err := darwinAddWatchLocked(s, path, isDir, true, noteAll); err != nil {
+				addErr = err
+				return
+			}
+			if isDir {
+				if err := darwinScanLocked(h, s, path, false); err != nil {
+					addErr = err
+				}
+			}
+		})
+		return addErr
+	} else {
+		return ErrUnsupported
+	}
+}
+
+func darwinRemove(h coreHandles, name string) error {
+	const if meta.OS == "darwin" {
+		path := cleanPath(name)
+		var remErr error
+		h.st.With(func(s *watchState) {
+			if s.closed {
+				return
+			}
+			wd, ok := s.paths[path]
+			if !ok {
+				remErr = fmt.Errorf("%w: %s", ErrNonExistentWatch, path)
+				return
+			}
+			info := s.watches[wd]
+			if !info.byUser {
+				remErr = fmt.Errorf("%w: %s", ErrNonExistentWatch, path)
+				return
+			}
+			if !darwinParentWatchedLocked(s, path) {
+				darwinForgetLocked(s, info)
+				return
+			}
+			// The directory's watch still needs one on this entry.
+			info.byUser = false
+			if info.isDir {
+				darwinForgetEntriesLocked(s, path)
+				info.dirFlags = noteSubdir
+				remErr = darwinChange(s.kq, info.wd, filtVnode, evAdd|evClear|evEnable, noteSubdir, info.id)
+			}
+			s.watches[wd] = info
+		})
+		return remErr
+	} else {
+		return ErrUnsupported
+	}
+}
+
+func darwinOp(fflags uint32) Op {
+	op := Op(0)
+	if fflags&(noteDelete|noteRevoke) != 0 {
+		op |= Remove
+	}
+	if fflags&(noteWrite|noteExtend) != 0 {
+		op |= Write
+	}
+	if fflags&noteRename != 0 {
+		op |= Rename
+	}
+	if fflags&(noteAttrib|noteLink) != 0 {
+		op |= Chmod
+	}
+	// No point sending a write and delete event together: if it is gone,
+	// it is gone.
+	if op.Has(Write) && op.Has(Remove) {
+		op = op &^ Write
+	}
+	return op
+}
+
+// darwinForgetLocked closes and forgets fd's watch and any internal child
+// watches of a directory. The caller holds h.st.
+func darwinForgetLocked(s *watchState, info watch) {
+	delete(s.paths, info.name)
+	delete(s.watches, info.wd)
+	delete(s.seen, info.name)
+	c_close(info.wd)
+	if info.isDir {
+		darwinForgetEntriesLocked(s, info.name)
+	}
+}
+
+// darwinForgetEntriesLocked forgets the internal watches on dir's entries.
+// User-added ones stay.
+func darwinForgetEntriesLocked(s *watchState, dir string) {
+	fds := Vec[int32]{}
+	for fd, w := range s.watches {
+		if !w.byUser && filepath.Dir(w.name) == dir {
+			fds = append(fds, fd)
+		}
+	}
+	for _, fd := range fds {
+		w := s.watches[fd]
+		delete(s.watches, fd)
+		delete(s.paths, w.name)
+		delete(s.seen, w.name)
+		c_close(w.wd)
+	}
+	darwinDropUnwatchedLocked(s, dir, true)
+}
+
+func darwinWorker(h coreHandles) {
+	const if meta.OS == "darwin" {
+		kq := int32(-1)
+		wakeR := int32(-1)
+		h.st.With(func(s *watchState) {
+			kq = s.kq
+			wakeR = s.wakeR
+		})
+		var events [16]kevent
+		running := true
+		for running {
+			var n int32 = 0
+			for {
+				n = c_kevent(kq, nil, 0, &events[0], 16, nil)
+				if n >= 0 {
+					break
+				}
+				e := getErrno()
+				if e == eIntr {
+					continue
+				}
+				h.emitErr(sysErr("kevent", e))
+				n = 0
+				running = false
+				break
+			}
+			if !running {
+				break
+			}
+			for i := 0; i < int(n); i++ {
+				fd := int32(events[i].ident)
+				if fd == wakeR {
+					running = false
+					break
+				}
+				if events[i].flags&evError != 0 {
+					continue
+				}
+				fflags := events[i].fflags
+				id := uint(events[i].udata)
+				h.st.With(func(s *watchState) {
+					info, ok := s.watches[fd]
+					if !ok || info.id != id {
+						return
+					}
+					op := darwinOp(fflags)
+					if op == 0 {
+						return
+					}
+					if op.Has(Rename) || op.Has(Remove) {
+						darwinForgetLocked(s, info)
+						h.emit(Event{Name: info.name, Op: op})
+						// Another file may have the name already (mv a b).
+						// The directory's own event, if it came first, took
+						// that for the old one.
+						if darwinParentWatchedLocked(s, info.name) {
+							if fi, err := os.Lstat(info.name); err == nil {
+								darwinEntryLocked(h, s, info.name, fi.Mode(), true)
+							}
+						}
+						return
+					}
+					if info.isDir && op.Has(Write) {
+						rem := op &^ Write
+						if rem != 0 {
+							h.emit(Event{Name: info.name, Op: rem})
+						}
+						if err := darwinScanLocked(h, s, info.name, true); err != nil {
+							h.emitErr(err)
+						}
+						return
+					}
+					h.emit(Event{Name: info.name, Op: op})
+				})
+			}
+		}
+		// Stop and clean up: close every watch descriptor, the kqueue and
+		// the wake pipe's read end, then close ended so Close returns.
+		h.st.With(func(s *watchState) {
+			fds := Vec[int32]{}
+			for fd := range s.watches {
+				fds = append(fds, fd)
+			}
+			for _, fd := range fds {
+				w := s.watches[fd]
+				c_close(w.wd)
+			}
+			s.watches.Clear()
+			s.paths.Clear()
+			s.seen.Clear()
+			s.unwatched.Clear()
+			if s.kq >= 0 {
+				c_close(s.kq)
+				s.kq = -1
+			}
+			if s.wakeR >= 0 {
+				c_close(s.wakeR)
+				s.wakeR = -1
+			}
+		})
+		h.ended.Close()
+	}
+}

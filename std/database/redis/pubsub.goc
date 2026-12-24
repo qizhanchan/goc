@@ -1,0 +1,335 @@
+package redis
+
+// RESP3 negotiation (HELLO 3) and Pub/Sub using std/net/resp frames.
+//
+// Subscribe/PSubscribe/Unsubscribe read their confirmation frames with the
+// RESP codec, so both RESP2 arrays ("*3") and RESP3 push frames (">3") are
+// accepted. ReceiveMessage skips subscription confirmations and pongs and
+// returns the next message or pattern message.
+
+import (
+	"errors"
+	"net/resp"
+	"strconv"
+)
+
+// A Message is one Pub/Sub message or pattern message.
+type Message struct {
+	Channel string
+	Pattern string
+	Payload string
+}
+
+func (m *const Message) String() string {
+	if m.Pattern != "" {
+		return "Message<" + m.Pattern + " " + m.Channel + ": " + m.Payload + ">"
+	}
+	return "Message<" + m.Channel + ": " + m.Payload + ">"
+}
+
+// Hello3 negotiates RESP3 with HELLO 3 and returns the server's reply value.
+// The reply is a RESP3 Map decoded by std/net/resp (e.g. key "server" ->
+// "redis", "proto" -> 3). Redis error replies are returned as Error.
+//
+// Only pipelines and PubSub read RESP3 replies. Do and the typed commands
+// read RESP2: on a RESP3 connection they break it at the first map, set,
+// null or double.
+async func Hello3(c *Conn) (resp.Value, error) {
+	out := Vec[byte]{}
+	resp.AppendCommandSlice(&out, []const string{"HELLO", "3"})
+	if err := await c.writeRaw(out[:]); err != nil {
+		return resp.Value.Null, err
+	}
+	v, err := await c.readRESP()
+	if err != nil {
+		return resp.Value.Null, err
+	}
+	if v.IsError() {
+		e := responseError(&v)
+		return move v, e
+	}
+	return move v, nil
+}
+
+// A PubSub is a Pub/Sub session on one dedicated connection.
+type PubSub struct {
+	c        *Conn
+	channels map[string]bool
+	patterns map[string]bool
+	resp3    bool
+	// pending holds messages that came while a confirmation was awaited, and
+	// next is the first of them not received yet.
+	pending Vec[Message]
+	next    int
+}
+
+// PubSub wraps this connection for Pub/Sub; equivalent to NewPubSub(c).
+func (c *Conn) PubSub() PubSub {
+	return NewPubSub(c)
+}
+
+// NewPubSub wraps a dedicated connection for Pub/Sub. The caller owns c and
+// should not use it for ordinary commands while subscribed.
+func NewPubSub(c *Conn) PubSub {
+	return PubSub{c: c, channels: map[string]bool{}, patterns: map[string]bool{}}
+}
+
+// Hello3 negotiates RESP3 on this PubSub's connection and remembers the
+// protocol for informational use; replies are always decoded as either RESP2
+// or RESP3.
+async func (ps *PubSub) Hello3() (resp.Value, error) {
+	v, err := await Hello3(ps.c)
+	if err != nil {
+		return _, err
+	}
+	ps.resp3 = true
+	return move v, nil
+}
+
+// IsRESP3 reports whether Hello3 succeeded on this PubSub.
+func (ps *const PubSub) IsRESP3() bool {
+	return ps.resp3
+}
+
+// Subscribe subscribes to channels and consumes one confirmation per
+// channel. It returns the first error reply, if any.
+async func (ps *PubSub) Subscribe(channels ...string) error {
+	if len(channels) == 0 {
+		return nil
+	}
+	if err := await ps.sendSub("SUBSCRIBE", channels); err != nil {
+		return err
+	}
+	for i := 0; i < len(channels); i++ {
+		if err := await ps.confirmation("subscribe"); err != nil {
+			return err
+		}
+		ps.channels[channels[i]] = true
+	}
+	return nil
+}
+
+// PSubscribe subscribes to patterns and consumes one confirmation per
+// pattern.
+async func (ps *PubSub) PSubscribe(patterns ...string) error {
+	if len(patterns) == 0 {
+		return nil
+	}
+	if err := await ps.sendSub("PSUBSCRIBE", patterns); err != nil {
+		return err
+	}
+	for i := 0; i < len(patterns); i++ {
+		if err := await ps.confirmation("psubscribe"); err != nil {
+			return err
+		}
+		ps.patterns[patterns[i]] = true
+	}
+	return nil
+}
+
+async func (ps *PubSub) sendSub(cmd string, names []const string) error {
+	args := Vec[string]{cmd}
+	for i := 0; i < len(names); i++ {
+		args.push(names[i])
+	}
+	out := Vec[byte]{}
+	resp.AppendCommandSlice(&out, args[:])
+	return await ps.c.writeRaw(out[:])
+}
+
+// confirmation reads up to the next confirmation frame of the given kind. The
+// server sends messages of the channels already subscribed in between; they
+// are kept for ReceiveMessage.
+async func (ps *PubSub) confirmation(kind string) error {
+	for {
+		v, err := await ps.c.readRESP()
+		if err != nil {
+			return err
+		}
+		if v.IsError() {
+			return responseError(&v)
+		}
+		msg, ok, merr := pubsubMessageFromValue(&v)
+		if merr != nil {
+			return ps.c.fail(merr)
+		}
+		if ok {
+			ps.pending.push(msg)
+			continue
+		}
+		if frameKind(&v) == kind {
+			return nil
+		}
+	}
+}
+
+// Unsubscribe unsubscribes from channels, or from all channels if none are
+// given, and consumes their confirmation frames.
+async func (ps *PubSub) Unsubscribe(channels ...string) error {
+	return await ps.unsubscribe("UNSUBSCRIBE", channels, false)
+}
+
+// PUnsubscribe unsubscribes from patterns, or from all patterns if none are
+// given, and consumes their confirmation frames.
+async func (ps *PubSub) PUnsubscribe(patterns ...string) error {
+	return await ps.unsubscribe("PUNSUBSCRIBE", patterns, true)
+}
+
+async func (ps *PubSub) unsubscribe(cmd string, names []const string, patterns bool) error {
+	var count int
+	if patterns {
+		count = len(ps.patterns)
+	} else {
+		count = len(ps.channels)
+	}
+	wait := len(names)
+	if wait == 0 {
+		if count == 0 {
+			wait = 1
+		} else {
+			wait = count
+		}
+	}
+	if err := await ps.sendSub(cmd, names); err != nil {
+		return err
+	}
+	kind := "unsubscribe"
+	if patterns {
+		kind = "punsubscribe"
+	}
+	for i := 0; i < wait; i++ {
+		if err := await ps.confirmation(kind); err != nil {
+			return err
+		}
+	}
+	if patterns {
+		if len(names) == 0 {
+			ps.patterns = map[string]bool{}
+		} else {
+			for i := 0; i < len(names); i++ {
+				delete(ps.patterns, names[i])
+			}
+		}
+	} else {
+		if len(names) == 0 {
+			ps.channels = map[string]bool{}
+		} else {
+			for i := 0; i < len(names); i++ {
+				delete(ps.channels, names[i])
+			}
+		}
+	}
+	return nil
+}
+
+// Publish sends PUBLISH on the PubSub connection and returns the number of
+// receivers reported by the server. In RESP2 a connection in subscribed mode
+// cannot run PUBLISH; use a Client or Conn's Publish in that case.
+async func (ps *PubSub) Publish(channel string, message string) (int64, error) {
+	return await ps.c.Publish(channel, message)
+}
+
+// Publish sends PUBLISH on c and returns the number of receivers.
+async func (c *Conn) Publish(channel string, message string) (int64, error) {
+	r, err := await c.Do("PUBLISH", channel, message)
+	return intOf("PUBLISH", move r, err)
+}
+
+// Publish sends PUBLISH on a pooled connection and returns the number of
+// receivers.
+async func (cl *const Client) Publish(channel string, message string) (int64, error) {
+	r, err := await cl.Do("PUBLISH", channel, message)
+	return intOf("PUBLISH", move r, err)
+}
+
+// ReceiveMessage reads frames until it gets a message or pmessage and returns
+// it. Subscription/unsubscription confirmations and pongs are skipped.
+async func (ps *PubSub) ReceiveMessage() (Message, error) {
+	if ps.next < len(ps.pending) {
+		msg := ps.pending[ps.next]
+		ps.next++
+		if ps.next == len(ps.pending) {
+			ps.pending.Clear()
+			ps.next = 0
+		}
+		return msg, nil
+	}
+	for {
+		v, err := await ps.c.readRESP()
+		if err != nil {
+			return _, err
+		}
+		if v.IsError() {
+			return _, responseError(&v)
+		}
+		msg, ok, merr := pubsubMessageFromValue(&v)
+		if merr != nil {
+			return _, merr
+		}
+		if ok {
+			return msg, nil
+		}
+	}
+}
+
+// frameItems returns the elements of a RESP2 array or RESP3 push frame, or
+// none for another value.
+func frameItems(v *const resp.Value) []const resp.Value {
+	switch x := v.(type) {
+	case resp.Value.Array:
+		return (*x)[:]
+	case resp.Value.Push:
+		return (*x)[:]
+	default:
+		return []const resp.Value{}
+	}
+}
+
+// frameKind returns the first element of a pubsub frame, such as "subscribe".
+func frameKind(v *const resp.Value) string {
+	items := frameItems(v)
+	if len(items) == 0 {
+		return ""
+	}
+	kind, _ := items[0].AsString()
+	return kind
+}
+
+func pubsubMessageFromValue(v *const resp.Value) (Message, bool, error) {
+	items := frameItems(v)
+	if len(items) == 0 {
+		return _, false, nil
+	}
+	kind, ok := items[0].AsString()
+	if !ok {
+		return _, false, errors.New("redis: pubsub frame has non-string kind")
+	}
+	switch kind {
+	case "message", "smessage":
+		if len(items) < 3 {
+			return _, false, errors.New("redis: malformed pubsub message frame")
+		}
+		channel, cok := items[1].AsString()
+		payload, pok := items[2].AsString()
+		if !cok || !pok {
+			return _, false, errors.New("redis: malformed pubsub message fields")
+		}
+		return Message{Channel: channel, Payload: payload}, true, nil
+	case "pmessage":
+		if len(items) < 4 {
+			return _, false, errors.New("redis: malformed pubsub pmessage frame")
+		}
+		pattern, paok := items[1].AsString()
+		channel, cok := items[2].AsString()
+		payload, pok := items[3].AsString()
+		if !paok || !cok || !pok {
+			return _, false, errors.New("redis: malformed pubsub pmessage fields")
+		}
+		return Message{Pattern: pattern, Channel: channel, Payload: payload}, true, nil
+	case "subscribe", "psubscribe", "unsubscribe", "punsubscribe",
+		"ssubscribe", "sunsubscribe", "pong":
+		return _, false, nil
+	default:
+		return _, false, errors.New("redis: unexpected pubsub frame kind " + strconv.Quote(kind))
+	}
+}

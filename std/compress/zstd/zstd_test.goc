@@ -1,0 +1,726 @@
+package zstd
+
+import (
+	"bytes"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+func mustDecoder(opts ...DOption) Decoder {
+	d, err := NewDecoder(opts...)
+	if err != nil {
+		panic(err.Error())
+	}
+	return move d
+}
+
+func mustEncoder(opts ...EOption) Encoder {
+	e, err := NewEncoder(opts...)
+	if err != nil {
+		panic(err.Error())
+	}
+	return move e
+}
+
+func mustWriter(w ?*io.Writer, opts ...EOption) Writer from w {
+	z, err := NewWriter(w, opts...)
+	if err != nil {
+		panic(err.Error())
+	}
+	return move z
+}
+
+func mustReader(r ?*io.Reader, opts ...DOption) Reader from r {
+	z, err := NewReader(r, opts...)
+	if err != nil {
+		panic(err.Error())
+	}
+	return move z
+}
+
+func zstFiles(t *testing.T, dir string) Vec[string] {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	var names Vec[string]
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".zst") {
+			names = append(names, e.Name())
+		}
+	}
+	return move names
+}
+
+func wantFile(name string) Vec[byte] {
+	if name == "concat.zst" {
+		v := inputByName("text64k")
+		v = append(v, inputByName("short")[:]...)
+		return move v
+	}
+	return inputByName(name[:strings.IndexByte(name, '.')])
+}
+
+// decodeEveryWay checks DecodeAll (with a dst prefix), Decompress, a streaming
+// Reader with tiny buffers, and Reader.WriteTo.
+func decodeEveryWay(t *testing.T, name string, comp []const byte, want []const byte) {
+	d := mustDecoder()
+	got, err := d.DecodeAll(comp, Vec[byte]("prefix"))
+	if err != nil {
+		t.Errorf("%s: DecodeAll: %v", name, err)
+	} else if len(got) < 6 || string(got[:6]) != "prefix" || !bytes.Equal(got[6:], want) {
+		t.Errorf("%s: DecodeAll gave %d bytes, want 6+%d", name, len(got), len(want))
+	}
+	got2, err := Decompress(Vec[byte]{}, comp)
+	if err != nil || !bytes.Equal(got2[:], want) {
+		t.Errorf("%s: Decompress: %d bytes, %v", name, len(got2), err)
+	}
+	src := bytes.NewReader(comp)
+	zr := mustReader(&src)
+	var out Vec[byte]
+	buf := make(Vec[byte], 777)
+	for {
+		n, err := zr.Read(buf[:])
+		out = append(out, buf[:n]...)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Errorf("%s: Reader: %v", name, err)
+			break
+		}
+	}
+	if !bytes.Equal(out[:], want) {
+		t.Errorf("%s: Reader gave %d bytes, want %d", name, len(out), len(want))
+	}
+	src2 := bytes.NewReader(comp)
+	zr2 := mustReader(&src2)
+	var dst bytes.Buffer
+	nw, werr := zr2.WriteTo(&dst)
+	if werr != nil || nw != int64(len(want)) || !bytes.Equal(dst.Bytes(), want) {
+		t.Errorf("%s: WriteTo gave %d, %v, len %d", name, nw, werr, dst.Len())
+	}
+}
+
+// Frames written by klauspost/compress/zstd (testdata/go) and libzstd
+// (testdata/goc) must decode byte-exactly.
+func TestGoldenDecode(t *testing.T) {
+	for _, dir := range []string{"testdata/go", "testdata/goc"} {
+		names := zstFiles(t, dir)
+		if len(names) < 20 {
+			t.Fatalf("only %d golden files in %s", len(names), dir)
+		}
+		for _, name := range names {
+			comp, err := os.ReadFile(dir + "/" + name)
+			if err != nil {
+				t.Fatalf("%v", err)
+			}
+			w := wantFile(name)
+			decodeEveryWay(t, dir+"/"+name, comp[:], w[:])
+		}
+	}
+}
+
+func TestNCountRoundTrip(t *testing.T) {
+	for which := 0; which < 3; which++ {
+		var norm [256]int16
+		tableLog := 0
+		symbolLen := 0
+		setPredefinedNorm(which, &norm, &tableLog, &symbolLen)
+		var out Vec[byte]
+		if err := writeNCount(&out, &norm, symbolLen, tableLog); err != nil {
+			t.Fatalf("write %d: %v", which, err)
+		}
+		var got [256]int16
+		var glog uint8
+		var glen int
+		n, err := readNCount(out[:], 52, 9, &got, &glog, &glen)
+		if err != nil {
+			t.Fatalf("read %d (%x): %v", which, out[:], err)
+		}
+		if n != len(out) || int(glog) != tableLog || glen != symbolLen {
+			t.Fatalf("mismatch %d: n=%d/%d log=%d/%d len=%d/%d", which, n, len(out), glog, tableLog, glen, symbolLen)
+		}
+		for i := 0; i < symbolLen; i++ {
+			if got[i] != norm[i] {
+				t.Fatalf("norm %d[%d] = %d want %d", which, i, got[i], norm[i])
+			}
+		}
+	}
+}
+
+func TestHuffLengthsAndBuffer(t *testing.T) {
+	r := testRNG{s: 777}
+	for trial := 0; trial < 200; trial++ {
+		n := 2 + int(r.next()%127)
+		var counts [256]uint32
+		for i := 0; i < n; i++ {
+			v := r.next()
+			if v&3 == 0 {
+				counts[i] = uint32(1 + v%5)
+			} else {
+				counts[i] = uint32(1 + v%100000)
+			}
+		}
+		var lengths [256]uint8
+		sl, tl, ok := huffBuildLengths(&counts, &lengths)
+		if !ok {
+			t.Fatalf("trial %d: build failed", trial)
+		}
+		if tl < 1 || tl > 11 || sl > 129 {
+			t.Fatalf("trial %d: sl=%d tl=%d", trial, sl, tl)
+		}
+		// Check Kraft sum = 2^tl and max length = tl.
+		sum := uint32(0)
+		maxLen := 0
+		for s := 0; s < sl; s++ {
+			if counts[s] == 0 {
+				if lengths[s] != 0 {
+					t.Fatalf("absent symbol got length")
+				}
+				continue
+			}
+			l := int(lengths[s])
+			if l < 1 || l > 11 {
+				t.Fatalf("trial %d symbol %d length %d", trial, s, l)
+			}
+			if l > maxLen {
+				maxLen = l
+			}
+			sum += uint32(1) << uint(tl-l)
+		}
+		if sum != (uint32(1) << uint(tl)) || maxLen != tl {
+			t.Fatalf("trial %d: kraft sum %d want %d maxLen %d tl %d", trial, sum, 1<<uint(tl), maxLen, tl)
+		}
+		var codes [256]huffCode
+		if buildHuffCodes(&lengths, sl, &codes) != tl {
+			t.Fatalf("trial %d: buildHuffCodes mismatch", trial)
+		}
+	}
+}
+
+// Data with a small alphabet so LZ77 leaves compressible literals: exercises
+// the Huffman 1X and 4X literal encoders and the decoder's Huffman paths.
+func huffInput(n int) Vec[byte] {
+	r := testRNG{s: 12345}
+	alpha := []const byte("abcdefghijklmnopqrst")
+	v := make(Vec[byte], n)
+	for i := 0; i < n; i++ {
+		v[i] = alpha[r.next()%20]
+		if i > 100 && i%37 == 0 {
+			for k := 0; k < 9; k++ {
+				if i+k < n {
+					v[i+k] = v[i-97+k]
+				}
+			}
+		}
+	}
+	return move v
+}
+
+func firstBlockLitType(comp []const byte) int {
+	h, pos := parseFrameHeader(comp, 4)
+	if h.err != nil {
+		return -1
+	}
+	if len(comp)-pos < 4 {
+		return -1
+	}
+	bh := uint32(comp[pos]) | uint32(comp[pos+1])<<8 | uint32(comp[pos+2])<<16
+	pos += 3
+	typ := (bh >> 1) & 3
+	if typ != 2 {
+		return -1
+	}
+	return int(comp[pos] & 3)
+}
+
+func TestHuffmanLiteralsRoundTrip(t *testing.T) {
+	for _, n := range []int{300, 900, 5000, 30000} {
+		in := huffInput(n)
+		for _, lvl := range []EncoderLevel{SpeedFastest, SpeedDefault, SpeedBetterCompression, SpeedBestCompression} {
+			e := mustEncoder(WithEncoderLevel(lvl))
+			comp := e.EncodeAll(in[:], Vec[byte]{})
+			if lvl == SpeedDefault && n >= 5000 && len(comp) >= n {
+				t.Errorf("huffman n=%d did not compress: %d -> %d", n, n, len(comp))
+			}
+			if lvl == SpeedDefault && (n == 900 || n == 5000 || n == 30000) {
+				if firstBlockLitType(comp[:]) != 2 {
+					t.Errorf("huff n=%d did not use a compressed literals section", n)
+				}
+			}
+			decodeEveryWay(t, "huff"+itoa(n)+"-"+lvl.String(), comp[:], in[:])
+		}
+	}
+}
+
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	neg := i < 0
+	if neg {
+		i = -i
+	}
+	var buf [24]byte
+	p := len(buf)
+	for i > 0 {
+		p--
+		buf[p] = byte('0' + i%10)
+		i /= 10
+	}
+	if neg {
+		p--
+		buf[p] = '-'
+	}
+	return string(buf[p:])
+}
+
+func TestRoundTripLevelsAndOptions(t *testing.T) {
+	for _, in := range inputs() {
+		var encodings Vec[Vec[byte]]
+		for _, lvl := range []EncoderLevel{SpeedFastest, SpeedDefault, SpeedBetterCompression, SpeedBestCompression} {
+			e := mustEncoder(WithEncoderLevel(lvl))
+			encodings = append(encodings, e.EncodeAll(in.data[:], Vec[byte]{}))
+		}
+		e0 := mustEncoder(WithEncoderCRC(false))
+		encodings = append(encodings, e0.EncodeAll(in.data[:], Vec[byte]{}))
+		ew := mustEncoder(WithWindowSize(1 << 16))
+		encodings = append(encodings, ew.EncodeAll(in.data[:], Vec[byte]{}))
+		ez := mustEncoder(WithZstdLevel(19))
+		encodings = append(encodings, ez.EncodeAll(in.data[:], Vec[byte]{}))
+		for _, lvl := range []int{0, 1, 3, 7, 11} {
+			encodings = append(encodings, Compress(Vec[byte]{}, in.data[:], lvl))
+		}
+		for i := 0; i < len(encodings); i++ {
+			comp := encodings[i][:]
+			if len(comp) > CompressBound(len(in.data)) {
+				t.Errorf("%s#%d: %d exceeds bound %d", in.name, i, len(comp), CompressBound(len(in.data)))
+			}
+			decodeEveryWay(t, in.name+"#"+itoa(i), comp, in.data[:])
+		}
+	}
+}
+
+func TestStructuredAndBoundaries(t *testing.T) {
+	var uniform Vec[byte] = make(Vec[byte], 100000)
+	for i := range uniform {
+		uniform[i] = 'x'
+	}
+	random := genRandom(99, 90000)
+	pattern := make(Vec[byte], 300000)
+	for i := range pattern {
+		pattern[i] = byte(i*31 + i>>8)
+	}
+	var structured Vec[byte]
+	structured = append(structured, genText(7, 100000)[:]...)
+	structured = append(structured, genInts(8, 6000)[:]...)
+	structured = append(structured, genRandom(9, 5000)[:]...)
+	structured = append(structured, genText(10, 50000)[:]...)
+
+	cases := Vec[testInput]{
+		testInput{name: "uniform100k", data: move uniform},
+		testInput{name: "random90k", data: move random},
+		testInput{name: "pattern300k", data: move pattern},
+		testInput{name: "structured250k", data: move structured},
+	}
+	for _, sz := range []int{131071, 131072, 131073, 262144} {
+		v := make(Vec[byte], sz)
+		for i := range v {
+			v[i] = byte((i*7 + i/251) & 255)
+		}
+		cases = append(cases, testInput{name: "boundary" + itoa(sz), data: move v})
+	}
+	for _, tc := range cases {
+		for _, lvl := range []EncoderLevel{SpeedFastest, SpeedDefault, SpeedBestCompression} {
+			e := mustEncoder(WithEncoderLevel(lvl))
+			comp := e.EncodeAll(tc.data[:], Vec[byte]{})
+			if tc.name == "uniform100k" && len(comp) > 2000 {
+				t.Errorf("uniform data did not use RLE/small blocks: %d bytes", len(comp))
+			}
+			if tc.name == "random90k" && len(comp) > len(tc.data)+len(tc.data)/1024+64 {
+				t.Errorf("random data grew too much: %d -> %d", len(tc.data), len(comp))
+			}
+			decodeEveryWay(t, tc.name+"-"+lvl.String(), comp[:], tc.data[:])
+		}
+	}
+}
+
+func TestStreaming(t *testing.T) {
+	big := make(Vec[byte], 300000)
+	for i := range big {
+		big[i] = byte((i*13 + i>>7) & 255)
+	}
+	for _, chunk := range []int{1, 7, 1000, 65537} {
+		for _, lvl := range []EncoderLevel{SpeedFastest, SpeedDefault} {
+			var buf bytes.Buffer
+			zw := mustWriter(&buf, WithEncoderLevel(lvl))
+			flushed := false
+			for i := 0; i < len(big); i += chunk {
+				end := i + chunk
+				if end > len(big) {
+					end = len(big)
+				}
+				n, err := zw.Write(big[i:end])
+				if err != nil || n != end-i {
+					t.Fatalf("chunk=%d Write: n=%d err=%v", chunk, n, err)
+				}
+				if !flushed && i >= 5000 {
+					if err := zw.Flush(); err != nil {
+						t.Fatalf("Flush: %v", err)
+					}
+					flushed = true
+				}
+			}
+			if err := zw.Close(); err != nil {
+				t.Fatalf("chunk=%d Close: %v", chunk, err)
+			}
+			decodeEveryWay(t, "stream-chunk"+itoa(chunk)+"-"+lvl.String(), buf.Bytes(), big[:])
+		}
+	}
+
+	// Writer lifecycle and Reset.
+	var a bytes.Buffer
+	zw := mustWriter(&a)
+	if _, err := zw.Write([]const byte("hello ")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zw.Write([]const byte("world")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zw.Write([]const byte("more")); err != ErrWriterClosed {
+		t.Fatalf("Write after Close: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if err := zw.Flush(); err != ErrWriterClosed {
+		t.Fatalf("Flush after Close: %v", err)
+	}
+	var b bytes.Buffer
+	zw.Reset(&b)
+	zw.Write([]const byte("again"))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dec1 := mustDecoder()
+	got, err := dec1.DecodeAll(a.Bytes(), Vec[byte]{})
+	if err != nil || string(got) != "hello world" {
+		t.Fatalf("first stream = %q, %v", string(got), err)
+	}
+	dec2 := mustDecoder()
+	got, err = dec2.DecodeAll(b.Bytes(), Vec[byte]{})
+	if err != nil || string(got) != "again" {
+		t.Fatalf("after Reset = %q, %v", string(got), err)
+	}
+	// Empty stream with Close still writes a valid empty frame.
+	var c bytes.Buffer
+	ze := mustWriter(&c)
+	if err := ze.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dec3 := mustDecoder()
+	got, err = dec3.DecodeAll(c.Bytes(), Vec[byte]{})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("empty stream = %d bytes, %v", len(got), err)
+	}
+	// Nil writer.
+	nw := mustWriter(nil)
+	if _, err := nw.Write([]const byte("x")); err != ErrNoDestination {
+		t.Fatalf("nil Writer.Write: %v", err)
+	}
+	if err := nw.Flush(); err != ErrNoDestination {
+		t.Fatalf("nil Writer.Flush: %v", err)
+	}
+	frame := nw.EncodeAll([]const byte("abc"), Vec[byte]{})
+	dec4 := mustDecoder()
+	got, err = dec4.DecodeAll(frame[:], Vec[byte]{})
+	if err != nil || string(got) != "abc" {
+		t.Fatalf("Writer.EncodeAll = %q, %v", string(got), err)
+	}
+
+	// Reader Reset and nil reader.
+	src := bytes.NewReader(a.Bytes())
+	zr := mustReader(&src)
+	var out Vec[byte]
+	buf := make(Vec[byte], 3)
+	for {
+		n, err := zr.Read(buf[:])
+		out = append(out, buf[:n]...)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if string(out) != "hello world" {
+		t.Fatalf("reader = %q", string(out))
+	}
+	src2 := bytes.NewReader(b.Bytes())
+	if err := zr.Reset(&src2); err != nil {
+		t.Fatal(err)
+	}
+	out.Clear()
+	for {
+		n, err := zr.Read(buf[:])
+		out = append(out, buf[:n]...)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if string(out) != "again" {
+		t.Fatalf("reader after Reset = %q", string(out))
+	}
+	nr := mustReader(nil)
+	if _, err := nr.Read(buf[:]); err != ErrNoDestination {
+		t.Fatalf("nil Reader.Read: %v", err)
+	}
+	got, err = nr.DecodeAll(a.Bytes(), Vec[byte]{})
+	if err != nil || string(got) != "hello world" {
+		t.Fatalf("Reader.DecodeAll = %q, %v", string(got), err)
+	}
+}
+
+func TestChecksumCorruptionAndSpecialFrames(t *testing.T) {
+	in := inputByName("text64k")
+	e := mustEncoder()
+	frame := e.EncodeAll(in[:], Vec[byte]{})
+	d := mustDecoder()
+	// Flip the last checksum byte.
+	bad := append(Vec[byte]{}, frame[:]...)
+	bad[len(bad)-1] ^= 0x55
+	if _, err := d.DecodeAll(bad[:], Vec[byte]("keep")); err != ErrChecksumMismatch {
+		t.Errorf("checksum flip: %v", err)
+	}
+	got, err := d.DecodeAll(bad[:], Vec[byte]("keep"))
+	if err != ErrChecksumMismatch || string(got) != "keep" {
+		t.Errorf("error rollback: %q, %v", string(got), err)
+	}
+	// Flip a byte in the middle of the block data.
+	bad2 := append(Vec[byte]{}, frame[:]...)
+	bad2[len(bad2)/2] ^= 0x55
+	if _, err := d.DecodeAll(bad2[:], Vec[byte]{}); err == nil {
+		t.Errorf("corrupt block decoded without error")
+	}
+	// Truncated frame.
+	if _, err := d.DecodeAll(frame[:len(frame)-10], Vec[byte]{}); err == nil {
+		t.Errorf("truncated frame decoded without error")
+	}
+	// Garbage.
+	if _, err := d.DecodeAll([]const byte("definitely not zstd"), Vec[byte]{}); err != ErrMagicMismatch {
+		t.Errorf("garbage: %v", err)
+	}
+	// Skippable frame around a real frame.
+	var wrapped Vec[byte]
+	wrapped = appendLe32(wrapped, skippableMagicLo+3)
+	wrapped = appendLe32(wrapped, 5)
+	wrapped = append(wrapped, []const byte("skip!")...)
+	wrapped = append(wrapped, frame[:]...)
+	decodeEveryWay(t, "skippable", wrapped[:], in[:])
+	// Truncated skippable payload.
+	if _, err := d.DecodeAll(wrapped[:7], Vec[byte]{}); err == ErrCorrupt || err == nil {
+		t.Errorf("truncated skippable: %v", err)
+	}
+	// Reserved block type.
+	var reserved Vec[byte]
+	reserved = appendLe32(reserved, frameMagic)
+	reserved = append(reserved, 0x20, 0x00) // single segment, FCS 1 byte 0
+	reserved = appendBlockHeader(reserved, true, 3, 0)
+	if _, err := d.DecodeAll(reserved[:], Vec[byte]{}); err != ErrReservedBlockType {
+		t.Errorf("reserved block type: %v", err)
+	}
+	// Dictionary ID present but no dictionary.
+	var dict Vec[byte]
+	dict = appendLe32(dict, frameMagic)
+	dict = append(dict, 0x21) // single segment + 1-byte dict ID
+	dict = append(dict, 7)    // dict ID
+	dict = append(dict, 0)    // FCS = 0
+	dict = appendBlockHeader(dict, true, 0, 0)
+	if _, err := d.DecodeAll(dict[:], Vec[byte]{}); err != ErrDictionaryMissing {
+		t.Errorf("dictionary ID: %v", err)
+	}
+	// Truncated stream via Reader.
+	src := bytes.NewReader(frame[:len(frame)-10])
+	zr := mustReader(&src)
+	var sink bytes.Buffer
+	if _, err := zr.WriteTo(&sink); err == nil {
+		t.Errorf("Reader truncated stream gave no error")
+	}
+}
+
+func TestLimitsAndOptions(t *testing.T) {
+	in := inputByName("text64k")
+	e := mustEncoder()
+	frame := e.EncodeAll(in[:], Vec[byte]{})
+	// A stream frame has no FCS.
+	var sb bytes.Buffer
+	zw := mustWriter(&sb)
+	zw.Write(in[:])
+	zw.Close()
+	streamed := append(Vec[byte]{}, sb.Bytes()...)
+
+	small := mustDecoder(WithDecoderMaxMemory(1000))
+	if _, err := small.DecodeAll(frame[:], Vec[byte]{}); err != ErrDecoderSizeExceeded {
+		t.Errorf("max memory (known size): %v", err)
+	}
+	if _, err := small.DecodeAll(streamed[:], Vec[byte]{}); err != ErrDecoderSizeExceeded {
+		t.Errorf("max memory (stream): %v", err)
+	}
+	win := mustDecoder(WithDecoderMaxWindow(1 << 10))
+	if _, err := win.DecodeAll(frame[:], Vec[byte]{}); err != ErrWindowSizeExceeded {
+		t.Errorf("max window (single segment): %v", err)
+	}
+	if _, err := win.DecodeAll(streamed[:], Vec[byte]{}); err != ErrWindowSizeExceeded {
+		t.Errorf("max window (stream): %v", err)
+	}
+	// A 1 KiB window frame fits the 1 KiB cap.
+	sw := mustEncoder(WithWindowSize(1 << 10))
+	sf := sw.EncodeAll([]const byte("hello world"), Vec[byte]{})
+	if _, err := win.DecodeAll(sf[:], Vec[byte]{}); err != nil {
+		t.Errorf("1 KiB window rejected by 1 KiB limit: %v", err)
+	}
+
+	if _, err := NewEncoder(WithEncoderLevel(EncoderLevel(99))); err == nil {
+		t.Errorf("bad level accepted")
+	}
+	if _, err := NewEncoder(WithZstdLevel(99)); err == nil {
+		t.Errorf("bad zstd level accepted")
+	}
+	if _, err := NewEncoder(WithWindowSize(1000)); err == nil {
+		t.Errorf("bad window accepted")
+	}
+	if _, err := NewEncoder(WithWindowSize(1 << 30)); err == nil {
+		t.Errorf("too large encoder window accepted")
+	}
+	if _, err := NewEncoder(WithEncoderConcurrency(0)); err == nil {
+		t.Errorf("concurrency 0 accepted")
+	}
+	if _, err := NewDecoder(WithDecoderMaxMemory(0)); err == nil {
+		t.Errorf("max memory 0 accepted")
+	}
+	if _, err := NewDecoder(WithDecoderMaxWindow(1000)); err == nil {
+		t.Errorf("bad decoder window accepted")
+	}
+	if _, err := NewDecoder(WithDecoderConcurrency(-1)); err == nil {
+		t.Errorf("negative decoder concurrency accepted")
+	}
+	if _, err := NewDecoder(WithDecoderConcurrency(0)); err != nil {
+		t.Errorf("decoder concurrency 0 rejected: %v", err)
+	}
+
+	// Level helpers.
+	if Version() == "" || mustEncoder().Level() != 3 {
+		t.Errorf("version/level helper")
+	}
+	for _, c := range []struct {
+		l    EncoderLevel
+		zstd int
+		name string
+	}{
+		{SpeedFastest, 1, "fastest"},
+		{SpeedDefault, 3, "default"},
+		{SpeedBetterCompression, 7, "better"},
+		{SpeedBestCompression, 11, "best"},
+	} {
+		if c.l.Zstd() != c.zstd || c.l.String() != c.name {
+			t.Errorf("%d: Zstd %d String %q", int(c.l), c.l.Zstd(), c.l.String())
+		}
+		ok, l := EncoderLevelFromString(c.name)
+		if !ok || l != c.l {
+			t.Errorf("EncoderLevelFromString(%q) = %v, %d", c.name, ok, int(l))
+		}
+		if EncoderLevelFromZstd(c.zstd) != c.l {
+			t.Errorf("EncoderLevelFromZstd(%d) = %d", c.zstd, int(EncoderLevelFromZstd(c.zstd)))
+		}
+	}
+	if ok, _ := EncoderLevelFromString("nope"); ok {
+		t.Errorf("unknown level string accepted")
+	}
+}
+
+func TestZeroFramesAndDecompress(t *testing.T) {
+	e := mustEncoder()
+	frame := e.EncodeAll([]const byte{}, Vec[byte]{})
+	if len(frame) == 0 {
+		t.Fatalf("zero frame not written by default")
+	}
+	nz := mustEncoder(WithZeroFrames(false))
+	if got := nz.EncodeAll([]const byte{}, Vec[byte]("x")); string(got) != "x" {
+		t.Fatalf("WithZeroFrames(false): %q", string(got))
+	}
+	d := mustDecoder()
+	got, err := d.DecodeAll([]const byte{}, Vec[byte]("x"))
+	if err != nil || string(got) != "x" {
+		t.Fatalf("DecodeAll empty = %q, %v", string(got), err)
+	}
+	got, err = d.DecodeAll(frame[:], Vec[byte]{})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("DecodeAll zero frame = %d, %v", len(got), err)
+	}
+	// Decompress one-shot helper.
+	enc := Compress(Vec[byte]("pre"), []const byte("hello hello hello"), 3)
+	if len(enc) <= 3 || string(enc[:3]) != "pre" {
+		t.Fatalf("Compress did not append")
+	}
+	out, err := Decompress(Vec[byte]{}, enc[3:])
+	if err != nil || string(out) != "hello hello hello" {
+		t.Fatalf("Decompress = %q, %v", string(out), err)
+	}
+	if _, err := Decompress(Vec[byte]{}, []const byte("bad")); err == nil {
+		t.Fatalf("Decompress garbage succeeded")
+	}
+}
+
+// Optional external interoperability check: if the zstd CLI is installed,
+// run `zstd -t` on frames we write.
+func TestExternalZstdCLI(t *testing.T) {
+	zstdPath, err := exec.LookPath("zstd")
+	if err != nil {
+		t.Logf("zstd CLI not available; skipping external check")
+		return
+	}
+	dir, derr := os.MkdirTemp("", "goc-zstd-test")
+	if derr != nil {
+		t.Logf("MkdirTemp failed (%v); skipping external check", derr)
+		return
+	}
+	defer os.RemoveAll(dir)
+	items := inputs()
+	for i := 0; i < len(items); i++ {
+		for _, lvl := range []EncoderLevel{SpeedFastest, SpeedDefault, SpeedBestCompression} {
+			e := mustEncoder(WithEncoderLevel(lvl))
+			comp := e.EncodeAll(items[i].data[:], Vec[byte]{})
+			path := dir + "/" + items[i].name + "." + lvl.String() + ".zst"
+			if err := os.WriteFile(path, string(comp[:]), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(zstdPath, "-t", "-q", path)
+			if err := cmd.Run(); err != nil {
+				t.Errorf("zstd -t %s: %v", path, err)
+			}
+		}
+	}
+	for _, hn := range []int{900, 30000} {
+		h := huffInput(hn)
+		e := mustEncoder()
+		comp := e.EncodeAll(h[:], Vec[byte]{})
+		path := dir + "/huff" + itoa(hn) + ".zst"
+		if err := os.WriteFile(path, string(comp[:]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(zstdPath, "-t", "-q", path)
+		if err := cmd.Run(); err != nil {
+			t.Errorf("zstd -t huff%d: %v", hn, err)
+		}
+	}
+}

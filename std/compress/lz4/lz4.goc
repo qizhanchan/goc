@@ -1,0 +1,194 @@
+// Package lz4 implements the LZ4 compression format in pure goc: both the
+// raw block format (https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md)
+// and the frame format, magic 0x184D2204
+// (https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md), including
+// the XXH32 header, block and content checksums.
+//
+// Ported from github.com/pierrec/lz4/v4 (BSD license, see LICENSE).
+// There are no C bindings, no external dependencies and no shared mutable
+// state: each compression allocates its own hash tables.
+package lz4
+
+import (
+	"errors"
+	"strconv"
+)
+
+var (
+	// ErrInvalidSourceShortBuffer is returned by UncompressBlock when the
+	// block is corrupt or dst is too small for its content.
+	ErrInvalidSourceShortBuffer = errors.New("lz4: invalid source or destination buffer too short")
+
+	// ErrInputTooLarge is returned for inputs larger than the LZ4 block API
+	// handles (LZ4_MAX_INPUT_SIZE, about 2 GiB).
+	ErrInputTooLarge = errors.New("lz4: input too large")
+
+	// ErrCorrupt reports malformed or truncated frame content.
+	ErrCorrupt = errors.New("lz4: corrupt input")
+
+	// ErrInvalidFrame reports a bad magic number or frame header.
+	ErrInvalidFrame = errors.New("lz4: invalid frame")
+
+	// ErrChecksumMismatch reports a bad header, block or content checksum.
+	ErrChecksumMismatch = errors.New("lz4: checksum mismatch")
+
+	// ErrInvalidCompressionLevel reports an unknown CompressionLevel.
+	ErrInvalidCompressionLevel = errors.New("lz4: invalid compression level")
+)
+
+// maxInputSize is LZ4_MAX_INPUT_SIZE from the reference implementation.
+const maxInputSize = 0x7E000000
+
+// CompressionLevel selects the effort of CompressBlockHC and the frame
+// writers. Fast is the fast hash-table encoder; Level1..Level9 are
+// hash-chain search depths (pierrec/lz4's values).
+type CompressionLevel uint32
+
+const (
+	Fast   CompressionLevel = 0
+	Level1 CompressionLevel = 1 << (8 + iota)
+	Level2
+	Level3
+	Level4
+	Level5
+	Level6
+	Level7
+	Level8
+	Level9
+)
+
+func validLevel(level CompressionLevel) bool {
+	switch level {
+	case Fast, Level1, Level2, Level3, Level4, Level5, Level6, Level7, Level8, Level9:
+		return true
+	}
+	return false
+}
+
+func checkSize(n int) error {
+	if n < 0 || n > maxInputSize {
+		return ErrInputTooLarge
+	}
+	return nil
+}
+
+// CompressBlockBound returns the largest compressed size of a block of n
+// bytes (0 if n is negative or larger than the block API handles).
+func CompressBlockBound(n int) int {
+	if n < 0 || n > maxInputSize {
+		return 0
+	}
+	return n + n/255 + 16
+}
+
+// CompressBlock compresses src into dst as one raw LZ4 block and returns the
+// compressed size. With len(dst) >= CompressBlockBound(len(src)) it always
+// succeeds; otherwise (0, nil) means the data was incompressible or the
+// compressed block did not fit in dst.
+func CompressBlock(src []const byte, dst []byte) (int, error) {
+	if err := checkSize(len(src)); err != nil {
+		return 0, err
+	}
+	return compressBlockFast(src, dst)
+}
+
+// CompressBlockHC is CompressBlock with hash-chain high compression. level
+// Fast means an unlimited search depth (as Level9); LevelN searches at most
+// its depth.
+func CompressBlockHC(src []const byte, dst []byte, level CompressionLevel) (int, error) {
+	if err := checkSize(len(src)); err != nil {
+		return 0, err
+	}
+	return compressBlockHC(src, dst, level)
+}
+
+// UncompressBlock decompresses the raw LZ4 block src into dst and returns the
+// decompressed size. dst must have room for the whole content; corruption or
+// a short dst yields ErrInvalidSourceShortBuffer.
+func UncompressBlock(src []const byte, dst []byte) (int, error) {
+	if err := checkSize(len(src)); err != nil {
+		return 0, err
+	}
+	n, err := uncompressBlockDict(src, dst, []const byte{})
+	if err == errBlockShortDst {
+		return 0, ErrInvalidSourceShortBuffer
+	}
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// Compress appends src, compressed as one raw block, to dst. It panics if src
+// is larger than the block API handles.
+func Compress(move dst Vec[byte], src []const byte) Vec[byte] {
+	return compressAppend(move dst, src, Fast)
+}
+
+// CompressHC is Compress in high-compression mode. Fast is treated as Level9.
+func CompressHC(move dst Vec[byte], src []const byte, level CompressionLevel) Vec[byte] {
+	if level == Fast {
+		level = Level9
+	}
+	return compressAppend(move dst, src, level)
+}
+
+func compressAppend(move dst Vec[byte], src []const byte, level CompressionLevel) Vec[byte] {
+	if err := checkSize(len(src)); err != nil {
+		panic(err.Error() + ": " + strconv.Itoa(len(src)) + " bytes")
+	}
+	start := len(dst)
+	dst = extend(move dst, CompressBlockBound(len(src)))
+	var n int
+	var err error
+	if level == Fast {
+		n, err = CompressBlock(src, dst[start:])
+	} else {
+		n, err = CompressBlockHC(src, dst[start:], level)
+	}
+	if err != nil || n <= 0 {
+		panic("lz4: compression into a bound-sized buffer failed")
+	}
+	dst.Truncate(start + n)
+	return move dst
+}
+
+// Decompress appends the content of the raw block src, which must be exactly
+// rawLen bytes, to dst. On error dst keeps its original contents.
+func Decompress(move dst Vec[byte], src []const byte, rawLen int) (Vec[byte], error) {
+	if rawLen < 0 {
+		return move dst, errors.New("lz4: negative length")
+	}
+	if err := checkSize(rawLen); err != nil {
+		return move dst, err
+	}
+	start := len(dst)
+	dst = extend(move dst, rawLen)
+	n, err := UncompressBlock(src, dst[start:])
+	if err == nil && n != rawLen {
+		err = errors.New("lz4: block holds " + strconv.Itoa(n) + " bytes, want " + strconv.Itoa(rawLen))
+	}
+	if err != nil {
+		dst.Truncate(start)
+		return move dst, err
+	}
+	return move dst, nil
+}
+
+// extend grows v by n zero bytes (to be overwritten), reserving the room in
+// one allocation when needed.
+func extend(move v Vec[byte], n int) Vec[byte] {
+	if n <= 0 {
+		return move v
+	}
+	old := len(v)
+	if cap(v)-old < n {
+		nv := make(Vec[byte], old+n)
+		copy(nv[:old], v[:])
+		return move nv
+	}
+	for i := 0; i < n; i++ {
+		v = append(v, 0)
+	}
+	return move v
+}

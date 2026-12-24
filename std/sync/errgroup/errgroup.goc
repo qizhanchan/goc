@@ -1,0 +1,235 @@
+// Package errgroup provides synchronization, error propagation, and Context
+// cancellation for groups of threads working on subtasks of a common task.
+//
+// Modeled after golang.org/x/sync/errgroup (BSD license), adapted to goc's
+// ownership rules: a Group is a copyable, shareable handle like
+// sync.Mutex[T], functions passed to Go/TryGo own what they capture
+// (Box[func() & Sendable] / move func), and a Group is created with New or
+// WithContext rather than as a zero value (sync.Mutex has no zero value).
+package errgroup
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"thread"
+)
+
+@runtime("goc_futex_wait")
+unsafe func futexWait(addr unsafe.Ptr[atomic.Int32], expected int32, timeoutNs int64) bool
+
+@runtime("goc_futex_wake")
+unsafe func futexWake(addr unsafe.Ptr[atomic.Int32])
+
+// groupState is the shared state of a Group, inside its Mutex.
+type groupState struct {
+	active  int          // running functions (started and not finished)
+	limit   int          // maximum active functions; < 0 means no limit
+	err     error        // first non-nil error
+	cancel  ?Box[context.CancelCauseFunc]
+	seq     atomic.Int32 // changed whenever waiters should look again
+	waiters int          // threads that may be asleep on seq
+}
+
+// A Group is a collection of threads working on subtasks that are part of
+// the same overall task. A Group should not be reused for different tasks.
+//
+// Copies of a Group share the same state.
+//
+// unsafe @assume: besides the Mutex, a Group holds a raw pointer to the wait
+// word inside the Mutex's value. That value does not move and lives as long
+// as any handle, and the word is atomic.
+unsafe @assume(Sendable, Shareable)
+type Group struct {
+	m   sync.Mutex[groupState]
+	seq unsafe.Ptr[atomic.Int32]
+}
+
+func newGroup(move cancel ?Box[context.CancelCauseFunc]) Group {
+	var st groupState
+	st.limit = -1
+	st.cancel = move cancel
+	m := sync.NewMutex[groupState](move st)
+	var seq unsafe.Ptr[atomic.Int32]
+	m.With(func(s *groupState) { seq = unsafe.Of(&s.seq) })
+	return Group{m: m, seq: seq}
+}
+
+// New returns a new Group with no limit and no associated Context.
+// A Group is not usable as a zero value; use New or WithContext.
+func New() Group {
+	var none ?Box[context.CancelCauseFunc] = nil
+	return newGroup(move none)
+}
+
+// WithContext returns a new Group and an associated Context derived from ctx.
+//
+// The derived Context is canceled the first time a function passed to Go
+// returns a non-nil error or the first time Wait returns, whichever occurs
+// first.
+func WithContext(ctx context.Context) (Group, context.Context) {
+	c, cancel := context.WithCancelCause(ctx)
+	var boxed ?Box[context.CancelCauseFunc] = move cancel
+	return newGroup(move boxed), c
+}
+
+// changed records a change and reports whether any thread may be asleep.
+// It must be called with the state lock held; the caller wakes the wait
+// word outside the lock.
+func (s *groupState) changed() bool {
+	s.seq.Add(1)
+	wake := s.waiters > 0
+	s.waiters = 0
+	return wake
+}
+
+func (g *const Group) wake() {
+	unsafe(futexWake(g.seq))
+}
+
+// cancelState calls the derived Context's cancel function, if any.
+// Called with the state lock held; context cancellation does not run user
+// callbacks synchronously.
+func (s *groupState) cancelState(err error) {
+	if s.cancel != nil {
+		(*s.cancel)(err)
+	}
+}
+
+// Wait blocks until all function calls from the Go method have returned,
+// then returns the first non-nil error (if any) from them.
+@blocking
+func (g *const Group) Wait() error {
+	for {
+		seq := unsafe(g.seq.Raw()).Load()
+		done := false
+		g.m.With(func(s *groupState) {
+			if s.active == 0 {
+				done = true
+				return
+			}
+			s.waiters++
+		})
+		if done {
+			break
+		}
+		unsafe(futexWait(g.seq, seq, -1))
+	}
+	var err error
+	g.m.With(func(s *groupState) {
+		err = s.err
+		s.cancelState(s.err)
+	})
+	return err
+}
+
+// waitSlot blocks until the Group has room for another active function.
+func (g *const Group) waitSlot() {
+	for {
+		seq := unsafe(g.seq.Raw()).Load()
+		ok := false
+		g.m.With(func(s *groupState) {
+			if s.limit < 0 || s.active < s.limit {
+				s.active++
+				ok = true
+				return
+			}
+			s.waiters++
+		})
+		if ok {
+			return
+		}
+		unsafe(futexWait(g.seq, seq, -1))
+	}
+}
+
+// Go calls the given function on a new thread.
+//
+// It blocks until a new thread can be added without the number of active
+// functions in the group exceeding the configured limit.
+//
+// The first function in the group that returns a non-nil error cancels the
+// associated Context, if any. The error is returned by Wait.
+func (g *const Group) Go(move f func() error & Owned & Sendable) {
+	g.waitSlot()
+	g.spawn(move f)
+}
+
+// TryGo calls the given function on a new thread only if the number of
+// active functions in the group is currently below the configured limit.
+//
+// The return value reports whether the thread was started.
+func (g *const Group) TryGo(move f func() error & Owned & Sendable) bool {
+	ok := false
+	g.m.With(func(s *groupState) {
+		if s.limit < 0 || s.active < s.limit {
+			s.active++
+			ok = true
+		}
+	})
+	if !ok {
+		return false
+	}
+	g.spawn(move f)
+	return true
+}
+
+// spawn starts the function on a new thread; the caller has already counted
+// it as active.
+func (g *const Group) spawn(move f func() error & Owned & Sendable) {
+	grp := *g
+	box := Box(move f)
+	thread.Go(Box(move func() {
+		err := box()
+		grp.finish(err)
+	}))
+}
+
+// finish records the error (first one wins), updates active, and wakes all
+// waiters.
+func (g *const Group) finish(err error) {
+	wake := false
+	g.m.With(func(s *groupState) {
+		if err != nil && s.err == nil {
+			s.err = err
+			s.cancelState(s.err)
+		}
+		s.active--
+		wake = s.changed()
+	})
+	if wake {
+		g.wake()
+	}
+}
+
+// SetLimit limits the number of active threads in this group to at most n.
+// A negative value indicates no limit.
+// A limit of zero prevents any new functions from being started.
+//
+// The limit must not be modified while any functions in the group are
+// active.
+func (g *const Group) SetLimit(n int) {
+	bad := false
+	active := 0
+	wake := false
+	g.m.With(func(s *groupState) {
+		if s.active != 0 {
+			bad = true
+			active = s.active
+			return
+		}
+		if n < 0 {
+			s.limit = -1
+		} else {
+			s.limit = n
+		}
+		wake = s.changed()
+	})
+	if bad {
+		panic(fmt.Sprintf("errgroup: modify limit while %v goroutines in the group are still active", active))
+	}
+	if wake {
+		g.wake()
+	}
+}

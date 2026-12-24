@@ -1,0 +1,885 @@
+package slog
+
+// zap-inspired additions to slog, adapted from uber-go/zap's zapcore
+// (MIT licensed): a buffer-pooled JSON encoder, a console encoder, sampling,
+// a tee wrapper, an asynchronous buffered writer, error fields, and the
+// log.Logger bridge.
+//
+// The language has no garbage collector and no shared mutable pointers, so
+// zap's sync.Pool, *bytes.Buffer and goroutines become sync.Mutex handles,
+// Vec[byte] buffers, queue.Queue and thread.Spawn here. Writers follow the
+// same convention as NewTextHandler/NewJSONHandler: a handler takes ownership
+// of a Sendable writer (os.Stdout() or a type whose copies share state), and
+// derived handlers share it through the same outBox mutex.
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log"
+	"math"
+	"mem"
+	"queue"
+	"strconv"
+	"sync"
+	"thread"
+	"time"
+)
+
+//////////// JSON encoding shared by FastJSONHandler and ConsoleHandler
+
+// zapJSONFrame is one open JSON object (the root object has an empty name).
+type zapJSONFrame struct {
+	name      string
+	start     int
+	parentHad bool
+	has       bool
+}
+
+// zapJSONEncoder writes JSON attributes directly from slog Values.
+type zapJSONEncoder struct {
+	buf    Vec[byte]
+	frames Vec[zapJSONFrame]
+	rep    ?sync.Mutex[repBox]
+	colon  string
+	comma  string
+}
+
+func (e *zapJSONEncoder) beginObject() {
+	e.buf = append(e.buf, '{')
+	e.frames = append(e.frames, zapJSONFrame{})
+}
+
+func (e *zapJSONEncoder) beforeField() {
+	i := len(e.frames) - 1
+	if e.frames[i].has {
+		e.buf = append(e.buf, e.comma...)
+	}
+	e.frames[i].has = true
+}
+
+func (e *zapJSONEncoder) writeKey(key string) {
+	e.beforeField()
+	e.buf = append(e.buf, '"')
+	e.buf = appendEscapedJSONString(e.buf, key)
+	e.buf = append(e.buf, '"')
+	e.buf = append(e.buf, e.colon...)
+}
+
+func (e *zapJSONEncoder) appendJSONString(s string) {
+	e.buf = append(e.buf, '"')
+	e.buf = appendEscapedJSONString(e.buf, s)
+	e.buf = append(e.buf, '"')
+}
+
+func (e *zapJSONEncoder) openGroup(name string) {
+	start := len(e.buf)
+	parentHad := e.frames[len(e.frames)-1].has
+	e.writeKey(name)
+	e.buf = append(e.buf, '{')
+	e.frames = append(e.frames, zapJSONFrame{name: name, start: start, parentHad: parentHad})
+}
+
+// closeGroup closes the top group, or removes it entirely when it received
+// no fields (an empty group or one whose attributes ReplaceAttr dropped).
+func (e *zapJSONEncoder) closeGroup() bool {
+	i := len(e.frames) - 1
+	f := e.frames[i]
+	e.frames.Truncate(i)
+	if !f.has {
+		e.buf.Truncate(f.start)
+		e.frames[len(e.frames)-1].has = f.parentHad
+		return false
+	}
+	e.buf = append(e.buf, '}')
+	return true
+}
+
+func (e *zapJSONEncoder) ensureGroups(path []const string) {
+	for i := 0; i < len(path); i++ {
+		if i < len(e.frames)-1 {
+			continue
+		}
+		e.openGroup(path[i])
+	}
+}
+
+// finishObject closes all groups and the root object. It reports whether the
+// root object has any fields.
+func (e *zapJSONEncoder) finishObject() bool {
+	for len(e.frames) > 1 {
+		e.closeGroup()
+	}
+	nonEmpty := e.frames[0].has
+	e.frames.Truncate(0)
+	e.buf = append(e.buf, '}')
+	return nonEmpty
+}
+
+func appendJSONFloat(move b Vec[byte], f float64) (Vec[byte], error) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return b, errors.New("json: unsupported value: " + strconv.FormatFloat(f, 'g', -1, 64))
+	}
+	abs := math.Abs(f)
+	format := byte('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		format = 'e'
+	}
+	b = strconv.AppendFloat(b, f, format, -1, 64)
+	if format == 'e' {
+		// Clean up e-09 to e-9, as encoding/json does.
+		n := len(b)
+		if n >= 4 && b[n-4] == 'e' && b[n-3] == '-' && b[n-2] == '0' {
+			b[n-2] = b[n-1]
+			b.Truncate(n - 1)
+		}
+	}
+	return b, nil
+}
+
+func (e *zapJSONEncoder) appendValue(v Value) error {
+	switch v.Kind() {
+	case KindString:
+		e.appendJSONString(v.s)
+	case KindBool:
+		e.buf = strconv.AppendBool(e.buf, v.Bool())
+	case KindInt64:
+		e.buf = strconv.AppendInt(e.buf, v.Int64(), 10)
+	case KindUint64:
+		e.buf = strconv.AppendUint(e.buf, v.Uint64(), 10)
+	case KindFloat64:
+		nb, err := appendJSONFloat(mem.Take(&e.buf), v.Float64())
+		e.buf = move nb
+		if err != nil {
+			return err
+		}
+	case KindDuration:
+		e.buf = strconv.AppendInt(e.buf, int64(v.Duration()), 10)
+	case KindTime:
+		t := v.Time()
+		if y := t.Year(); y < 0 || y >= 10000 {
+			return errors.New("time.Time year outside of range [0,9999]")
+		}
+		e.buf = append(e.buf, '"')
+		e.buf = t.AppendFormat(e.buf, time.RFC3339Nano)
+		e.buf = append(e.buf, '"')
+	case KindAny:
+		if v.isErr {
+			e.appendJSONString(v.s)
+		} else if v.isEmpty() {
+			e.buf = append(e.buf, "null"...)
+		} else if v.jserr != nil {
+			return v.jserr
+		} else {
+			e.buf = append(e.buf, v.js...)
+		}
+	default:
+		panic("bad kind: " + v.Kind().String())
+	}
+	return nil
+}
+
+func (e *zapJSONEncoder) appendAttrs(as []const Attr) bool {
+	nonEmpty := false
+	for _, a := range as {
+		if e.appendAttr(a) {
+			nonEmpty = true
+		}
+	}
+	return nonEmpty
+}
+
+func (e *zapJSONEncoder) appendAttr(a0 Attr) bool {
+	a := Attr{Key: a0.Key, Value: a0.Value.Resolve()}
+	if e.rep != nil && a.Value.Kind() != KindGroup {
+		var gs Vec[string]
+		for i := 1; i < len(e.frames); i++ {
+			gs = append(gs, e.frames[i].name)
+		}
+		var r Attr
+		e.rep.With(func(b *repBox) { r = b.f(gs[:], mem.Take(&a)) })
+		// ReplaceAttr may return an unresolved Attr.
+		a = Attr{Key: r.Key, Value: r.Value.Resolve()}
+	}
+	if a.isEmpty() {
+		return false
+	}
+	if a.Value.Kind() == KindGroup {
+		attrs := a.Value.Group()
+		if len(attrs) == 0 {
+			return false
+		}
+		if a.Key == "" {
+			return e.appendAttrs(attrs)
+		}
+		e.openGroup(a.Key)
+		if !e.appendAttrs(attrs) {
+			e.closeGroup()
+			return false
+		}
+		e.closeGroup()
+		return true
+	}
+	e.writeKey(a.Key)
+	if err := e.appendValue(a.Value); err != nil {
+		e.appendJSONString("!ERROR:" + err.Error())
+	}
+	return true
+}
+
+// zapBinding holds attributes added by WithAttrs inside the WithGroup path
+// that was active when WithAttrs was called.
+type zapBinding struct {
+	groups Vec[string]
+	attrs  Vec[Attr]
+}
+
+func (b zapBinding) clone() zapBinding {
+	var gs Vec[string]
+	gs = append(gs, b.groups[:]...)
+	var as Vec[Attr]
+	for _, a := range b.attrs {
+		as = append(as, a.clone())
+	}
+	return zapBinding{groups: gs, attrs: as}
+}
+
+func newZapBinding(as []const Attr, groups []const string) (zapBinding, bool) {
+	var attrs Vec[Attr]
+	for _, a := range as {
+		if !a.Value.isEmptyGroup() {
+			attrs = append(attrs, a.clone())
+		}
+	}
+	if len(attrs) == 0 {
+		return zapBinding{}, false
+	}
+	var gs Vec[string]
+	gs = append(gs, groups...)
+	return zapBinding{groups: gs, attrs: attrs}, true
+}
+
+func cloneZapBindings(src []const zapBinding) Vec[zapBinding] {
+	var out Vec[zapBinding]
+	for _, b := range src {
+		out = append(out, b.clone())
+	}
+	return out
+}
+
+func cloneStrings(src []const string) Vec[string] {
+	var out Vec[string]
+	out = append(out, src...)
+	return out
+}
+
+//////////// FastJSONHandler
+
+type zapBufPool struct {
+	bufs Vec[Vec[byte]]
+}
+
+const (
+	zapPoolMax    = 64
+	zapPoolMaxBuf = 64 << 10 // a buffer that grew past this is not kept
+)
+
+// FastJSONHandler is a [Handler] that writes records as line-delimited JSON,
+// encoding primitive Values directly and reusing Vec[byte] buffers through a
+// shared pool.
+type FastJSONHandler struct {
+	addSource bool
+	level     ?LevelerRef
+	rep       ?sync.Mutex[repBox]
+	out       ?sync.Mutex[outBox]
+	pool      sync.Mutex[zapBufPool]
+	bound     Vec[zapBinding]
+	groups    Vec[string]
+}
+
+// NewFastJSONHandler creates a [FastJSONHandler] writing to w.
+func NewFastJSONHandler[W io.Writer & Owned & Sendable](move w W, move opts ?HandlerOptions) FastJSONHandler {
+	h := FastJSONHandler{
+		out:  sharedWriter(move w),
+		pool: sync.NewMutex[zapBufPool](zapBufPool{}),
+	}
+	if opts != nil {
+		var o HandlerOptions
+		o = move opts
+		h.addSource = o.AddSource
+		h.level = o.Level
+		var r ?Box[func(groups []const string, move a Attr) Attr & Sendable]
+		r, o.ReplaceAttr = o.ReplaceAttr, r
+		if r != nil {
+			h.rep = sync.NewMutex[repBox](repBox{f: move r})
+		}
+	}
+	return h
+}
+
+func (h FastJSONHandler) clone() FastJSONHandler {
+	return FastJSONHandler{
+		addSource: h.addSource,
+		level:     h.level,
+		rep:       h.rep,
+		out:       h.out,
+		pool:      h.pool,
+		bound:     cloneZapBindings(h.bound[:]),
+		groups:    cloneStrings(h.groups[:]),
+	}
+}
+
+func (h FastJSONHandler) Enabled(ctx context.Context, level Level) bool {
+	minLevel := LevelInfo
+	if r := h.level; r != nil {
+		minLevel = r.get().Level()
+	}
+	return level >= minLevel
+}
+
+func (h FastJSONHandler) WithAttrs(attrs []const Attr) Box[Handler] {
+	h2 := h.clone()
+	if b, ok := newZapBinding(attrs, h.groups[:]); ok {
+		h2.bound = append(h2.bound, move b)
+	}
+	return Box(h2)
+}
+
+func (h FastJSONHandler) WithGroup(name string) Box[Handler] {
+	h2 := h.clone()
+	if name != "" {
+		h2.groups = append(h2.groups, name)
+	}
+	return Box(h2)
+}
+
+func (h FastJSONHandler) Handle(ctx context.Context, r Record) error {
+	var buf Vec[byte]
+	h.pool.With(func(p *zapBufPool) {
+		if b := p.bufs.Pop(); b != nil {
+			buf = move b
+		}
+	})
+	e := zapJSONEncoder{buf: move buf, rep: h.rep, colon: ":", comma: ","}
+	e.beginObject()
+	hasRep := h.rep != nil
+	if !r.Time.IsZero() {
+		val := r.Time.Round(0)
+		if !hasRep {
+			e.writeKey(TimeKey)
+			e.buf = append(e.buf, '"')
+			e.buf = val.AppendFormat(e.buf, time.RFC3339Nano)
+			e.buf = append(e.buf, '"')
+		} else {
+			e.appendAttr(Time(TimeKey, val))
+		}
+	}
+	if !hasRep {
+		e.writeKey(LevelKey)
+		e.appendJSONString(r.Level.String())
+	} else {
+		e.appendAttr(Any(LevelKey, r.Level))
+	}
+	if !hasRep {
+		e.writeKey(MessageKey)
+		e.appendJSONString(r.Message)
+	} else {
+		e.appendAttr(String(MessageKey, r.Message))
+	}
+	for _, b := range h.bound {
+		e.ensureGroups(b.groups[:])
+		e.appendAttrs(b.attrs[:])
+	}
+	if r.NumAttrs() > 0 {
+		e.ensureGroups(h.groups[:])
+		e.appendAttrs(r.attrs[:])
+	}
+	e.finishObject()
+	e.buf = append(e.buf, '\n')
+	var err error
+	if m := h.out; m != nil {
+		m.With(func(b *outBox) { err = b.f(e.buf[:]) })
+	}
+	var ret Vec[byte] = mem.Take(&e.buf)
+	if cap(ret) > zapPoolMaxBuf {
+		return err
+	}
+	ret.Clear()
+	h.pool.With(func(p *zapBufPool) {
+		if len(p.bufs) < zapPoolMax {
+			p.bufs = append(p.bufs, mem.Take(&ret))
+		}
+	})
+	return err
+}
+
+//////////// ConsoleHandler
+
+// ConsoleHandler writes records in zap's human-readable development format:
+//
+//	2026-12-24T12:00:00Z<TAB>INFO<TAB>msg<TAB>{"k": "v"}
+//
+// The structured context is a JSON object with a space after ':' and ','.
+type ConsoleHandler struct {
+	addSource bool
+	level     ?LevelerRef
+	rep       ?sync.Mutex[repBox]
+	out       ?sync.Mutex[outBox]
+	bound     Vec[zapBinding]
+	groups    Vec[string]
+}
+
+// NewConsoleHandler creates a [ConsoleHandler] writing to w.
+func NewConsoleHandler[W io.Writer & Owned & Sendable](move w W, move opts ?HandlerOptions) ConsoleHandler {
+	h := ConsoleHandler{out: sharedWriter(move w)}
+	if opts != nil {
+		var o HandlerOptions
+		o = move opts
+		h.addSource = o.AddSource
+		h.level = o.Level
+		var r ?Box[func(groups []const string, move a Attr) Attr & Sendable]
+		r, o.ReplaceAttr = o.ReplaceAttr, r
+		if r != nil {
+			h.rep = sync.NewMutex[repBox](repBox{f: move r})
+		}
+	}
+	return h
+}
+
+func (h ConsoleHandler) clone() ConsoleHandler {
+	return ConsoleHandler{
+		addSource: h.addSource,
+		level:     h.level,
+		rep:       h.rep,
+		out:       h.out,
+		bound:     cloneZapBindings(h.bound[:]),
+		groups:    cloneStrings(h.groups[:]),
+	}
+}
+
+func (h ConsoleHandler) Enabled(ctx context.Context, level Level) bool {
+	minLevel := LevelInfo
+	if r := h.level; r != nil {
+		minLevel = r.get().Level()
+	}
+	return level >= minLevel
+}
+
+func (h ConsoleHandler) WithAttrs(attrs []const Attr) Box[Handler] {
+	h2 := h.clone()
+	if b, ok := newZapBinding(attrs, h.groups[:]); ok {
+		h2.bound = append(h2.bound, move b)
+	}
+	return Box(h2)
+}
+
+func (h ConsoleHandler) WithGroup(name string) Box[Handler] {
+	h2 := h.clone()
+	if name != "" {
+		h2.groups = append(h2.groups, name)
+	}
+	return Box(h2)
+}
+
+func (h ConsoleHandler) Handle(ctx context.Context, r Record) error {
+	var buf Vec[byte]
+	if !r.Time.IsZero() {
+		buf = r.Time.Round(0).AppendFormat(buf, time.RFC3339Nano)
+		buf = append(buf, '\t')
+	}
+	buf = append(buf, r.Level.String()...)
+	buf = append(buf, '\t')
+	buf = append(buf, r.Message...)
+	ctxStart := len(buf)
+	buf = append(buf, '\t')
+	e := zapJSONEncoder{buf: move buf, rep: h.rep, colon: ": ", comma: ", "}
+	e.beginObject()
+	for _, b := range h.bound {
+		e.ensureGroups(b.groups[:])
+		e.appendAttrs(b.attrs[:])
+	}
+	if r.NumAttrs() > 0 {
+		e.ensureGroups(h.groups[:])
+		e.appendAttrs(r.attrs[:])
+	}
+	if e.finishObject() {
+		// Context object followed by newline.
+	} else {
+		// No attributes survived: drop the tab and empty object.
+		e.buf.Truncate(ctxStart)
+	}
+	e.buf = append(e.buf, '\n')
+	var err error
+	if m := h.out; m != nil {
+		m.With(func(b *outBox) { err = b.f(e.buf[:]) })
+	}
+	return err
+}
+
+//////////// SamplingHandler
+
+// SamplingConfig configures [NewSamplingHandler].
+type SamplingConfig struct {
+	// Tick is the length of a sampling window per (level, message).
+	Tick time.Duration
+	// Initial is the number of records per window that are always logged.
+	Initial int
+	// Thereafter, when positive, logs every Thereafter-th record after the
+	// first Initial records of a window. When zero, all later records in the
+	// window are dropped.
+	Thereafter int
+	// Clock optionally supplies the time used for window boundaries; nil
+	// uses time.Now. Tests can inject a deterministic clock here.
+	Clock ?Box[func() time.Time & Sendable & Shareable]
+}
+
+type zapSampleKey struct {
+	level Level
+	msg   string
+}
+
+type zapSampleCounter struct {
+	resetAt int64
+	count   int
+}
+
+type zapSamplerState struct {
+	counters map[zapSampleKey]zapSampleCounter
+}
+
+// zapMaxCounters bounds the messages a sampler counts at once. (zap hashes
+// them into 4096 counters.)
+const zapMaxCounters = 4096
+
+// prune makes room for one more counter: it drops those whose window is over
+// or, when none is, all of them.
+func (st *zapSamplerState) prune(now int64) {
+	live := map[zapSampleKey]zapSampleCounter{}
+	for k, c := range st.counters {
+		if c.resetAt > now {
+			live[k] = c
+		}
+	}
+	if len(live) >= zapMaxCounters {
+		live.Clear()
+	}
+	st.counters = move live
+}
+
+type zapClockBox struct {
+	f ?Box[func() time.Time & Sendable & Shareable]
+}
+
+// SamplingHandler drops duplicate records according to per-(level, message)
+// time windows, like zapcore's sampler.
+type SamplingHandler struct {
+	next       Box[Handler]
+	tick       time.Duration
+	initial    int
+	thereafter int
+	clock      sync.Mutex[zapClockBox]
+	mu         sync.Mutex[zapSamplerState]
+}
+
+// NewSamplingHandler wraps next with per-(level, message) sampling.
+func NewSamplingHandler(move next Box[Handler], move cfg SamplingConfig) Box[Handler] {
+	var cb zapClockBox
+	cb.f = move cfg.Clock
+	initial := cfg.Initial
+	if initial < 0 {
+		initial = 0
+	}
+	thereafter := cfg.Thereafter
+	if thereafter < 0 {
+		thereafter = 0
+	}
+	h := SamplingHandler{
+		next:       move next,
+		tick:       cfg.Tick,
+		initial:    initial,
+		thereafter: thereafter,
+		clock:      sync.NewMutex[zapClockBox](move cb),
+		mu:         sync.NewMutex[zapSamplerState](zapSamplerState{counters: map[zapSampleKey]zapSampleCounter{}}),
+	}
+	return Box(move h)
+}
+
+func (h SamplingHandler) Enabled(ctx context.Context, level Level) bool {
+	return h.next.Enabled(ctx, level)
+}
+
+func (h SamplingHandler) WithAttrs(attrs []const Attr) Box[Handler] {
+	nh := SamplingHandler{
+		next:       h.next.WithAttrs(attrs),
+		tick:       h.tick,
+		initial:    h.initial,
+		thereafter: h.thereafter,
+		clock:      h.clock,
+		mu:         h.mu,
+	}
+	return Box(move nh)
+}
+
+func (h SamplingHandler) WithGroup(name string) Box[Handler] {
+	nh := SamplingHandler{
+		next:       h.next.WithGroup(name),
+		tick:       h.tick,
+		initial:    h.initial,
+		thereafter: h.thereafter,
+		clock:      h.clock,
+		mu:         h.mu,
+	}
+	return Box(move nh)
+}
+
+func (h SamplingHandler) Handle(ctx context.Context, r Record) error {
+	now := time.Now()
+	h.clock.With(func(c *zapClockBox) {
+		if c.f != nil {
+			now = c.f()
+		}
+	})
+	tn := now.UnixNano()
+	key := zapSampleKey{level: r.Level, msg: r.Message}
+	allow := false
+	h.mu.With(func(st *zapSamplerState) {
+		var c zapSampleCounter
+		if p := &st.counters[key]; p != nil {
+			c = *p
+		} else if len(st.counters) >= zapMaxCounters {
+			st.prune(tn)
+		}
+		n := 0
+		if c.resetAt > tn {
+			c.count++
+			n = c.count
+		} else {
+			c.count = 1
+			c.resetAt = tn + int64(h.tick)
+			n = 1
+		}
+		st.counters[key] = c
+		if n <= h.initial {
+			allow = true
+		} else if h.thereafter > 0 && (n-h.initial)%h.thereafter == 0 {
+			allow = true
+		}
+	})
+	if !allow {
+		return nil
+	}
+	return h.next.Handle(ctx, r)
+}
+
+//////////// Tee / fan-out
+
+// NewTeeHandler returns a handler that fans records out to every child,
+// mirroring zapcore.NewTee. It wraps the package's [MultiHandler] (whose
+// constructor NewMultiHandler already returns a value) as a Box[Handler].
+// Enabled reports true if any child is enabled; Handle calls each enabled
+// child and joins their errors with errors.Join; WithAttrs and WithGroup
+// derive every child.
+func NewTeeHandler(move handlers Vec[Box[Handler]]) Box[Handler] {
+	return Box(NewMultiHandler(move handlers))
+}
+
+//////////// AsyncWriter
+
+const zapAsyncDefaultCapacity = 64
+
+const (
+	zapAsyncWrite = 0
+	zapAsyncSync  = 1
+	zapAsyncClose = 2
+)
+
+type zapAsyncAck struct {
+	err error
+}
+
+type zapAsyncCmd struct {
+	kind int
+	data Vec[byte]
+	ack  ?queue.Queue[zapAsyncAck]
+}
+
+type zapAsyncErrs struct {
+	err error
+}
+
+type zapAsyncState struct {
+	cmds     queue.Queue[zapAsyncCmd]
+	closed   bool
+	closeErr error
+	handle   thread.Handle
+}
+
+var errZapAsyncClosed = errors.New("slog: AsyncWriter is closed")
+
+// AsyncWriter wraps a Sendable io.Writer with a bounded command queue and a
+// background thread. Write enqueues a copy of the bytes (blocking when the
+// queue is full); Sync flushes all writes submitted before it; Close drains
+// the queue, stops and joins the background thread, and is idempotent.
+// Copies of an AsyncWriter share the same queue and thread.
+type AsyncWriter struct {
+	st sync.Mutex[zapAsyncState]
+}
+
+// NewAsyncWriter starts a background writer around w. capacity is the
+// maximum number of queued writes (0 chooses the default).
+func NewAsyncWriter[W io.Writer & Owned & Sendable](move w W, capacity int) AsyncWriter {
+	if capacity < 1 {
+		capacity = zapAsyncDefaultCapacity
+	}
+	cmds := queue.New[zapAsyncCmd](capacity)
+	errs := sync.NewMutex[zapAsyncErrs](zapAsyncErrs{})
+	writeMu := sync.NewMutex[W](move w)
+	qcopy := cmds
+	h := thread.Spawn(Box(move func() {
+		zapAsyncLoop(writeMu, qcopy, errs)
+	}))
+	return AsyncWriter{st: sync.NewMutex[zapAsyncState](zapAsyncState{cmds: cmds, handle: h})}
+}
+
+func zapAsyncLoop[W io.Writer & Owned & Sendable](writeMu sync.Mutex[W], cmds queue.Queue[zapAsyncCmd], errs sync.Mutex[zapAsyncErrs]) {
+	for {
+		got := cmds.Recv()
+		if got == nil {
+			return
+		}
+		c := move got
+		switch c.kind {
+		case zapAsyncWrite:
+			var err error
+			writeMu.With(func(x *W) {
+				_, err = x.Write(c.data[:])
+			})
+			if err != nil {
+				errs.With(func(e *zapAsyncErrs) {
+					if e.err == nil {
+						e.err = err
+					}
+				})
+			}
+		case zapAsyncSync, zapAsyncClose:
+			var err error
+			errs.With(func(e *zapAsyncErrs) { err = e.err })
+			if ack := c.ack; ack != nil {
+				ack.Send(zapAsyncAck{err: err})
+			}
+			if c.kind == zapAsyncClose {
+				return
+			}
+		}
+	}
+}
+
+func (w AsyncWriter) Write(p []const byte) (int, error) {
+	var data Vec[byte]
+	data = append(data, p...)
+	var err error
+	w.st.With(func(s *zapAsyncState) {
+		if s.closed {
+			err = errZapAsyncClosed
+			return
+		}
+		s.cmds.Send(zapAsyncCmd{kind: zapAsyncWrite, data: mem.Take(&data)})
+	})
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// Sync waits until every write submitted before it has been written to the
+// underlying writer and returns the first write error seen, if any.
+func (w AsyncWriter) Sync() error {
+	ack := queue.New[zapAsyncAck](1)
+	var err error
+	w.st.With(func(s *zapAsyncState) {
+		if s.closed {
+			err = errZapAsyncClosed
+			return
+		}
+		s.cmds.Send(zapAsyncCmd{kind: zapAsyncSync, ack: ack})
+		if got := ack.Recv(); got != nil {
+			a := move got
+			err = a.err
+		}
+	})
+	return err
+}
+
+// Close stops accepting writes, drains every queued write, joins the
+// background thread and returns the first write error. Repeated calls return
+// the first close result without doing more work.
+func (w AsyncWriter) Close() error {
+	var err error
+	w.st.With(func(s *zapAsyncState) {
+		if s.closed {
+			err = s.closeErr
+			return
+		}
+		ack := queue.New[zapAsyncAck](1)
+		s.cmds.Send(zapAsyncCmd{kind: zapAsyncClose, ack: ack})
+		if got := ack.Recv(); got != nil {
+			a := move got
+			err = a.err
+		}
+		s.handle.Join()
+		s.closed = true
+		s.closeErr = err
+	})
+	return err
+}
+
+//////////// Convenience constructors
+
+// Err returns an Attr with key "error" and the error's message, like
+// zap.Error(err). A nil err returns the zero Attr, which handlers elide.
+func Err(err error) Attr {
+	if err == nil {
+		return Attr{}
+	}
+	return String("error", err.Error())
+}
+
+type zapLogHandlerWriter struct {
+	h     Box[Handler]
+	level Level
+}
+
+func (w *zapLogHandlerWriter) Write(p []const byte) (int, error) {
+	ctx := context.Background()
+	if !w.h.Enabled(ctx, w.level) {
+		return len(p), nil
+	}
+	msg := string(p)
+	if len(msg) > 0 && msg[len(msg)-1] == '\n' {
+		msg = msg[:len(msg)-1]
+	}
+	r := NewRecord(time.Now(), w.level, msg, 0)
+	if err := w.h.Handle(ctx, r); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// zapWriterHolder keeps the io.Writer interface value reachable for a
+// log.Logger, which borrows its writer. log.Logger has no owned-writer
+// constructor, so the holder is leaked deliberately.
+type zapWriterHolder struct {
+	w Box[io.Writer]
+}
+
+// NewLogLogger returns a [log.Logger] that calls h.Handle at the given level,
+// filling the one log/slog API missing from goc. (goc's log.Logger borrows
+// its writer, so the handler adapter is intentionally leaked to keep the
+// logger valid for its whole life.)
+func NewLogLogger(move h Box[Handler], level Level) log.Logger {
+	var iw Box[io.Writer] = Box(zapLogHandlerWriter{h: move h, level: level})
+	holder := Box(zapWriterHolder{w: move iw})
+	hp := unsafe.Leak(move holder)
+	hv := unsafe(hp.Raw())
+	return log.New(&hv.w, "", 0)
+}

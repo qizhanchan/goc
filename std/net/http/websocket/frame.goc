@@ -1,0 +1,231 @@
+package websocket
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"math"
+	"unicode/utf8"
+)
+
+func utf8ValidString(s string) bool { return utf8.ValidString(s) }
+
+// frameError marks a malformed frame header (as opposed to an I/O error).
+type frameError struct {
+	msg string
+}
+
+func (e frameError) Error() string { return e.msg }
+
+// opcode represents a WebSocket opcode.
+type opcode int
+
+// https://tools.ietf.org/html/rfc6455#section-11.8.
+const (
+	opContinuation opcode = iota
+	opText
+	opBinary
+	// 3 - 7 are reserved for further non-control frames.
+	opClose opcode = 8
+	opPing  opcode = 9
+	opPong  opcode = 10
+)
+
+// header represents a WebSocket frame header.
+// See https://tools.ietf.org/html/rfc6455#section-5.2.
+type header struct {
+	fin    bool
+	rsv1   bool
+	rsv2   bool
+	rsv3   bool
+	opcode opcode
+
+	payloadLength int64
+
+	masked  bool
+	maskKey [4]byte
+}
+
+// encodeFrameHeader writes h to buf (which must have room for 14 bytes) and
+// returns the number of bytes written.
+func encodeFrameHeader(buf []byte, h *const header) int {
+	var b0 byte
+	if h.fin {
+		b0 |= 1 << 7
+	}
+	if h.rsv1 {
+		b0 |= 1 << 6
+	}
+	if h.rsv2 {
+		b0 |= 1 << 5
+	}
+	if h.rsv3 {
+		b0 |= 1 << 4
+	}
+	b0 |= byte(h.opcode)
+	buf[0] = b0
+
+	var b1 byte
+	if h.masked {
+		b1 |= 1 << 7
+	}
+	n := 0
+	switch {
+	case h.payloadLength <= 125:
+		b1 |= byte(h.payloadLength)
+		buf[1] = b1
+		n = 2
+	case h.payloadLength <= math.MaxUint16:
+		b1 |= 126
+		buf[1] = b1
+		binary.BigEndian.PutUint16(buf[2:4], uint16(h.payloadLength))
+		n = 4
+	default:
+		b1 |= 127
+		buf[1] = b1
+		binary.BigEndian.PutUint64(buf[2:10], uint64(h.payloadLength))
+		n = 10
+	}
+	if h.masked {
+		copy(buf[n:n+4], h.maskKey[:])
+		n += 4
+	}
+	return n
+}
+
+// readFrameHeader reads a frame header from the connection's reader state.
+// ctx is checked before each underlying read; cancellation shuts the
+// connection down through the caller's AfterFunc.
+func (c *const Conn) readFrameHeader(ctx context.Context, rs *readState) (header, error) {
+	var h header
+	var tmp [8]byte
+
+	b, err := c.readByte(ctx, rs)
+	if err != nil {
+		return header{}, fmt.Errorf("failed to read frame header: %w", err)
+	}
+	h.fin = b&(1<<7) != 0
+	h.rsv1 = b&(1<<6) != 0
+	h.rsv2 = b&(1<<5) != 0
+	h.rsv3 = b&(1<<4) != 0
+	h.opcode = opcode(b & 0xf)
+
+	b, err = c.readByte(ctx, rs)
+	if err != nil {
+		return header{}, fmt.Errorf("failed to read frame header: %w", err)
+	}
+	h.masked = b&(1<<7) != 0
+	lengthByte := b &^ (1 << 7)
+	switch {
+	case lengthByte < 126:
+		h.payloadLength = int64(lengthByte)
+	case lengthByte == 126:
+		if err := c.readRaw(ctx, rs, tmp[:2]); err != nil {
+			return header{}, fmt.Errorf("failed to read frame length: %w", err)
+		}
+		h.payloadLength = int64(binary.BigEndian.Uint16(tmp[:2]))
+		if h.payloadLength < 126 {
+			return header{}, fmt.Errorf("received non-minimal 16-bit payload length: %d: %w", h.payloadLength, Box(frameError{msg: "protocol error"}))
+		}
+	case lengthByte == 127:
+		if err := c.readRaw(ctx, rs, tmp[:8]); err != nil {
+			return header{}, fmt.Errorf("failed to read frame length: %w", err)
+		}
+		u := binary.BigEndian.Uint64(tmp[:8])
+		if u > math.MaxInt64 {
+			return header{}, Box(frameError{msg: "received payload length with high bit set"})
+		}
+		h.payloadLength = int64(u)
+		if h.payloadLength <= math.MaxUint16 {
+			return header{}, fmt.Errorf("received non-minimal 64-bit payload length: %d: %w", h.payloadLength, Box(frameError{msg: "protocol error"}))
+		}
+	}
+
+	if h.masked {
+		if err := c.readRaw(ctx, rs, tmp[:4]); err != nil {
+			return header{}, fmt.Errorf("failed to read masking key: %w", err)
+		}
+		h.maskKey[0] = tmp[0]
+		h.maskKey[1] = tmp[1]
+		h.maskKey[2] = tmp[2]
+		h.maskKey[3] = tmp[3]
+	}
+	return h, nil
+}
+
+func (c *const Conn) readByte(ctx context.Context, rs *readState) (byte, error) {
+	var b [1]byte
+	if err := c.readRaw(ctx, rs, b[:]); err != nil {
+		return 0, err
+	}
+	return b[0], nil
+}
+
+// take moves buffered bytes to p and returns how many.
+func (rs *readState) take(p []byte) int {
+	n := copy(p, rs.buf[rs.off:rs.end])
+	rs.off += n
+	return n
+}
+
+// readRaw fills p from the read buffer and then the transport.
+func (c *const Conn) readRaw(ctx context.Context, rs *readState, p []byte) error {
+	p = p[rs.take(p):]
+	emptyReads := 0
+	for len(p) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var n int
+		var err error
+		if len(p) >= readBufferSize {
+			n, err = c.tr.Read(p)
+			p = p[max(n, 0):]
+		} else {
+			// The buffer is empty here. A header read takes what follows it
+			// along, so that a small frame costs one read.
+			if len(rs.buf) < readBufferSize {
+				rs.buf = make(Vec[byte], readBufferSize)
+			}
+			n, err = c.tr.Read(rs.buf[:])
+			rs.off, rs.end = 0, max(n, 0)
+			p = p[rs.take(p):]
+		}
+		if n > 0 {
+			emptyReads = 0
+		}
+		if err != nil {
+			if len(p) == 0 {
+				return nil
+			}
+			if err == io.EOF {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+		if n <= 0 {
+			emptyReads++
+			if emptyReads > 100 {
+				return io.ErrNoProgress
+			}
+		}
+	}
+	return nil
+}
+
+// maskBytes XORs p with key starting at offset.
+func maskBytes(p []byte, key [4]byte, offset int) {
+	var k [8]byte
+	for i := 0; i < len(k); i++ {
+		k[i] = key[(offset+i)&3]
+	}
+	k64 := binary.LittleEndian.Uint64(k[:])
+	for len(p) >= 8 {
+		binary.LittleEndian.PutUint64(p, binary.LittleEndian.Uint64(p)^k64)
+		p = p[8:]
+	}
+	for i := 0; i < len(p); i++ {
+		p[i] ^= k[i]
+	}
+}

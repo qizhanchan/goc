@@ -1,0 +1,992 @@
+// FSE, reverse bitstreams and sequence-table definitions shared by decoder
+// and encoder. Ported from klauspost/compress/zstd and fse (BSD license).
+
+package zstd
+
+import "math/bits"
+
+const (
+	fseMaxTableLog = 9
+	fseTableSize   = 1 << fseMaxTableLog
+	fseMaxSymbol   = 255
+	maxOffsetBits  = 30
+	maxOffsetSym   = 30
+)
+
+// decSymbol layout (packed uint64):
+//   bits 0..7   nbBits for the next state transition
+//   bits 8..15  extra bits (or raw symbol before transform)
+//   bits 16..31 newState base
+//   bits 32..63 baseline (or raw symbol after transform)
+func packDecSym(nbBits, addBits uint8, newState uint16, baseline uint32) uint64 {
+	return uint64(nbBits) | uint64(addBits)<<8 | uint64(newState)<<16 | uint64(baseline)<<32
+}
+
+func symNbBits(v uint64) uint8   { return uint8(v) }
+func symAddBits(v uint64) uint8  { return uint8(v >> 8) }
+func symNewState(v uint64) uint16 { return uint16(v >> 16) }
+func symBaseline(v uint64) int   { return int(v >> 32) }
+
+// baseOffset describes the transformation from a symbol code plus extra bits
+// to the decoded literal length, match length or offset.
+type baseOffset struct {
+	baseLine uint32
+	addBits  uint8
+}
+
+// fillBase fills dst[start:] with consecutive base values increasing by 1<<bits.
+func fillBase(dst *[64]baseOffset, start int, base uint32, bits []const uint8) {
+	b := base
+	for i := 0; i < len(bits); i++ {
+		bit := bits[i]
+		dst[start+i] = baseOffset{baseLine: b, addBits: bit}
+		b += uint32(1) << uint(bit)
+	}
+}
+
+// buildBaseTables fills the three base-offset tables:
+// 0 literal lengths, 1 offsets, 2 match lengths.
+func buildBaseTables(t *[3][64]baseOffset) {
+	// Literal length codes 0..35.
+	for i := 0; i < 16; i++ {
+		t[0][i] = baseOffset{baseLine: uint32(i), addBits: 0}
+	}
+	llBits := [20]uint8{1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	fillBase(&t[0], 16, 16, llBits[:])
+
+	// Offset codes 0..30.
+	t[1][0] = baseOffset{baseLine: 0, addBits: 0}
+	t[1][1] = baseOffset{baseLine: 1, addBits: 1}
+	base := uint32(1)
+	for c := 2; c <= maxOffsetSym; c++ {
+		t[1][c] = baseOffset{baseLine: base, addBits: uint8(c)}
+		base += uint32(1) << uint(c)
+	}
+
+	// Match length codes 0..52 (base lengths include the +3 minimum match).
+	for i := 0; i < 32; i++ {
+		t[2][i] = baseOffset{baseLine: uint32(i) + 3, addBits: 0}
+	}
+	mlBits := [21]uint8{1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	fillBase(&t[2], 32, 35, mlBits[:])
+}
+
+// setPredefinedNorm installs one of the three RFC 8878 default distributions.
+func setPredefinedNorm(which int, norm *[256]int16, tableLog *int, symbolLen *int) {
+	for i := 0; i < 256; i++ {
+		norm[i] = 0
+	}
+	switch which {
+	case 0: // literal lengths
+		v := [36]int16{4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+			2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+			-1, -1, -1, -1}
+		for i := 0; i < len(v); i++ {
+			norm[i] = v[i]
+		}
+		*tableLog = 6
+		*symbolLen = 36
+	case 1: // offsets
+		v := [29]int16{1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+			1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1}
+		for i := 0; i < len(v); i++ {
+			norm[i] = v[i]
+		}
+		*tableLog = 5
+		*symbolLen = 29
+	default: // match lengths
+		v := [53]int16{1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+			1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+			1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1,
+			-1, -1, -1, -1, -1}
+		for i := 0; i < len(v); i++ {
+			norm[i] = v[i]
+		}
+		*tableLog = 6
+		*symbolLen = 53
+	}
+}
+
+type fseDecTable struct {
+	dt        [fseTableSize]uint64
+	tableLog  uint8
+	symbolLen int
+	maxBits   uint8
+}
+
+// buildFseTable builds and transforms an FSE decoding table from normalized
+// counts. base must have at least one entry per symbol value.
+func buildFseTable(norm *[256]int16, symbolLen int, tableLog int, base []const baseOffset, out *fseDecTable) error {
+	if tableLog < 0 || tableLog > fseMaxTableLog {
+		return ErrCorrupt
+	}
+	if symbolLen <= 1 || symbolLen > 256 {
+		return ErrCorrupt
+	}
+	tableSize := 1 << uint(tableLog)
+	highThreshold := tableSize - 1
+	var symbolNext [256]uint16
+	dt := out.dt[:tableSize]
+	for i := 0; i < symbolLen; i++ {
+		v := norm[i]
+		if v == -1 {
+			dt[highThreshold] = uint64(i) << 8
+			highThreshold--
+			v = 1
+		} else if v < -1 {
+			return ErrCorrupt
+		}
+		symbolNext[i] = uint16(v)
+	}
+	step := (tableSize >> 1) + (tableSize >> 3) + 3
+	tableMask := tableSize - 1
+	position := 0
+	for ss := 0; ss < symbolLen; ss++ {
+		n := int(norm[ss])
+		for j := 0; j < n; j++ {
+			dt[position] = uint64(ss) << 8
+			for {
+				position = (position + step) & tableMask
+				if position <= highThreshold {
+					break
+				}
+			}
+		}
+	}
+	if position != 0 {
+		return ErrCorrupt
+	}
+	out.tableLog = uint8(tableLog)
+	out.symbolLen = symbolLen
+	out.maxBits = 0
+	maxBits := uint8(0)
+	for u := 0; u < tableSize; u++ {
+		symbol := int(uint8(dt[u] >> 8))
+		nextState := int(symbolNext[symbol])
+		symbolNext[symbol] = uint16(nextState + 1)
+		nbBits := tableLog - (bits.Len32(uint32(nextState)) - 1)
+		if nbBits < 0 {
+			return ErrCorrupt
+		}
+		newState := (nextState << uint(nbBits)) - tableSize
+		if newState < 0 || newState >= tableSize {
+			return ErrCorrupt
+		}
+		if newState == u && nbBits == 0 {
+			return ErrCorrupt
+		}
+		if symbol >= len(base) {
+			return ErrCorrupt
+		}
+		lu := base[symbol]
+		if lu.addBits > maxBits {
+			maxBits = lu.addBits
+		}
+		dt[u] = uint64(nbBits) | uint64(lu.addBits)<<8 | uint64(newState)<<16 | uint64(lu.baseLine)<<32
+	}
+	out.maxBits = maxBits
+	return nil
+}
+
+// setRLEFseTable makes a single-entry FSE table for RLE sequence mode.
+func setRLEFseTable(code uint8, maxSym int, base []const baseOffset, out *fseDecTable) error {
+	if int(code) > maxSym {
+		return ErrCorrupt
+	}
+	lu := base[code]
+	out.tableLog = 0
+	out.symbolLen = 1
+	out.maxBits = lu.addBits
+	out.dt[0] = packDecSym(0, lu.addBits, 0, lu.baseLine)
+	return nil
+}
+
+// Forward LSB-first bit peeking for reading normalized count headers.
+func fwdPeek(b []const byte, bitPos int, n int) uint32 {
+	if n <= 0 {
+		return 0
+	}
+	bytePos := bitPos >> 3
+	shift := uint(bitPos & 7)
+	var v uint64
+	for i := 0; i < 5; i++ {
+		p := bytePos + i
+		if p >= 0 && p < len(b) {
+			v |= uint64(b[p]) << uint(8*i)
+		}
+	}
+	v >>= shift
+	if n >= 64 {
+		return uint32(v)
+	}
+	return uint32(v & ((uint64(1) << uint(n)) - 1))
+}
+
+// readNCount parses an FSE normalized-count header. It returns the number of
+// input bytes consumed.
+func readNCount(in []const byte, maxSymbol int, maxTableLog int, norm *[256]int16, outLog *uint8, outSymLen *int) (int, error) {
+	// fwdPeek reads zeros past the end; consumed is checked below.
+	pos := 0
+	nbBits := int(fwdPeek(in, pos, 4)) + 5
+	if nbBits > maxTableLog {
+		return 0, ErrCorrupt
+	}
+	pos += 4
+	tableLog := nbBits
+	remaining := (1 << uint(nbBits)) + 1
+	threshold := 1 << uint(nbBits)
+	gotTotal := 0
+	nbBits++
+	charnum := 0
+	previous0 := false
+	for charnum <= maxSymbol {
+		norm[charnum] = 0
+		charnum++
+	}
+	charnum = 0
+	for remaining > 1 && charnum <= maxSymbol {
+		if previous0 {
+			n0 := charnum
+			for fwdPeek(in, pos, 16) == 0xFFFF {
+				n0 += 24
+				pos += 16
+				if n0 > 256 {
+					return 0, ErrCorrupt
+				}
+			}
+			for fwdPeek(in, pos, 2) == 3 {
+				n0 += 3
+				pos += 2
+				if n0 > 256 {
+					return 0, ErrCorrupt
+				}
+			}
+			n0 += int(fwdPeek(in, pos, 2))
+			pos += 2
+			if n0 > 256 {
+				return 0, ErrCorrupt
+			}
+			for charnum < n0 {
+				norm[charnum] = 0
+				charnum++
+			}
+			if charnum > maxSymbol {
+				break
+			}
+		}
+		maxv := (2*threshold - 1) - remaining
+		var count int
+		low := int(fwdPeek(in, pos, nbBits))
+		if (low & (threshold - 1)) < maxv {
+			count = low & (threshold - 1)
+			pos += nbBits - 1
+		} else {
+			count = low & (2*threshold - 1)
+			if count >= threshold {
+				count -= maxv
+			}
+			pos += nbBits
+		}
+		count--
+		if count < 0 {
+			remaining += count
+			gotTotal -= count
+		} else {
+			remaining -= count
+			gotTotal += count
+		}
+		norm[charnum] = int16(count)
+		charnum++
+		previous0 = count == 0
+		for remaining < threshold {
+			nbBits--
+			threshold >>= 1
+		}
+		if nbBits < 1 {
+			return 0, ErrCorrupt
+		}
+	}
+	if charnum <= 1 || charnum > maxSymbol+1 {
+		return 0, ErrCorrupt
+	}
+	if remaining != 1 {
+		return 0, ErrCorrupt
+	}
+	if gotTotal != (1 << uint(tableLog)) {
+		return 0, ErrCorrupt
+	}
+	consumed := (pos + 7) >> 3
+	if consumed > len(in) {
+		return 0, ErrCorrupt
+	}
+	*outLog = uint8(tableLog)
+	*outSymLen = charnum
+	return consumed, nil
+}
+
+// Reverse bitstream reader (bits are read from the end backwards).
+type zbitReader struct {
+	in       []const byte
+	value    uint64
+	cursor   int
+	bitsRead uint8
+}
+
+func (b *zbitReader) init(move in []const byte) error {
+	if len(in) < 1 {
+		return ErrCorrupt
+	}
+	v := in[len(in)-1]
+	if v == 0 {
+		return ErrCorrupt
+	}
+	b.in = in
+	b.cursor = len(in)
+	b.bitsRead = 64
+	b.value = 0
+	if len(in) >= 8 {
+		b.fillFastStart()
+	} else {
+		b.fill()
+		b.fill()
+	}
+	b.bitsRead += uint8(8 - highBit32(uint32(v)))
+	return nil
+}
+
+func (b *zbitReader) fillFastStart() {
+	b.cursor -= 8
+	b.value = loadLe64(b.in, b.cursor)
+	b.bitsRead = 0
+}
+
+func (b *zbitReader) fillFast() {
+	if b.bitsRead < 32 {
+		return
+	}
+	if b.cursor < 4 {
+		b.fill()
+		return
+	}
+	b.cursor -= 4
+	b.value = (b.value << 32) | uint64(loadLe32(b.in, b.cursor))
+	b.bitsRead -= 32
+}
+
+func (b *zbitReader) fill() {
+	if b.bitsRead < 32 {
+		return
+	}
+	if b.cursor >= 4 {
+		b.cursor -= 4
+		b.value = (b.value << 32) | uint64(loadLe32(b.in, b.cursor))
+		b.bitsRead -= 32
+		return
+	}
+	b.bitsRead -= uint8(8 * b.cursor)
+	for b.cursor > 0 {
+		b.cursor--
+		b.value = (b.value << 8) | uint64(b.in[b.cursor])
+	}
+}
+
+func (b *zbitReader) getBits(n uint8) uint32 {
+	if n == 0 || b.bitsRead >= 64 {
+		return 0
+	}
+	return b.get32BitsFast(n)
+}
+
+func (b *zbitReader) get32BitsFast(n uint8) uint32 {
+	const regMask = 63
+	v := uint32((b.value << (b.bitsRead & regMask)) >> ((64 - n) & regMask))
+	b.bitsRead += n
+	return v
+}
+
+func (b *zbitReader) finished() bool {
+	return b.cursor == 0 && b.bitsRead >= 64
+}
+
+func (b *zbitReader) remaining() int {
+	return b.cursor*8 + 64 - int(b.bitsRead)
+}
+
+func (b *zbitReader) close() error {
+	if !b.finished() {
+		return ErrCorrupt
+	}
+	if b.bitsRead > 64 {
+		return ErrCorrupt
+	}
+	return nil
+}
+
+// fseDecompressWeights decodes an FSE-compressed Huffman weight table. The
+// output is a byte slice with capacity maxOut; returns the number of symbols.
+func fseDecompressWeights(in []const byte, out []byte, maxOut int) (int, error) {
+	var norm [256]int16
+	var tlog uint8
+	var symLen int
+	consumed, err := readNCount(in, 255, 9, &norm, &tlog, &symLen)
+	if err != nil {
+		return 0, err
+	}
+	var ident [256]baseOffset
+	for i := 0; i < 256; i++ {
+		ident[i] = baseOffset{baseLine: uint32(i), addBits: 0}
+	}
+	var tbl fseDecTable
+	if err := buildFseTable(&norm, symLen, int(tlog), ident[:], &tbl); err != nil {
+		return 0, err
+	}
+	rest := in[consumed:]
+	var br zbitReader
+	if err := br.init(rest); err != nil {
+		return 0, err
+	}
+	tableLog := int(tbl.tableLog)
+	state1 := int(br.getBits(uint8(tableLog)))
+	state2 := int(br.getBits(uint8(tableLog)))
+	count := 0
+	iters := 0
+	maxIters := maxOut*2 + 16
+	for {
+		iters++
+		if iters > maxIters {
+			return 0, ErrCorrupt
+		}
+		e1 := tbl.dt[state1]
+		if br.finished() && symNbBits(e1) > 0 {
+			if count+2 > maxOut {
+				return 0, ErrCorrupt
+			}
+			out[count] = byte(symBaseline(e1))
+			out[count+1] = byte(symBaseline(tbl.dt[state2]))
+			count += 2
+			break
+		}
+		br.fill()
+		if count >= maxOut {
+			return 0, ErrCorrupt
+		}
+		out[count] = byte(symBaseline(e1))
+		count++
+		low := br.getBits(symNbBits(e1))
+		state1 = int(symNewState(e1)) + int(low)
+		if state1 < 0 || state1 >= (1<<uint(tableLog)) {
+			return 0, ErrCorrupt
+		}
+		e2 := tbl.dt[state2]
+		if br.finished() && symNbBits(e2) > 0 {
+			if count+2 > maxOut {
+				return 0, ErrCorrupt
+			}
+			out[count] = byte(symBaseline(e2))
+			out[count+1] = byte(symBaseline(tbl.dt[state1]))
+			count += 2
+			break
+		}
+		br.fill()
+		if count >= maxOut {
+			return 0, ErrCorrupt
+		}
+		out[count] = byte(symBaseline(e2))
+		count++
+		low2 := br.getBits(symNbBits(e2))
+		state2 = int(symNewState(e2)) + int(low2)
+		if state2 < 0 || state2 >= (1<<uint(tableLog)) {
+			return 0, ErrCorrupt
+		}
+	}
+	if br.bitsRead > 64 {
+		return 0, ErrCorrupt
+	}
+	return count, nil
+}
+
+// FSE compression table (encoder side).
+
+type symbolTransform struct {
+	deltaNbBits    uint32
+	deltaFindState int32
+	outBits        uint8
+}
+
+type fseEncTable struct {
+	stateTable [fseTableSize]uint16
+	symbolTT   [256]symbolTransform
+	symbolLen  int
+	tableLog   uint8
+	preDefined bool
+}
+
+// buildFseEncTable builds an encoding table from normalized counts.
+func buildFseEncTable(norm *[256]int16, symbolLen int, tableLog int, out *fseEncTable) error {
+	if tableLog < 0 || tableLog > fseMaxTableLog || symbolLen < 1 || symbolLen > 256 {
+		return ErrCorrupt
+	}
+	tableSize := 1 << uint(tableLog)
+	highThreshold := tableSize - 1
+	var cumul [257]int16
+	var tableSymbol [fseTableSize]byte
+	cumul[0] = 0
+	for u := 0; u < symbolLen; u++ {
+		v := norm[u]
+		if v == -1 {
+			cumul[u+1] = cumul[u] + 1
+			tableSymbol[highThreshold] = byte(u)
+			highThreshold--
+		} else if v < 0 {
+			return ErrCorrupt
+		} else {
+			cumul[u+1] = cumul[u] + v
+		}
+	}
+	if int(cumul[symbolLen]) != tableSize {
+		return ErrCorrupt
+	}
+	step := (tableSize >> 1) + (tableSize >> 3) + 3
+	tableMask := tableSize - 1
+	position := 0
+	for u := 0; u < symbolLen; u++ {
+		v := int(norm[u])
+		for j := 0; j < v; j++ {
+			tableSymbol[position] = byte(u)
+			for {
+				position = (position + step) & tableMask
+				if position <= highThreshold {
+					break
+				}
+			}
+		}
+	}
+	if position != 0 {
+		return ErrCorrupt
+	}
+	for u := 0; u < tableSize; u++ {
+		sym := tableSymbol[u]
+		idx := int(cumul[sym])
+		if idx >= tableSize {
+			return ErrCorrupt
+		}
+		out.stateTable[idx] = uint16(tableSize + u)
+		cumul[sym]++
+	}
+	for i := 0; i < 256; i++ {
+		out.symbolTT[i] = symbolTransform{}
+	}
+	total := 0
+	tl := (uint32(tableLog) << 16) - (uint32(1) << uint(tableLog))
+	for i := 0; i < symbolLen; i++ {
+		v := norm[i]
+		switch {
+		case v == 0:
+		case v == -1 || v == 1:
+			out.symbolTT[i].deltaNbBits = tl
+			out.symbolTT[i].deltaFindState = int32(total - 1)
+			total++
+		default:
+			maxBitsOut := uint32(tableLog) - uint32(highBit32(uint32(v-1)))
+			minStatePlus := uint32(v) << maxBitsOut
+			out.symbolTT[i].deltaNbBits = (maxBitsOut << 16) - minStatePlus
+			out.symbolTT[i].deltaFindState = int32(total - int(v))
+			total += int(v)
+		}
+	}
+	if total != tableSize {
+		return ErrCorrupt
+	}
+	out.symbolLen = symbolLen
+	out.tableLog = uint8(tableLog)
+	out.preDefined = false
+	return nil
+}
+
+// Encoder symbol-to-extra-bits tables for literal and match lengths.
+
+func llExtraBits(code int) uint8 {
+	if code < 16 {
+		return 0
+	}
+	var v [20]uint8 = [20]uint8{1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	i := code - 16
+	if i < 0 || i >= len(v) {
+		return 0
+	}
+	return v[i]
+}
+
+func mlExtraBits(code int) uint8 {
+	if code < 32 {
+		return 0
+	}
+	var v [21]uint8 = [21]uint8{1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	i := code - 32
+	if i < 0 || i >= len(v) {
+		return 0
+	}
+	return v[i]
+}
+
+func ofCode(offset uint32) uint8 {
+	if offset == 0 {
+		return 0
+	}
+	return uint8(highBit32(offset))
+}
+
+// writeNCount appends an FSE normalized-count header to *out.
+func writeNCount(out *Vec[byte], norm *[256]int16, symbolLen int, tableLog int) error {
+	if symbolLen > 256 || tableLog < 5 || tableLog > fseMaxTableLog {
+		return ErrCorrupt
+	}
+	tableSize := 1 << uint(tableLog)
+	previous0 := false
+	charnum := 0
+	var bs uint32
+	bitCount := uint(0)
+	remaining := int16(tableSize + 1)
+	threshold := int16(tableSize)
+	nbBits := uint(tableLog + 1)
+	bs = uint32(tableLog - 5)
+	bitCount = 4
+	for remaining > 1 {
+		if previous0 {
+			start := charnum
+			for charnum < symbolLen && norm[charnum] == 0 {
+				charnum++
+			}
+			for charnum >= start+24 {
+				start += 24
+				bs += uint32(0xFFFF) << bitCount
+				*out = append(*out, byte(bs), byte(bs>>8))
+				bs >>= 16
+			}
+			for charnum >= start+3 {
+				start += 3
+				bs += uint32(3) << bitCount
+				bitCount += 2
+				if bitCount > 16 {
+					*out = append(*out, byte(bs), byte(bs>>8))
+					bs >>= 16
+					bitCount -= 16
+				}
+			}
+			bs += uint32(charnum-start) << bitCount
+			bitCount += 2
+			if bitCount > 16 {
+				*out = append(*out, byte(bs), byte(bs>>8))
+				bs >>= 16
+				bitCount -= 16
+			}
+		}
+		if charnum >= symbolLen {
+			break
+		}
+		count := int(norm[charnum])
+		charnum++
+		maxv := (2*int(threshold) - 1) - int(remaining)
+		if count < 0 {
+			remaining += int16(count)
+		} else {
+			remaining -= int16(count)
+		}
+		count++
+		if count >= int(threshold) {
+			count += maxv
+		}
+		bs |= uint32(count) << bitCount
+		if count < maxv {
+			bitCount += nbBits - 1
+		} else {
+			bitCount += nbBits
+		}
+		previous0 = count == 1
+		if remaining < 1 {
+			return ErrCorrupt
+		}
+		for remaining < threshold {
+			nbBits--
+			threshold >>= 1
+		}
+		if bitCount > 16 {
+			*out = append(*out, byte(bs), byte(bs>>8))
+			bs >>= 16
+			bitCount -= 16
+		}
+	}
+	*out = append(*out, byte(bs), byte(bs>>8))
+	out.Truncate(len(*out) - 2 + int((bitCount+7)/8))
+	return nil
+}
+
+// setFseEncOutBits fills symbolTT[].outBits for a table type:
+// which 0 literal lengths, 1 offsets, 2 match lengths.
+func setFseEncOutBits(t *fseEncTable, which int) {
+	for c := 0; c < t.symbolLen; c++ {
+		switch which {
+		case 0:
+			t.symbolTT[c].outBits = llExtraBits(c)
+		case 1:
+			t.symbolTT[c].outBits = uint8(c)
+		default:
+			t.symbolTT[c].outBits = mlExtraBits(c)
+		}
+	}
+}
+
+func setRLEEncTable(out *fseEncTable, code uint8, which int) {
+	for i := 0; i < 256; i++ {
+		out.symbolTT[i] = symbolTransform{}
+		out.stateTable[i] = 0
+	}
+	out.tableLog = 0
+	out.symbolLen = int(code) + 1
+	out.preDefined = false
+	for i := 0; i < fseTableSize; i++ {
+		out.stateTable[i] = 0
+	}
+	var ob uint8
+	switch which {
+	case 0:
+		ob = llExtraBits(int(code))
+	case 1:
+		ob = code
+	default:
+		ob = mlExtraBits(int(code))
+	}
+	out.symbolTT[code].outBits = ob
+}
+
+func normalizeCounts2(counts *[256]uint32, symbolLen int, length int, tableLog int, norm *[256]int16) error {
+	const notYet int16 = -2
+	distributed := uint32(0)
+	total := uint32(length)
+	lowThreshold := total >> uint(tableLog)
+	lowOne := (total * 3) >> uint(tableLog+1)
+	for i := 0; i < symbolLen; i++ {
+		cnt := counts[i]
+		if cnt == 0 {
+			norm[i] = 0
+			continue
+		}
+		if cnt <= lowThreshold {
+			norm[i] = -1
+			distributed++
+			total -= cnt
+			continue
+		}
+		if cnt <= lowOne {
+			norm[i] = 1
+			distributed++
+			total -= cnt
+			continue
+		}
+		norm[i] = notYet
+	}
+	toDistribute := uint32(1<<uint(tableLog)) - distributed
+	if toDistribute == 0 {
+		return ErrCorrupt
+	}
+	if (total / toDistribute) > lowOne {
+		lowOne = (total * 3) / (toDistribute * 2)
+		for i := 0; i < symbolLen; i++ {
+			if norm[i] == notYet && counts[i] <= lowOne {
+				norm[i] = 1
+				distributed++
+				total -= counts[i]
+			}
+		}
+		toDistribute = uint32(1<<uint(tableLog)) - distributed
+	}
+	if distributed == uint32(symbolLen)+1 {
+		maxV := 0
+		maxC := uint32(0)
+		for i := 0; i < symbolLen; i++ {
+			if counts[i] > maxC {
+				maxC = counts[i]
+				maxV = i
+			}
+		}
+		norm[maxV] += int16(toDistribute)
+		return nil
+	}
+	if total == 0 {
+		i := uint32(0)
+		for toDistribute > 0 {
+			if norm[i] > 0 {
+				toDistribute--
+				norm[i]++
+			}
+			i = (i + 1) % uint32(symbolLen)
+		}
+		return nil
+	}
+	vStepLog := uint(62 - tableLog)
+	mid := (uint64(1) << (vStepLog - 1)) - 1
+	rStep := (((uint64(1) << vStepLog) * uint64(toDistribute)) + mid) / uint64(total)
+	tmpTotal := mid
+	for i := 0; i < symbolLen; i++ {
+		if norm[i] == notYet {
+			end := tmpTotal + uint64(counts[i])*rStep
+			sStart := uint32(tmpTotal >> vStepLog)
+			sEnd := uint32(end >> vStepLog)
+			weight := sEnd - sStart
+			if weight < 1 {
+				return ErrCorrupt
+			}
+			norm[i] = int16(weight)
+			tmpTotal = end
+		}
+	}
+	return nil
+}
+
+// normalizeCounts normalizes a symbol histogram to a power-of-two total.
+func normalizeCounts(counts *[256]uint32, symbolLen int, length int, outLog *int, norm *[256]int16) error {
+	for i := 0; i < 256; i++ {
+		norm[i] = 0
+	}
+	tableLog := 8
+	minBitsSrc := highBit32(uint32(length)) + 1
+	minBitsSymbols := highBit32(uint32(symbolLen-1)) + 2
+	minBits := minBitsSymbols
+	if minBitsSrc < minBitsSymbols {
+		minBits = minBitsSrc
+	}
+	maxBitsSrc := highBit32(uint32(length-1)) - 2
+	if maxBitsSrc < tableLog {
+		tableLog = maxBitsSrc
+	}
+	if minBits > tableLog {
+		tableLog = minBits
+	}
+	if tableLog < 5 {
+		tableLog = 5
+	}
+	if tableLog > 8 {
+		tableLog = 8
+	}
+	scale := uint(62 - tableLog)
+	step := (uint64(1) << 62) / uint64(length)
+	vStep := uint64(1) << (scale - 20)
+	still := int(1 << uint(tableLog))
+	largest := 0
+	largestP := int16(0)
+	lowThreshold := uint32(length >> uint(tableLog))
+	var rtb [8]uint64 = [8]uint64{0, 473195, 504333, 520860, 550000, 700000, 750000, 830000}
+	for i := 0; i < symbolLen; i++ {
+		cnt := counts[i]
+		if cnt == 0 {
+			norm[i] = 0
+			continue
+		}
+		if cnt <= lowThreshold {
+			norm[i] = -1
+			still--
+			continue
+		}
+		proba := int16((uint64(cnt) * step) >> scale)
+		if proba < 8 {
+			restToBeat := vStep * rtb[proba]
+			v := uint64(cnt)*step - (uint64(proba) << scale)
+			if v > restToBeat {
+				proba++
+			}
+		}
+		if proba > largestP {
+			largestP = proba
+			largest = i
+		}
+		norm[i] = proba
+		still -= int(proba)
+	}
+	if largestP == 0 || -still >= int(norm[largest]>>1) {
+		if err := normalizeCounts2(counts, symbolLen, length, tableLog, norm); err != nil {
+			return err
+		}
+	} else {
+		norm[largest] += int16(still)
+	}
+	// Validate total.
+	total := 0
+	for i := 0; i < symbolLen; i++ {
+		v := int(norm[i])
+		if v < 0 {
+			v = -v
+		}
+		total += v
+	}
+	if total != (1 << uint(tableLog)) {
+		if err := normalizeCounts2(counts, symbolLen, length, tableLog, norm); err != nil {
+			return err
+		}
+		total = 0
+		for i := 0; i < symbolLen; i++ {
+			v := int(norm[i])
+			if v < 0 {
+				v = -v
+			}
+			total += v
+		}
+		if total != (1 << uint(tableLog)) {
+			return ErrCorrupt
+		}
+	}
+	*outLog = tableLog
+	return nil
+}
+
+func fseEncBitCost(t *const fseEncTable, symbol uint8, accuracy uint32) uint32 {
+	minNbBits := t.symbolTT[symbol].deltaNbBits >> 16
+	threshold := (minNbBits + 1) << 16
+	tableSize := uint32(1) << uint(t.tableLog)
+	deltaFromThreshold := threshold - (t.symbolTT[symbol].deltaNbBits + tableSize)
+	normalized := (deltaFromThreshold << accuracy) >> uint(t.tableLog)
+	bitMultiplier := uint32(1) << accuracy
+	return (minNbBits+1)*bitMultiplier - normalized
+}
+
+func fseEncApproxSize(t *const fseEncTable, counts *[256]uint32, symbolLen int) int {
+	if t.tableLog == 0 || t.symbolLen < symbolLen {
+		return 1 << 30
+	}
+	const accuracy uint32 = 8
+	badCost := (uint32(t.tableLog) + 1) << accuracy
+	cost := uint32(0)
+	for i := 0; i < symbolLen; i++ {
+		v := counts[i]
+		if v == 0 {
+			continue
+		}
+		if i >= t.symbolLen || t.symbolTT[i].deltaNbBits == 0 {
+			return 1 << 30
+		}
+		bc := fseEncBitCost(t, uint8(i), accuracy)
+		if bc > badCost {
+			return 1 << 30
+		}
+		cost += v * bc
+	}
+	return int(cost >> accuracy)
+}
+
+// cState is the encoder state for one FSE stream.
+type cState struct {
+	state uint16
+}
+
+func (c *cState) initFrom(tbl *const fseEncTable, first symbolTransform) {
+	if tbl.tableLog == 0 || tbl.symbolLen == 1 {
+		c.state = 0
+		return
+	}
+	nbBitsOut := (first.deltaNbBits + (1 << 15)) >> 16
+	im := int32((nbBitsOut << 16) - first.deltaNbBits)
+	lu := (im >> (nbBitsOut & 31)) + first.deltaFindState
+	if lu < 0 {
+		lu = 0
+	}
+	c.state = tbl.stateTable[lu]
+}

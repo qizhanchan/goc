@@ -1,0 +1,462 @@
+// LZ4 raw block compression: a fast hash-table encoder and a hash-chain
+// high-compression encoder. Ported from pierrec/lz4/v4 internal/lz4block
+// (BSD license, see LICENSE). The hash tables are local (no shared mutable
+// state); allocation failures of short output buffers yield (0, nil).
+
+package lz4
+
+import "math/bits"
+
+const (
+	minMatch   = 4
+	winSizeLog = 16
+	winSize    = 1 << winSizeLog
+	winMask    = winSize - 1
+	hashLog    = 16
+	htSize     = 1 << hashLog
+	mfLimit    = 10 + minMatch
+)
+
+// fastTableSizeFor picks a hash table size for non-HC compression: small
+// inputs use small cache-resident tables; large inputs use the full 64K
+// entries.
+func fastTableSizeFor(n int) int {
+	switch {
+	case n <= 4<<10:
+		return 1 << 10
+	case n <= 16<<10:
+		return 1 << 12
+	case n <= 64<<10:
+		return 1 << 13
+	}
+	return htSize
+}
+
+func fastHashShift(n int) uint {
+	switch n {
+	case 1 << 10:
+		return 32 - 10
+	case 1 << 12:
+		return 32 - 12
+	case 1 << 13:
+		return 32 - 13
+	case 1 << 14:
+		return 32 - 14
+	case 1 << 16:
+		return 32 - 16
+	}
+	return 32 - 13
+}
+
+// Compressor reuses its hash tables across block compressions, so repeated
+// CompressBlock / CompressBlockHC calls allocate nothing. Its zero value is
+// ready to use. A Compressor is not safe for concurrent use.
+type Compressor struct {
+	table      Vec[uint32]
+	hashTable  Vec[uint32]
+	chainTable Vec[uint32]
+}
+
+func clearU32(v []uint32, n int) {
+	for i := 0; i < n; i++ {
+		v[i] = 0
+	}
+}
+
+// CompressBlock compresses src into dst as one raw LZ4 block using the
+// fast hash-table encoder.
+func (c *Compressor) CompressBlock(src []const byte, dst []byte) (int, error) {
+	if err := checkSize(len(src)); err != nil {
+		return 0, err
+	}
+	need := fastTableSizeFor(len(src))
+	if len(c.table) < need {
+		c.table = make(Vec[uint32], need)
+	}
+	table := c.table[:need]
+	clearU32(table, need)
+	return compressBlockFastTable(src, dst, table)
+}
+
+// CompressBlockHC compresses src into dst as one raw LZ4 block using the
+// hash-chain high-compression encoder at the given level.
+func (c *Compressor) CompressBlockHC(src []const byte, dst []byte, level CompressionLevel) (int, error) {
+	if err := checkSize(len(src)); err != nil {
+		return 0, err
+	}
+	if len(c.hashTable) < htSize {
+		c.hashTable = make(Vec[uint32], htSize)
+	}
+	if len(c.chainTable) < htSize {
+		c.chainTable = make(Vec[uint32], htSize)
+	}
+	ht := c.hashTable[:htSize]
+	ct := c.chainTable[:htSize]
+	clearU32(ht, htSize)
+	// Every reachable chainTable entry is written when its position is
+	// inserted into hashTable, so stale entries are never read.
+	return compressBlockHCTables(src, dst, level, ht, ct)
+}
+
+func compressBlockFast(src []const byte, dst []byte) (int, error) {
+	table := make(Vec[uint32], fastTableSizeFor(len(src)))
+	return compressBlockFastTable(src, dst, table[:])
+}
+
+func compressBlockFastTable(src []const byte, dst []byte, table []uint32) (int, error) {
+	const adaptSkipLog = 7
+
+	isNotCompressible := len(dst) < CompressBlockBound(len(src))
+	var si, di, anchor int
+	sn := len(src) - mfLimit
+	shift := fastHashShift(len(table))
+
+	for si < sn {
+		lm := src[si : si+4]
+		match := uint32(lm[0]) | uint32(lm[1])<<8 | uint32(lm[2])<<16 | uint32(lm[3])<<24
+		h := (match * 2654435761) >> shift
+		ref := int(table[h])
+		table[h] = uint32(si)
+		offset := si - ref
+		found := false
+		if offset > 0 && offset < winSize {
+			rm := src[ref : ref+4]
+			found = match == (uint32(rm[0]) | uint32(rm[1])<<8 | uint32(rm[2])<<16 | uint32(rm[3])<<24)
+		}
+		if !found {
+			si += 1 + (si-anchor)>>adaptSkipLog
+			continue
+		}
+
+		// Match found.
+		lLen := si - anchor
+		mLen := 4
+
+		// Extend backwards if we can, reducing literals.
+		tOff := si - offset - 1
+		for lLen > 0 && tOff >= 0 && src[si-1] == src[tOff] {
+			si--
+			tOff--
+			lLen--
+			mLen++
+		}
+
+		// Extend forward.
+		matchStart := si
+		si += mLen
+		mBase := matchStart + minMatch
+		for si+8 <= sn {
+			la := src[si : si+8]
+			lb := src[si-offset : si-offset+8]
+			va := uint64(la[0]) | uint64(la[1])<<8 | uint64(la[2])<<16 | uint64(la[3])<<24 |
+				uint64(la[4])<<32 | uint64(la[5])<<40 | uint64(la[6])<<48 | uint64(la[7])<<56
+			vb := uint64(lb[0]) | uint64(lb[1])<<8 | uint64(lb[2])<<16 | uint64(lb[3])<<24 |
+				uint64(lb[4])<<32 | uint64(lb[5])<<40 | uint64(lb[6])<<48 | uint64(lb[7])<<56
+			x := va ^ vb
+			if x == 0 {
+				si += 8
+			} else {
+				si += bits.TrailingZeros64(x) >> 3
+				break
+			}
+		}
+		mLen = si - mBase
+
+		// Token.
+		if di >= len(dst) {
+			return 0, nil
+		}
+		if mLen < 0xF {
+			dst[di] = byte(mLen)
+		} else {
+			dst[di] = 0xF
+		}
+		if lLen < 0xF {
+			dst[di] |= byte(lLen << 4)
+		} else {
+			dst[di] |= 0xF0
+			di++
+			l := lLen - 0xF
+			for l >= 0xFF {
+				if di >= len(dst) {
+					return 0, nil
+				}
+				dst[di] = 0xFF
+				di++
+				l -= 0xFF
+			}
+			if di >= len(dst) {
+				return 0, nil
+			}
+			dst[di] = byte(l)
+		}
+		di++
+
+		// Literals and offset.
+		if di+lLen+2 > len(dst) {
+			return 0, nil
+		}
+		if lLen > 0 {
+			copy(dst[di:di+lLen], src[anchor:anchor+lLen])
+		}
+		di += lLen
+		dst[di] = byte(offset)
+		dst[di+1] = byte(offset >> 8)
+		di += 2
+		anchor = si
+
+		// Extended match length.
+		if mLen >= 0xF {
+			l := mLen - 0xF
+			for l >= 0xFF {
+				if di >= len(dst) {
+					return 0, nil
+				}
+				dst[di] = 0xFF
+				di++
+				l -= 0xFF
+			}
+			if di >= len(dst) {
+				return 0, nil
+			}
+			dst[di] = byte(l)
+			di++
+		}
+		if si >= sn {
+			break
+		}
+		// Hash match end-2.
+		le := src[si-2 : si+2]
+		ev := uint32(le[0]) | uint32(le[1])<<8 | uint32(le[2])<<16 | uint32(le[3])<<24
+		eh := (ev * 2654435761) >> shift
+		table[eh] = uint32(si - 2)
+	}
+
+	// Last literals.
+	if isNotCompressible && anchor == 0 {
+		return 0, nil
+	}
+	if di >= len(dst) {
+		return 0, nil
+	}
+	lLen := len(src) - anchor
+	if lLen < 0xF {
+		dst[di] = byte(lLen << 4)
+	} else {
+		dst[di] = 0xF0
+		di++
+		l := lLen - 0xF
+		for l >= 0xFF {
+			if di >= len(dst) {
+				return 0, nil
+			}
+			dst[di] = 0xFF
+			di++
+			l -= 0xFF
+		}
+		if di >= len(dst) {
+			return 0, nil
+		}
+		dst[di] = byte(l)
+	}
+	di++
+	if isNotCompressible && di >= anchor {
+		return 0, nil
+	}
+	if di+len(src)-anchor > len(dst) {
+		return 0, nil
+	}
+	if len(src)-anchor > 0 {
+		copy(dst[di:di+len(src)-anchor], src[anchor:])
+	}
+	di += len(src) - anchor
+	return di, nil
+}
+
+// blockHashHC hashes 4 bytes into a value < winSize.
+func blockHashHC(x uint32) uint32 {
+	const hasher uint32 = 2654435761
+	return x * hasher >> (32 - winSizeLog)
+}
+
+func compressBlockHC(src []const byte, dst []byte, level CompressionLevel) (int, error) {
+	hashTable := make(Vec[uint32], htSize)
+	chainTable := make(Vec[uint32], htSize)
+	return compressBlockHCTables(src, dst, level, hashTable[:], chainTable[:])
+}
+
+func compressBlockHCTables(src []const byte, dst []byte, level CompressionLevel, hashTable []uint32, chainTable []uint32) (int, error) {
+	const adaptSkipLog = 7
+
+	isNotCompressible := len(dst) < CompressBlockBound(len(src))
+	depth := uint32(level)
+	if depth == 0 {
+		depth = winSize
+	}
+	var si, di, anchor int
+	sn := len(src) - mfLimit
+
+	for si < sn {
+		lm := src[si : si+4]
+		match := uint32(lm[0]) | uint32(lm[1])<<8 | uint32(lm[2])<<16 | uint32(lm[3])<<24
+		h := blockHashHC(match)
+
+		mLen := 0
+		offset := 0
+		next := int(hashTable[h])
+		try := depth
+		for try > 0 && next > 0 && si-next < winSize {
+			if src[next+mLen] == src[si+mLen] {
+				ml := 0
+				for ml < sn-si {
+					la := src[next+ml : next+ml+8]
+					lb := src[si+ml : si+ml+8]
+					va := uint64(la[0]) | uint64(la[1])<<8 | uint64(la[2])<<16 | uint64(la[3])<<24 |
+						uint64(la[4])<<32 | uint64(la[5])<<40 | uint64(la[6])<<48 | uint64(la[7])<<56
+					vb := uint64(lb[0]) | uint64(lb[1])<<8 | uint64(lb[2])<<16 | uint64(lb[3])<<24 |
+						uint64(lb[4])<<32 | uint64(lb[5])<<40 | uint64(lb[6])<<48 | uint64(lb[7])<<56
+					x := va ^ vb
+					if x == 0 {
+						ml += 8
+					} else {
+						ml += bits.TrailingZeros64(x) >> 3
+						break
+					}
+				}
+				if ml >= minMatch && ml > mLen {
+					mLen = ml
+					offset = si - next
+				}
+			}
+			next = int(chainTable[next&winMask])
+			try--
+		}
+		chainTable[si&winMask] = hashTable[h]
+		hashTable[h] = uint32(si)
+
+		if mLen == 0 {
+			si += 1 + (si-anchor)>>adaptSkipLog
+			continue
+		}
+
+		// Update hash/chain tables for the bytes inside the match.
+		winStart := si + 1
+		if ws := si + mLen - winSize; ws > winStart {
+			winStart = ws
+		}
+		mEnd := si + mLen
+		p := winStart
+		hm := match
+		for p < mEnd {
+			hm >>= 8
+			hm |= uint32(src[p+3]) << 24
+			hh := blockHashHC(hm)
+			chainTable[p&winMask] = hashTable[hh]
+			hashTable[hh] = uint32(p)
+			p++
+		}
+
+		lLen := si - anchor
+		si += mLen
+		mLen -= minMatch
+
+		if di >= len(dst) {
+			return 0, nil
+		}
+		if mLen < 0xF {
+			dst[di] = byte(mLen)
+		} else {
+			dst[di] = 0xF
+		}
+		if lLen < 0xF {
+			dst[di] |= byte(lLen << 4)
+		} else {
+			dst[di] |= 0xF0
+			di++
+			l := lLen - 0xF
+			for l >= 0xFF {
+				if di >= len(dst) {
+					return 0, nil
+				}
+				dst[di] = 0xFF
+				di++
+				l -= 0xFF
+			}
+			if di >= len(dst) {
+				return 0, nil
+			}
+			dst[di] = byte(l)
+		}
+		di++
+
+		if di+lLen+2 > len(dst) {
+			return 0, nil
+		}
+		if lLen > 0 {
+			copy(dst[di:di+lLen], src[anchor:anchor+lLen])
+		}
+		di += lLen
+		dst[di] = byte(offset)
+		dst[di+1] = byte(offset >> 8)
+		di += 2
+		anchor = si
+
+		if mLen >= 0xF {
+			l := mLen - 0xF
+			for l >= 0xFF {
+				if di >= len(dst) {
+					return 0, nil
+				}
+				dst[di] = 0xFF
+				di++
+				l -= 0xFF
+			}
+			if di >= len(dst) {
+				return 0, nil
+			}
+			dst[di] = byte(l)
+			di++
+		}
+	}
+
+	if isNotCompressible && anchor == 0 {
+		return 0, nil
+	}
+
+	// Last literals.
+	if di >= len(dst) {
+		return 0, nil
+	}
+	lLen := len(src) - anchor
+	if lLen < 0xF {
+		dst[di] = byte(lLen << 4)
+	} else {
+		dst[di] = 0xF0
+		di++
+		l := lLen - 0xF
+		for l >= 0xFF {
+			if di >= len(dst) {
+				return 0, nil
+			}
+			dst[di] = 0xFF
+			di++
+			l -= 0xFF
+		}
+		if di >= len(dst) {
+			return 0, nil
+		}
+		dst[di] = byte(l)
+	}
+	di++
+	if isNotCompressible && di >= anchor {
+		return 0, nil
+	}
+	if di+len(src)-anchor > len(dst) {
+		return 0, nil
+	}
+	if len(src)-anchor > 0 {
+		copy(dst[di:di+len(src)-anchor], src[anchor:])
+	}
+	di += len(src) - anchor
+	return di, nil
+}

@@ -1,0 +1,1159 @@
+// Package decimal implements an arbitrary precision fixed-point decimal.
+//
+// The zero value of a Decimal is 0. A Decimal is immutable: every operation
+// returns a new value and never modifies its operands.
+//
+// An exponent may be anything an int32 holds, so a short text such as
+// 1e2000000000 names a number of two billion digits. Comparing and rounding
+// handle one at no cost, but writing it out or adding to it takes as much
+// memory as it has digits: check Exponent before doing that to untrusted input.
+//
+// The implementation is modeled after github.com/shopspring/decimal v1.4.0
+// (MIT license; see LICENSE in this directory).
+//
+// goc differences from shopspring/decimal:
+//   - DivisionPrecision, PowPrecisionNegativeExponent and
+//     MarshalJSONWithoutQuotes are immutable consts, not mutable package
+//     variables (Spec17.2.1). Use DivWithPrecision for non-default division
+//     precision; MarshalJSON always encodes as a JSON string.
+//   - There is no mutable package-level Zero value: Decimal contains a
+//     big.Int (a Vec) and is therefore move-only and not Shareable, so safe
+//     code could not read a package-level Decimal (Spec17.2.3). Use
+//     NewZero() or the zero value instead.
+//   - Decimal contains `value big.Int` by value; big.Int is move-only in
+//     goc, so Decimal is move-only too. Methods take a value receiver,
+//     which borrows the receiver read-only, and always return a fresh
+//     result rather than an alias of an operand.
+//   - Coefficient returns a big.Int value (an independent copy), not
+//     *big.Int; Float64 returns (float64, bool), and Rat returns big.Rat.
+//   - NewFromBigInt takes *const big.Int.
+//   - There is no NullDecimal or SQL database/sql integration; use ?Decimal
+//     for optional decimals (Spec6).
+package decimal
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"math"
+	"math/big"
+	"strconv"
+	"strings"
+)
+
+// DivisionPrecision is the default number of decimal places in the result
+// when a division does not divide exactly.
+const DivisionPrecision = 16
+
+// PowPrecisionNegativeExponent is the maximum precision of the result
+// (digits after the decimal point) when computing a power with a negative
+// exponent.
+const PowPrecisionNegativeExponent = 16
+
+// Decimal represents a fixed-point decimal number:
+//
+//	number = value * 10 ^ exp
+type Decimal struct {
+	value big.Int
+	// exp is int32 because it is converted to float64 during calculations.
+	exp int32
+}
+
+// NewZero returns 0 with exponent 0.
+func NewZero() Decimal {
+	return Decimal{value: big.NewInt(0), exp: 0}
+}
+
+// New returns a new fixed-point decimal, value * 10 ^ exp.
+func New(value int64, exp int32) Decimal {
+	return Decimal{value: big.NewInt(value), exp: exp}
+}
+
+// NewFromInt converts an int64 to Decimal.
+func NewFromInt(value int64) Decimal {
+	return Decimal{value: big.NewInt(value), exp: 0}
+}
+
+// NewFromInt32 converts an int32 to Decimal.
+func NewFromInt32(value int32) Decimal {
+	return Decimal{value: big.NewInt(int64(value)), exp: 0}
+}
+
+// NewFromUint64 converts a uint64 to Decimal.
+func NewFromUint64(value uint64) Decimal {
+	var v big.Int
+	v.SetUint64(value)
+	return Decimal{value: v, exp: 0}
+}
+
+// NewFromBigInt returns a new Decimal from a big.Int, value * 10 ^ exp.
+// The returned Decimal owns a copy of v.
+func NewFromBigInt(v *const big.Int, exp int32) Decimal {
+	return Decimal{value: v.Clone(), exp: exp}
+}
+
+// NewFromString returns a new Decimal from a string representation.
+// Trailing zeroes in the fractional part are kept in the exponent.
+//
+// Supported forms include optional leading sign, decimal point, and
+// scientific notation with E or e followed by a signed integer exponent.
+// Underscores and surrounding whitespace are rejected.
+func NewFromString(value string) (Decimal, error) {
+	originalInput := value
+	var intString string
+	var exp int64
+
+	// Check if number is using scientific notation.
+	eIndex := strings.IndexAny(value, "Ee")
+	if eIndex != -1 {
+		expInt, err := strconv.ParseInt(value[eIndex+1:], 10, 32)
+		if err != nil {
+			if ne := errors.As[strconv.NumError](err); ne != nil && ne.Err == strconv.ErrRange {
+				return Decimal{}, fmt.Errorf("can't convert %s to decimal: fractional part too long", originalInput)
+			}
+			return Decimal{}, fmt.Errorf("can't convert %s to decimal: exponent is not numeric", originalInput)
+		}
+		value = value[:eIndex]
+		exp = expInt
+	}
+
+	pIndex := -1
+	vLen := len(value)
+	for i := 0; i < vLen; i++ {
+		if value[i] == '.' {
+			if pIndex > -1 {
+				return Decimal{}, fmt.Errorf("can't convert %s to decimal: too many .s", originalInput)
+			}
+			pIndex = i
+		}
+	}
+
+	if pIndex > -1 && pIndex+1 < vLen && (value[pIndex+1] == '+' || value[pIndex+1] == '-') {
+		// shopspring reads ".-5" as -0.05.
+		return Decimal{}, fmt.Errorf("can't convert %s to decimal", originalInput)
+	}
+
+	if pIndex == -1 {
+		intString = value
+	} else {
+		if pIndex+1 < vLen {
+			intString = value[:pIndex] + value[pIndex+1:]
+		} else {
+			intString = value[:pIndex]
+		}
+		exp += int64(-len(value[pIndex+1:]))
+	}
+
+	var dValue big.Int
+	if len(intString) <= 18 {
+		parsed64, err := strconv.ParseInt(intString, 10, 64)
+		if err != nil {
+			return Decimal{}, fmt.Errorf("can't convert %s to decimal", originalInput)
+		}
+		dValue.SetInt64(parsed64)
+	} else {
+		if dValue.SetString(intString, 10) == nil {
+			return Decimal{}, fmt.Errorf("can't convert %s to decimal", originalInput)
+		}
+	}
+
+	if exp < math.MinInt32 || exp > math.MaxInt32 {
+		return Decimal{}, fmt.Errorf("can't convert %s to decimal: fractional part too long", originalInput)
+	}
+
+	return Decimal{value: dValue, exp: int32(exp)}, nil
+}
+
+// RequireFromString returns a new Decimal from a string representation or
+// panics if NewFromString returns an error.
+func RequireFromString(value string) Decimal {
+	dec, err := NewFromString(value)
+	if err != nil {
+		panic(err)
+	}
+	return dec
+}
+
+// NewFromFloat converts a float64 to Decimal using the shortest decimal
+// representation that rounds back to the same float64.
+// It panics on NaN or infinity.
+func NewFromFloat(value float64) Decimal {
+	if value == 0 {
+		return New(0, 0)
+	}
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		panic(fmt.Sprintf("Cannot create a Decimal from %v", value))
+	}
+	return RequireFromString(strconv.FormatFloat(value, 'g', -1, 64))
+}
+
+// NewFromFloat32 converts a float32 to Decimal using the shortest decimal
+// representation that rounds back to the same float32.
+// It panics on NaN or infinity.
+func NewFromFloat32(value float32) Decimal {
+	if value == 0 {
+		return New(0, 0)
+	}
+	if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
+		panic(fmt.Sprintf("Cannot create a Decimal from %v", value))
+	}
+	return RequireFromString(strconv.FormatFloat(float64(value), 'g', -1, 32))
+}
+
+// Clone returns an independent copy of d.
+func (d Decimal) Clone() Decimal {
+	return Decimal{value: d.value.Clone(), exp: d.exp}
+}
+
+// pow10 returns 10^n as a big.Int value.
+func pow10(n int64) big.Int {
+	var ten, e, z big.Int
+	ten.SetInt64(10)
+	e.SetInt64(n)
+	z.Exp(ten, e, nil)
+	return z
+}
+
+// digitBounds returns the least and the most decimal digits the coefficient
+// may have. It costs nothing, unlike NumDigits.
+func (d Decimal) digitBounds() (least, most int64) {
+	n := int64(d.value.BitLen())
+	if n == 0 {
+		return 1, 1
+	}
+	// log10(2) = 0.30102999...
+	return (n-1)*30102/100000 + 1, n*30103/100000 + 1
+}
+
+// rescale returns a rescaled version of the decimal. The returned decimal
+// may be less precise if the given exponent is larger than the initial
+// exponent of d. This truncates, it does not round.
+func (d Decimal) rescale(exp int32) Decimal {
+	if d.exp == exp {
+		return d.Clone()
+	}
+	if d.value.Sign() == 0 {
+		return Decimal{exp: exp}
+	}
+	diff := int64(exp) - int64(d.exp)
+	if _, most := d.digitBounds(); diff >= most {
+		// Every digit goes; do not build the power of ten to find that.
+		return Decimal{exp: exp}
+	}
+	if diff < 0 {
+		diff = -diff
+	}
+	scale := pow10(diff)
+	var value big.Int
+	if exp > d.exp {
+		value.Quo(d.value, scale)
+	} else {
+		value.Mul(d.value, scale)
+	}
+	return Decimal{value: value, exp: exp}
+}
+
+// RescalePair rescales two decimals to a common exponent (the smaller of
+// the two exponents).
+func RescalePair(d1 Decimal, d2 Decimal) (Decimal, Decimal) {
+	if d1.exp < d2.exp {
+		return d1.Clone(), d2.rescale(d1.exp)
+	} else if d1.exp > d2.exp {
+		return d1.rescale(d2.exp), d2.Clone()
+	}
+	return d1.Clone(), d2.Clone()
+}
+
+// Abs returns the absolute value of d.
+func (d Decimal) Abs() Decimal {
+	if d.value.Sign() >= 0 {
+		return d.Clone()
+	}
+	var v big.Int
+	v.Abs(d.value)
+	return Decimal{value: v, exp: d.exp}
+}
+
+// Neg returns -d.
+func (d Decimal) Neg() Decimal {
+	var v big.Int
+	v.Neg(d.value)
+	return Decimal{value: v, exp: d.exp}
+}
+
+// Add returns d + d2.
+func (d Decimal) Add(d2 Decimal) Decimal {
+	rd, rd2 := RescalePair(d, d2)
+	var v big.Int
+	v.Add(rd.value, rd2.value)
+	return Decimal{value: v, exp: rd.exp}
+}
+
+// Sub returns d - d2.
+func (d Decimal) Sub(d2 Decimal) Decimal {
+	rd, rd2 := RescalePair(d, d2)
+	var v big.Int
+	v.Sub(rd.value, rd2.value)
+	return Decimal{value: v, exp: rd.exp}
+}
+
+// Mul returns d * d2.
+func (d Decimal) Mul(d2 Decimal) Decimal {
+	expInt64 := int64(d.exp) + int64(d2.exp)
+	if expInt64 > math.MaxInt32 || expInt64 < math.MinInt32 {
+		panic(fmt.Sprintf("exponent %v overflows an int32!", expInt64))
+	}
+	var v big.Int
+	v.Mul(d.value, d2.value)
+	return Decimal{value: v, exp: int32(expInt64)}
+}
+
+// Shift shifts the decimal in base 10. It shifts left when shift is
+// positive and right when shift is negative: the given value for shift is
+// added to the exponent of the decimal.
+func (d Decimal) Shift(shift int32) Decimal {
+	e := int64(d.exp) + int64(shift)
+	if e > math.MaxInt32 || e < math.MinInt32 {
+		panic("overflow in decimal Shift")
+	}
+	return Decimal{value: d.value.Clone(), exp: int32(e)}
+}
+
+// QuoRem does division with remainder: d.QuoRem(d2, precision) returns
+// quotient q and remainder r such that
+//
+//	d = d2 * q + r, q an integer multiple of 10^(-precision)
+//	0 <= r < abs(d2) * 10 ^(-precision) if d >= 0
+//	0 >= r > -abs(d2) * 10 ^(-precision) if d < 0
+//
+// precision may be negative. It panics if d2 is zero.
+func (d Decimal) QuoRem(d2 Decimal, precision int32) (Decimal, Decimal) {
+	if d2.value.Sign() == 0 {
+		panic("decimal division by 0")
+	}
+	scale := -precision
+	e := int64(d.exp) - int64(d2.exp) - int64(scale)
+	if e > math.MaxInt32 || e < math.MinInt32 {
+		panic("overflow in decimal QuoRem")
+	}
+	var aa, bb big.Int
+	var scalerest int32
+	if e < 0 {
+		aa.Set(d.value)
+		exp10 := pow10(-e)
+		bb.Mul(d2.value, exp10)
+		scalerest = d.exp
+	} else {
+		exp10 := pow10(e)
+		aa.Mul(d.value, exp10)
+		bb.Set(d2.value)
+		scalerest = scale + d2.exp
+	}
+	var q, r big.Int
+	q.QuoRem(aa, bb, &r)
+	return Decimal{value: q, exp: scale}, Decimal{value: r, exp: scalerest}
+}
+
+// DivRound divides and rounds to a given precision, i.e. to an integer
+// multiple of 10^(-precision).
+//
+// For a positive quotient digit 5 is rounded up, away from 0; if the
+// quotient is negative then digit 5 is rounded down, away from 0.
+//
+// precision may be negative.
+func (d Decimal) DivRound(d2 Decimal, precision int32) Decimal {
+	q, r := d.QuoRem(d2, precision)
+	var rv2, doubled big.Int
+	rv2.Abs(r.value)
+	doubled.Lsh(rv2, 1)
+	r2 := Decimal{value: move doubled, exp: r.exp + precision}
+	d2Abs := d2.Abs()
+	c := r2.Cmp(d2Abs)
+	if c < 0 {
+		return q
+	}
+	if d.value.Sign()*d2.value.Sign() < 0 {
+		return q.Sub(New(1, -precision))
+	}
+	return q.Add(New(1, -precision))
+}
+
+// Div returns d / d2. If it does not divide exactly, the result has
+// DivisionPrecision digits after the decimal point.
+func (d Decimal) Div(d2 Decimal) Decimal {
+	return d.DivRound(d2, DivisionPrecision)
+}
+
+// DivWithPrecision returns d / d2 rounded to precision digits after the
+// decimal point (an integer multiple of 10^(-precision)).
+func (d Decimal) DivWithPrecision(d2 Decimal, precision int32) Decimal {
+	return d.DivRound(d2, precision)
+}
+
+// Mod returns d % d2.
+func (d Decimal) Mod(d2 Decimal) Decimal {
+	_, r := d.QuoRem(d2, 0)
+	return r
+}
+
+// PowInt32 returns d to the power of exp, where exp is int32.
+// It returns an error when d is 0 and exp is 0 or negative. When exp is negative the result is rounded to
+// PowPrecisionNegativeExponent places after the decimal point.
+func (d Decimal) PowInt32(exp int32) (Decimal, error) {
+	if d.IsZero() && exp == 0 {
+		return Decimal{}, errors.New("cannot represent undefined value of 0**0")
+	}
+	if d.IsZero() && exp < 0 {
+		return Decimal{}, errors.New("cannot represent infinity value of 0 ** y, where y < 0")
+	}
+	isExpNeg := exp < 0
+	var e uint64
+	if isExpNeg {
+		e = uint64(-int64(exp))
+	} else {
+		e = uint64(exp)
+	}
+	n := d.Clone()
+	result := New(1, 0)
+	for e > 0 {
+		if e&1 == 1 {
+			result = result.Mul(n)
+		}
+		e >>= 1
+		if e > 0 {
+			n = n.Mul(n)
+		}
+	}
+	if isExpNeg {
+		return New(1, 0).DivRound(result, PowPrecisionNegativeExponent), nil
+	}
+	return result, nil
+}
+
+// powBigInt computes d to an integer exponent with the given precision for
+// negative exponents.
+func (d Decimal) powBigInt(exp big.Int, precision int32) (Decimal, error) {
+	if d.IsZero() && exp.Sign() == 0 {
+		return Decimal{}, errors.New("cannot represent undefined value of 0**0")
+	}
+	isExpNeg := exp.Sign() < 0
+	var tmpExp big.Int
+	tmpExp.Abs(exp)
+	n := d.Clone()
+	result := New(1, 0)
+	for tmpExp.Sign() > 0 {
+		if tmpExp.Bit(0) == 1 {
+			result = result.Mul(n)
+		}
+		// Divide tmpExp by 2 in place.
+		var half big.Int
+		half.Rsh(tmpExp, 1)
+		tmpExp = move half
+		if tmpExp.Sign() > 0 {
+			n = n.Mul(n)
+		}
+	}
+	if isExpNeg {
+		return New(1, 0).DivRound(result, precision), nil
+	}
+	return result, nil
+}
+
+// Pow returns d to the power of d2.
+// When the exponent is negative the result has maximum precision of
+// PowPrecisionNegativeExponent places after the decimal point.
+//
+// Edge cases not representable return the zero value:
+//   - 0 ** 0
+//   - 0 ** y where y < 0
+//   - x ** y where x < 0 and y is a non-integer decimal
+//
+// Non-integer exponents are calculated via natural logarithm and the
+// exponential Taylor series, as in shopspring/decimal.
+func (d Decimal) Pow(d2 Decimal) Decimal {
+	baseSign := d.Sign()
+	expSign := d2.Sign()
+
+	if baseSign == 0 {
+		if expSign == 0 {
+			return Decimal{}
+		}
+		if expSign == 1 {
+			return NewZero()
+		}
+		if expSign == -1 {
+			return Decimal{}
+		}
+	}
+	if expSign == 0 {
+		return New(1, 0)
+	}
+
+	one := New(1, 0)
+	expIntPart, expFracPart := d2.QuoRem(one, 0)
+	if baseSign == -1 && !expFracPart.IsZero() {
+		return Decimal{}
+	}
+
+	intPartPow, _ := d.powBigInt(expIntPart.value, PowPrecisionNegativeExponent)
+	if expFracPart.IsZero() {
+		return intPartPow
+	}
+
+	digitsBase := d.NumDigits()
+	digitsExponent := d2.NumDigits()
+	precision := digitsBase
+	if digitsExponent > precision {
+		precision += digitsExponent
+	}
+	precision += 6
+	calcPrecision := int32(-int64(d.exp) + int64(precision))
+
+	fracPartPow, err := d.Abs().ln(calcPrecision)
+	if err != nil {
+		return Decimal{}
+	}
+	fracPartPow = fracPartPow.Mul(expFracPart)
+	fracPartPow, err = fracPartPow.expTaylor(calcPrecision)
+	if err != nil {
+		return Decimal{}
+	}
+	return intPartPow.Mul(fracPartPow)
+}
+
+// NumDigits returns the number of digits of the decimal coefficient.
+func (d Decimal) NumDigits() int {
+	s := d.value.String()
+	if len(s) > 0 && s[0] == '-' {
+		return len(s) - 1
+	}
+	return len(s)
+}
+
+// IsInteger reports whether d can be represented as an integer value.
+func (d Decimal) IsInteger() bool {
+	if d.exp >= 0 {
+		return true
+	}
+	if d.value.Sign() == 0 {
+		return true
+	}
+	need := int64(-int64(d.exp))
+	s := d.value.String()
+	start := 0
+	if len(s) > 0 && s[0] == '-' {
+		start = 1
+	}
+	var zeros int64
+	for i := len(s) - 1; i >= start && s[i] == '0'; i-- {
+		zeros++
+	}
+	return zeros >= need
+}
+
+// Cmp compares the numbers represented by d and d2 and returns:
+//
+//	-1 if d <  d2
+//	 0 if d == d2
+//	+1 if d >  d2
+func (d Decimal) Cmp(d2 Decimal) int {
+	if d.exp == d2.exp {
+		return d.value.Cmp(d2.value)
+	}
+	sign := d.value.Sign()
+	if s2 := d2.value.Sign(); sign != s2 {
+		return cmp.Compare(sign, s2)
+	}
+	if sign == 0 {
+		return 0
+	}
+	// Numbers of different magnitude compare without rescaling, which for
+	// 1e1000000000 takes a gigabyte.
+	least, most := d.digitBounds()
+	least2, most2 := d2.digitBounds()
+	if least+int64(d.exp) > most2+int64(d2.exp) {
+		return sign
+	}
+	if most+int64(d.exp) < least2+int64(d2.exp) {
+		return -sign
+	}
+	rd, rd2 := RescalePair(d, d2)
+	return rd.value.Cmp(rd2.value)
+}
+
+// Compare is like Cmp.
+func (d Decimal) Compare(d2 Decimal) int {
+	return d.Cmp(d2)
+}
+
+// Equal reports whether the numbers represented by d and d2 are equal.
+func (d Decimal) Equal(d2 Decimal) bool {
+	return d.Cmp(d2) == 0
+}
+
+// Equals is like Equal.
+func (d Decimal) Equals(d2 Decimal) bool {
+	return d.Equal(d2)
+}
+
+// GreaterThan reports whether d > d2.
+func (d Decimal) GreaterThan(d2 Decimal) bool {
+	return d.Cmp(d2) == 1
+}
+
+// GreaterThanOrEqual reports whether d >= d2.
+func (d Decimal) GreaterThanOrEqual(d2 Decimal) bool {
+	cmp := d.Cmp(d2)
+	return cmp >= 0
+}
+
+// LessThan reports whether d < d2.
+func (d Decimal) LessThan(d2 Decimal) bool {
+	return d.Cmp(d2) == -1
+}
+
+// LessThanOrEqual reports whether d <= d2.
+func (d Decimal) LessThanOrEqual(d2 Decimal) bool {
+	cmp := d.Cmp(d2)
+	return cmp <= 0
+}
+
+// Sign returns -1 if d < 0, 0 if d == 0, +1 if d > 0.
+func (d Decimal) Sign() int {
+	return d.value.Sign()
+}
+
+// IsPositive reports whether d > 0.
+func (d Decimal) IsPositive() bool {
+	return d.Sign() == 1
+}
+
+// IsNegative reports whether d < 0.
+func (d Decimal) IsNegative() bool {
+	return d.Sign() == -1
+}
+
+// IsZero reports whether d == 0.
+func (d Decimal) IsZero() bool {
+	return d.Sign() == 0
+}
+
+// Exponent returns the exponent, or scale component, of the decimal.
+func (d Decimal) Exponent() int32 {
+	return d.exp
+}
+
+// Coefficient returns an independent copy of the coefficient of d, scaled
+// by 10^Exponent().
+func (d Decimal) Coefficient() big.Int {
+	return d.value.Clone()
+}
+
+// CoefficientInt64 returns the coefficient of d as int64.
+func (d Decimal) CoefficientInt64() int64 {
+	return d.value.Int64()
+}
+
+// IntPart returns the integer component of the decimal, truncated toward
+// zero.
+func (d Decimal) IntPart() int64 {
+	scaled := d.rescale(0)
+	return scaled.value.Int64()
+}
+
+// BigInt returns the integer component of the decimal as a big.Int value.
+func (d Decimal) BigInt() big.Int {
+	scaled := d.rescale(0)
+	return scaled.value
+}
+
+// Rat returns a rational number representation of the decimal.
+func (d Decimal) Rat() big.Rat {
+	var r big.Rat
+	if d.exp <= 0 {
+		denom := pow10(-int64(d.exp))
+		r.SetFrac(d.value, denom)
+	} else {
+		num := pow10(int64(d.exp))
+		var n big.Int
+		n.Mul(d.value, num)
+		frac := pow10(0)
+		r.SetFrac(n, frac)
+	}
+	return r
+}
+
+// Float64 returns the nearest float64 value for d and a bool indicating
+// whether the returned float64 represents d exactly.
+func (d Decimal) Float64() (float64, bool) {
+	r := d.Rat()
+	return r.Float64()
+}
+
+// InexactFloat64 returns the nearest float64 value for d.
+func (d Decimal) InexactFloat64() float64 {
+	f, _ := d.Float64()
+	return f
+}
+
+// String returns the fixed-point string representation of d with trailing
+// fractional zeroes trimmed.
+func (d Decimal) String() string {
+	return d.string(true)
+}
+
+// string formats d, optionally trimming trailing fractional zeroes.
+func (d Decimal) string(trimTrailingZeros bool) string {
+	if d.exp >= 0 {
+		scaled := d.rescale(0)
+		return scaled.value.String()
+	}
+	if trimTrailingZeros && d.value.Sign() == 0 {
+		return "0"
+	}
+	var abs big.Int
+	abs.Abs(d.value)
+	str := abs.String()
+
+	var intPart, fractionalPart string
+	negExp := -int(d.exp)
+	if len(str) > negExp {
+		intPart = str[:len(str)-negExp]
+		fractionalPart = str[len(str)-negExp:]
+	} else {
+		intPart = "0"
+		num0s := negExp - len(str)
+		fractionalPart = strings.Repeat("0", num0s) + str
+	}
+
+	if trimTrailingZeros {
+		i := len(fractionalPart) - 1
+		for ; i >= 0; i-- {
+			if fractionalPart[i] != '0' {
+				break
+			}
+		}
+		fractionalPart = fractionalPart[:i+1]
+	}
+
+	number := intPart
+	if len(fractionalPart) > 0 {
+		number += "." + fractionalPart
+	}
+	if d.value.Sign() < 0 {
+		return "-" + number
+	}
+	return number
+}
+
+// StringFixed returns a rounded fixed-point string with places digits
+// after the decimal point.
+func (d Decimal) StringFixed(places int32) string {
+	rounded := d.Round(places)
+	return rounded.string(false)
+}
+
+// StringFixedBank returns a banker-rounded fixed-point string with places
+// digits after the decimal point.
+func (d Decimal) StringFixedBank(places int32) string {
+	rounded := d.RoundBank(places)
+	return rounded.string(false)
+}
+
+// StringFixedCash returns a Swedish/cash-rounded fixed-point string.
+func (d Decimal) StringFixedCash(interval uint8) string {
+	rounded := d.RoundCash(interval)
+	return rounded.string(false)
+}
+
+// Round rounds the decimal to places decimal places. If places < 0, it
+// rounds the integer part to the nearest 10^(-places).
+func (d Decimal) Round(places int32) Decimal {
+	if d.exp == -places {
+		return d.Clone()
+	}
+	ret := d.rescale(-places - 1)
+
+	five := big.NewInt(5)
+	var shifted big.Int
+	if ret.value.Sign() < 0 {
+		shifted.Sub(ret.value, five)
+	} else {
+		shifted.Add(ret.value, five)
+	}
+
+	ten := big.NewInt(10)
+	var q, m big.Int
+	q.DivMod(shifted, ten, &m)
+	retExp := ret.exp + 1
+	if q.Sign() < 0 && m.Sign() != 0 {
+		var adjusted big.Int
+		adjusted.Add(q, big.NewInt(1))
+		return Decimal{value: adjusted, exp: retExp}
+	}
+	return Decimal{value: q, exp: retExp}
+}
+
+// RoundCeil rounds the decimal towards +infinity.
+func (d Decimal) RoundCeil(places int32) Decimal {
+	if int64(d.exp) >= -int64(places) {
+		return d.Clone()
+	}
+	rescaled := d.rescale(-places)
+	if d.Equal(rescaled) {
+		return d.Clone()
+	}
+	if d.value.Sign() > 0 {
+		var v big.Int
+		v.Add(rescaled.value, big.NewInt(1))
+		return Decimal{value: v, exp: rescaled.exp}
+	}
+	return rescaled
+}
+
+// RoundFloor rounds the decimal towards -infinity.
+func (d Decimal) RoundFloor(places int32) Decimal {
+	if int64(d.exp) >= -int64(places) {
+		return d.Clone()
+	}
+	rescaled := d.rescale(-places)
+	if d.Equal(rescaled) {
+		return d.Clone()
+	}
+	if d.value.Sign() < 0 {
+		var v big.Int
+		v.Sub(rescaled.value, big.NewInt(1))
+		return Decimal{value: v, exp: rescaled.exp}
+	}
+	return rescaled
+}
+
+// RoundUp rounds the decimal away from zero.
+func (d Decimal) RoundUp(places int32) Decimal {
+	if int64(d.exp) >= -int64(places) {
+		return d.Clone()
+	}
+	rescaled := d.rescale(-places)
+	if d.Equal(rescaled) {
+		return d.Clone()
+	}
+	var v big.Int
+	if d.value.Sign() > 0 {
+		v.Add(rescaled.value, big.NewInt(1))
+	} else if d.value.Sign() < 0 {
+		v.Sub(rescaled.value, big.NewInt(1))
+	} else {
+		return rescaled
+	}
+	return Decimal{value: v, exp: rescaled.exp}
+}
+
+// RoundDown rounds the decimal towards zero.
+func (d Decimal) RoundDown(places int32) Decimal {
+	if int64(d.exp) >= -int64(places) {
+		return d.Clone()
+	}
+	rescaled := d.rescale(-places)
+	if d.Equal(rescaled) {
+		return d.Clone()
+	}
+	return rescaled
+}
+
+// RoundBank rounds the decimal to places decimal places using
+// round-half-to-even semantics: when the final digit to round is
+// equidistant from the nearest two integers, the rounded value is taken as
+// the even number.
+func (d Decimal) RoundBank(places int32) Decimal {
+	round := d.Round(places)
+	remainder := d.Sub(round).Abs()
+	half := New(5, -places-1)
+	if remainder.Cmp(half) == 0 && round.value.Bit(0) != 0 {
+		var v big.Int
+		if round.value.Sign() < 0 {
+			v.Add(round.value, big.NewInt(1))
+		} else {
+			v.Sub(round.value, big.NewInt(1))
+		}
+		return Decimal{value: v, exp: round.exp}
+	}
+	return round
+}
+
+// RoundCash rounds to a specific cash interval. Supported intervals are
+// 5, 10, 25, 50 and 100; any other interval panics.
+func (d Decimal) RoundCash(interval uint8) Decimal {
+	var factor int64
+	switch interval {
+	case 5:
+		factor = 20
+	case 10:
+		factor = 10
+	case 25:
+		factor = 4
+	case 50:
+		factor = 2
+	case 100:
+		factor = 1
+	default:
+		panic(fmt.Sprintf("Decimal does not support this Cash rounding interval `%d`. Supported: 5, 10, 25, 50, 100", interval))
+	}
+	dVal := New(factor, 0)
+	return d.Mul(dVal).Round(0).Div(dVal).Truncate(2)
+}
+
+// Floor returns the nearest integer value less than or equal to d.
+func (d Decimal) Floor() Decimal {
+	if d.exp >= 0 {
+		return d.Clone()
+	}
+	denom := pow10(-int64(d.exp))
+	var z big.Int
+	z.Div(d.value, denom)
+	return Decimal{value: z, exp: 0}
+}
+
+// Ceil returns the nearest integer value greater than or equal to d.
+func (d Decimal) Ceil() Decimal {
+	if d.exp >= 0 {
+		return d.Clone()
+	}
+	denom := pow10(-int64(d.exp))
+	var z, m big.Int
+	z.DivMod(d.value, denom, &m)
+	if m.Sign() != 0 {
+		var z2 big.Int
+		z2.Add(z, big.NewInt(1))
+		return Decimal{value: z2, exp: 0}
+	}
+	return Decimal{value: z, exp: 0}
+}
+
+// Truncate truncates off digits from the number without rounding.
+// precision is the last digit that will not be truncated (>= 0).
+func (d Decimal) Truncate(precision int32) Decimal {
+	if precision >= 0 && -int64(precision) > int64(d.exp) {
+		return d.rescale(-precision)
+	}
+	return d.Clone()
+}
+
+// Min returns the smallest Decimal passed in the arguments.
+func Min(first Decimal, rest ...Decimal) Decimal {
+	ans := first.Clone()
+	for _, item := range rest {
+		if item.Cmp(ans) < 0 {
+			ans = item.Clone()
+		}
+	}
+	return ans
+}
+
+// Max returns the largest Decimal passed in the arguments.
+func Max(first Decimal, rest ...Decimal) Decimal {
+	ans := first.Clone()
+	for _, item := range rest {
+		if item.Cmp(ans) > 0 {
+			ans = item.Clone()
+		}
+	}
+	return ans
+}
+
+// Sum returns the combined total of the provided first and rest Decimals.
+func Sum(first Decimal, rest ...Decimal) Decimal {
+	total := first.Clone()
+	for _, item := range rest {
+		total = total.Add(item)
+	}
+	return total
+}
+
+// Avg returns the average value of the provided first and rest Decimals.
+func Avg(first Decimal, rest ...Decimal) Decimal {
+	count := New(int64(len(rest)+1), 0)
+	sum := Sum(first, rest...)
+	return sum.Div(count)
+}
+
+// MarshalText implements encoding.TextMarshaler.
+func (d Decimal) MarshalText() (Vec[byte], error) {
+	s := d.String()
+	b := Vec[byte](s)
+	return b, nil
+}
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (d *Decimal) UnmarshalText(text []const byte) error {
+	dec, err := NewFromString(string(text))
+	if err != nil {
+		return err
+	}
+	*d = move dec
+	return nil
+}
+
+// MarshalJSON implements json.Marshaler. The decimal is encoded as a JSON
+// string.
+func (d Decimal) MarshalJSON() (Vec[byte], error) {
+	s := d.String()
+	b := Vec[byte]{}
+	b = append(b, '"')
+	b = append(b, s...)
+	b = append(b, '"')
+	return b, nil
+}
+
+// UnmarshalJSON implements json.Unmarshaler. It accepts either a JSON
+// string containing a decimal or a JSON number. A JSON null leaves the
+// receiver unchanged.
+func (d *Decimal) UnmarshalJSON(decimalBytes []const byte) error {
+	if string(decimalBytes) == "null" {
+		return nil
+	}
+	var str string
+	if len(decimalBytes) > 0 && decimalBytes[0] == '"' {
+		u, err := strconv.Unquote(string(decimalBytes))
+		if err != nil {
+			return fmt.Errorf("error decoding string '%s': %s", string(decimalBytes), err)
+		}
+		str = u
+	} else {
+		str = string(decimalBytes)
+	}
+	dec, err := NewFromString(str)
+	if err != nil {
+		return fmt.Errorf("error decoding string '%s': %s", str, err)
+	}
+	*d = move dec
+	return nil
+}
+
+// expTaylor calculates the natural exponent of d using a Taylor series
+// expansion. Precision specifies the number of digits after the decimal
+// point; negative precision is allowed.
+func (d Decimal) expTaylor(precision int32) (Decimal, error) {
+	if d.IsZero() {
+		return New(1, 0).Round(precision), nil
+	}
+	var epsilon Decimal
+	var divPrecision int32
+	if precision < 0 {
+		epsilon = New(1, -1)
+		divPrecision = 8
+	} else {
+		epsilon = New(1, -precision-1)
+		divPrecision = precision + 1
+	}
+	decAbs := d.Abs()
+	pow := d.Abs()
+	factorial := New(1, 0)
+	result := New(1, 0)
+	for i := int64(1); ; i++ {
+		step := pow.DivRound(factorial, divPrecision)
+		result = result.Add(step)
+		if step.Cmp(epsilon) < 0 {
+			break
+		}
+		pow = pow.Mul(decAbs)
+		factorial = factorial.Mul(New(i+1, 0))
+	}
+	if d.Sign() < 0 {
+		result = New(1, 0).DivRound(result, precision+1)
+	}
+	result = result.Round(precision)
+	return result, nil
+}
+
+// ln10Prefix is a high-precision decimal expansion of ln(10).
+const ln10Prefix = "2.302585092994045684017991454684364207601101488628772976033327900967572609677352480235997205089598298341967784042286248633409525465082806756666287369098781689482907208325554680843799894826233198528393505308965377732628846163366222287698219886746543667474404243274365155048934314939391479619404400222105101714174800368808401264708068556774321622835522011480466371565912137345074785694768346361679210180644507064800027750268491674655058685693567342067058113642922455440575892572420824131469568901675894025677631135691929203337658714166023010570308963457207544037084746994016826928280848118428931484852494864487192780967627127577539702766860595249671667418348570442250719796500471495105049221477656763693866297697952211071826454973477266242570942932258279850258550978526538320760672631716430950599508780752371033310119785754733154142180842754386359177811705430982748238504564801909561029929182431823752535770975053956518769751037497088869218020518933950723853920514463419726528728696511086257149219884997874887377134568620916705849807828059751193854445009978131146915934666241071846692310107598438319191292230792503747298650929009880391941702654416816335727555703151596113564846546190897042819763365836983716328982174407366009162177850541779276367731145041782137660111010731042397832521894898817597921798666394319523936855916447118246753245630912528778330963604262982153040874560927760726641354787576616262926568298704957954913954918049209069438580790032763017941503117866862092408537949861264933479354871737451675809537088281067452440105892444976479686075120275724181874989395971643105518848195288330746699317814634930000321200327765654130472621883970596794457943468343218395304414844803701305753674262153675579814770458031413637793236291560128185336498466942261465206459942072917119370602444929358037007718981097362533224548366988505528285966192805098447175198503666680874970496982273220244823343097169111136813588418696549323714996941979687803008850408979618598756579894836445212043698216415292987811742973332588607915912510967187510929248475023930572665446276200923068791518135803477701295593646298412366497023355174586195564772461857717369368404676577047874319780573853271810933883496338813069945569399346101090745616033312247949360455361849123333063704751724871276379140924398331810164737823379692265637682071706935846394531616949411701841938119405416449466111274712819705817783293841742231409930022911502362192186723337268385688273533371925103412930705632544426611429765388301822384091026198582888433587455960453004548370789052578473166283701953392231047527564998119228742789713715713228319641003422124210082180679525276689858180956119208391760721080919923461516952599099473782780648128058792731993893453415320185969711021407542282796298237068941764740642225757212455392526179373652434440560595336591539160312524480149313234572453879524389036839236450507881731359711238145323701508413491122324390927681724749607955799151363982881058285740538000653371655553014196332241918087621018204919492651483892"
+
+// ln10Approx returns an approximation of ln(10) with at least precision
+// digits after the decimal point: one less than the next power of two, the
+// precision shopspring uses, so results agree with it.
+func ln10Approx(precision int32) Decimal {
+	n := 1
+	for n <= int(precision) {
+		n *= 2
+	}
+	p := max(n-1, 1)
+	// ln10Prefix has a one-digit integer part and a dot.
+	dot := strings.IndexByte(ln10Prefix, '.')
+	end := len(ln10Prefix)
+	if dot >= 0 && dot+1+p < end {
+		end = dot + 1 + p
+	}
+	return RequireFromString(ln10Prefix[:end])
+}
+
+// ln calculates the natural logarithm of d to the given precision.
+func (d Decimal) ln(precision int32) (Decimal, error) {
+	if d.IsNegative() {
+		return Decimal{}, errors.New("cannot calculate natural logarithm for negative decimals")
+	}
+	if d.IsZero() {
+		return Decimal{}, errors.New("cannot represent natural logarithm of 0, result: -infinity")
+	}
+	calcPrecision := precision + 2
+	zDec := d.Clone()
+
+	var comp1, comp2, comp3, comp4, reduceAdjust Decimal
+	comp1 = zDec.Sub(New(1, 0))
+	comp3 = New(1, -1)
+
+	usePowerSeries := false
+	if comp1.Abs().Cmp(comp3) <= 0 {
+		usePowerSeries = true
+	} else {
+		expDelta := int32(zDec.NumDigits()) + zDec.exp
+		var zValue big.Int
+		zValue.Set(zDec.value)
+		zDec = Decimal{value: move zValue, exp: zDec.exp - expDelta}
+		reduceAdjust = NewFromInt32(expDelta)
+		reduceAdjust = reduceAdjust.Mul(ln10Approx(calcPrecision))
+		comp1 = zDec.Sub(New(1, 0))
+		if comp1.Abs().Cmp(comp3) <= 0 {
+			usePowerSeries = true
+		} else {
+			zFloat := zDec.InexactFloat64()
+			comp1 = NewFromFloat(math.Log(zFloat))
+		}
+	}
+
+	epsilon := New(1, -calcPrecision)
+	if usePowerSeries {
+		comp2 = comp1.Add(New(2, 0))
+		comp3 = comp1.DivRound(comp2, calcPrecision)
+		comp1 = comp3.Add(comp3)
+		comp2 = comp1.Clone()
+		for n := 1; ; n++ {
+			comp2 = comp2.Mul(comp3).Mul(comp3)
+			comp4 = NewFromInt(int64(2*n + 1))
+			comp4 = comp2.DivRound(comp4, calcPrecision)
+			comp1 = comp1.Add(comp4)
+			if comp4.Abs().Cmp(epsilon) <= 0 {
+				break
+			}
+		}
+	} else {
+		var prevStep Decimal
+		maxIters := calcPrecision*2 + 10
+		for i := int32(0); i < maxIters; i++ {
+			comp3, _ = comp1.expTaylor(calcPrecision)
+			comp2 = comp3.Sub(zDec)
+			comp2 = comp2.Add(comp2)
+			comp4 = comp3.Add(zDec)
+			comp3 = comp2.DivRound(comp4, calcPrecision)
+			comp1 = comp1.Sub(comp3)
+			if prevStep.Add(comp3).IsZero() {
+				break
+			}
+			if comp3.Abs().Cmp(epsilon) <= 0 {
+				break
+			}
+			prevStep = comp3.Clone()
+		}
+	}
+	comp1 = comp1.Add(reduceAdjust)
+	return comp1.Round(precision), nil
+}

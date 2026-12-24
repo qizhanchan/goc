@@ -1,0 +1,566 @@
+// Package router is a gin-style HTTP routing and middleware framework built
+// on std/net/http.
+//
+// It is modeled after github.com/gin-gonic/gin v1.10.1 (MIT license; see
+// LICENSE and the attribution below):
+//
+//	Copyright (c) 2014 Manuel Martínez-Almeida
+//	Licensed under the MIT License.
+//
+// The engine is an explicit value with no mutable package-level state.
+// Copies of an Engine or RouterGroup share one route table through a
+// shared.Var handle (single-thread, like the HTTP server handler it targets).
+//
+// Features:
+//   - compressed radix route trees per HTTP method, with static routes,
+//     named ":param" segments and trailing "*catchall" wildcards;
+//   - automatic 404 Not Found and 405 Method Not Allowed (with an Allow
+//     header listing the matching methods), customizable with NoRoute and
+//     NoMethod;
+//   - RouterGroup prefixes and middleware inheritance with gin's onion model
+//     (Next runs downstream handlers inline; Abort stops the chain);
+//   - a Context with request helpers, typed key/value storage, JSON/YAML/TOML
+//     binding plus validation through std/validator, and JSON/YAML/TOML/text
+//     response helpers;
+//   - Recovery, Logger (using std/log/slog) and CORS middleware;
+//   - Handler returns Box[http.HandlerFunc] for http.ServeMux and
+//     http.ListenAndServe; ServeHTTP can be called directly in tests.
+//
+// Differences from gin forced by goc:
+//   - Router handlers are synchronous HandlerFunc values (func(*Context)),
+//     so middleware flow (Next/Abort/Recovery via runtime.Catch) is
+//     synchronous and the context chain can run without an executor.
+//     Engine.Handler adapts the engine to the async http.HandlerFunc type,
+//     and Engine.ServeHTTP is synchronous.
+//   - ServeHTTP takes *http.Request (writable) rather than *const Request,
+//     because reading and consuming Request.Body for RawBody and binding
+//     requires a writable borrow in goc.
+//   - There is no any/reflection, so Context.Set uses a typed Value enum and
+//     Get returns a borrowed *const Value; SetString/GetString are provided
+//     as string helpers. Binding uses compile-time generic Unmarshal and the
+//     validator tags are "binding" (gin-compatible, preferred) and
+//     "validate" (std/validator's default).
+//   - Validation and JSON/YAML/TOML calls are compile-time monomorphized;
+//     no content negotiation or runtime renderer registry exists.
+package router
+
+import (
+	"net/http"
+	"path"
+	"shared"
+)
+
+// HandlerFunc is the handler and middleware function type. It receives the
+// per-request Context. Middleware calls Context.Next to continue the chain.
+type HandlerFunc func(c *Context)
+
+// handlerRef is a copyable reference to one handler, so middleware chains
+// can be snapshotted into groups and routes without runtime reflection.
+type handlerRef = shared.Ptr[Box[HandlerFunc]]
+
+// chainRef is a copyable, immutable handler chain owned by a route, group
+// fallback or request context.
+type chainRef = shared.Ptr[Vec[handlerRef]]
+
+// Engine is the framework instance: route trees, global middleware and
+// 404/405 handlers. Create one with New or Default. Copies share state.
+type Engine struct {
+	st shared.Var[engineState]
+}
+
+// engineState is the route table guarded by Engine.st. It is only accessed
+// through Engine methods (single-threaded shared.Var).
+type engineState struct {
+	trees        Vec[routeTree]
+	middleware   Vec[handlerRef]
+	noRoute      Vec[handlerRef]
+	noMethod     Vec[handlerRef]
+	noRouteChain ?chainRef
+	noMethodChain ?chainRef
+}
+
+// RouterGroup is a route prefix with its own middleware chain. Nested
+// groups inherit the parent prefix and middleware at Group creation time.
+type RouterGroup struct {
+	prefix   string
+	handlers Vec[handlerRef]
+	engine   Engine
+}
+
+// New returns an empty Engine with no middleware.
+func New() Engine {
+	var s engineState
+	s.rebuildFallback()
+	return Engine{st: shared.NewVar(move s)}
+}
+
+// Default returns an Engine with Logger and Recovery middleware attached.
+func Default() Engine {
+	e := New()
+	e.Use(Logger(), Recovery())
+	return e
+}
+
+// joinPaths joins a group prefix and a relative route path.
+func joinPaths(absolutePath, relativePath string) string {
+	if relativePath == "" {
+		return absolutePath
+	}
+	finalPath := path.Join(absolutePath, relativePath)
+	if relativePath[len(relativePath)-1] == '/' &&
+		(len(finalPath) == 0 || finalPath[len(finalPath)-1] != '/') {
+		finalPath += "/"
+	}
+	return finalPath
+}
+
+// validateRoute rejects empty or malformed method and path arguments.
+func validateRoute(method, routePath string) {
+	if method == "" {
+		panic("router: HTTP method can not be empty")
+	}
+	for i := 0; i < len(method); i++ {
+		c := method[i]
+		if c < 'A' || c > 'Z' {
+			panic("router: http method " + method + " is not valid")
+		}
+	}
+	if routePath == "" || routePath[0] != '/' {
+		panic("router: path must begin with '/'")
+	}
+}
+
+func cloneRefs(src []const handlerRef) Vec[handlerRef] {
+	out := Vec[handlerRef]{}
+	for i := 0; i < len(src); i++ {
+		out = append(out, src[i])
+	}
+	return move out
+}
+
+func combineRefs(a []const handlerRef, b []const handlerRef) Vec[handlerRef] {
+	out := Vec[handlerRef]{}
+	for i := 0; i < len(a); i++ {
+		out = append(out, a[i])
+	}
+	for i := 0; i < len(b); i++ {
+		out = append(out, b[i])
+	}
+	return move out
+}
+
+func wrapChain(move refs Vec[handlerRef]) chainRef {
+	return shared.NewPtr(move refs)
+}
+
+// defaultNotFound is the built-in 404 handler.
+func defaultNotFound(c *Context) {
+	c.String(http.StatusNotFound, "404 page not found")
+}
+
+// defaultMethodNotAllowed is the built-in 405 handler.
+func defaultMethodNotAllowed(c *Context) {
+	c.String(http.StatusMethodNotAllowed, "405 method not allowed")
+}
+
+func defaultNotFoundRef() handlerRef {
+	return shared.NewPtr(Box(func(c *Context) {
+		c.String(http.StatusNotFound, "404 page not found")
+	}))
+}
+
+func defaultMethodNotAllowedRef() handlerRef {
+	return shared.NewPtr(Box(func(c *Context) {
+		c.String(http.StatusMethodNotAllowed, "405 method not allowed")
+	}))
+}
+
+// rebuildFallback recomputes the 404 and 405 chains from the current global
+// middleware and custom NoRoute/NoMethod handlers. Caller holds the state.
+func (s *engineState) rebuildFallback() {
+	noRoute := Vec[handlerRef]{}
+	for i := 0; i < len(s.middleware); i++ {
+		noRoute = append(noRoute, s.middleware[i])
+	}
+	if len(s.noRoute) > 0 {
+		for i := 0; i < len(s.noRoute); i++ {
+			noRoute = append(noRoute, s.noRoute[i])
+		}
+	} else {
+		noRoute = append(noRoute, defaultNotFoundRef())
+	}
+	s.noRouteChain = wrapChain(move noRoute)
+
+	noMethod := Vec[handlerRef]{}
+	for i := 0; i < len(s.middleware); i++ {
+		noMethod = append(noMethod, s.middleware[i])
+	}
+	if len(s.noMethod) > 0 {
+		for i := 0; i < len(s.noMethod); i++ {
+			noMethod = append(noMethod, s.noMethod[i])
+		}
+	} else {
+		noMethod = append(noMethod, defaultMethodNotAllowedRef())
+	}
+	s.noMethodChain = wrapChain(move noMethod)
+}
+
+// addRoute registers one method/path chain. Caller holds the state.
+func (s *engineState) addRoute(method, routePath string, chain chainRef) {
+	idx := -1
+	for i := 0; i < len(s.trees); i++ {
+		if s.trees[i].method == method {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.trees = append(s.trees, routeTree{method: method})
+		idx = len(s.trees) - 1
+	}
+	t := &s.trees[idx]
+	t.addRoute(routePath, routePath, chain)
+}
+
+// Use attaches middleware to the engine. It applies to routes registered
+// afterwards and rebuilds the 404/405 chains.
+func (e Engine) Use(mw ...HandlerFunc) {
+	refs := Vec[handlerRef]{}
+	for i := 0; i < len(mw); i++ {
+		refs = append(refs, shared.NewPtr(Box(mw[i])))
+	}
+	e.st.With(func(s *engineState) {
+		for i := 0; i < len(refs); i++ {
+			s.middleware = append(s.middleware, refs[i])
+		}
+		s.rebuildFallback()
+	})
+}
+
+// Group creates a RouterGroup rooted at relativePath, inheriting the
+// engine's current middleware plus mw.
+func (e Engine) Group(relativePath string, mw ...HandlerFunc) RouterGroup {
+	refs := Vec[handlerRef]{}
+	for i := 0; i < len(mw); i++ {
+		refs = append(refs, shared.NewPtr(Box(mw[i])))
+	}
+	var combined Vec[handlerRef]
+	e.st.WithRO(func(s *const engineState) {
+		combined = combineRefs(s.middleware[:], refs[:])
+	})
+	return RouterGroup{
+		prefix:   joinPaths("/", relativePath),
+		handlers: move combined,
+		engine:   e,
+	}
+}
+
+// Handle registers a route for method and path on the engine. Method must
+// be uppercase ASCII letters; path must start with '/'.
+func (e Engine) Handle(method, routePath string, handlers ...HandlerFunc) {
+	validateRoute(method, routePath)
+	if len(handlers) == 0 {
+		panic("router: there must be at least one handler")
+	}
+	refs := Vec[handlerRef]{}
+	for i := 0; i < len(handlers); i++ {
+		refs = append(refs, shared.NewPtr(Box(handlers[i])))
+	}
+	e.st.With(func(s *engineState) {
+		combined := combineRefs(s.middleware[:], refs[:])
+		s.addRoute(method, routePath, wrapChain(move combined))
+	})
+}
+
+// GET registers a GET route.
+func (e Engine) GET(routePath string, handlers ...HandlerFunc) {
+	e.Handle(http.MethodGet, routePath, handlers...)
+}
+
+// POST registers a POST route.
+func (e Engine) POST(routePath string, handlers ...HandlerFunc) {
+	e.Handle(http.MethodPost, routePath, handlers...)
+}
+
+// PUT registers a PUT route.
+func (e Engine) PUT(routePath string, handlers ...HandlerFunc) {
+	e.Handle(http.MethodPut, routePath, handlers...)
+}
+
+// DELETE registers a DELETE route.
+func (e Engine) DELETE(routePath string, handlers ...HandlerFunc) {
+	e.Handle(http.MethodDelete, routePath, handlers...)
+}
+
+// PATCH registers a PATCH route.
+func (e Engine) PATCH(routePath string, handlers ...HandlerFunc) {
+	e.Handle(http.MethodPatch, routePath, handlers...)
+}
+
+// HEAD registers a HEAD route.
+func (e Engine) HEAD(routePath string, handlers ...HandlerFunc) {
+	e.Handle(http.MethodHead, routePath, handlers...)
+}
+
+// OPTIONS registers an OPTIONS route.
+func (e Engine) OPTIONS(routePath string, handlers ...HandlerFunc) {
+	e.Handle(http.MethodOptions, routePath, handlers...)
+}
+
+// Any registers the path for all standard HTTP methods.
+func (e Engine) Any(routePath string, handlers ...HandlerFunc) {
+	e.Handle(http.MethodGet, routePath, handlers...)
+	e.Handle(http.MethodPost, routePath, handlers...)
+	e.Handle(http.MethodPut, routePath, handlers...)
+	e.Handle(http.MethodPatch, routePath, handlers...)
+	e.Handle(http.MethodHead, routePath, handlers...)
+	e.Handle(http.MethodOptions, routePath, handlers...)
+	e.Handle(http.MethodDelete, routePath, handlers...)
+	e.Handle(http.MethodConnect, routePath, handlers...)
+	e.Handle(http.MethodTrace, routePath, handlers...)
+}
+
+// NoRoute sets the handlers run when no route matches. With no arguments the
+// built-in 404 handler is restored. Global middleware runs before them.
+func (e Engine) NoRoute(handlers ...HandlerFunc) {
+	var refs Vec[handlerRef]
+	if len(handlers) > 0 {
+		for i := 0; i < len(handlers); i++ {
+			refs = append(refs, shared.NewPtr(Box(handlers[i])))
+		}
+	}
+	e.st.With(func(s *engineState) {
+		s.noRoute = cloneRefs(refs[:])
+		s.rebuildFallback()
+	})
+}
+
+// NoMethod sets the handlers run when the path matches but the method does
+// not. The Allow header is set before these handlers run. With no arguments
+// the built-in 405 handler is restored.
+func (e Engine) NoMethod(handlers ...HandlerFunc) {
+	var refs Vec[handlerRef]
+	if len(handlers) > 0 {
+		for i := 0; i < len(handlers); i++ {
+			refs = append(refs, shared.NewPtr(Box(handlers[i])))
+		}
+	}
+	e.st.With(func(s *engineState) {
+		s.noMethod = cloneRefs(refs[:])
+		s.rebuildFallback()
+	})
+}
+
+// Use adds middleware to the group's own chain, affecting routes registered
+// afterwards on this group or its future subgroups.
+func (g *RouterGroup) Use(mw ...HandlerFunc) {
+	refs := Vec[handlerRef]{}
+	for i := 0; i < len(mw); i++ {
+		refs = append(refs, shared.NewPtr(Box(mw[i])))
+	}
+	for i := 0; i < len(refs); i++ {
+		g.handlers = append(g.handlers, refs[i])
+	}
+}
+
+// BasePath returns the group's prefix.
+func (g *const RouterGroup) BasePath() string {
+	return g.prefix
+}
+
+// Group creates a nested group under relativePath, inheriting the parent's
+// prefix and middleware plus mw.
+func (g *const RouterGroup) Group(relativePath string, mw ...HandlerFunc) RouterGroup {
+	refs := Vec[handlerRef]{}
+	for i := 0; i < len(mw); i++ {
+		refs = append(refs, shared.NewPtr(Box(mw[i])))
+	}
+	combined := combineRefs(g.handlers[:], refs[:])
+	return RouterGroup{
+		prefix:   joinPaths(g.prefix, relativePath),
+		handlers: move combined,
+		engine:   g.engine,
+	}
+}
+
+// Handle registers a route under the group prefix.
+func (g *const RouterGroup) Handle(method, routePath string, handlers ...HandlerFunc) {
+	validateRoute(method, routePath)
+	if len(handlers) == 0 {
+		panic("router: there must be at least one handler")
+	}
+	refs := Vec[handlerRef]{}
+	for i := 0; i < len(handlers); i++ {
+		refs = append(refs, shared.NewPtr(Box(handlers[i])))
+	}
+	absolutePath := joinPaths(g.prefix, routePath)
+	g.engine.st.With(func(s *engineState) {
+		combined := combineRefs(g.handlers[:], refs[:])
+		s.addRoute(method, absolutePath, wrapChain(move combined))
+	})
+}
+
+// GET registers a GET route under the group prefix.
+func (g *const RouterGroup) GET(routePath string, handlers ...HandlerFunc) {
+	g.Handle(http.MethodGet, routePath, handlers...)
+}
+
+// POST registers a POST route under the group prefix.
+func (g *const RouterGroup) POST(routePath string, handlers ...HandlerFunc) {
+	g.Handle(http.MethodPost, routePath, handlers...)
+}
+
+// PUT registers a PUT route under the group prefix.
+func (g *const RouterGroup) PUT(routePath string, handlers ...HandlerFunc) {
+	g.Handle(http.MethodPut, routePath, handlers...)
+}
+
+// DELETE registers a DELETE route under the group prefix.
+func (g *const RouterGroup) DELETE(routePath string, handlers ...HandlerFunc) {
+	g.Handle(http.MethodDelete, routePath, handlers...)
+}
+
+// PATCH registers a PATCH route under the group prefix.
+func (g *const RouterGroup) PATCH(routePath string, handlers ...HandlerFunc) {
+	g.Handle(http.MethodPatch, routePath, handlers...)
+}
+
+// HEAD registers a HEAD route under the group prefix.
+func (g *const RouterGroup) HEAD(routePath string, handlers ...HandlerFunc) {
+	g.Handle(http.MethodHead, routePath, handlers...)
+}
+
+// OPTIONS registers an OPTIONS route under the group prefix.
+func (g *const RouterGroup) OPTIONS(routePath string, handlers ...HandlerFunc) {
+	g.Handle(http.MethodOptions, routePath, handlers...)
+}
+
+// Any registers the path for all standard HTTP methods under the group.
+func (g *const RouterGroup) Any(routePath string, handlers ...HandlerFunc) {
+	g.Handle(http.MethodGet, routePath, handlers...)
+	g.Handle(http.MethodPost, routePath, handlers...)
+	g.Handle(http.MethodPut, routePath, handlers...)
+	g.Handle(http.MethodPatch, routePath, handlers...)
+	g.Handle(http.MethodHead, routePath, handlers...)
+	g.Handle(http.MethodOptions, routePath, handlers...)
+	g.Handle(http.MethodDelete, routePath, handlers...)
+	g.Handle(http.MethodConnect, routePath, handlers...)
+	g.Handle(http.MethodTrace, routePath, handlers...)
+}
+
+const (
+	lookupFound = iota
+	lookupNotFound
+	lookupNotAllowed
+)
+
+type lookupResult struct {
+	kind     int
+	chain    ?chainRef
+	params   Vec[Param]
+	allow    Vec[string]
+	fullPath string
+}
+
+func sortStrings(v *Vec[string]) {
+	for i := 1; i < len(v); i++ {
+		j := i
+		for j > 0 && (*v)[j] < (*v)[j-1] {
+			tmp := (*v)[j]
+			(*v)[j] = (*v)[j-1]
+			(*v)[j-1] = tmp
+			j--
+		}
+	}
+}
+
+func joinMethods(ms []const string) string {
+	s := ""
+	for i := 0; i < len(ms); i++ {
+		if i > 0 {
+			s += ", "
+		}
+		s += ms[i]
+	}
+	return s
+}
+
+// lookup matches method and path against the engine's route trees.
+func (e Engine) lookup(method, routePath string) lookupResult {
+	var res lookupResult
+	e.st.With(func(s *engineState) {
+		idx := -1
+		for i := 0; i < len(s.trees); i++ {
+			if s.trees[i].method == method {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			m := s.trees[idx].match(routePath)
+			if m.found {
+				res.kind = lookupFound
+				res.chain = m.chain
+				res.params = move m.params
+				res.fullPath = m.fullPath
+				return
+			}
+		}
+
+		var allowed Vec[string]
+		for i := 0; i < len(s.trees); i++ {
+			if s.trees[i].method == method {
+				continue
+			}
+			m := s.trees[i].match(routePath)
+			if m.found {
+				allowed = append(allowed, s.trees[i].method)
+			}
+		}
+		if len(allowed) > 0 {
+			sortStrings(&allowed)
+			res.kind = lookupNotAllowed
+			res.allow = move allowed
+			if s.noMethodChain == nil {
+				s.rebuildFallback()
+			}
+			res.chain = s.noMethodChain
+			return
+		}
+		res.kind = lookupNotFound
+		if s.noRouteChain == nil {
+			s.rebuildFallback()
+		}
+		res.chain = s.noRouteChain
+	})
+	return move res
+}
+
+// ServeHTTP dispatches one request through the matched route chain. It is a
+// synchronous method so tests can drive it directly with an
+// httptest.ResponseRecorder; Handler wraps it for http.ServeMux.
+func (e Engine) ServeHTTP(w *http.ResponseWriter, r *http.Request) {
+	res := e.lookup(r.Method, r.URL.Path)
+	chain := res.chain ?? panic("router: missing handler chain")
+	if res.kind == lookupNotAllowed {
+		w.Header().Set("Allow", joinMethods(res.allow[:]))
+	}
+	c := Context{
+		w:        w,
+		req:      r,
+		chain:    chain,
+		index:    -1,
+		params:   move res.params,
+		fullPath: res.fullPath,
+	}
+	c.Next()
+}
+
+// Handler returns an async http.HandlerFunc that dispatches through this
+// Engine's ServeHTTP. Mount it on http.ServeMux with Handle/HandleFunc or
+// pass it to http.ListenAndServe.
+func (e Engine) Handler() Box[http.HandlerFunc] {
+	return Box(move async func(w *http.ResponseWriter, r *http.Request) {
+		e.ServeHTTP(w, r)
+	})
+}

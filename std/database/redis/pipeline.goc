@@ -1,0 +1,365 @@
+package redis
+
+// Pipelining, transactions (MULTI/EXEC) and WATCH, plus the shared RESP
+// frame reader used by Pipeline, Tx and PubSub.
+//
+// A Pipeline buffers commands as RESP arrays using std/net/resp, sends the
+// whole buffer in one WriteAll, then reads all replies in one pass with the
+// same codec. It is not safe to share a Pipeline between tasks, like
+// go-redis's Pipeline. TxPipeline wraps the buffered commands in MULTI/EXEC
+// and unwraps the EXEC array so Exec returns one reply per queued command.
+
+import (
+	"errors"
+	"net/resp"
+)
+
+// ErrTxFailed reports an EXEC that returned nil because a watched key was
+// modified (the go-redis TxFailedErr equivalent).
+var ErrTxFailed = errors.New("redis: transaction failed")
+
+// A Pipeline batches commands for one connection.
+type Pipeline struct {
+	cl    ?*const Client
+	c     ?*Conn
+	owner ?*Tx
+	out   Vec[byte]
+	n     int
+	tx    bool
+}
+
+// NewPipeline creates a pipeline on a dedicated connection.
+func NewPipeline(c *Conn) Pipeline {
+	return Pipeline{c: c}
+}
+
+// NewTxPipeline creates a MULTI/EXEC pipeline on a dedicated connection.
+func NewTxPipeline(c *Conn) Pipeline {
+	return Pipeline{c: c, tx: true}
+}
+
+// Pipeline creates a pipeline on this connection.
+func (c *Conn) Pipeline() Pipeline {
+	return Pipeline{c: c}
+}
+
+// TxPipeline creates a MULTI/EXEC pipeline on this connection.
+func (c *Conn) TxPipeline() Pipeline {
+	return Pipeline{c: c, tx: true}
+}
+
+// Pipeline creates a pipeline that checks out one connection from the pool
+// when Exec runs.
+func (cl *const Client) Pipeline() Pipeline {
+	return Pipeline{cl: cl}
+}
+
+// TxPipeline creates a MULTI/EXEC pipeline that checks out one connection
+// from the pool when Exec runs.
+func (cl *const Client) TxPipeline() Pipeline {
+	return Pipeline{cl: cl, tx: true}
+}
+
+// Len returns the number of commands queued but not yet executed.
+func (p *const Pipeline) Len() int {
+	return p.n
+}
+
+// Discard throws away queued commands without sending them.
+func (p *Pipeline) Discard() {
+	p.out.Clear()
+	p.n = 0
+}
+
+// Queue encodes one command into the pipeline's write buffer. Arguments are
+// sent as bulk strings, never spliced into a command line.
+func (p *Pipeline) Queue(args ...string) error {
+	if len(args) == 0 {
+		return errors.New("redis: empty command")
+	}
+	resp.AppendCommandSlice(&p.out, args)
+	p.n++
+	return nil
+}
+
+// Do is an alias for Queue, matching go-redis's Pipeline.Do.
+func (p *Pipeline) Do(args ...string) error {
+	return p.Queue(args...)
+}
+
+// Exec sends every queued command in one write and reads all replies in one
+// pass. Per-command Redis errors are returned in the values and the first of
+// them is also returned as the error (like go-redis Pipeline.Exec). The
+// pipeline is emptied on return.
+async func (p *Pipeline) Exec() (Vec[resp.Value], error) {
+	if p.n == 0 {
+		p.out.Clear()
+		return Vec[resp.Value]{}, nil
+	}
+	n := p.n
+	tx := p.tx
+	if o := p.owner; o != nil {
+		vals, err := await execPipeline(o.c, tx, p.out[:], n)
+		p.out.Clear()
+		p.n = 0
+		// EXEC released the keys if it ran; after any other error UNWATCH
+		// is still due.
+		if err == nil || errors.Is(err, ErrTxFailed) {
+			o.armed = false
+		}
+		return vals, err
+	}
+	if c := p.c; c != nil {
+		vals, err := await execPipeline(c, tx, p.out[:], n)
+		p.out.Clear()
+		p.n = 0
+		return vals, err
+	}
+	if cl := p.cl; cl != nil {
+		vals, err := await execPipelineClient(cl, tx, p.out[:], n)
+		p.out.Clear()
+		p.n = 0
+		return vals, err
+	}
+	p.out.Clear()
+	p.n = 0
+	return _, errors.New("redis: pipeline has no connection")
+}
+
+async func execPipelineClient(cl *const Client, tx bool, payload []const byte, n int) (Vec[resp.Value], error) {
+	c0, err := await cl.Conn()
+	if err != nil {
+		return _, err
+	}
+	var c ?Conn = move c0
+	ok := false
+	defer func() { cl.finish(&c, ok) }()
+	if c == nil {
+		return _, errBroken
+	}
+	vals, perr := await execPipeline(&c, tx, payload, n)
+	ok = true
+	return vals, perr
+}
+
+// writeRaw writes one complete wire buffer and marks the connection broken
+// if the write fails.
+async func (c *Conn) writeRaw(b []const byte) error {
+	if c.broken {
+		return errBroken
+	}
+	if err := await c.c.WriteAll(b); err != nil {
+		return c.fail(err)
+	}
+	return nil
+}
+
+// readRESP reads one RESP2 or RESP3 value from the connection's buffer using
+// std/net/resp. It leaves any bytes after the frame in c.buf, so it can be
+// mixed with the older Reply reader for simple commands.
+async func (c *Conn) readRESP() (resp.Value, error) {
+	if c.broken {
+		return resp.Value.Null, errBroken
+	}
+	var sc resp.Scanner
+	for {
+		if c.hi > c.lo {
+			n, serr := sc.Scan(c.buf[c.lo:c.hi])
+			if serr == nil {
+				v, used, derr := resp.Decode(c.buf[c.lo : c.lo+n])
+				if derr != nil || used != n {
+					return resp.Value.Null, c.fail(errProto)
+				}
+				c.lo += n
+				return v, nil
+			}
+			if serr != resp.ErrIncomplete {
+				return resp.Value.Null, c.fail(errProto)
+			}
+		}
+		if err := await c.fill(); err != nil {
+			return resp.Value.Null, err
+		}
+	}
+}
+
+func responseError(v *const resp.Value) error {
+	msg, ok := v.AsString()
+	if !ok {
+		msg = "error reply"
+	}
+	return Box(Error{Message: msg})
+}
+
+// execPipeline sends n encoded commands and reads their replies. Whatever the
+// server answers it reads one reply for each command sent, so that the
+// connection stays usable; cancelled half way it breaks the connection.
+async func execPipeline(c *Conn, tx bool, payload []const byte, n int) (Vec[resp.Value], error) {
+	if c.broken {
+		return _, errBroken
+	}
+	finished := false
+	defer func() {
+		if !finished {
+			_ = c.fail(errBroken)
+		}
+	}()
+	vals, err := await runPipeline(c, tx, payload, n)
+	finished = true
+	return vals, err
+}
+
+async func runPipeline(c *Conn, tx bool, payload []const byte, n int) (Vec[resp.Value], error) {
+	wire := Vec[byte]{}
+	if tx {
+		resp.AppendCommandSlice(&wire, []const string{"MULTI"})
+		wire = append(wire, payload...)
+		resp.AppendCommandSlice(&wire, []const string{"EXEC"})
+	} else {
+		wire = append(wire, payload...)
+	}
+	if err := await c.writeRaw(wire[:]); err != nil {
+		return _, err
+	}
+	if !tx {
+		vals := make(Vec[resp.Value], 0, n)
+		var first error
+		for i := 0; i < n; i++ {
+			v, rerr := await c.readRESP()
+			if rerr != nil {
+				return _, rerr
+			}
+			if v.IsError() && first == nil {
+				first = responseError(&v)
+			}
+			vals.push(move v)
+		}
+		return move vals, first
+	}
+	multiReply, err := await c.readRESP()
+	if err != nil {
+		return _, err
+	}
+	// Without MULTI the commands ran one by one and EXEC fails too: read all
+	// of it, then report the first error.
+	var multiErr error
+	if multiReply.IsError() {
+		multiErr = responseError(&multiReply)
+	}
+	var queueErr error
+	for i := 0; i < n; i++ {
+		q, qerr := await c.readRESP()
+		if qerr != nil {
+			return _, qerr
+		}
+		if q.IsError() && queueErr == nil {
+			queueErr = responseError(&q)
+		}
+	}
+	execReply, err := await c.readRESP()
+	if err != nil {
+		return _, err
+	}
+	if multiErr != nil {
+		return _, multiErr
+	}
+	if execReply.IsError() {
+		return _, responseError(&execReply)
+	}
+	switch arr := (move execReply).(type) {
+	case resp.Value.Null:
+		if queueErr != nil {
+			return _, queueErr
+		}
+		return _, ErrTxFailed
+	case resp.Value.Array:
+		var first error = queueErr
+		for i := 0; i < len(arr); i++ {
+			if arr[i].IsError() && first == nil {
+				first = responseError(&arr[i])
+			}
+		}
+		return move arr, first
+	default:
+		return _, c.fail(errProto)
+	}
+}
+
+// --- WATCH transactions on a dedicated Conn ---------------------------------
+
+// A Tx is a WATCH transaction on a dedicated Conn. Watch sends WATCH for the
+// keys; then use TxPipeline to send MULTI/EXEC, or Pipeline for a plain
+// pipeline on the same connection. Close (or Unwatch) releases the watched
+// keys with UNWATCH if they have not been released by EXEC.
+type Tx struct {
+	c     *Conn
+	armed bool
+}
+
+// Watch marks keys for conditional execution of a transaction on c. With no
+// keys it returns a Tx that has not sent WATCH.
+async func (c *Conn) Watch(keys ...string) (Tx, error) {
+	if len(keys) == 0 {
+		return Tx{c: c}, nil
+	}
+	args := Vec[string]{"WATCH"}
+	for i := 0; i < len(keys); i++ {
+		args.push(keys[i])
+	}
+	r, err := await c.DoArgs(args[:])
+	if err != nil {
+		return _, err
+	}
+	if r.Kind != KindStatus && r.Kind != KindBulk {
+		return _, wrongKind("WATCH", &r)
+	}
+	return Tx{c: c, armed: true}, nil
+}
+
+// Unwatch discards all watched keys on the transaction's connection.
+async func (tx *Tx) Unwatch() error {
+	r, err := await tx.c.Do("UNWATCH")
+	if err != nil {
+		return err
+	}
+	if r.Kind != KindStatus && r.Kind != KindBulk {
+		return wrongKind("UNWATCH", &r)
+	}
+	tx.armed = false
+	return nil
+}
+
+// Close releases any watched keys. It does not close the connection; the
+// caller owns the dedicated Conn.
+async func (tx *Tx) Close() error {
+	if tx.armed {
+		return await tx.Unwatch()
+	}
+	return nil
+}
+
+// Pipeline returns a plain pipeline on the transaction's connection.
+func (tx *Tx) Pipeline() Pipeline {
+	return Pipeline{c: tx.c}
+}
+
+// TxPipeline returns a MULTI/EXEC pipeline on the transaction's connection.
+func (tx *Tx) TxPipeline() Pipeline {
+	return Pipeline{owner: tx, tx: true}
+}
+
+// Do runs a command directly on the transaction's connection.
+async func (tx *Tx) Do(args ...string) (Reply, error) {
+	return await tx.c.Do(args...)
+}
+
+// DoArgs runs a command with explicit arguments on the transaction's
+// connection.
+async func (tx *Tx) DoArgs(args []const string) (Reply, error) {
+	return await tx.c.DoArgs(args)
+}
+
+// Conn returns the dedicated connection the transaction runs on.
+func (tx *Tx) Conn() *Conn {
+	return tx.c
+}

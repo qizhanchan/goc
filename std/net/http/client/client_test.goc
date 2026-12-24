@@ -1,0 +1,630 @@
+//goc:build !wasm
+
+package client_test
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"mem"
+	"net"
+	"net/http"
+	"net/http/client"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"thread"
+	"time"
+)
+
+type payload struct {
+	ID   int    `json:"id" yaml:"id"`
+	Name string `json:"name" yaml:"name"`
+}
+
+type serverState struct {
+	count       int
+	method      string
+	path        string
+	rawQuery    string
+	headers     http.Header
+	body        string
+	retryCounts map[string]int
+}
+
+type testServer struct {
+	baseURL string
+	state   sync.Mutex[serverState]
+	stop    sync.Mutex[?http.Stopper]
+	started sync.Mutex[bool]
+	h       thread.Handle
+}
+
+func startTestServer() testServer {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err.Error())
+	}
+	baseURL := "http://" + ln.Addr()
+	state := sync.NewMutex[serverState](serverState{
+		headers:     http.Header{},
+		retryCounts: map[string]int{},
+	})
+	stop := sync.NewMutex[?http.Stopper](nil)
+	started := sync.NewMutex[bool](false)
+	var lh ?net.Listener = move ln
+	given := sync.NewMutex[?net.Listener](mem.Take(&lh))
+	givenCap := given
+	stateCap := state
+	stopCap := stop
+	startedCap := started
+	h := thread.Spawn(Box(move func() {
+		var l ?net.Listener
+		givenCap.With(func(p *?net.Listener) { l = mem.Take(p) })
+		if x := move l; x != nil {
+			st := stateCap
+			srv := http.Server{Handler: Box(move async func(w *http.ResponseWriter, r *http.Request) {
+				path := r.URL.Path
+				w.Header().Set("X-Server", "client-test")
+				if strings.HasPrefix(path, "/slow") {
+					start := time.Now()
+					for time.Since(start) < 150*time.Millisecond {
+					}
+				}
+				body := ""
+				if r.Body != nil {
+					b, _ := io.ReadAll(&r.Body)
+					body = string(b[:])
+				}
+				count := 0
+				st.With(func(s *serverState) {
+					s.count++
+					s.method = r.Method
+					s.path = path
+					s.rawQuery = r.URL.RawQuery
+					s.headers = r.Header.Clone()
+					s.body = body
+					if strings.HasPrefix(path, "/retry/") {
+						s.retryCounts[path]++
+						count = s.retryCounts[path]
+					}
+				})
+				if strings.HasPrefix(path, "/retry/") {
+					rest := strings.TrimPrefix(path, "/retry/")
+					n, _ := strconv.Atoi(rest)
+					if count <= n {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						w.Write([]const byte("busy"))
+						return
+					}
+					w.Write([]const byte("ok"))
+					return
+				}
+				switch {
+				case strings.HasPrefix(path, "/status/"):
+					rest := strings.TrimPrefix(path, "/status/")
+					code, _ := strconv.Atoi(rest)
+					w.WriteHeader(code)
+					if code != 204 {
+						w.Write([]const byte("status"))
+					}
+				case strings.HasPrefix(path, "/json"):
+					w.Header().Set("Content-Type", "application/json")
+					w.Write([]const byte(`{"id":42,"name":"alice"}`))
+				case strings.HasPrefix(path, "/yaml"):
+					w.Header().Set("Content-Type", "application/yaml")
+					w.Write([]const byte("id: 7\nname: bob\n"))
+				case strings.HasPrefix(path, "/echo"):
+					w.Write([]const byte(body))
+				case strings.HasPrefix(path, "/slow"):
+					w.Write([]const byte("late"))
+				case strings.HasPrefix(path, "/users/"):
+					w.Write([]const byte("user:" + strings.TrimPrefix(path, "/users/")))
+				default:
+					w.Write([]const byte("hello"))
+				}
+			})}
+			sp := srv.Stopper()
+			stopCap.With(func(p *?http.Stopper) { *p = sp })
+			startedCap.With(func(b *bool) { *b = true })
+			_ = srv.Serve(move x)
+		}
+	}))
+	for {
+		ok := false
+		started.With(func(b *bool) { ok = *b })
+		if ok {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return testServer{baseURL: baseURL, state: state, stop: stop, started: started, h: move h}
+}
+
+func (ts *testServer) Close() {
+	ts.stop.With(func(p *?http.Stopper) {
+		if s := *p; s != nil {
+			s.Stop()
+		}
+	})
+	ts.h.Join()
+}
+
+func (ts *const testServer) reset() {
+	ts.state.With(func(s *serverState) {
+		s.count = 0
+		s.method = ""
+		s.path = ""
+		s.rawQuery = ""
+		s.headers = http.Header{}
+		s.body = ""
+		s.retryCounts = map[string]int{}
+	})
+}
+
+func serverSeen(ts *const testServer) serverState {
+	var out serverState
+	ts.state.With(func(s *serverState) {
+		out.count = s.count
+		out.method = s.method
+		out.path = s.path
+		out.rawQuery = s.rawQuery
+		out.headers = s.headers.Clone()
+		out.body = s.body
+		out.retryCounts = map[string]int{}
+		for k, v := range s.retryCounts {
+			out.retryCounts[k] = v
+		}
+	})
+	return out
+}
+
+func TestMethodsBaseURLPathAndHeaders(t *testing.T) {
+	ts := startTestServer()
+	defer ts.Close()
+
+	c := client.New()
+	c.SetBaseURL(ts.baseURL)
+	c.SetHeader("X-Client", "client-value")
+	c.SetHeaders(map[string]string{"X-Multi-1": "a", "X-Multi-2": "b"})
+	c.SetQueryParam("api_key", "secret")
+
+	req := c.R()
+	req.SetHeader("X-Request", "request-value")
+	req.SetHeaders(map[string]string{"X-Req-2": "two"})
+	req.SetQueryParam("q", "go lang")
+	req.SetPathParam("id", "42")
+	res, err := req.Get("/users/{id}")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	if res.StatusCode() != 200 || res.Status() != "200 OK" {
+		t.Fatalf("status = %d %q", res.StatusCode(), res.Status())
+	}
+	if !res.IsSuccess() || res.IsError() {
+		t.Fatalf("IsSuccess=%v IsError=%v", res.IsSuccess(), res.IsError())
+	}
+	if res.String() != "user:42" {
+		t.Fatalf("body = %q", res.String())
+	}
+	if res.Attempts() != 1 {
+		t.Fatalf("attempts = %d", res.Attempts())
+	}
+	if res.Time() <= 0 {
+		t.Fatalf("Time = %v, want > 0", res.Time())
+	}
+	if hdr := res.Header(); hdr.Get("X-Server") != "client-test" {
+		t.Fatalf("X-Server = %q", hdr.Get("X-Server"))
+	}
+	seen := serverSeen(&ts)
+	if seen.method != "GET" || seen.path != "/users/42" {
+		t.Fatalf("server saw %s %s", seen.method, seen.path)
+	}
+	if seen.rawQuery != "api_key=secret&q=go+lang" {
+		t.Fatalf("query = %q", seen.rawQuery)
+	}
+	if got := seen.headers.Get("X-Client"); got != "client-value" {
+		t.Fatalf("X-Client = %q", got)
+	}
+	if got := seen.headers.Get("X-Request"); got != "request-value" {
+		t.Fatalf("X-Request = %q", got)
+	}
+	if got := seen.headers.Get("X-Multi-1"); got != "a" {
+		t.Fatalf("X-Multi-1 = %q", got)
+	}
+	if got := seen.headers.Get("X-Req-2"); got != "two" {
+		t.Fatalf("X-Req-2 = %q", got)
+	}
+
+	// Builder setters chain into execution methods on an owned Request.
+	reqChain := c.R()
+	chainRes, err := reqChain.SetHeader("X-Chain", "yes").Get("/hello")
+	if err != nil || chainRes.String() != "hello" {
+		t.Fatalf("chained GET = %q, %v", chainRes.String(), err)
+	}
+	if got := serverSeen(&ts).headers.Get("X-Chain"); got != "yes" {
+		t.Fatalf("chained header = %q", got)
+	}
+
+	// Execution methods also work directly on a temporary Request.
+	resTmp, err := c.R().Get("/hello")
+	if err != nil || resTmp.String() != "hello" {
+		t.Fatalf("temporary GET = %q, %v", resTmp.String(), err)
+	}
+	gotTmp, resTmp2, err := c.R().GetJSON[payload]("/json")
+	if err != nil || gotTmp.ID != 42 || resTmp2.StatusCode() != 200 {
+		t.Fatalf("temporary GetJSON = %+v, %d, %v", gotTmp, resTmp2.StatusCode(), err)
+	}
+
+	// The request header overrides the client header.
+	req2 := c.R()
+	req2.SetHeader("X-Client", "override")
+	res2, err := req2.Get("/hello")
+	if err != nil {
+		t.Fatalf("GET override: %v", err)
+	}
+	if res2.String() != "hello" {
+		t.Fatalf("body = %q", res2.String())
+	}
+	seen = serverSeen(&ts)
+	if got := seen.headers.Get("X-Client"); got != "override" {
+		t.Fatalf("X-Client override = %q", got)
+	}
+
+	// Methods: POST, PUT, PATCH, DELETE, OPTIONS, HEAD.
+	methods := []const string{"POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"}
+	for i := 0; i < len(methods); i++ {
+		m := methods[i]
+		r := c.R()
+		r.SetBodyString("payload-" + m)
+		r2, e := r.Send(m, "/echo")
+		if e != nil {
+			t.Fatalf("%s: %v", m, e)
+		}
+		if r2.StatusCode() != 200 {
+			t.Fatalf("%s status = %d", m, r2.StatusCode())
+		}
+		if m != "HEAD" && r2.String() != "payload-"+m {
+			t.Fatalf("%s body = %q", m, r2.String())
+		}
+		ss := serverSeen(&ts)
+		if ss.method != m || ss.path != "/echo" {
+			t.Fatalf("server saw %s %s, want %s /echo", ss.method, ss.path, m)
+		}
+		if ss.body != "payload-"+m {
+			t.Fatalf("%s server body = %q", m, ss.body)
+		}
+	}
+
+	// Status helpers.
+	r404 := c.R()
+	res404, err := r404.Get("/status/404")
+	if err != nil {
+		t.Fatalf("404 request: %v", err)
+	}
+	if res404.StatusCode() != 404 || res404.IsSuccess() || !res404.IsError() {
+		t.Fatalf("404 response: code=%d success=%v error=%v", res404.StatusCode(), res404.IsSuccess(), res404.IsError())
+	}
+	r204 := c.R()
+	res204, err := r204.Get("/status/204")
+	if err != nil {
+		t.Fatalf("204 request: %v", err)
+	}
+	if res204.StatusCode() != 204 || !res204.IsSuccess() || res204.IsError() {
+		t.Fatalf("204 response: code=%d success=%v error=%v", res204.StatusCode(), res204.IsSuccess(), res204.IsError())
+	}
+}
+
+func TestAuthAndTypedJSONYAMLForm(t *testing.T) {
+	ts := startTestServer()
+	defer ts.Close()
+
+	// Client bearer token.
+	c := client.New()
+	c.SetBaseURL(ts.baseURL)
+	c.SetAuthToken("client-token")
+	req := c.R()
+	if _, err := req.Get("/auth"); err != nil {
+		t.Fatalf("bearer: %v", err)
+	}
+	seen := serverSeen(&ts)
+	if got := seen.headers.Get("Authorization"); got != "Bearer client-token" {
+		t.Fatalf("client bearer = %q", got)
+	}
+
+	// Request bearer token overrides client token.
+	req2 := c.R()
+	req2.SetAuthToken("request-token")
+	if _, err := req2.Get("/auth"); err != nil {
+		t.Fatalf("request bearer: %v", err)
+	}
+	seen = serverSeen(&ts)
+	if got := seen.headers.Get("Authorization"); got != "Bearer request-token" {
+		t.Fatalf("request bearer = %q", got)
+	}
+
+	// Basic auth, at client and request level.
+	c2 := client.New()
+	c2.SetBaseURL(ts.baseURL)
+	c2.SetBasicAuth("alice", "s3cret")
+	req3 := c2.R()
+	if _, err := req3.Get("/basic"); err != nil {
+		t.Fatalf("basic: %v", err)
+	}
+	seen = serverSeen(&ts)
+	wantBasic := "Basic " + base64.StdEncoding.EncodeToString([]const byte("alice:s3cret"))
+	if got := seen.headers.Get("Authorization"); got != wantBasic {
+		t.Fatalf("client basic = %q, want %q", got, wantBasic)
+	}
+	req4 := c2.R()
+	req4.SetBasicAuth("bob", "pw")
+	if _, err := req4.Get("/basic"); err != nil {
+		t.Fatalf("request basic: %v", err)
+	}
+	seen = serverSeen(&ts)
+	wantBasic2 := "Basic " + base64.StdEncoding.EncodeToString([]const byte("bob:pw"))
+	if got := seen.headers.Get("Authorization"); got != wantBasic2 {
+		t.Fatalf("request basic = %q, want %q", got, wantBasic2)
+	}
+
+	// JSON body and Response.DecodeJSON.
+	p := payload{ID: 5, Name: "carol"}
+	req5 := c.R()
+	req5.SetJSONBody(&p)
+	res5, err := req5.Post("/echo")
+	if err != nil {
+		t.Fatalf("JSON POST: %v", err)
+	}
+	seen = serverSeen(&ts)
+	if got := seen.headers.Get("Content-Type"); got != "application/json" {
+		t.Fatalf("JSON content type = %q", got)
+	}
+	if seen.body != `{"id":5,"name":"carol"}` {
+		t.Fatalf("JSON request body = %q", seen.body)
+	}
+	if res5.String() != seen.body {
+		t.Fatalf("JSON response body = %q", res5.String())
+	}
+	var out payload
+	if err := res5.DecodeJSON(&out); err != nil {
+		t.Fatalf("DecodeJSON: %v", err)
+	}
+	if out.ID != 5 || out.Name != "carol" {
+		t.Fatalf("decoded = %+v", out)
+	}
+
+	// GetJSON.
+	req6 := c.R()
+	got, res6, err := req6.GetJSON[payload]("/json")
+	if err != nil {
+		t.Fatalf("GetJSON: %v", err)
+	}
+	if got.ID != 42 || got.Name != "alice" || res6.StatusCode() != 200 {
+		t.Fatalf("GetJSON = %+v, status %d", got, res6.StatusCode())
+	}
+
+	// PostJSON.
+	p2 := payload{ID: 8, Name: "dora"}
+	req7 := c.R()
+	got2, res7, err := req7.PostJSON[payload, payload]("/echo", &p2)
+	if err != nil {
+		t.Fatalf("PostJSON: %v", err)
+	}
+	if got2.ID != 8 || got2.Name != "dora" || res7.StatusCode() != 200 {
+		t.Fatalf("PostJSON = %+v, status %d", got2, res7.StatusCode())
+	}
+
+	// YAML body and DecodeYAML.
+	y := payload{ID: 9, Name: "dave"}
+	req8 := c.R()
+	req8.SetYAMLBody(&y)
+	res8, err := req8.Post("/yaml")
+	if err != nil {
+		t.Fatalf("YAML POST: %v", err)
+	}
+	seen = serverSeen(&ts)
+	if got := seen.headers.Get("Content-Type"); got != "application/yaml" {
+		t.Fatalf("YAML content type = %q", got)
+	}
+	if !strings.Contains(seen.body, "id: 9") || !strings.Contains(seen.body, "name: dave") {
+		t.Fatalf("YAML request body = %q", seen.body)
+	}
+	var yout payload
+	if err := res8.DecodeYAML(&yout); err != nil {
+		t.Fatalf("DecodeYAML: %v", err)
+	}
+	if yout.ID != 7 || yout.Name != "bob" {
+		t.Fatalf("YAML decoded = %+v", yout)
+	}
+
+	// Form data.
+	req9 := c.R()
+	req9.SetFormData(map[string]string{"a": "1", "b": "two words"})
+	res9, err := req9.Post("/echo")
+	if err != nil {
+		t.Fatalf("form POST: %v", err)
+	}
+	seen = serverSeen(&ts)
+	if got := seen.headers.Get("Content-Type"); got != "application/x-www-form-urlencoded" {
+		t.Fatalf("form content type = %q", got)
+	}
+	if seen.body != "a=1&b=two+words" {
+		t.Fatalf("form body = %q", seen.body)
+	}
+	if res9.String() != seen.body {
+		t.Fatalf("form echo = %q", res9.String())
+	}
+}
+
+func TestRetriesConditionsAndCancellation(t *testing.T) {
+	ts := startTestServer()
+	defer ts.Close()
+
+	// Transient 503 becomes 200 on attempt 3.
+	c := client.New()
+	c.SetBaseURL(ts.baseURL)
+	c.SetRetryCount(2)
+	c.SetRetryWaitTime(5 * time.Millisecond)
+	c.SetRetryMaxWaitTime(10 * time.Millisecond)
+	req := c.R()
+	res, err := req.Get("/retry/2")
+	if err != nil {
+		t.Fatalf("retry GET: %v", err)
+	}
+	if res.StatusCode() != 200 || res.String() != "ok" {
+		t.Fatalf("retry result = %d %q", res.StatusCode(), res.String())
+	}
+	if res.Attempts() != 3 {
+		t.Fatalf("attempts = %d, want 3", res.Attempts())
+	}
+	if n := serverSeen(&ts).retryCounts["/retry/2"]; n != 3 {
+		t.Fatalf("server retry count = %d, want 3", n)
+	}
+
+	// Retry exhaustion: always 503, final response is the last 503.
+	ts.reset()
+	req2 := c.R()
+	res2, err := req2.Get("/retry/99")
+	if err != nil {
+		t.Fatalf("exhausted retry returned error: %v", err)
+	}
+	if res2.StatusCode() != 503 || res2.String() != "busy" {
+		t.Fatalf("exhausted result = %d %q", res2.StatusCode(), res2.String())
+	}
+	if res2.Attempts() != 3 {
+		t.Fatalf("exhausted attempts = %d, want 3", res2.Attempts())
+	}
+	if n := serverSeen(&ts).retryCounts["/retry/99"]; n != 3 {
+		t.Fatalf("server exhausted count = %d, want 3", n)
+	}
+
+	// Custom retry condition retries a 404 even though the default does not.
+	ts.reset()
+	custom := client.New()
+	custom.SetBaseURL(ts.baseURL)
+	custom.SetRetryCount(2)
+	custom.SetRetryWaitTime(time.Millisecond)
+	custom.SetRetryMaxWaitTime(2 * time.Millisecond)
+	custom.AddRetryCondition(move func(res *const client.Response, err error) bool {
+		return res.StatusCode() == 404
+	})
+	req3 := custom.R()
+	res3, err := req3.Get("/status/404")
+	if err != nil {
+		t.Fatalf("custom retry: %v", err)
+	}
+	if res3.StatusCode() != 404 || res3.Attempts() != 3 {
+		t.Fatalf("custom retry = %d attempts=%d", res3.StatusCode(), res3.Attempts())
+	}
+	if n := serverSeen(&ts).count; n != 3 {
+		t.Fatalf("server count = %d, want 3", n)
+	}
+
+	// Cancellation during backoff stops promptly.
+	ts.reset()
+	long := client.New()
+	long.SetBaseURL(ts.baseURL)
+	long.SetRetryCount(5)
+	long.SetRetryWaitTime(5 * time.Second)
+	long.SetRetryMaxWaitTime(5 * time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	req4 := long.R()
+	req4.SetContext(ctx)
+	thread.Go(Box(move func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}))
+	start := time.Now()
+	res4, err := req4.Get("/retry/99")
+	elapsed := time.Since(start)
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel during backoff err = %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("cancellation took %v", elapsed)
+	}
+	if res4.Attempts() != 1 {
+		t.Fatalf("cancelled attempts = %d, want 1", res4.Attempts())
+	}
+	if n := serverSeen(&ts).retryCounts["/retry/99"]; n != 1 {
+		t.Fatalf("server cancelled count = %d, want 1", n)
+	}
+}
+
+func TestHooksAndTimeout(t *testing.T) {
+	ts := startTestServer()
+	defer ts.Close()
+
+	log := sync.NewMutex[Vec[string]](Vec[string]{})
+	c := client.New()
+	c.SetBaseURL(ts.baseURL)
+	c.OnBeforeRequest(move func(c *const client.Client, req *client.Request) error {
+		log.With(func(v *Vec[string]) { v.push("before") })
+		req.SetHeader("X-Before", "hooked")
+		return nil
+	})
+	c.OnAfterResponse(move func(c *const client.Client, res *client.Response) error {
+		if res.StatusCode() == 200 {
+			log.With(func(v *Vec[string]) { v.push("after200") })
+		} else {
+			log.With(func(v *Vec[string]) { v.push("after-other") })
+		}
+		return nil
+	})
+	req := c.R()
+	res, err := req.Get("/hello")
+	if err != nil {
+		t.Fatalf("hooked GET: %v", err)
+	}
+	if res.StatusCode() != 200 || res.String() != "hello" {
+		t.Fatalf("hooked result = %d %q", res.StatusCode(), res.String())
+	}
+	if got := serverSeen(&ts).headers.Get("X-Before"); got != "hooked" {
+		t.Fatalf("X-Before = %q", got)
+	}
+	var events Vec[string]
+	log.With(func(v *Vec[string]) {
+		for i := 0; i < len(*v); i++ {
+			events = append(events, (*v)[i])
+		}
+	})
+	if len(events) != 2 || events[0] != "before" || events[1] != "after200" {
+		t.Fatalf("hook events = %v", events)
+	}
+
+	// A before-request hook error aborts before sending.
+	blocked := client.New()
+	blocked.SetBaseURL(ts.baseURL)
+	blocked.OnBeforeRequest(move func(c *const client.Client, req *client.Request) error {
+		return errors.New("blocked by hook")
+	})
+	ts.reset()
+	req2 := blocked.R()
+	_, err = req2.Get("/hello")
+	if err == nil || !strings.Contains(err.Error(), "blocked by hook") {
+		t.Fatalf("blocked hook err = %v", err)
+	}
+	if serverSeen(&ts).count != 0 {
+		t.Fatal("server received blocked request")
+	}
+
+	// Client timeout enforcement.
+	slow := client.New()
+	slow.SetBaseURL(ts.baseURL)
+	slow.SetTimeout(30 * time.Millisecond)
+	req3 := slow.R()
+	start := time.Now()
+	res3, err := req3.Get("/slow")
+	elapsed := time.Since(start)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timeout err = %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("timeout took %v", elapsed)
+	}
+	if res3.StatusCode() != 0 || res3.Attempts() != 1 {
+		t.Fatalf("timeout response code=%d attempts=%d", res3.StatusCode(), res3.Attempts())
+	}
+}

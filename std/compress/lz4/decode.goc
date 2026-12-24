@@ -1,0 +1,277 @@
+// LZ4 raw block decompression (with an optional history dictionary for
+// dependent frame blocks). Ported from pierrec/lz4/v4 internal/lz4block
+// (BSD license, see LICENSE), with explicit bounds checks instead of panics
+// and a guarded fast path for simple sequences.
+
+package lz4
+
+import "errors"
+
+// errBlockShortDst is internal: UncompressBlock maps it to
+// ErrInvalidSourceShortBuffer, while frame decoders retry with a larger
+// buffer to avoid allocating the whole BlockMaxSize up front.
+var errBlockShortDst = errors.New("lz4: block destination too small")
+
+// copyMatchDst copies mLen bytes at dst[di-offset:] to dst[di:], repeating
+// the pattern when the source range overlaps the destination.
+func copyMatchDst(dst []byte, di int, offset int, mLen int) int {
+	if offset >= mLen {
+		copy(dst[di:di+mLen], dst[di-offset:di-offset+mLen])
+		return di + mLen
+	}
+	start := di - offset
+	copy(dst[di:di+offset], dst[start:start+offset])
+	di += offset
+	remain := mLen - offset
+	for remain > 0 {
+		n := di - start
+		k := n
+		if k > remain {
+			k = remain
+		}
+		copy(dst[di:di+k], dst[start:start+k])
+		di += k
+		remain -= k
+	}
+	return di
+}
+
+// copyMatchFast copies mLen bytes at dst[di-offset:] to dst[di:] using
+// 8-byte copies, overrunning the destination by at most 7 bytes (the fast
+// loop keeps 48 bytes of headroom, and later output overwrites the tail).
+// offset and mLen must be small.
+func copyMatchFast(dst []byte, di int, offset int, mLen int) int {
+	end := di + mLen
+	if offset < 8 {
+		for offset < 8 && di < end {
+			copy(dst[di:di+8], dst[di-offset:di-offset+8])
+			di += offset
+			offset += offset
+		}
+	}
+	for di < end {
+		copy(dst[di:di+8], dst[di-offset:di-offset+8])
+		di += 8
+	}
+	return end
+}
+
+// uncompressBlockDict decodes src into dst. dict, if non-empty, is the
+// preceding uncompressed data (at most the last 64 KiB is needed) and lets a
+// block refer to it with offsets longer than the block's own output so far.
+// Independent blocks (empty dict) use the arm64 assembly decoder when
+// available; dependent blocks use the pure goc implementation below.
+func uncompressBlockDict(src []const byte, dst []byte, dict []const byte) (int, error) {
+	if len(src) == 0 {
+		return 0, nil
+	}
+	if len(dict) == 0 {
+		code := decodeBlockArm(dst, src)
+		if code >= 0 {
+			return code, nil
+		}
+		if code == -2 {
+			return 0, errBlockShortDst
+		}
+		return 0, ErrInvalidSourceShortBuffer
+	}
+	return uncompressBlockPure(src, dst, dict)
+}
+
+// uncompressBlockPure is the portable raw block decoder (also used for
+// frames whose blocks depend on the preceding 64 KiB dictionary).
+func uncompressBlockPure(src []const byte, dst []byte, dict []const byte) (int, error) {
+	if len(src) == 0 {
+		return 0, nil
+	}
+	si := 0
+	di := 0
+	for si < len(src) {
+		// Fast loop: while source has 32 and output has 48 bytes of
+		// headroom, only simple tokens fit (literal length <= 14, match
+		// length <= 18, so source consumption <= 17 and exact output
+		// <= 32; short over-copies stay within the 48-byte headroom).
+		for len(dict) == 0 && si+32 <= len(src) && di+48 <= len(dst) {
+			b := src[si]
+			lit := int(b >> 4)
+			ml := int(b & 0xF)
+			if lit == 15 || ml == 15 {
+				break
+			}
+			si++
+			if lit > 0 {
+				// Constant-size copy: a register load/store; bytes past
+				// lit are overwritten by the match or a later sequence.
+				copy(dst[di:di+16], src[si:si+16])
+				si += lit
+				di += lit
+			}
+			offset := int(src[si]) | int(src[si+1])<<8
+			si += 2
+			if offset == 0 || offset > di {
+				return 0, ErrInvalidSourceShortBuffer
+			}
+			mLen := ml + minMatch
+			if mLen <= 16 && offset >= 16 {
+				copy(dst[di:di+16], dst[di-offset:di-offset+16])
+				di += mLen
+			} else if mLen <= 16 && offset >= 8 {
+				copy(dst[di:di+8], dst[di-offset:di-offset+8])
+				copy(dst[di+8:di+16], dst[di-offset+8:di-offset+16])
+				di += mLen
+			} else {
+				di = copyMatchFast(dst, di, offset, mLen)
+			}
+		}
+		if si >= len(src) {
+			break
+		}
+
+		// Slow path: one full sequence with length-extension bytes and
+		// explicit bounds checks.
+		b := src[si]
+		si++
+
+		// Literals.
+		lLen := int(b >> 4)
+		if lLen == 0xF {
+			for {
+				if si >= len(src) {
+					return 0, ErrInvalidSourceShortBuffer
+				}
+				x := int(src[si])
+				si++
+				lLen += x
+				if lLen < 0 {
+					return 0, ErrInvalidSourceShortBuffer
+				}
+				if lLen > len(dst)-di {
+					return 0, errBlockShortDst
+				}
+				if x != 0xFF {
+					break
+				}
+			}
+		}
+		if lLen > len(dst)-di {
+			return 0, errBlockShortDst
+		}
+		if lLen > len(src)-si {
+			return 0, ErrInvalidSourceShortBuffer
+		}
+		if lLen > 0 {
+			copy(dst[di:di+lLen], src[si:si+lLen])
+			si += lLen
+			di += lLen
+		}
+
+		// Match.
+		mLen := int(b & 0xF)
+		if si == len(src) {
+			if mLen != 0 {
+				return 0, ErrInvalidSourceShortBuffer
+			}
+			break
+		}
+		mLen += minMatch
+		if si+2 > len(src) {
+			return 0, ErrInvalidSourceShortBuffer
+		}
+		offset := int(src[si]) | int(src[si+1])<<8
+		si += 2
+		if mLen == 15+minMatch {
+			for {
+				if si >= len(src) {
+					return 0, ErrInvalidSourceShortBuffer
+				}
+				x := int(src[si])
+				si++
+				mLen += x
+				if mLen < 0 {
+					return 0, ErrInvalidSourceShortBuffer
+				}
+				if mLen > len(dst)-di {
+					return 0, errBlockShortDst
+				}
+				if x != 0xFF {
+					break
+				}
+			}
+		}
+		if offset == 0 || offset > di+len(dict) {
+			return 0, ErrInvalidSourceShortBuffer
+		}
+		if mLen > len(dst)-di {
+			return 0, errBlockShortDst
+		}
+
+		// Part of the match (or all of it) may be in the dictionary.
+		if offset > di {
+			fromDict := offset - di
+			if fromDict > len(dict) {
+				return 0, ErrInvalidSourceShortBuffer
+			}
+			n := mLen
+			if n > fromDict {
+				n = fromDict
+			}
+			histStart := len(dict) - fromDict
+			copy(dst[di:di+n], dict[histStart:histStart+n])
+			di += n
+			mLen -= n
+			if mLen == 0 {
+				continue
+			}
+			// Now di == offset, so the remaining bytes come from dst[0:].
+		}
+
+		di = copyMatchDst(dst, di, offset, mLen)
+	}
+	return di, nil
+}
+
+// decodeBlockGrowing decodes block into buf, starting with a buffer of at
+// least initSize and growing on demand up to maxSize. It avoids allocating
+// maxSize bytes for small frames.
+func decodeBlockGrowing(buf *Vec[byte], block []const byte, dict []const byte, maxSize int, initSize int) (int, error) {
+	if initSize < 1 {
+		initSize = 1
+	}
+	if initSize > maxSize {
+		initSize = maxSize
+	}
+	if len(buf) < initSize {
+		*buf = make(Vec[byte], initSize)
+	}
+	for {
+		n, err := uncompressBlockDict(block, buf[:], dict)
+		if err == nil {
+			return n, nil
+		}
+		if err != errBlockShortDst || len(buf) >= maxSize {
+			return 0, err
+		}
+		next := len(buf) * 2
+		if next > maxSize {
+			next = maxSize
+		}
+		if next <= len(buf) {
+			next = maxSize
+		}
+		*buf = make(Vec[byte], next)
+	}
+}
+
+func initialBlockBufSize(maxSize int, hasSize bool, contentSize uint64) int {
+	init := 64 << 10
+	if init > maxSize {
+		init = maxSize
+	}
+	if hasSize && contentSize > 0 && contentSize < uint64(maxSize) {
+		cs := int(contentSize)
+		if cs > init {
+			init = cs
+		}
+	}
+	return init
+}

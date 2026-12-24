@@ -1,0 +1,697 @@
+package jsonrpc2
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"mem"
+	"queue"
+	"runtime"
+	"sync"
+	"thread"
+	"time"
+)
+
+// HandlerFunc handles an incoming request. It receives the decoded request
+// (including its method, params and id) and returns the JSON-encoded result
+// or an error. Returning an Error (boxed) preserves its code; any other
+// error becomes an Internal error (-32603), as does a result that is not
+// valid JSON. Calls of one handler may run at the same time.
+type HandlerFunc func(ctx context.Context, req *const Request) (json.Raw, error) & Owned & Sendable & Shareable
+
+// NotificationHandler handles an incoming notification (a request with no
+// id). It receives the raw params and returns nothing; errors are ignored
+// because a notification gets no response.
+type NotificationHandler func(ctx context.Context, params ?json.Raw) & Owned & Sendable & Shareable
+
+// handlerSlot is one registered handler. It is shared, not locked, while the
+// handler runs: a handler whose call comes back to the same method runs again
+// inside the first run.
+type handlerSlot struct {
+	call   ?Box[HandlerFunc]
+	notify ?Box[NotificationHandler]
+}
+
+type handlerEntry struct {
+	method string
+	notify bool
+	slot   sync.Ref[handlerSlot]
+}
+
+type handlerTable struct {
+	entries Vec[handlerEntry]
+}
+
+func (t *const handlerTable) find(method string, notify bool) ?sync.Ref[handlerSlot] {
+	for i := 0; i < len(t.entries); i++ {
+		if t.entries[i].method == method && t.entries[i].notify == notify {
+			return t.entries[i].slot
+		}
+	}
+	return nil
+}
+
+type callSlot struct {
+	done      bool
+	hasResult bool
+	result    json.Raw
+	err       error
+}
+
+type callWaiter struct {
+	slot sync.Mutex[callSlot]
+	wake queue.Queue[bool]
+}
+
+type connState struct {
+	pending         map[string]callWaiter
+	closed          bool
+	nextID          int64
+	started         bool
+	reader          thread.Handle
+	hasReader       bool
+	readerDone      queue.Queue[bool]
+	transportClosed bool
+}
+
+type writeState struct {
+	held bool
+}
+
+type connCore struct {
+	transport Box[Transport]
+	handlers  sync.Mutex[handlerTable]
+	state     sync.Mutex[connState]
+	wmu       sync.Mutex[writeState]
+}
+
+// Conn is a bidirectional JSON-RPC 2.0 peer. Both sides may call each other
+// at the same time: the same Conn can serve incoming requests through its
+// handler registry and issue outgoing calls and notifications with Call,
+// CallRaw, Notify and NotifyRaw. Connections are handles: copies share the
+// same peer state and may be used from several threads.
+type Conn struct {
+	core sync.Ref[connCore]
+}
+
+// NewConn wraps t in a new Conn. The Conn owns the transport. Register
+// handlers with Handle/HandleNotification, then call Start (or call Run to
+// serve on the current thread).
+func NewConn(move t Box[Transport]) Conn {
+	core := connCore{
+		transport: move t,
+		handlers:  sync.NewMutex[handlerTable](handlerTable{}),
+		state: sync.NewMutex[connState](connState{
+			pending:    map[string]callWaiter{},
+			readerDone: queue.New[bool](1),
+		}),
+		wmu: sync.NewMutex[writeState](writeState{}),
+	}
+	return Conn{core: sync.NewRef(move core)}
+}
+
+// Handle registers h for method. Re-registering a method replaces its
+// previous handler; a call already running in the old handler finishes.
+func (c *const Conn) Handle(method string, move h HandlerFunc) {
+	var b Box[HandlerFunc] = Box(move h)
+	slot := sync.NewRef(handlerSlot{call: move b})
+	c.core.Get().handlers.With(func(t *handlerTable) {
+		for i := 0; i < len(t.entries); i++ {
+			if t.entries[i].method == method && !t.entries[i].notify {
+				t.entries[i].slot = slot
+				return
+			}
+		}
+		t.entries = append(t.entries, handlerEntry{method: method, notify: false, slot: slot})
+	})
+}
+
+// HandleNotification registers h for a notification method. For a
+// notification whose method has no notification handler, a regular handler
+// registered with Handle is called and its result/error discarded.
+func (c *const Conn) HandleNotification(method string, move h NotificationHandler) {
+	var b Box[NotificationHandler] = Box(move h)
+	slot := sync.NewRef(handlerSlot{notify: move b})
+	c.core.Get().handlers.With(func(t *handlerTable) {
+		for i := 0; i < len(t.entries); i++ {
+			if t.entries[i].method == method && t.entries[i].notify {
+				t.entries[i].slot = slot
+				return
+			}
+		}
+		t.entries = append(t.entries, handlerEntry{method: method, notify: true, slot: slot})
+	})
+}
+
+// HandleTyped registers a typed handler for method. Params are JSON-decoded
+// into P (missing or null params leave P at its zero value); an invalid
+// params payload produces Invalid params (-32602). The returned R is
+// JSON-encoded with compile-time marshaling (no runtime reflection).
+func (c *const Conn) HandleTyped[P Zero & Owned, R any](method string, move h func(ctx context.Context, params *const P) (R, error) & Owned & Sendable & Shareable) {
+	c.Handle(method, move func(ctx context.Context, req *const Request) (json.Raw, error) {
+		var p P
+		if req.Params != nil {
+			if err := json.Unmarshal([]const byte(req.Params), &p); err != nil {
+				return json.Raw(""), Box(InvalidParamsError(err.Error()))
+			}
+		}
+		res, herr := h(ctx, &p)
+		if herr != nil {
+			return json.Raw(""), herr
+		}
+		data, merr := json.Marshal(&res)
+		if merr != nil {
+			return json.Raw(""), Box(InternalError("cannot encode result: " + merr.Error()))
+		}
+		return json.Raw(string(data[:])), nil
+	})
+}
+
+// HandleNotificationTyped registers a typed notification handler. Invalid
+// params are ignored (a notification gets no error response).
+func (c *const Conn) HandleNotificationTyped[P Zero & Owned](method string, move h func(ctx context.Context, params *const P) & Owned & Sendable & Shareable) {
+	c.HandleNotification(method, move func(ctx context.Context, params ?json.Raw) {
+		var p P
+		if params != nil {
+			if err := json.Unmarshal([]const byte(params), &p); err != nil {
+				return
+			}
+		}
+		h(ctx, &p)
+	})
+}
+
+func (c *const Conn) lookup(method string, notify bool) ?sync.Ref[handlerSlot] {
+	var slot ?sync.Ref[handlerSlot] = nil
+	c.core.Get().handlers.With(func(t *handlerTable) {
+		slot = t.find(method, notify)
+	})
+	return slot
+}
+
+func (c *const Conn) writeRaw(data []const byte) error {
+	closed := false
+	c.core.Get().state.With(func(s *connState) { closed = s.closed })
+	if closed {
+		return ErrClosed
+	}
+	core := c.core.Get()
+	var err error = nil
+	core.wmu.With(func(w *writeState) {
+		err = core.transport.WriteMessage(data)
+	})
+	return err
+}
+
+func (c *const Conn) removePending(key string) {
+	c.core.Get().state.With(func(s *connState) {
+		delete(s.pending, key)
+	})
+}
+
+func newCallWaiter() callWaiter {
+	return callWaiter{
+		slot: sync.NewMutex[callSlot](callSlot{}),
+		wake: queue.New[bool](1),
+	}
+}
+
+func deliverCall(w callWaiter, result json.Raw, hasResult bool, err error) {
+	w.slot.With(func(s *callSlot) {
+		if s.done {
+			return
+		}
+		s.done = true
+		s.hasResult = hasResult
+		s.result = result
+		s.err = err
+	})
+	_ = w.wake.TrySend(true)
+}
+
+func errorToRPC(err error) Error {
+	if e := errors.As[Error](err); e != nil {
+		return *e
+	}
+	return InternalError(err.Error())
+}
+
+func makeResultResponse(id ID, res json.Raw) Response {
+	var opt ?json.Raw = res
+	return Response{ID: id, Result: opt}
+}
+
+func makeErrorResponse(id ID, e Error) Response {
+	var opt ?Error = e
+	return Response{ID: id, Error: opt}
+}
+
+// CallRaw sends a request with the raw params (nil means no params member)
+// and waits for the matching response. If ctx is canceled or its deadline
+// expires before the response arrives, CallRaw returns the context error
+// and the pending entry is abandoned. Closing the Conn fails pending calls
+// with ErrClosed.
+func (c *const Conn) CallRaw(ctx context.Context, method string, params ?json.Raw) (json.Raw, error) {
+	if err := ctx.Err(); err != nil {
+		return _, err
+	}
+	waiter := newCallWaiter()
+	var id ID = ID.Null
+	key := ""
+	closed := false
+	c.core.Get().state.With(func(s *connState) {
+		if s.closed {
+			closed = true
+			return
+		}
+		s.nextID++
+		id = ID.Int(s.nextID)
+		key = id.Key()
+		s.pending[key] = waiter
+	})
+	if closed {
+		return _, ErrClosed
+	}
+	var idOpt ?ID = id
+	req := Request{ID: idOpt, Method: method, Params: params}
+	data, err := EncodeRequest(&req)
+	if err != nil {
+		c.removePending(key)
+		return _, err
+	}
+	var stop ?Box[func() bool & Sendable] = nil
+	if ctx.CanBeCanceled() {
+		cctx := ctx
+		ww := waiter
+		stop = context.AfterFunc(ctx, Box(move func() {
+			cerr := cctx.Err()
+			if cerr == nil {
+				cerr = context.Canceled
+			}
+			deliverCall(ww, "", false, cerr)
+		}))
+	}
+	if werr := c.writeRaw(data[:]); werr != nil {
+		c.removePending(key)
+		if stop != nil {
+			_ = stop()
+		}
+		return _, werr
+	}
+	_ = waiter.wake.Recv()
+	var result json.Raw = ""
+	var hasResult bool = false
+	var callErr error = nil
+	waiter.slot.With(func(s *callSlot) {
+		result = s.result
+		hasResult = s.hasResult
+		callErr = s.err
+	})
+	c.removePending(key)
+	if stop != nil {
+		_ = stop()
+	}
+	if callErr != nil {
+		return _, callErr
+	}
+	if !hasResult {
+		return _, Box(InternalError("response has no result"))
+	}
+	return result, nil
+}
+
+// Call sends a typed request: params is JSON-encoded, the call is made with
+// CallRaw, and the response result is JSON-decoded into R.
+func (c *const Conn) Call[P any, R Zero & Owned](ctx context.Context, method string, params *const P) (R, error) {
+	data, err := json.Marshal(params)
+	if err != nil {
+		return _, Box(InvalidParamsError("cannot encode params: " + err.Error()))
+	}
+	var raw json.Raw = json.Raw(string(data[:]))
+	var opt ?json.Raw = raw
+	res, err := c.CallRaw(ctx, method, opt)
+	if err != nil {
+		return _, err
+	}
+	var out R
+	if err := json.Unmarshal([]const byte(res), &out); err != nil {
+		return _, Box(InternalError("cannot decode result: " + err.Error()))
+	}
+	return out, nil
+}
+
+// NotifyRaw sends a notification (a request with no id). It does not wait
+// for a response.
+func (c *const Conn) NotifyRaw(method string, params ?json.Raw) error {
+	req := Request{Method: method, Params: params}
+	data, err := EncodeRequest(&req)
+	if err != nil {
+		return err
+	}
+	return c.writeRaw(data[:])
+}
+
+// Notify sends a typed notification: params is JSON-encoded and sent with
+// NotifyRaw.
+func (c *const Conn) Notify[P any](method string, params *const P) error {
+	data, err := json.Marshal(params)
+	if err != nil {
+		return Box(InvalidParamsError("cannot encode params: " + err.Error()))
+	}
+	var raw json.Raw = json.Raw(string(data[:]))
+	var opt ?json.Raw = raw
+	return c.NotifyRaw(method, opt)
+}
+
+func callRequestSlot(slot sync.Ref[handlerSlot], ctx context.Context, req *const Request) (json.Raw, error, bool) {
+	var res json.Raw = ""
+	var err error = nil
+	h := slot.Get()
+	if h.call == nil {
+		return res, err, false
+	}
+	perr := runtime.Catch(func() {
+		if h.call != nil {
+			res, err = h.call(ctx, req)
+		}
+	})
+	if perr != nil {
+		res = ""
+		err = Box(InternalError("handler panic: " + perr.Error()))
+	}
+	return res, err, true
+}
+
+func runNotificationSlot(slot sync.Ref[handlerSlot], ctx context.Context, req *const Request) {
+	h := slot.Get()
+	_ = runtime.Catch(func() {
+		if h.notify != nil {
+			h.notify(ctx, req.Params)
+		} else if h.call != nil {
+			_, _ = h.call(ctx, req)
+		}
+	})
+}
+
+func (c *const Conn) handleNotificationRequest(req Request, ctx context.Context) {
+	slot := c.lookup(req.Method, true)
+	if slot != nil {
+		runNotificationSlot(slot, ctx, &req)
+		return
+	}
+	slot2 := c.lookup(req.Method, false)
+	if slot2 != nil {
+		runNotificationSlot(slot2, ctx, &req)
+	}
+}
+
+func (c *const Conn) executeRequest(req Request) (Response, bool) {
+	ctx := context.Background()
+	if req.IsNotification() {
+		c.handleNotificationRequest(req, ctx)
+		return Response{}, false
+	}
+	id := ID.Null
+	if req.ID != nil {
+		id = req.ID
+	}
+	slot := c.lookup(req.Method, false)
+	if slot == nil {
+		return makeErrorResponse(id, MethodNotFoundError(req.Method)), true
+	}
+	res, herr, found := callRequestSlot(slot, ctx, &req)
+	if !found {
+		return makeErrorResponse(id, MethodNotFoundError(req.Method)), true
+	}
+	if herr != nil {
+		return makeErrorResponse(id, errorToRPC(herr)), true
+	}
+	return makeResultResponse(id, res), true
+}
+
+func (c *const Conn) serveRequest(req Request) {
+	resp, include := c.executeRequest(req)
+	if !include {
+		return
+	}
+	data, err := EncodeResponse(&resp)
+	if err != nil {
+		// The caller waits for an answer: report the bad result.
+		c.sendError(resp.ID, invalidResultError())
+		return
+	}
+	_ = c.writeRaw(data[:])
+}
+
+func invalidResultError() Error {
+	return InternalError("handler result is not valid JSON")
+}
+
+func (c *const Conn) serveBatch(work Vec[Message]) {
+	responses := Vec[Response]{}
+	for i := 0; i < len(work); i++ {
+		msg := work[i]
+		switch v := msg.(type) {
+		case Invalid:
+			responses = append(responses, makeErrorResponse(ID.Null, InvalidRequestError("invalid request")))
+		case Request:
+			resp, include := c.executeRequest(v)
+			if include {
+				responses = append(responses, resp)
+			}
+		case Response:
+			c.deliverResponse(v)
+		}
+	}
+	if len(responses) > 0 {
+		data, err := EncodeResponseBatch(responses[:])
+		if err != nil {
+			for i := 0; i < len(responses); i++ {
+				if r := responses[i].Result; r != nil && !json.Valid([]const byte(r)) {
+					responses[i] = makeErrorResponse(responses[i].ID, invalidResultError())
+				}
+			}
+			data, err = EncodeResponseBatch(responses[:])
+		}
+		if err == nil {
+			_ = c.writeRaw(data[:])
+		}
+	}
+}
+
+func (c *const Conn) deliverResponse(resp Response) {
+	key := resp.ID.Key()
+	found := false
+	var waiter ?callWaiter = nil
+	c.core.Get().state.With(func(s *connState) {
+		if p := &s.pending[key]; p != nil {
+			w := *p
+			delete(s.pending, key)
+			waiter = w
+			found = true
+		}
+	})
+	if !found || waiter == nil {
+		return
+	}
+	if e := resp.Error; e != nil {
+		var err error = Box(e)
+		deliverCall(waiter, "", false, err)
+		return
+	}
+	if r := resp.Result; r != nil {
+		deliverCall(waiter, r, true, nil)
+		return
+	}
+	deliverCall(waiter, "", false, Box(InternalError("response has no result")))
+}
+
+func (c *const Conn) sendError(id ID, e Error) {
+	resp := makeErrorResponse(id, e)
+	data, err := EncodeResponse(&resp)
+	if err != nil {
+		return
+	}
+	_ = c.writeRaw(data[:])
+}
+
+func (c *const Conn) handleIncoming(data Vec[byte]) {
+	b := trimJSONBytes(data[:])
+	if len(b) == 0 {
+		c.sendError(ID.Null, ParseError("empty message"))
+		return
+	}
+	if b[0] == '[' {
+		msgs, err := DecodeBatch(data[:])
+		if err != nil {
+			c.sendError(ID.Null, ParseError(err.Error()))
+			return
+		}
+		if len(msgs) == 0 {
+			c.sendError(ID.Null, InvalidRequestError("empty batch"))
+			return
+		}
+		work := Vec[Message]{}
+		for i := 0; i < len(msgs); i++ {
+			msg := msgs[i]
+			switch v := msg.(type) {
+			case Response:
+				c.deliverResponse(v)
+			default:
+				work = append(work, msg)
+			}
+		}
+		if len(work) > 0 {
+			cc := *c
+			thread.Go(Box(move func() { cc.serveBatch(work) }))
+		}
+		return
+	}
+	valid := json.Valid(data[:])
+	msg, err := DecodeMessage(data[:])
+	if err != nil {
+		if !valid {
+			c.sendError(ID.Null, ParseError(err.Error()))
+		} else {
+			c.sendError(ID.Null, InvalidRequestError(err.Error()))
+		}
+		return
+	}
+	switch v := msg.(type) {
+	case Request:
+		cc := *c
+		req := v
+		thread.Go(Box(move func() { cc.serveRequest(req) }))
+	case Response:
+		c.deliverResponse(v)
+	case Invalid:
+		c.sendError(ID.Null, InvalidRequestError("invalid request"))
+	}
+}
+
+func (c *const Conn) runLoop() {
+	for {
+		closed := false
+		c.core.Get().state.With(func(s *connState) { closed = s.closed })
+		if closed {
+			return
+		}
+		data, err := c.core.Get().transport.ReadMessage()
+		if err != nil {
+			c.shutdownFromReader()
+			return
+		}
+		c.handleIncoming(move data)
+	}
+}
+
+func (c *const Conn) shutdownFromReader() {
+	pending := Vec[callWaiter]{}
+	closeTransport := false
+	c.core.Get().state.With(func(s *connState) {
+		if !s.closed {
+			s.closed = true
+			old := mem.Take(&s.pending)
+			for _, w := range old {
+				pending = append(pending, w)
+			}
+		}
+		if !s.transportClosed {
+			s.transportClosed = true
+			closeTransport = true
+		}
+	})
+	for i := 0; i < len(pending); i++ {
+		deliverCall(pending[i], "", false, ErrClosed)
+	}
+	if closeTransport {
+		_ = c.core.Get().transport.Close()
+	}
+}
+
+// Start starts the reader loop on a new thread. It does nothing if the
+// connection is already started or closed.
+func (c *const Conn) Start() {
+	cc := *c
+	c.core.Get().state.With(func(s *connState) {
+		if s.closed || s.started {
+			return
+		}
+		s.started = true
+		done := s.readerDone
+		s.reader = thread.Spawn(Box(move func() {
+			cc.runLoop()
+			_ = done.TrySend(true)
+		}))
+		s.hasReader = true
+	})
+}
+
+// Run runs the reader loop on the calling thread, blocking until the
+// connection is closed or the transport fails. It does nothing if the
+// connection has already been started or closed.
+func (c *const Conn) Run() {
+	started := false
+	c.core.Get().state.With(func(s *connState) {
+		if s.closed || s.started {
+			return
+		}
+		s.started = true
+		started = true
+	})
+	if !started {
+		return
+	}
+	c.runLoop()
+}
+
+// readerGrace is how long Close waits for the reader thread.
+const readerGrace = 250 * time.Millisecond
+
+// Close closes the connection: pending outbound calls fail with ErrClosed,
+// the transport is closed (waking the reader thread and any blocked
+// writers), and the reader thread started by Start is joined. If closing the
+// transport does not end its read (a stream without a closer, such as standard
+// input), the thread is left to end by itself when the read does. Close is
+// idempotent; closing an already closed Conn returns nil.
+func (c *const Conn) Close() error {
+	pending := Vec[callWaiter]{}
+	closeTransport := false
+	var h thread.Handle
+	hasHandle := false
+	done := queue.New[bool](1)
+	c.core.Get().state.With(func(s *connState) {
+		if !s.closed {
+			s.closed = true
+			old := mem.Take(&s.pending)
+			for _, w := range old {
+				pending = append(pending, w)
+			}
+		}
+		if !s.transportClosed {
+			s.transportClosed = true
+			closeTransport = true
+		}
+		if s.hasReader {
+			h = mem.Take[thread.Handle](&s.reader)
+			s.hasReader = false
+			hasHandle = true
+			done = s.readerDone
+		}
+	})
+	for i := 0; i < len(pending); i++ {
+		deliverCall(pending[i], "", false, ErrClosed)
+	}
+	var cerr error = nil
+	if closeTransport {
+		cerr = c.core.Get().transport.Close()
+	}
+	if hasHandle {
+		if _, ok := done.RecvTimeout(readerGrace); ok {
+			h.Join()
+		} else {
+			h.Detach()
+		}
+	}
+	return cerr
+}

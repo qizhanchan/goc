@@ -1,0 +1,954 @@
+package sqlx_test
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"exec"
+	"io"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"database/sqlx"
+)
+
+// ---- an in-memory fake driver ----------------------------------------------
+//
+// Queries are commands separated by '|':
+//
+//	CREATE|table|col=type,...
+//	INSERT|table|col=?,col=literal,...
+//	SELECT|table|col,col,...[|where_col=?]
+//	WIPE|table
+//
+// A literal NULL is driver.Value.NullV. A literal '?' takes the next
+// positional argument.
+
+type fakeTable struct {
+	cols  Vec[string]
+	types Vec[string]
+	rows  Vec[Vec[driver.Value]]
+}
+
+type fakeStore struct {
+	tables map[string]fakeTable
+	opens  int
+	closes int
+	nextID int64
+}
+
+type fakeDBSet struct {
+	m map[string]fakeStore
+}
+
+type fakeDriver struct {
+	dbs sync.Mutex[fakeDBSet]
+}
+
+type fakeDriverHandle struct {
+	dbs sync.Mutex[fakeDBSet]
+}
+
+func newFakeDriver() fakeDriver {
+	return fakeDriver{dbs: sync.NewMutex[fakeDBSet](fakeDBSet{})}
+}
+
+func (d fakeDriver) open(name string) fakeConn {
+	d.dbs.With(func(ds *fakeDBSet) {
+		ds.m[name].opens++
+	})
+	return fakeConn{dbs: d.dbs, name: name, stmts: map[int64]Vec[string]{}}
+}
+
+func openSQLDB(d fakeDriver, name string) sql.DB[fakeConn] {
+	return sql.OpenDB[fakeConn](Box(move async func() (fakeConn, error) {
+		return d.open(name), nil
+	}))
+}
+
+func newTestDB(d fakeDriver, name string) sqlx.DB[fakeConn] {
+	return sqlx.NewDB(openSQLDB(d, name), "fake")
+}
+
+type fakeConn struct {
+	dbs    sync.Mutex[fakeDBSet]
+	name   string
+	stmts  map[int64]Vec[string]
+	nextID int64
+	cur    fakeRows
+	snap   ?map[string]fakeTable
+}
+
+async func (c *fakeConn) Prepare(query string) (driver.Stmt, error) {
+	parts := strings.Split(query, "|")
+	cmd := parts[0]
+	if cmd != "CREATE" && cmd != "INSERT" && cmd != "SELECT" && cmd != "WIPE" {
+		return _, errors.New("fakedb: unsupported command " + strconv.Quote(cmd))
+	}
+	c.nextID++
+	c.stmts[c.nextID] = move parts
+	return driver.Stmt{ID: c.nextID, NumInput: strings.Count(query, "?")}, nil
+}
+
+func (c *fakeConn) CloseStmt(st driver.Stmt) error {
+	delete(c.stmts, st.ID)
+	return nil
+}
+
+type fakeStmt struct {
+	dbs   sync.Mutex[fakeDBSet]
+	name  string
+	parts Vec[string]
+}
+
+func (c *fakeConn) stmt(st driver.Stmt) fakeStmt {
+	parts := Vec[string]{}
+	if p := &c.stmts[st.ID]; p != nil {
+		parts = slices.Clone((*p)[:])
+	}
+	return fakeStmt{dbs: c.dbs, name: c.name, parts: move parts}
+}
+
+func (c *fakeConn) Close() error {
+	c.dbs.With(func(ds *fakeDBSet) {
+		ds.m[c.name].closes++
+	})
+	return nil
+}
+
+func cloneTables(src map[string]fakeTable) map[string]fakeTable {
+	out := map[string]fakeTable{}
+	for k, t := range src {
+		var nt fakeTable
+		nt.cols = slices.Clone(t.cols[:])
+		nt.types = slices.Clone(t.types[:])
+		for _, r := range t.rows {
+			nt.rows.push(slices.Clone(r[:]))
+		}
+		out[k] = move nt
+	}
+	return out
+}
+
+async func (c *fakeConn) Begin(opts driver.TxOptions) error {
+	if opts.Isolation != 0 {
+		return errors.New("sql: driver does not support non-default isolation level")
+	}
+	if opts.ReadOnly {
+		return errors.New("sql: driver does not support read-only transactions")
+	}
+	snap := map[string]fakeTable{}
+	c.dbs.With(func(ds *fakeDBSet) {
+		snap = cloneTables(ds.m[c.name].tables)
+	})
+	c.snap = move snap
+	return nil
+}
+
+async func (c *fakeConn) Commit() error {
+	c.snap = nil
+	return nil
+}
+
+async func (c *fakeConn) Rollback() error {
+	return c.AbortTx()
+}
+
+func (c *fakeConn) AbortTx() error {
+	var snap ?map[string]fakeTable
+	snap, c.snap = c.snap, snap
+	if s := move snap; s != nil {
+		var tables map[string]fakeTable = move s
+		c.dbs.With(func(ds *fakeDBSet) {
+			ds.m[c.name].tables = cloneTables(tables)
+		})
+	}
+	return nil
+}
+
+func fakeLiteral(typ string, s string) driver.Value {
+	switch typ {
+	case "int64":
+		n, _ := strconv.ParseInt(s, 10, 64)
+		return driver.Value.Int64V(n)
+	case "bool":
+		b, _ := strconv.ParseBool(s)
+		return driver.Value.BoolV(b)
+	case "float64":
+		f, _ := strconv.ParseFloat(s, 64)
+		return driver.Value.Float64V(f)
+	}
+	return driver.Value.StringV(s)
+}
+
+func fakeIndexOf(cols []const string, name string) int {
+	for i, c := range cols {
+		if c == name {
+			return i
+		}
+	}
+	return -1
+}
+
+async func (c *fakeConn) Exec(st driver.Stmt, args []const driver.Value) (driver.Result, error) {
+	s := c.stmt(st)
+	var err error
+	var res driver.Result
+	ddl := false
+	s.dbs.With(func(ds *fakeDBSet) {
+		st := &ds.m[s.name] ?? panic("no db")
+		if len(s.parts) < 2 {
+			err = errors.New("fakedb: malformed command")
+			return
+		}
+		tname := s.parts[1]
+		switch s.parts[0] {
+		case "CREATE":
+			if t := &st.tables[tname]; t != nil {
+				err = errors.New("fakedb: table " + strconv.Quote(tname) + " already exists")
+				return
+			}
+			var t fakeTable
+			for _, cd := range strings.Split(s.parts[2], ",") {
+				n, typ, _ := strings.Cut(cd, "=")
+				t.cols.push(n)
+				t.types.push(typ)
+			}
+			st.tables[tname] = move t
+			ddl = true
+		case "INSERT":
+			t := &st.tables[tname]
+			if t == nil {
+				err = errors.New("fakedb: table " + strconv.Quote(tname) + " does not exist")
+				return
+			}
+			row := make(Vec[driver.Value], len(t.cols))
+			ai := 0
+			for _, cv := range strings.Split(s.parts[2], ",") {
+				n, v, _ := strings.Cut(cv, "=")
+				ci := fakeIndexOf(t.cols[:], n)
+				if ci < 0 {
+					err = errors.New("fakedb: unknown column " + strconv.Quote(n))
+					return
+				}
+				if v == "?" {
+					if ai >= len(args) {
+						err = errors.New("fakedb: too few arguments")
+						return
+					}
+					row[ci] = args[ai]
+					ai++
+				} else if v == "NULL" {
+					row[ci] = driver.Value.NullV
+				} else {
+					row[ci] = fakeLiteral(t.types[ci], v)
+				}
+			}
+			t.rows.push(move row)
+			st.nextID++
+			res = driver.Result{LastInsertId: st.nextID, RowsAffected: 1}
+		case "WIPE":
+			t := &st.tables[tname]
+			if t == nil {
+				err = errors.New("fakedb: table " + strconv.Quote(tname) + " does not exist")
+				return
+			}
+			res = driver.Result{RowsAffected: int64(len(t.rows))}
+			t.rows = Vec[Vec[driver.Value]]{}
+		default:
+			err = errors.New("fakedb: " + s.parts[0] + " is not an Exec")
+		}
+	})
+	if err != nil {
+		return _, err
+	}
+	if ddl {
+		return driver.ResultNoRows, nil
+	}
+	return res, nil
+}
+
+func fakeSameValue(a driver.Value, b driver.Value) bool {
+	return a == b
+}
+
+type fakeRows struct {
+	cols Vec[string]
+	rows Vec[Vec[driver.Value]]
+	pos  int
+}
+
+async func (c *fakeConn) Query(st driver.Stmt, args []const driver.Value) (Vec[string], error) {
+	s := c.stmt(st)
+	var err error
+	var out fakeRows
+	s.dbs.With(func(ds *fakeDBSet) {
+		st := &ds.m[s.name] ?? panic("no db")
+		if len(s.parts) < 3 {
+			err = errors.New("fakedb: malformed SELECT")
+			return
+		}
+		tname := s.parts[1]
+		if s.parts[0] != "SELECT" {
+			err = errors.New("fakedb: " + s.parts[0] + " is not a query")
+			return
+		}
+		t := &st.tables[tname]
+		if t == nil {
+			err = errors.New("fakedb: table " + strconv.Quote(tname) + " does not exist")
+			return
+		}
+		idx := Vec[int]{}
+		for _, cn := range strings.Split(s.parts[2], ",") {
+			ci := fakeIndexOf(t.cols[:], cn)
+			if ci < 0 {
+				err = errors.New("fakedb: unknown column " + strconv.Quote(cn))
+				return
+			}
+			idx.push(ci)
+			out.cols.push(cn)
+		}
+		wc := -1
+		if len(s.parts) > 3 {
+			n, _, _ := strings.Cut(s.parts[3], "=")
+			wc = fakeIndexOf(t.cols[:], n)
+			if wc < 0 {
+				err = errors.New("fakedb: unknown where column " + strconv.Quote(n))
+				return
+			}
+			if len(args) == 0 {
+				err = errors.New("fakedb: missing where argument")
+				return
+			}
+		}
+		for _, r := range t.rows {
+			if wc >= 0 && !fakeSameValue(r[wc], args[0]) {
+				continue
+			}
+			pr := Vec[driver.Value]{}
+			for _, ci := range idx {
+				pr.push(r[ci])
+			}
+			out.rows.push(move pr)
+		}
+	})
+	if err != nil {
+		return _, err
+	}
+	cols := slices.Clone(out.cols[:])
+	c.cur = move out
+	return cols, nil
+}
+
+async func (c *fakeConn) Next(dest []driver.Value) error {
+	r := &c.cur
+	if r.pos >= len(r.rows) {
+		return io.EOF
+	}
+	for i := range dest {
+		dest[i] = r.rows[r.pos][i]
+	}
+	r.pos++
+	return nil
+}
+
+func (c *fakeConn) CloseRows() error {
+	c.cur = fakeRows{}
+	return nil
+}
+
+// ---- async test helper ------------------------------------------------------
+
+func runTest(t *testing.T, f async func(*testing.T)) {
+	ex, err := exec.New()
+	if err != nil {
+		t.Fatalf("exec.New: %v", err)
+		return
+	}
+	if err := ex.Block(async func() { await f(t) }); err != nil {
+		t.Errorf("async block: %v", err)
+	}
+	ex.Close()
+}
+
+async func setupPeople(db *const sqlx.DB[fakeConn]) error {
+	_, err := await db.Exec("CREATE|people|id=int64,name=string,nick=string,score=float64,active=bool,created_by=string,addr.city=string,addr.zip=string,full_name=string,fullname=string,extra=string")
+	if err != nil {
+		return err
+	}
+	_, err = await db.Exec("INSERT|people|id=1,name=Alice,nick=NULL,score=NULL,active=true,created_by=root,addr.city=Paris,addr.zip=NULL,full_name=Alice A,fullname=Alice Lower,extra=x")
+	if err != nil {
+		return err
+	}
+	_, err = await db.Exec("INSERT|people|id=2,name=Bob,nick=Bobby,score=9.5,active=false,created_by=admin,addr.city=Rome,addr.zip=001,full_name=Bob B,fullname=Bob Lower,extra=y")
+	return err
+}
+
+// ---- tests ------------------------------------------------------------------
+
+func TestRebind(t *testing.T) {
+	q := "SELECT '?' AS q, \"col?\" FROM t -- ?\n /* ? */ WHERE a = ? AND b = 'it''s ?' AND c = ?"
+	wantDollar := "SELECT '?' AS q, \"col?\" FROM t -- ?\n /* ? */ WHERE a = $1 AND b = 'it''s ?' AND c = $2"
+	wantAt := "SELECT '?' AS q, \"col?\" FROM t -- ?\n /* ? */ WHERE a = @p1 AND b = 'it''s ?' AND c = @p2"
+	wantColon := "SELECT '?' AS q, \"col?\" FROM t -- ?\n /* ? */ WHERE a = :arg1 AND b = 'it''s ?' AND c = :arg2"
+	if got := sqlx.Rebind(sqlx.BindType.Dollar, q); got != wantDollar {
+		t.Errorf("Dollar:\n got %q\nwant %q", got, wantDollar)
+	}
+	if got := sqlx.Rebind(sqlx.BindType.At, q); got != wantAt {
+		t.Errorf("At:\n got %q\nwant %q", got, wantAt)
+	}
+	if got := sqlx.Rebind(sqlx.BindType.Colon, q); got != wantColon {
+		t.Errorf("Colon:\n got %q\nwant %q", got, wantColon)
+	}
+	if got := sqlx.Rebind(sqlx.BindType.Question, q); got != q {
+		t.Errorf("Question changed query: %q", got)
+	}
+	if got := sqlx.Rebind(sqlx.BindType.Unknown, q); got != q {
+		t.Errorf("Unknown changed query: %q", got)
+	}
+	if got := sqlx.BindTypeOf("postgres"); got != sqlx.BindType.Dollar {
+		t.Errorf("BindTypeOf(postgres) = %v", got)
+	}
+	if got := sqlx.BindTypeOf("mysql"); got != sqlx.BindType.Question {
+		t.Errorf("BindTypeOf(mysql) = %v", got)
+	}
+}
+
+func TestInExpansion(t *testing.T) {
+	q, args, err := sqlx.In("SELECT * FROM t WHERE id IN (?) AND name = ?", Vec[int]{1, 2, 3}, "x")
+	if err != nil {
+		t.Fatalf("In: %v", err)
+		return
+	}
+	wantQ := "SELECT * FROM t WHERE id IN (?, ?, ?) AND name = ?"
+	if q != wantQ {
+		t.Errorf("query = %q, want %q", q, wantQ)
+	}
+	if len(args) != 4 {
+		t.Fatalf("len(args) = %d, want 4", len(args))
+		return
+	}
+	if args[0] != driver.Value.Int64V(1) || args[1] != driver.Value.Int64V(2) ||
+		args[2] != driver.Value.Int64V(3) || args[3] != driver.Value.StringV("x") {
+		t.Errorf("args = %v", args)
+	}
+
+	// A slice view (not just Vec) expands too.
+	ids := Vec[int]{7, 8}
+	q2, args2, err := sqlx.In("SELECT ? WHERE id IN (?) -- ?", "name", ids[:])
+	if err != nil {
+		t.Fatalf("In view: %v", err)
+		return
+	}
+	if q2 != "SELECT ? WHERE id IN (?, ?) -- ?" || len(args2) != 3 {
+		t.Errorf("view query = %q, args = %v", q2, args2)
+	}
+
+	// Byte slices are scalar driver values, not expanded.
+	q3, args3, err := sqlx.In("SELECT ?", Vec[byte]("ab"))
+	if err != nil {
+		t.Fatalf("In bytes: %v", err)
+		return
+	}
+	if q3 != "SELECT ?" || len(args3) != 1 || args3[0] != driver.Value.BytesV("ab") {
+		t.Errorf("bytes query = %q, args = %v", q3, args3)
+	}
+
+	if _, _, err := sqlx.In("SELECT ?", Vec[int]{}); err == nil {
+		t.Errorf("empty slice should error")
+	}
+	if _, _, err := sqlx.In("SELECT ? IN (?)", Vec[int]{1, 2}, "extra", "more"); err == nil {
+		t.Errorf("excess arguments should error")
+	}
+	if _, _, err := sqlx.In("SELECT ?, ? IN (?)", Vec[int]{1, 2}); err == nil {
+		t.Errorf("too few arguments should error")
+	}
+}
+
+func TestNamedMap(t *testing.T) {
+	query := "SELECT ':notparam', \"x:y\" -- :ignored\n FROM t WHERE id = :id AND data::jsonb = :data::jsonb AND @v := :id /* :skip */"
+	args := map[string]driver.Value{
+		"id":   driver.Value.Int64V(7),
+		"data": driver.Value.StringV("payload"),
+	}
+	q, vals, err := sqlx.NamedMap(query, args)
+	if err != nil {
+		t.Fatalf("NamedMap: %v", err)
+		return
+	}
+	want := "SELECT ':notparam', \"x:y\" -- :ignored\n FROM t WHERE id = ? AND data::jsonb = ?::jsonb AND @v := ? /* :skip */"
+	if q != want {
+		t.Errorf("query:\n got %q\nwant %q", q, want)
+	}
+	if len(vals) != 3 ||
+		vals[0] != driver.Value.Int64V(7) ||
+		vals[1] != driver.Value.StringV("payload") ||
+		vals[2] != driver.Value.Int64V(7) {
+		t.Errorf("vals = %v", vals)
+	}
+	if _, _, err := sqlx.NamedMap("SELECT :missing", args); err == nil || !strings.Contains(err.Error(), "could not find name") {
+		t.Errorf("missing arg error = %v", err)
+	}
+}
+
+type NamedBase struct {
+	Role string `db:"role"`
+}
+
+type NamedAddress struct {
+	City    string `db:"city"`
+	ZipCode ?string `db:"zip"`
+}
+
+type NamedArg struct {
+	NamedBase
+	ID      int64 `db:"id"`
+	Name    string `db:"user_name"`
+	Opt     ?string `db:"opt"`
+	Address NamedAddress `db:"address"`
+	Data    string `db:"data"`
+	Skip    string `db:"-"`
+}
+
+func TestNamedStruct(t *testing.T) {
+	arg := NamedArg{
+		NamedBase: NamedBase{Role: "admin"},
+		ID:        42,
+		Name:      "ann",
+		Opt:       nil,
+		Address:   NamedAddress{City: "Paris", ZipCode: "75001"},
+		Data:      "json",
+		Skip:      "ignored",
+	}
+	query := "SELECT @v := :id, :user_name, :opt, :address.city, :address.zip, :role, :data::jsonb -- :skip\n"
+	q, vals, err := sqlx.NamedStruct(query, &arg)
+	if err != nil {
+		t.Fatalf("NamedStruct: %v", err)
+		return
+	}
+	want := "SELECT @v := ?, ?, ?, ?, ?, ?, ?::jsonb -- :skip\n"
+	if q != want {
+		t.Errorf("query:\n got %q\nwant %q", q, want)
+	}
+	if len(vals) != 7 {
+		t.Fatalf("len(vals) = %d, want 7", len(vals))
+		return
+	}
+	if vals[0] != driver.Value.Int64V(42) || vals[1] != driver.Value.StringV("ann") ||
+		vals[2] != driver.Value.NullV || vals[3] != driver.Value.StringV("Paris") ||
+		vals[4] != driver.Value.StringV("75001") || vals[5] != driver.Value.StringV("admin") ||
+		vals[6] != driver.Value.StringV("json") {
+		t.Errorf("vals = %v", vals)
+	}
+	if _, _, err := sqlx.NamedStruct("SELECT :nope", &arg); err == nil || !strings.Contains(err.Error(), "could not find name") {
+		t.Errorf("missing field error = %v", err)
+	}
+}
+
+type Base struct {
+	CreatedBy string `db:"created_by"`
+}
+
+type Addr struct {
+	City string `db:"city"`
+	Zip  ?string `db:"zip"`
+}
+
+type Person struct {
+	Base
+	ID       int64 `db:"id"`
+	Name     string `db:"name"`
+	Nick     ?string `db:"nick"`
+	Score    ?float64 `db:"score"`
+	Active   bool
+	Addr     Addr
+	FullName string
+	Ignored  string `db:"-"`
+}
+
+const personSelect = "SELECT|people|id,name,nick,score,active,created_by,addr.city,addr.zip,full_name"
+
+func TestSelectAndStructScan(t *testing.T) {
+	runTest(t, async func(t *testing.T) {
+		d := newFakeDriver()
+		db := newTestDB(d, "people")
+		if err := await setupPeople(&db); err != nil {
+			t.Errorf("setupPeople: %v", err)
+			return
+		}
+		ctx := context.Background()
+
+		people, err := await db.Select[Person](ctx, personSelect)
+		if err != nil {
+			t.Errorf("Select: %v", err)
+			return
+		}
+		if len(people) != 2 {
+			t.Errorf("len(people) = %d, want 2", len(people))
+			return
+		}
+		p := people[0]
+		if p.ID != 1 || p.Name != "Alice" || !p.Active || p.CreatedBy != "root" ||
+			p.Addr.City != "Paris" || p.FullName != "Alice A" || p.Ignored != "" {
+			t.Errorf("row0 = %+v", p)
+		}
+		if p.Nick != nil {
+			t.Errorf("row0 Nick = %v, want nil", p.Nick)
+		}
+		if p.Score != nil {
+			t.Errorf("row0 Score = %v, want nil", p.Score)
+		}
+		if p.Addr.Zip != nil {
+			t.Errorf("row0 Zip = %v, want nil", p.Addr.Zip)
+		}
+		p2 := people[1]
+		if p2.ID != 2 || p2.Name != "Bob" || p2.Active || p2.Addr.City != "Rome" || p2.FullName != "Bob B" {
+			t.Errorf("row1 = %+v", p2)
+		}
+		if nick := p2.Nick; nick == nil || nick != "Bobby" {
+			t.Errorf("row1 Nick = %v, want Bobby", p2.Nick)
+		}
+		if score := p2.Score; score == nil || score != 9.5 {
+			t.Errorf("row1 Score = %v, want 9.5", p2.Score)
+		}
+		if zip := p2.Addr.Zip; zip == nil || zip != "001" {
+			t.Errorf("row1 Zip = %v, want 001", p2.Addr.Zip)
+		}
+
+		// Get a single row.
+		one, err := await db.Get[Person](ctx, personSelect+"|name=?", "Alice")
+		if err != nil {
+			t.Errorf("Get: %v", err)
+			return
+		}
+		if one.ID != 1 || one.Name != "Alice" {
+			t.Errorf("Get row = %+v", one)
+		}
+		_, err = await db.Get[Person](ctx, personSelect+"|name=?", "Nobody")
+		if err != sql.ErrNoRows {
+			t.Errorf("Get no rows error = %v, want sql.ErrNoRows", err)
+		}
+
+		// Extra result columns are an error in safe mode and ignored with Unsafe.
+		extraQuery := personSelect + ",extra"
+		_, err = await db.Select[Person](ctx, extraQuery)
+		if err == nil || !strings.Contains(err.Error(), "missing destination name") {
+			t.Errorf("extra column safe error = %v", err)
+		}
+		unsafeDB := db.Unsafe()
+		if got, err := await unsafeDB.Select[Person](ctx, extraQuery); err != nil || len(got) != 2 {
+			t.Errorf("Unsafe Select: len=%d err=%v", len(got), err)
+		}
+		if got, err := await unsafeDB.Get[Person](ctx, extraQuery+"|name=?", "Bob"); err != nil || got.ID != 2 {
+			t.Errorf("Unsafe Get: %+v err=%v", got, err)
+		}
+
+		// Missing struct columns are left zero; only unmapped result columns error.
+		partial, err := await db.Select[Person](ctx, "SELECT|people|id,name|name=?", "Bob")
+		if err != nil || len(partial) != 1 || partial[0].ID != 2 || partial[0].Addr.City != "" {
+			t.Errorf("partial Select: %+v err=%v", partial, err)
+		}
+
+		// The lowercased field name is accepted as an alternate to snake_case.
+		lower, err := await db.Select[Person](ctx, "SELECT|people|id,fullname|name=?", "Bob")
+		if err != nil || len(lower) != 1 || lower[0].FullName != "Bob Lower" {
+			t.Errorf("lowercase alternate mapping: %+v err=%v", lower, err)
+		}
+
+		// NULL into a non-optional field is a clear error.
+		type Strict struct {
+			Nick string `db:"nick"`
+		}
+		_, err = await db.Select[Strict](ctx, "SELECT|people|nick")
+		if err == nil || !strings.Contains(err.Error(), "NULL value cannot be scanned into non-optional field") {
+			t.Errorf("NULL into non-optional error = %v", err)
+		}
+
+		// Manual StructScan, ScanAll and MapScan.
+		rows, err := await db.Query(personSelect)
+		if err != nil {
+			t.Errorf("Query: %v", err)
+			return
+		}
+		if !await rows.Next() {
+			t.Errorf("rows.Next() = false, err=%v", rows.Err())
+			rows.Close()
+			return
+		}
+		var scanned Person
+		if err := sqlx.StructScan(&rows, &scanned); err != nil {
+			t.Errorf("StructScan: %v", err)
+		}
+		if scanned.ID != 1 || scanned.Name != "Alice" {
+			t.Errorf("StructScan row = %+v", scanned)
+		}
+		rows.Close()
+
+		rows2, err := await db.Query(personSelect)
+		if err != nil {
+			t.Errorf("Query 2: %v", err)
+			return
+		}
+		all, err := await sqlx.ScanAll[Person](&rows2)
+		if err != nil {
+			t.Errorf("ScanAll: %v", err)
+		}
+		if len(all) != 2 || all[1].Name != "Bob" {
+			t.Errorf("ScanAll = %+v", all)
+		}
+		rows2.Close()
+
+		rows3, err := await db.Query("SELECT|people|id,nick|name=?", "Alice")
+		if err != nil {
+			t.Errorf("Query map: %v", err)
+			return
+		}
+		if !await rows3.Next() {
+			t.Errorf("map row missing")
+			rows3.Close()
+			return
+		}
+		m, err := sqlx.MapScan(&rows3)
+		if err != nil {
+			t.Errorf("MapScan: %v", err)
+		}
+		if m["id"] != driver.Value.Int64V(1) || m["nick"] != driver.Value.NullV {
+			t.Errorf("MapScan = %v", m)
+		}
+		rows3.Close()
+	})
+}
+
+func TestExecQueryAndNamed(t *testing.T) {
+	runTest(t, async func(t *testing.T) {
+		d := newFakeDriver()
+		db := newTestDB(d, "named")
+		ctx := context.Background()
+		if _, err := await db.Exec("CREATE|notes|id=int64,title=string,priority=int64"); err != nil {
+			t.Errorf("create notes: %v", err)
+			return
+		}
+		res := await db.MustExec("INSERT|notes|id=1,title=first,priority=3")
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			t.Errorf("MustExec result = %d, %v", n, err)
+		}
+		row := await db.QueryRow("SELECT|notes|id,title,priority|title=?", "first")
+		var id, priority int64
+		var title string
+		if err := row.Scan(&id, &title, &priority); err != nil {
+			t.Errorf("QueryRow Scan: %v", err)
+		}
+		if id != 1 || title != "first" || priority != 3 {
+			t.Errorf("QueryRow = %d %q %d", id, title, priority)
+		}
+
+		type Note struct {
+			ID       int64  `db:"id"`
+			Title    string `db:"title"`
+			Priority int64  `db:"priority"`
+		}
+		note := Note{ID: 2, Title: "second", Priority: 7}
+		if _, err := await db.NamedExec(ctx, "INSERT|notes|id=:id,title=:title,priority=:priority", &note); err != nil {
+			t.Errorf("NamedExec: %v", err)
+			return
+		}
+		rows, err := await db.NamedQuery(ctx, "SELECT|notes|id,title,priority|title=:title", &Note{Title: "second"})
+		if err != nil {
+			t.Errorf("NamedQuery: %v", err)
+			return
+		}
+		if !await rows.Next() {
+			t.Errorf("NamedQuery no row: %v", rows.Err())
+			rows.Close()
+			return
+		}
+		var got Note
+		if err := sqlx.StructScan(&rows, &got); err != nil {
+			t.Errorf("NamedQuery StructScan: %v", err)
+		}
+		if got != note {
+			t.Errorf("NamedQuery row = %+v, want %+v", got, note)
+		}
+		rows.Close()
+
+		// Free helper functions delegate to DB methods.
+		note3 := Note{ID: 3, Title: "third", Priority: 1}
+		if _, err := await sqlx.NamedExec(ctx, &db, "INSERT|notes|id=:id,title=:title,priority=:priority", &note3); err != nil {
+			t.Errorf("sqlx.NamedExec: %v", err)
+		}
+		got3, err := await db.Get[Note](ctx, "SELECT|notes|id,title,priority|title=?", "third")
+		if err != nil || got3 != note3 {
+			t.Errorf("Get third = %+v err=%v", got3, err)
+		}
+		rows4, err := await sqlx.NamedQuery(ctx, &db, "SELECT|notes|id,title,priority|title=:title", &Note{Title: "third"})
+		if err != nil {
+			t.Errorf("sqlx.NamedQuery: %v", err)
+			return
+		}
+		if !await rows4.Next() {
+			t.Errorf("sqlx.NamedQuery no row: %v", rows4.Err())
+			rows4.Close()
+			return
+		}
+		var got4 Note
+		if err := sqlx.StructScan(&rows4, &got4); err != nil {
+			t.Errorf("sqlx.NamedQuery scan: %v", err)
+		}
+		rows4.Close()
+		if got4 != note3 {
+			t.Errorf("sqlx.NamedQuery got %+v, want %+v", got4, note3)
+		}
+	})
+}
+
+func TestTx(t *testing.T) {
+	runTest(t, async func(t *testing.T) {
+		d := newFakeDriver()
+		db := newTestDB(d, "tx")
+		if err := await setupPeople(&db); err != nil {
+			t.Errorf("setupPeople: %v", err)
+			return
+		}
+		ctx := context.Background()
+
+		// Rollback reverts the inserted row.
+		tx, err := await db.Begin()
+		if err != nil {
+			t.Errorf("Begin: %v", err)
+			return
+		}
+		if _, err := await tx.Exec("INSERT|people|id=10,name=Temp,nick=NULL,score=NULL,active=true,created_by=tester,addr.city=Nowhere,addr.zip=NULL,full_name=Temp User,extra=z"); err != nil {
+			t.Errorf("tx.Exec: %v", err)
+			return
+		}
+		inside, err := await tx.Get[Person](ctx, personSelect+"|name=?", "Temp")
+		if err != nil || inside.ID != 10 {
+			t.Errorf("tx.Get = %+v err=%v", inside, err)
+		}
+		if err := await tx.Rollback(); err != nil {
+			t.Errorf("Rollback: %v", err)
+		}
+		_, err = await db.Get[Person](ctx, personSelect+"|name=?", "Temp")
+		if err != sql.ErrNoRows {
+			t.Errorf("after rollback Get error = %v, want ErrNoRows", err)
+		}
+
+		// Commit persists; Tx Select and NamedExec/NamedQuery work.
+		tx2, err := await db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Errorf("BeginTx: %v", err)
+			return
+		}
+		type Note struct {
+			ID       int64  `db:"id"`
+			Title    string `db:"title"`
+			Priority int64  `db:"priority"`
+		}
+		if _, err := await tx2.Exec("CREATE|notes|id=int64,title=string,priority=int64"); err != nil {
+			t.Errorf("tx2 create: %v", err)
+			return
+		}
+		note := Note{ID: 5, Title: "inside", Priority: 4}
+		if _, err := await tx2.NamedExec(ctx, "INSERT|notes|id=:id,title=:title,priority=:priority", &note); err != nil {
+			t.Errorf("tx NamedExec: %v", err)
+			return
+		}
+		rows, err := await tx2.NamedQuery(ctx, "SELECT|notes|id,title,priority|title=:title", &Note{Title: "inside"})
+		if err != nil {
+			t.Errorf("tx NamedQuery: %v", err)
+			return
+		}
+		if !await rows.Next() {
+			t.Errorf("tx NamedQuery no row: %v", rows.Err())
+			rows.Close()
+			return
+		}
+		var got Note
+		if err := sqlx.StructScan(&rows, &got); err != nil {
+			t.Errorf("tx NamedQuery scan: %v", err)
+		}
+		rows.Close()
+		if got != note {
+			t.Errorf("tx NamedQuery got %+v, want %+v", got, note)
+		}
+		notes, err := await tx2.Select[Note](ctx, "SELECT|notes|id,title,priority|title=?", "inside")
+		if err != nil || len(notes) != 1 || notes[0] != note {
+			t.Errorf("tx.Select = %+v err=%v", notes, err)
+		}
+		if err := await tx2.Commit(); err != nil {
+			t.Errorf("Commit: %v", err)
+		}
+		after, err := await db.Get[Note](ctx, "SELECT|notes|id,title,priority|title=?", "inside")
+		if err != nil || after != note {
+			t.Errorf("after commit Get = %+v err=%v", after, err)
+		}
+
+		// Dropping a Tx without Commit or Rollback rolls back via sql.Tx.
+		dropInsert := async func() error {
+			txd, err := await db.Begin()
+			if err != nil {
+				return err
+			}
+			_, err = await txd.Exec("INSERT|people|id=11,name=Dropped,nick=NULL,score=NULL,active=true,created_by=tester,addr.city=Nowhere,addr.zip=NULL,full_name=Dropped User,fullname=Dropped Lower,extra=z")
+			return err
+		}
+		if err := await dropInsert(); err != nil {
+			t.Errorf("drop insert: %v", err)
+		}
+		_, err = await db.Get[Person](ctx, personSelect+"|name=?", "Dropped")
+		if err != sql.ErrNoRows {
+			t.Errorf("after dropped tx Get error = %v, want ErrNoRows", err)
+		}
+	})
+}
+
+func TestOpenAndDBInfo(t *testing.T) {
+	runTest(t, async func(t *testing.T) {
+		d := newFakeDriver()
+		db, err := sqlx.Open[fakeConn]("mysql", "open-dsn", Box(move async func(dsn string) (fakeConn, error) {
+			if dsn != "open-dsn" {
+				return _, errors.New("bad dsn")
+			}
+			return d.open("open"), nil
+		}))
+		if err != nil {
+			t.Errorf("Open: %v", err)
+			return
+		}
+		if db.DriverName() != "mysql" {
+			t.Errorf("DriverName = %q", db.DriverName())
+		}
+		if got := db.Rebind("SELECT ? WHERE x = ?"); got != "SELECT ? WHERE x = ?" {
+			t.Errorf("mysql Rebind = %q", got)
+		}
+		if _, err := await db.Exec("CREATE|t|id=int64,name=string"); err != nil {
+			t.Errorf("Exec: %v", err)
+			return
+		}
+		if _, err := await db.Exec("INSERT|t|id=?,name=?", 1, "one"); err != nil {
+			t.Errorf("Exec insert: %v", err)
+			return
+		}
+		type T struct {
+			ID   int64  `db:"id"`
+			Name string `db:"name"`
+		}
+		rows, err := await db.Select[T](context.Background(), "SELECT|t|id,name")
+		if err != nil || len(rows) != 1 || rows[0].ID != 1 || rows[0].Name != "one" {
+			t.Errorf("Select opened = %+v err=%v", rows, err)
+		}
+
+		// A postgres-named DB rebinds question marks.
+		pdb := newTestDB(d, "pg")
+		_ = pdb
+		pg := sqlx.NewDB(sql.OpenDB[fakeConn](Box(move async func() (fakeConn, error) {
+			return d.open("pg"), nil
+		})), "postgres")
+		if got := pg.Rebind("SELECT ? + ?"); got != "SELECT $1 + $2" {
+			t.Errorf("postgres Rebind = %q", got)
+		}
+	})
+}

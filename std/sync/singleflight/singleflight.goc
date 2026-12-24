@@ -1,0 +1,191 @@
+// Package singleflight provides a duplicate function call suppression
+// mechanism.
+//
+// Modeled after golang.org/x/sync/singleflight (BSD license), adapted to
+// goc: keys and values are typed (no `any`), a Group is a copyable shareable
+// handle created with New (no zero value because sync.Mutex has none), and
+// values are copied out of the call state (V must be Copy).
+package singleflight
+
+import (
+	"errors"
+	"sync"
+	"sync/atomic"
+)
+
+@runtime("goc_futex_wait")
+unsafe func futexWait(addr unsafe.Ptr[atomic.Int32], expected int32, timeoutNs int64) bool
+
+@runtime("goc_futex_wake")
+unsafe func futexWake(addr unsafe.Ptr[atomic.Int32])
+
+// ErrPanicked is what the callers waiting for a call get when its function
+// panicked (the panic itself goes on in the caller that ran the function).
+var ErrPanicked = errors.New("singleflight: the function panicked")
+
+// callState is the result of one in-flight or completed Do call.
+type callState[V Copy & Zero & Owned & Sendable] struct {
+	done     bool
+	val      V
+	err      error
+	dups     int // callers that joined this call
+	seq      atomic.Int32
+	sleepers int
+}
+
+// call is a handle to one call's shared state.
+//
+// unsafe @assume: besides its Mutex, a call holds a raw pointer to the wait
+// word inside the Mutex's value. That value does not move and lives as long
+// as any handle, and the word is atomic.
+unsafe @assume(Sendable, Shareable)
+type call[V Copy & Zero & Owned & Sendable] struct {
+	m   sync.Mutex[callState[V]]
+	seq unsafe.Ptr[atomic.Int32]
+}
+
+func newCall[V Copy & Zero & Owned & Sendable]() call[V] {
+	var st callState[V]
+	m := sync.NewMutex[callState[V]](move st)
+	var seq unsafe.Ptr[atomic.Int32]
+	m.With(func(s *callState[V]) { seq = unsafe.Of(&s.seq) })
+	return call[V]{m: m, seq: seq}
+}
+
+func (c *const call[V]) wake() {
+	unsafe(futexWake(c.seq))
+}
+
+// entry is a call in the Group's map, with its unique identity so a leader
+// never deletes a newer call stored under the same key after Forget.
+type entry[V Copy & Zero & Owned & Sendable] struct {
+	id int64
+	c  call[V]
+}
+
+type groupState[K comparable & Copy & Owned & Sendable, V Copy & Zero & Owned & Sendable] struct {
+	calls  map[K]entry[V]
+	nextID int64
+}
+
+// Group represents a class of work and forms a namespace in which units of
+// work can be executed with duplicate suppression. Copies of a Group share
+// the same namespace.
+type Group[K comparable & Copy & Owned & Sendable, V Copy & Zero & Owned & Sendable] struct {
+	m sync.Mutex[groupState[K, V]]
+}
+
+// New returns a new empty Group.
+func New[K comparable & Copy & Owned & Sendable, V Copy & Zero & Owned & Sendable]() Group[K, V] {
+	return Group[K, V]{m: sync.NewMutex[groupState[K, V]](groupState[K, V]{})}
+}
+
+// NewGroup is an alias for New.
+func NewGroup[K comparable & Copy & Owned & Sendable, V Copy & Zero & Owned & Sendable]() Group[K, V] {
+	return New[K, V]()
+}
+
+// Do executes and returns the results of the given function, making sure
+// that only one execution is in-flight for a given key at a time. If a
+// duplicate comes in, the duplicate caller waits for the original to
+// complete and receives the same results. The return value shared indicates
+// whether v was given to multiple callers.
+//
+// The function is called on the thread of the first caller for the key.
+@blocking
+func (g *const Group[K, V]) Do(key K, move fn func() (V, error)) (V, error, bool) {
+	var chosen ?call[V]
+	myID := int64(0)
+	leader := false
+	g.m.With(func(s *groupState[K, V]) {
+		if p := &s.calls[key]; p != nil {
+			chosen = p.c
+			p.c.m.With(func(cs *callState[V]) { cs.dups++ })
+			return
+		}
+		s.nextID++
+		myID = s.nextID
+		nc := newCall[V]()
+		s.calls[key] = entry[V]{id: myID, c: nc}
+		chosen = nc
+		leader = true
+	})
+	c := chosen ?? panic("singleflight: missing call")
+	if !leader {
+		for {
+			seq := unsafe(c.seq.Raw()).Load()
+			done := false
+			c.m.With(func(st *callState[V]) {
+				if st.done {
+					done = true
+					return
+				}
+				st.sleepers++
+			})
+			if done {
+				break
+			}
+			unsafe(futexWait(c.seq, seq, -1))
+		}
+		var val V
+		var err error
+		c.m.With(func(st *callState[V]) {
+			val = st.val
+			err = st.err
+		})
+		return val, err, true
+	}
+
+	// Deferred, so that a panic of fn that runtime.Catch takes further up
+	// also ends the call: the waiters get ErrPanicked and the key is free.
+	var zero V
+	defer g.finish(key, myID, c, zero, ErrPanicked)
+	val, err := fn()
+	out := zero
+	if err == nil {
+		out = val
+	}
+	g.finish(key, myID, c, out, err)
+	shared := false
+	c.m.With(func(st *callState[V]) { shared = st.dups > 0 })
+	return out, err, shared
+}
+
+// finish publishes the call's result, wakes its waiters and frees the key,
+// once.
+func (g *const Group[K, V]) finish(key K, id int64, c call[V], out V, err error) {
+	first := false
+	wake := false
+	c.m.With(func(st *callState[V]) {
+		if st.done {
+			return
+		}
+		first = true
+		st.val = out
+		st.err = err
+		st.done = true
+		st.seq.Add(1)
+		wake = st.sleepers > 0
+		st.sleepers = 0
+	})
+	if !first {
+		return
+	}
+	if wake {
+		c.wake()
+	}
+	g.m.With(func(s *groupState[K, V]) {
+		if p := &s.calls[key]; p != nil && p.id == id {
+			delete(s.calls, key)
+		}
+	})
+}
+
+// Forget tells the singleflight to forget about a key. Future calls to Do
+// for this key will call the function rather than waiting for an earlier
+// call to complete.
+func (g *const Group[K, V]) Forget(key K) {
+	g.m.With(func(s *groupState[K, V]) {
+		delete(s.calls, key)
+	})
+}

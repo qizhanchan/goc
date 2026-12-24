@@ -1,0 +1,395 @@
+// Package client provides a fluent HTTP client modeled after
+// github.com/go-resty/resty/v3 (MIT license; see LICENSE in this directory).
+//
+// A Client is an explicit instance created by [New]; there is no default
+// client and no package-level mutable state. Client copies share one
+// configuration (Client is a handle), so a Request can hold a Client copy
+// without borrowing the caller's variable.
+//
+// Differences from go-resty/resty forced by goc:
+//   - Response bodies are read into owned bytes and Response is a value
+//     (Go: *Response, with a streaming io.ReadCloser).
+//   - Typed JSON/YAML helpers are generic methods (SetJSONBody[T],
+//     GetJSON[R], PostJSON[B, R], Response.DecodeJSON[T]) instead of
+//     SetResult(any) and automatic unmarshalling.
+//   - Header and query maps are map[string]string / url.Values; Header() on
+//     Response returns *const http.Header.
+//   - Retries use capped exponential backoff with time-derived jitter (no
+//     package-level RNG state). As in resty, only idempotent methods retry
+//     unless SetAllowNonIdempotentRetry(true) is called.
+//   - The transport runs on a blocking std/net/http SharedClient so this
+//     synchronous API works from ordinary code on any thread.
+package client
+
+import (
+	"context"
+	"errors"
+	"mem"
+	"net/http"
+	"shared"
+	"time"
+)
+
+type beforeHook = func(c *const Client, req *Request) error & Owned
+type afterHook = func(c *const Client, res *Response) error & Owned
+type retryCondition = func(res *const Response, err error) bool & Owned
+
+// clientState is the configuration of a Client. It lives behind a
+// shared.Var so copies of a Client handle share the same settings.
+type clientState struct {
+	baseURL      string
+	headers      map[string]string
+	queryParams  map[string]string
+	authMode     int // 0 none, 1 bearer token, 2 basic auth
+	authToken    string
+	basicUser    string
+	basicPass    string
+	timeout      time.Duration
+	retryCount   int
+	retryWait    time.Duration
+	retryMaxWait time.Duration
+	retryUnsafe  bool
+
+	retryConditions Vec[Box[retryCondition]]
+	beforeHooks     Vec[Box[beforeHook]]
+	afterHooks      Vec[Box[afterHook]]
+}
+
+// clientConfig is a snapshot of clientState for one request.
+type clientConfig struct {
+	baseURL      string
+	headers      map[string]string
+	queryParams  map[string]string
+	authMode     int
+	authToken    string
+	basicUser    string
+	basicPass    string
+	timeout      time.Duration
+	retryCount   int
+	retryWait    time.Duration
+	retryMaxWait time.Duration
+	retryUnsafe  bool
+}
+
+// Client is a fluent HTTP client. It is an instance handle: copies share
+// the same configuration, and no package-level default client exists.
+type Client struct {
+	state shared.Var[clientState]
+	httpc http.SharedClient
+}
+
+// New returns a new Client with no base URL, headers, timeout or retries.
+func New() Client {
+	return Client{
+		state: shared.NewVar(clientState{}),
+		httpc: http.NewSharedClient(nil),
+	}
+}
+
+// SetBaseURL sets the base URL combined with relative request URLs.
+func (c *Client) SetBaseURL(base string) *Client {
+	c.state.With(func(s *clientState) { s.baseURL = base })
+	return c
+}
+
+// SetHeader sets one header sent with every request from this client.
+func (c *Client) SetHeader(key, val string) *Client {
+	c.state.With(func(s *clientState) { s.headers[key] = val })
+	return c
+}
+
+// SetHeaders sets headers sent with every request from this client.
+func (c *Client) SetHeaders(h map[string]string) *Client {
+	c.state.With(func(s *clientState) {
+		for k, v := range h {
+			s.headers[k] = v
+		}
+	})
+	return c
+}
+
+// SetAuthToken sets the bearer token (Authorization: Bearer <token>).
+func (c *Client) SetAuthToken(token string) *Client {
+	c.state.With(func(s *clientState) {
+		s.authMode = 1
+		s.authToken = token
+	})
+	return c
+}
+
+// SetBasicAuth sets HTTP Basic authentication credentials.
+func (c *Client) SetBasicAuth(user, pass string) *Client {
+	c.state.With(func(s *clientState) {
+		s.authMode = 2
+		s.basicUser = user
+		s.basicPass = pass
+	})
+	return c
+}
+
+// SetQueryParam sets a query parameter added to every request URL.
+func (c *Client) SetQueryParam(key, val string) *Client {
+	c.state.With(func(s *clientState) { s.queryParams[key] = val })
+	return c
+}
+
+// SetTimeout sets the per-attempt timeout (zero means no timeout).
+func (c *Client) SetTimeout(d time.Duration) *Client {
+	c.state.With(func(s *clientState) { s.timeout = d })
+	return c
+}
+
+// SetRetryCount sets how many times a failed request may be retried
+// (0 disables retries; total attempts are RetryCount + 1).
+func (c *Client) SetRetryCount(n int) *Client {
+	if n < 0 {
+		n = 0
+	}
+	c.state.With(func(s *clientState) { s.retryCount = n })
+	return c
+}
+
+// SetAllowNonIdempotentRetry lets POST, PATCH and other methods that are not
+// idempotent be retried too. The server may already have acted on a request
+// that seems to have failed, so allow it only where doing it twice is
+// harmless (with an idempotency key, for example).
+func (c *Client) SetAllowNonIdempotentRetry(allow bool) *Client {
+	c.state.With(func(s *clientState) { s.retryUnsafe = allow })
+	return c
+}
+
+// isIdempotent reports whether RFC 9110 section 9.2.2 defines method as
+// idempotent. Methods are case-sensitive.
+func isIdempotent(method string) bool {
+	switch method {
+	case "GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE":
+		return true
+	}
+	return false
+}
+
+// SetRetryWaitTime sets the base delay of the exponential retry backoff.
+func (c *Client) SetRetryWaitTime(d time.Duration) *Client {
+	c.state.With(func(s *clientState) { s.retryWait = d })
+	return c
+}
+
+// SetRetryMaxWaitTime sets the maximum delay of the retry backoff.
+func (c *Client) SetRetryMaxWaitTime(d time.Duration) *Client {
+	c.state.With(func(s *clientState) { s.retryMaxWait = d })
+	return c
+}
+
+// AddRetryCondition adds a condition that decides whether to retry. The
+// default condition retries 429 and 5xx (except 501) responses and
+// transport errors other than context cancellation. Conditions are asked only
+// for idempotent methods, unless SetAllowNonIdempotentRetry was called.
+func (c *Client) AddRetryCondition(move fn func(res *const Response, err error) bool & Owned) *Client {
+	var slot ?Box[retryCondition] = Box(move fn)
+	c.state.With(func(s *clientState) {
+		if b := mem.Take(&slot); b != nil {
+			s.retryConditions = append(s.retryConditions, move b)
+		}
+	})
+	return c
+}
+
+// OnBeforeRequest registers a hook called before every attempt. A hook may
+// modify the request (for example with req.SetHeader) and return an error to
+// stop the request.
+func (c *Client) OnBeforeRequest(move fn func(c *const Client, req *Request) error & Owned) *Client {
+	var slot ?Box[beforeHook] = Box(move fn)
+	c.state.With(func(s *clientState) {
+		if b := mem.Take(&slot); b != nil {
+			s.beforeHooks = append(s.beforeHooks, move b)
+		}
+	})
+	return c
+}
+
+// OnAfterResponse registers a hook called after every attempt's response is
+// received and its body has been read. Returning an error fails the request.
+func (c *Client) OnAfterResponse(move fn func(c *const Client, res *Response) error & Owned) *Client {
+	var slot ?Box[afterHook] = Box(move fn)
+	c.state.With(func(s *clientState) {
+		if b := mem.Take(&slot); b != nil {
+			s.afterHooks = append(s.afterHooks, move b)
+		}
+	})
+	return c
+}
+
+// R starts a new request builder associated with this client.
+func (c *const Client) R() Request {
+	return Request{
+		client: *c,
+		ctx:    context.Background(),
+	}
+}
+
+// snapshot copies the current configuration out of the shared state.
+func (c *const Client) snapshot() clientConfig {
+	var cfg clientConfig
+	c.state.WithRO(func(s *const clientState) {
+		cfg.baseURL = s.baseURL
+		cfg.authMode = s.authMode
+		cfg.authToken = s.authToken
+		cfg.basicUser = s.basicUser
+		cfg.basicPass = s.basicPass
+		cfg.timeout = s.timeout
+		cfg.retryCount = s.retryCount
+		cfg.retryWait = s.retryWait
+		cfg.retryMaxWait = s.retryMaxWait
+		cfg.retryUnsafe = s.retryUnsafe
+		for k, v := range s.headers {
+			cfg.headers[k] = v
+		}
+		for k, v := range s.queryParams {
+			cfg.queryParams[k] = v
+		}
+	})
+	return cfg
+}
+
+func (c *const Client) runBefore(req *Request) error {
+	var hs Vec[Box[beforeHook]]
+	c.state.With(func(s *clientState) { hs = mem.Take(&s.beforeHooks) })
+	var err error
+	for i := 0; i < len(hs); i++ {
+		err = hs[i](c, req)
+		if err != nil {
+			break
+		}
+	}
+	restoreHooks(&c.state, move hs)
+	return err
+}
+
+func (c *const Client) runAfter(res *Response) error {
+	var hs Vec[Box[afterHook]]
+	c.state.With(func(s *clientState) { hs = mem.Take(&s.afterHooks) })
+	var err error
+	for i := 0; i < len(hs); i++ {
+		err = hs[i](c, res)
+		if err != nil {
+			break
+		}
+	}
+	restoreAfterHooks(&c.state, move hs)
+	return err
+}
+
+// restoreHooks puts before-hooks back after a callback ran outside the lock.
+func restoreHooks(st *const shared.Var[clientState], move hs Vec[Box[beforeHook]]) {
+	var slot ?Vec[Box[beforeHook]] = move hs
+	st.With(func(s *clientState) {
+		if cur := mem.Take(&slot); cur != nil {
+			var merged Vec[Box[beforeHook]] = move cur
+			for len(s.beforeHooks) > 0 {
+				var h Box[beforeHook] = s.beforeHooks.Remove(0)
+				merged = append(move merged, move h)
+			}
+			s.beforeHooks = move merged
+		}
+	})
+}
+
+func restoreAfterHooks(st *const shared.Var[clientState], move hs Vec[Box[afterHook]]) {
+	var slot ?Vec[Box[afterHook]] = move hs
+	st.With(func(s *clientState) {
+		if cur := mem.Take(&slot); cur != nil {
+			var merged Vec[Box[afterHook]] = move cur
+			for len(s.afterHooks) > 0 {
+				var h Box[afterHook] = s.afterHooks.Remove(0)
+				merged = append(move merged, move h)
+			}
+			s.afterHooks = move merged
+		}
+	})
+}
+
+// wantRetry reports whether the request should be retried. allowDefault
+// controls the built-in status/error conditions; custom conditions always
+// run.
+func (c *const Client) wantRetry(res *const Response, err error, allowDefault bool) bool {
+	retry := false
+	if allowDefault {
+		retry = defaultRetryCondition(res, err)
+	}
+	var cs Vec[Box[retryCondition]]
+	c.state.With(func(s *clientState) { cs = mem.Take(&s.retryConditions) })
+	for i := 0; i < len(cs); i++ {
+		if cs[i](res, err) {
+			retry = true
+		}
+	}
+	restoreRetryConditions(&c.state, move cs)
+	return retry
+}
+
+func restoreRetryConditions(st *const shared.Var[clientState], move cs Vec[Box[retryCondition]]) {
+	var slot ?Vec[Box[retryCondition]] = move cs
+	st.With(func(s *clientState) {
+		if cur := mem.Take(&slot); cur != nil {
+			var merged Vec[Box[retryCondition]] = move cur
+			for len(s.retryConditions) > 0 {
+				var h Box[retryCondition] = s.retryConditions.Remove(0)
+				merged = append(move merged, move h)
+			}
+			s.retryConditions = move merged
+		}
+	})
+}
+
+// defaultRetryCondition retries 429 and 5xx responses (except 501) and
+// transport errors, but never context cancellation or deadline expiry.
+func defaultRetryCondition(res *const Response, err error) bool {
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return false
+		}
+		return true
+	}
+	code := res.StatusCode()
+	return code == 429 || (code >= 500 && code != 501)
+}
+
+// backoffDelay returns capped exponential backoff with jitter derived from
+// the current time, avoiding any shared random-number state. attempt starts
+// at 1 for the first retry.
+func backoffDelay(attempt int, base, max time.Duration) time.Duration {
+	if base <= 0 {
+		base = 100 * time.Millisecond
+	}
+	if max <= 0 {
+		max = 2000 * time.Millisecond
+	}
+	center := base
+	for i := 0; i < attempt; i++ {
+		if center >= max/2 {
+			center = max
+			break
+		}
+		center *= 2
+	}
+	if center > max {
+		center = max
+	}
+	half := center / 2
+	if half <= 0 {
+		half = 1
+	}
+	h := uint64(time.NowUnixNano()) ^ (uint64(attempt) * 0x9e3779b97f4a7c15)
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	jitter := time.Duration(h % uint64(half))
+	wait := center/2 + jitter
+	if wait < base && max >= base {
+		wait = base
+	}
+	if wait > max {
+		wait = max
+	}
+	return wait
+}

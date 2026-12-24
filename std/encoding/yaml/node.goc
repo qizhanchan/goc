@@ -1,0 +1,690 @@
+// Package yaml parses and writes YAML in pure goc.
+//
+// There is no reflection in goc, so there is no Unmarshal into a struct:
+// Parse returns a tree of Nodes, the way gopkg.in/yaml.v3's yaml.Node does,
+// and the caller reads the fields it wants from it with the typed accessors
+// (Str, Int, Bool, StringList, ...), which follow yaml.v3's decoding rules.
+// Marshal writes a tree back out as yaml.v3's yaml.Marshal would write the
+// same yaml.Node. Comments, %TAG directives and UTF-16 input are not supported.
+package yaml
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// Kind is what a Node is.
+type Kind int
+
+const (
+	DocumentNode Kind = 1 << iota
+	SequenceNode
+	MappingNode
+	ScalarNode
+	AliasNode
+)
+
+// Style is how a node was (or is to be) written, as in yaml.v3.
+type Style int
+
+const (
+	TaggedStyle Style = 1 << iota
+	DoubleQuotedStyle
+	SingleQuotedStyle
+	LiteralStyle
+	FoldedStyle
+	FlowStyle
+)
+
+// The short tags of the core schema.
+const (
+	NullTag      = "!!null"
+	BoolTag      = "!!bool"
+	StrTag       = "!!str"
+	IntTag       = "!!int"
+	FloatTag     = "!!float"
+	TimestampTag = "!!timestamp"
+	SeqTag       = "!!seq"
+	MapTag       = "!!map"
+	BinaryTag    = "!!binary"
+	MergeTag     = "!!merge"
+)
+
+// A Node is one node of a YAML document.
+//
+// A DocumentNode holds its root in Content[0] (no Content for an empty
+// stream). A MappingNode holds keys and values alternately in Content, in
+// the order they were written; a SequenceNode its items. An AliasNode's
+// Value is the anchor name and Alias a copy of the node it refers to (goc
+// has no shared pointers in a tree; the copy is taken when the alias is
+// parsed). Line and Column are 1-based and count characters, as yaml.v3's
+// do. Comments are not kept.
+type Node struct {
+	Kind    Kind
+	Style   Style
+	Tag     string // the resolved short tag (!!str, !!int, ...) or an explicit tag
+	Value   string
+	Anchor  string
+	Alias   ?Box[Node]
+	Content Vec[Node]
+	Line    int
+	Column  int
+}
+
+// Clone returns a deep copy of n.
+func (n *const Node) Clone() Node {
+	var out Node
+	out.Kind = n.Kind
+	out.Style = n.Style
+	out.Tag = n.Tag
+	out.Value = n.Value
+	out.Anchor = n.Anchor
+	out.Line = n.Line
+	out.Column = n.Column
+	if n.Alias != nil {
+		out.Alias = Box(n.Alias.Clone())
+	}
+	out.Content = make(Vec[Node], 0, len(n.Content))
+	for i := 0; i < len(n.Content); i++ {
+		out.Content = append(out.Content, n.Content[i].Clone())
+	}
+	return move out
+}
+
+// ShortTag is the node's tag as yaml.v3's Node.ShortTag reports it.
+func (n *const Node) ShortTag() string {
+	if n.Kind == ScalarNode && n.Tag == "" {
+		if n.Style&(DoubleQuotedStyle|SingleQuotedStyle|LiteralStyle|FoldedStyle) != 0 {
+			return StrTag
+		}
+		return Resolve(n.Value).Tag
+	}
+	if n.Tag != "" {
+		return shortTag(n.Tag)
+	}
+	switch n.Kind {
+	case MappingNode:
+		return MapTag
+	case SequenceNode:
+		return SeqTag
+	}
+	return ""
+}
+
+// Target is the node an alias refers to (following chains), or n itself.
+func (n *const Node) Target() *const Node {
+	if n.Kind == AliasNode {
+		if n.Alias != nil {
+			return n.Alias.Target()
+		}
+	}
+	return n
+}
+
+// Root is a document's root node, or n itself when it is not a document;
+// nil for an empty document.
+func (n *const Node) Root() ?*const Node {
+	if n.Kind != DocumentNode {
+		return n
+	}
+	if len(n.Content) == 0 {
+		return nil
+	}
+	return &n.Content[0]
+}
+
+// IsNull reports whether n is a null scalar (empty, ~, null, or !!null).
+func (n *const Node) IsNull() bool {
+	t := n.Target()
+	return t.Kind == ScalarNode && t.ShortTag() == NullTag
+}
+
+// Get returns the value of the first entry of a mapping whose key is a
+// scalar equal to key, or nil.
+func (n *const Node) Get(key string) ?*const Node {
+	t := n.Target()
+	if t.Kind != MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(t.Content); i += 2 {
+		k := t.Content[i].Target()
+		if k.Kind == ScalarNode && k.Value == key {
+			return &t.Content[i+1]
+		}
+	}
+	return nil
+}
+
+// Len is the number of items of a sequence or entries of a mapping.
+func (n *const Node) Len() int {
+	t := n.Target()
+	switch t.Kind {
+	case MappingNode:
+		return len(t.Content) / 2
+	case SequenceNode:
+		return len(t.Content)
+	}
+	return 0
+}
+
+// A TypeError is a node that cannot be read as the type asked for. Its
+// message is yaml.v3's: "line 3: cannot unmarshal !!str `abc` into int".
+type TypeError struct {
+	Line int
+	Msg  string
+}
+
+func (e *const TypeError) Error() string { return e.Msg }
+
+// TypeErrorFor is the error yaml.v3 reports for n decoded into the Go type
+// named goType (for an alias, about the node it names).
+func (n *const Node) TypeErrorFor(goType string) TypeError {
+	t := n.Target()
+	tag := t.ShortTag()
+	value := ""
+	if tag != SeqTag && tag != MapTag {
+		v := t.Value
+		if len(v) > 10 {
+			value = " `" + v[:7] + "...`"
+		} else {
+			value = " `" + v + "`"
+		}
+	}
+	return TypeError{Line: t.Line, Msg: fmt.Sprintf("line %d: cannot unmarshal %s%s into %s", t.Line, tag, value, goType)}
+}
+
+func (n *const Node) typeErr(goType string) error {
+	t := n.Target()
+	if t.Kind == AliasNode {
+		return Box(TypeError{Msg: fmt.Sprintf("anchor '%s' value contains itself", t.Value)})
+	}
+	return Box(n.TypeErrorFor(goType))
+}
+
+// floatToInt64 and floatToUint64 convert as Go does on arm64 (saturating),
+// which yaml.v3's decoder relies on for a float past the integer's range:
+// the conversion itself is implementation-defined in Go.
+func floatToInt64(f float64) int64 {
+	if f >= 0x1p63 {
+		return 1<<63 - 1
+	}
+	if f <= -0x1p63 {
+		return -1 << 63
+	}
+	return int64(f)
+}
+
+func floatToUint64(f float64) uint64 {
+	if f >= 0x1p64 {
+		return 1<<64 - 1
+	}
+	if f <= 0 {
+		return 0
+	}
+	return uint64(f)
+}
+
+// resolved is a scalar node's value under the core schema, as yaml.v3's
+// decoder sees it: quoted and block scalars are strings whatever they
+// hold, and an explicit tag is honoured (an !!int that does not read as
+// one is an error, as it is in yaml.v3).
+func (n *const Node) resolved() (Resolved, error) {
+	t := n.Target()
+	quoted := t.Style&(DoubleQuotedStyle|SingleQuotedStyle|LiteralStyle|FoldedStyle) != 0
+	if shortTag(t.Tag) == StrTag || (t.Tag == "" || t.Tag == "!") && quoted {
+		return Resolved{Tag: StrTag, Kind: RStr}, nil
+	}
+	tag := t.Tag
+	if t.Style&TaggedStyle == 0 {
+		tag = ""
+	}
+	return ResolveTagged(tag, t.Value)
+}
+
+// Str reads a scalar as yaml.v3 decodes it into a string: any scalar but a
+// null gives its text (an int's digits, "true"); nil for a null.
+func (n *const Node) Str() (?string, error) {
+	t := n.Target()
+	if t.Kind != ScalarNode {
+		return nil, n.typeErr("string")
+	}
+	r, err := n.resolved()
+	if err != nil {
+		return nil, err
+	}
+	if r.Kind == RNull {
+		return nil, nil
+	}
+	if r.Tag == BinaryTag {
+		b, err := base64.StdEncoding.DecodeString(t.Value)
+		if err != nil {
+			return nil, Box(TypeError{Msg: "!!binary value contains invalid base64 data"})
+		}
+		return string(b), nil
+	}
+	return t.Value, nil
+}
+
+// Int64 reads a scalar as yaml.v3 decodes it into an int64: an integer, or
+// a float (truncated) or unsigned integer that fits; nil for a null.
+func (n *const Node) Int64() (?int64, error) {
+	return n.intAs("int64")
+}
+
+// Int is Int64 reporting errors as decoding into a Go int.
+func (n *const Node) Int() (?int64, error) {
+	return n.intAs("int")
+}
+
+func (n *const Node) intAs(goType string) (?int64, error) {
+	t := n.Target()
+	if t.Kind != ScalarNode {
+		return nil, n.typeErr(goType)
+	}
+	r, err := n.resolved()
+	if err != nil {
+		return nil, err
+	}
+	switch r.Kind {
+	case RNull:
+		return nil, nil
+	case RInt:
+		return r.Int, nil
+	case RUint:
+		if r.Uint <= 1<<63-1 {
+			return int64(r.Uint), nil
+		}
+	case RFloat:
+		// yaml.v3: resolved <= math.MaxInt64 (which is 2^63 as a float),
+		// so NaN fails and the rest converts.
+		if r.Float <= 0x1p63 {
+			return floatToInt64(r.Float), nil
+		}
+	}
+	return nil, n.typeErr(goType)
+}
+
+// Uint64 reads a scalar as yaml.v3 decodes it into a uint64.
+func (n *const Node) Uint64() (?uint64, error) {
+	t := n.Target()
+	if t.Kind != ScalarNode {
+		return nil, n.typeErr("uint64")
+	}
+	r, err := n.resolved()
+	if err != nil {
+		return nil, err
+	}
+	switch r.Kind {
+	case RNull:
+		return nil, nil
+	case RInt:
+		if r.Int >= 0 {
+			return uint64(r.Int), nil
+		}
+	case RUint:
+		return r.Uint, nil
+	case RFloat:
+		if r.Float <= 0x1p64 {
+			return floatToUint64(r.Float), nil
+		}
+	}
+	return nil, n.typeErr("uint64")
+}
+
+// Float64 reads a scalar as yaml.v3 decodes it into a float64.
+func (n *const Node) Float64() (?float64, error) {
+	t := n.Target()
+	if t.Kind != ScalarNode {
+		return nil, n.typeErr("float64")
+	}
+	r, err := n.resolved()
+	if err != nil {
+		return nil, err
+	}
+	switch r.Kind {
+	case RNull:
+		return nil, nil
+	case RInt:
+		return float64(r.Int), nil
+	case RUint:
+		return float64(r.Uint), nil
+	case RFloat:
+		return r.Float, nil
+	}
+	return nil, n.typeErr("float64")
+}
+
+// Bool reads a scalar as yaml.v3 decodes it into a bool: true/false, and,
+// as YAML 1.1 compatibility for a bool target only, y/yes/on and n/no/off
+// in their three spellings.
+func (n *const Node) Bool() (?bool, error) {
+	t := n.Target()
+	if t.Kind != ScalarNode {
+		return nil, n.typeErr("bool")
+	}
+	r, err := n.resolved()
+	if err != nil {
+		return nil, err
+	}
+	switch r.Kind {
+	case RNull:
+		return nil, nil
+	case RBool:
+		return r.Bool, nil
+	case RStr:
+		switch t.Value {
+		case "y", "Y", "yes", "Yes", "YES", "on", "On", "ON":
+			return true, nil
+		case "n", "N", "no", "No", "NO", "off", "Off", "OFF":
+			return false, nil
+		}
+	}
+	return nil, n.typeErr("bool")
+}
+
+// StringList reads a sequence as yaml.v3 decodes it into a []string: nil
+// for a null, null items skipped, any other item read with Str.
+func (n *const Node) StringList() (?Vec[string], error) {
+	t := n.Target()
+	if t.Kind == ScalarNode && t.IsNull() {
+		return nil, nil
+	}
+	if t.Kind != SequenceNode {
+		return nil, n.typeErr("[]string")
+	}
+	out := make(Vec[string], 0, len(t.Content))
+	var errs Errors
+	for i := 0; i < len(t.Content); i++ {
+		s, err := t.Content[i].Str()
+		if err != nil {
+			if !errs.Add(err) {
+				return nil, err
+			}
+			continue
+		}
+		if v := s; v != nil {
+			out = append(out, v)
+		}
+	}
+	if err := errs.Err(); err != nil {
+		return nil, err
+	}
+	return move out, nil
+}
+
+// A Pair is one entry of a mapping read with StringMap.
+type Pair struct {
+	Key   string
+	Value string
+}
+
+// isMerge reports a merge key (<<).
+func isMerge(k *const Node) bool {
+	return k.Kind == ScalarNode && k.Value == "<<" && (k.Tag == "" || k.Tag == "!" || shortTag(k.Tag) == MergeTag)
+}
+
+// Entries calls f for each entry of a mapping, in order, as yaml.v3
+// decodes a mapping: a duplicate key is an error, and a merge key (<<)
+// adds the entries of the mapping (or sequence of mappings) it names
+// whose keys are not there already -- after the mapping's own entries,
+// the last merge key only, as yaml.v3 does. Keys compare by their text.
+// f's TypeErrors are collected and reported together; another error from
+// f ends the walk.
+func (n *const Node) Entries(f func(k *const Node, v *const Node) error) error {
+	var errs Errors
+	if err := n.entries(f, nil, &errs); err != nil {
+		return err
+	}
+	return errs.Err()
+}
+
+func (n *const Node) entries(f func(k *const Node, v *const Node) error, seen0 ?*map[string]bool, errs *Errors) error {
+	t := n.Target()
+	if t.Kind == AliasNode {
+		return Box(TypeError{Msg: fmt.Sprintf("anchor '%s' value contains itself", t.Value)})
+	}
+	if t.Kind != MappingNode {
+		errs.Add(n.typeErr("map"))
+		return nil
+	}
+	if err := t.CheckDuplicateKeys(); err != nil {
+		errs.Add(err)
+		return nil
+	}
+	merge := -1
+	for i := 0; i+1 < len(t.Content); i += 2 {
+		k := &t.Content[i]
+		if isMerge(k) {
+			merge = i + 1
+			continue
+		}
+		if seen := seen0; seen != nil {
+			key := k.Target().Value
+			if (*seen)[key] {
+				continue
+			}
+			(*seen)[key] = true
+		}
+		if err := f(k, &t.Content[i+1]); err != nil {
+			if !errs.Add(err) {
+				return err
+			}
+		}
+	}
+	if merge < 0 {
+		return nil
+	}
+	var own map[string]bool
+	var set *map[string]bool
+	if seen := seen0; seen != nil {
+		set = seen
+	} else {
+		for i := 0; i+1 < len(t.Content); i += 2 {
+			if !isMerge(&t.Content[i]) {
+				own[t.Content[i].Target().Value] = true
+			}
+		}
+		set = &own
+	}
+	m := &t.Content[merge]
+	mt := m.Target()
+	switch mt.Kind {
+	case MappingNode:
+		return m.entries(f, set, errs)
+	case SequenceNode:
+		for i := 0; i < len(mt.Content); i++ {
+			if mt.Content[i].Target().Kind != MappingNode {
+				return Box(TypeError{Msg: "map merge requires map or sequence of maps as the value"})
+			}
+			if err := mt.Content[i].entries(f, set, errs); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return Box(TypeError{Msg: "map merge requires map or sequence of maps as the value"})
+}
+
+// StringMap reads a mapping as yaml.v3 decodes it into a
+// map[string]string, keeping the entries in order (a later duplicate
+// replaces the earlier value in place): nil for a null; a null value is
+// the empty string; an entry whose key is null is dropped.
+func (n *const Node) StringMap() (?Vec[Pair], error) {
+	t := n.Target()
+	if t.Kind == ScalarNode && t.IsNull() {
+		return nil, nil
+	}
+	if t.Kind != MappingNode && t.Kind != AliasNode {
+		return nil, n.typeErr("map[string]string")
+	}
+	out := Vec[Pair]{}
+	index := map[string]int{}
+	err := n.Entries(func(k *const Node, v *const Node) error {
+		ks, err := k.Str()
+		if err != nil {
+			return err
+		}
+		if ks == nil {
+			return nil
+		}
+		key := ks
+		vs, verr := v.Str()
+		if verr != nil {
+			return verr
+		}
+		value := vs ?? ""
+		if j, ok := index[key]; ok {
+			out[j].Value = value
+			return nil
+		}
+		index[key] = len(out)
+		out = append(out, Pair{Key: key, Value: value})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return move out, nil
+}
+
+// Errors collects the type errors of one decode, as yaml.v3 reports them
+// together; errors of other kinds end a decode at once.
+type Errors struct {
+	msgs Vec[string]
+	line int
+}
+
+// Add records err if it is a TypeError with a line, and reports whether
+// it did.
+func (e *Errors) Add(err error) bool {
+	te := errors.As[TypeError](err)
+	if te == nil || te.Line == 0 {
+		return false
+	}
+	if len(e.msgs) == 0 {
+		e.line = te.Line
+	}
+	e.msgs = append(e.msgs, te.Msg)
+	return true
+}
+
+// Err is the collected errors as one TypeError (its lines joined as
+// yaml.v3 joins them), or nil.
+func (e *const Errors) Err() error {
+	if len(e.msgs) == 0 {
+		return nil
+	}
+	return Box(TypeError{Line: e.line, Msg: strings.Join(e.msgs[:], "\n  ")})
+}
+
+// maxDuplicateErrors bounds the message for a mapping that repeats a key
+// many times: one error per pair is the square of the input.
+const maxDuplicateErrors = 100
+
+// CheckDuplicateKeys reports a mapping key written twice, as yaml.v3 does
+// when it decodes the mapping: "line 3: mapping key "a" already defined at
+// line 1" (keys compare by kind and text). It stops after maxDuplicateErrors.
+func (n *const Node) CheckDuplicateKeys() error {
+	t := n.Target()
+	if t.Kind != MappingNode {
+		return nil
+	}
+	// Compare pairs only for the texts seen twice.
+	seen := map[string]bool{}
+	repeated := map[string]bool{}
+	for i := 0; i < len(t.Content); i += 2 {
+		v := t.Content[i].Value
+		if seen[v] {
+			repeated[v] = true
+		}
+		seen[v] = true
+	}
+	if len(repeated) == 0 {
+		return nil
+	}
+	var errs Errors
+	for i := 0; i < len(t.Content); i += 2 {
+		ki := &t.Content[i]
+		if !repeated[ki.Value] {
+			continue
+		}
+		for j := i + 2; j < len(t.Content); j += 2 {
+			kj := &t.Content[j]
+			if ki.Kind == kj.Kind && ki.Value == kj.Value {
+				if len(errs.msgs) == maxDuplicateErrors {
+					return errs.Err()
+				}
+				errs.Add(Box(TypeError{Line: kj.Line, Msg: fmt.Sprintf("line %d: mapping key %s already defined at line %d", kj.Line, strconv.Quote(kj.Value), ki.Line)}))
+			}
+		}
+	}
+	return errs.Err()
+}
+
+// NewScalar is a scalar node with tag and value; with tag "" the value's
+// own tag is resolved (as for a plain scalar).
+func NewScalar(tag string, value string) Node {
+	t := tag
+	if t == "" {
+		t = Resolve(value).Tag
+	}
+	return Node{Kind: ScalarNode, Tag: t, Value: value}
+}
+
+// NewString is a !!str scalar; Marshal quotes it when its text would read
+// as another type.
+func NewString(s string) Node { return Node{Kind: ScalarNode, Tag: StrTag, Value: s} }
+
+// NewInt is an !!int scalar.
+func NewInt(i int64) Node {
+	return Node{Kind: ScalarNode, Tag: IntTag, Value: strconv.FormatInt(i, 10)}
+}
+
+// NewFloat is f as a plain scalar. As in yaml.v3 a whole number is written
+// without a point, and so reads back as an !!int.
+func NewFloat(f float64) Node { return floatNode(f, 64) }
+
+func floatNode(f float64, bits int) Node {
+	s := strconv.FormatFloat(f, 'g', -1, bits)
+	switch s {
+	case "+Inf":
+		s = ".inf"
+	case "-Inf":
+		s = "-.inf"
+	case "NaN":
+		s = ".nan"
+	}
+	return NewScalar("", s)
+}
+
+// NewBool is a !!bool scalar.
+func NewBool(b bool) Node {
+	v := "false"
+	if b {
+		v = "true"
+	}
+	return Node{Kind: ScalarNode, Tag: BoolTag, Value: v}
+}
+
+// NewNull is a !!null scalar.
+func NewNull() Node { return Node{Kind: ScalarNode, Tag: NullTag, Value: "null"} }
+
+// NewMapping is an empty block mapping.
+func NewMapping() Node { return Node{Kind: MappingNode, Tag: MapTag} }
+
+// NewSequence is an empty block sequence.
+func NewSequence() Node { return Node{Kind: SequenceNode, Tag: SeqTag} }
+
+// Set appends the entry key: v to a mapping.
+func (n *Node) Set(key string, move v Node) {
+	n.Content = append(n.Content, NewString(key))
+	n.Content = append(n.Content, move v)
+}
+
+// Append appends an item to a sequence.
+func (n *Node) Append(move v Node) {
+	n.Content = append(n.Content, move v)
+}

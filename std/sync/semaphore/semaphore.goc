@@ -1,0 +1,248 @@
+// Package semaphore provides a weighted semaphore implementation.
+//
+// Modeled after golang.org/x/sync/semaphore (BSD license), adapted to goc:
+// a Weighted is a copyable, shareable handle created by NewWeighted, and
+// Acquire waits on the semaphore and the context's cancellation without
+// channels (using a shared futex wait word and context.AfterFunc).
+package semaphore
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+)
+
+@runtime("goc_futex_wait")
+unsafe func futexWait(addr unsafe.Ptr[atomic.Int32], expected int32, timeoutNs int64) bool
+
+@runtime("goc_futex_wake")
+unsafe func futexWake(addr unsafe.Ptr[atomic.Int32])
+
+type waiter struct {
+	id int64
+	n  int64
+}
+
+// semState is the shared state of a Weighted, inside its Mutex.
+type semState struct {
+	size    int64
+	cur     int64
+	waiters Vec[waiter] // FIFO queue of blocked Acquire calls
+	granted map[int64]bool
+	nextID  int64
+	seq     atomic.Int32
+	sleepers int
+}
+
+// Weighted provides a way to bound concurrent access to a resource. The
+// callers can request access with a given non-negative weight.
+//
+// Copies share the same semaphore.
+//
+// unsafe @assume: besides the Mutex, a Weighted holds a raw pointer to the
+// wait word inside the Mutex's value. That value does not move and lives as
+// long as any handle, and the word is atomic.
+unsafe @assume(Sendable, Shareable)
+type Weighted struct {
+	m   sync.Mutex[semState]
+	seq unsafe.Ptr[atomic.Int32]
+}
+
+// NewWeighted creates a new weighted semaphore with the given maximum
+// combined weight for concurrent access. NewWeighted panics if n is
+// negative.
+func NewWeighted(n int64) Weighted {
+	if n < 0 {
+		panic("semaphore: size < 0")
+	}
+	st := semState{size: n, granted: map[int64]bool{}}
+	m := sync.NewMutex[semState](move st)
+	var seq unsafe.Ptr[atomic.Int32]
+	m.With(func(s *semState) { seq = unsafe.Of(&s.seq) })
+	return Weighted{m: m, seq: seq}
+}
+
+func (s *const Weighted) wake() {
+	unsafe(futexWake(s.seq))
+}
+
+// signal wakes waiters after the context is done. It does not need the
+// state lock: a waiter reads seq before checking the condition under the
+// lock and sleeps only if seq is unchanged, so the increment cannot be
+// missed.
+func (s *const Weighted) signal() {
+	unsafe(s.seq.Raw()).Add(1)
+	unsafe(futexWake(s.seq))
+}
+
+func (s *const Weighted) changed(st *semState) bool {
+	st.seq.Add(1)
+	wake := st.sleepers > 0
+	st.sleepers = 0
+	return wake
+}
+
+func (st *semState) removeWaiter(id int64) bool {
+	for i := 0; i < len(st.waiters); i++ {
+		if st.waiters[i].id == id {
+			st.waiters.Remove(i)
+			return true
+		}
+	}
+	return false
+}
+
+// notifyWaiters grants waiting Acquire calls in FIFO order while enough
+// tokens are available. It stops at the first waiter that does not fit, so
+// a large request cannot starve behind smaller ones.
+func notifyWaiters(st *semState) {
+	for len(st.waiters) > 0 {
+		w := st.waiters[0]
+		if st.size-st.cur < w.n {
+			break
+		}
+		st.waiters.Remove(0)
+		st.cur += w.n
+		st.granted[w.id] = true
+	}
+}
+
+// Acquire acquires the semaphore with a non-negative weight of n, blocking
+// until resources are available or ctx is done. On success, returns nil. On
+// failure, returns ctx.Err() and leaves the semaphore unchanged.
+@blocking
+func (s *const Weighted) Acquire(ctx context.Context, n int64) error {
+	if n < 0 {
+		panic("semaphore: n < 0")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.TryAcquire(n) {
+		return nil
+	}
+	w := *s
+	stop := context.AfterFunc(ctx, Box(move func() { w.signal() }))
+	defer stop()
+
+	id := int64(0)
+	queued := false
+	for {
+		seq := unsafe(s.seq.Raw()).Load()
+		if err := ctx.Err(); err != nil {
+			if queued {
+				s.cancelWaiter(id, n)
+			}
+			return err
+		}
+		acquired := false
+		s.m.With(func(st *semState) {
+			if queued {
+				if st.granted[id] {
+					delete(st.granted, id)
+					queued = false
+					acquired = true
+					return
+				}
+				st.sleepers++
+				return
+			}
+			if n > st.size {
+				// Do not queue a request that can never be satisfied; wait
+				// only for the context to be done (woken by AfterFunc).
+				st.sleepers++
+				return
+			}
+			if st.size-st.cur >= n && len(st.waiters) == 0 {
+				st.cur += n
+				acquired = true
+				return
+			}
+			if id == 0 {
+				st.nextID++
+				id = st.nextID
+			}
+			st.waiters = append(st.waiters, waiter{id: id, n: n})
+			queued = true
+			st.sleepers++
+		})
+		if acquired {
+			if err := ctx.Err(); err != nil {
+				// Canceled after the tokens were granted: put them back.
+				wake := false
+				s.m.With(func(st *semState) {
+					st.cur -= n
+					notifyWaiters(st)
+					wake = s.changed(st)
+				})
+				if wake {
+					s.wake()
+				}
+				return err
+			}
+			return nil
+		}
+		unsafe(futexWait(s.seq, seq, -1))
+	}
+}
+
+// cancelWaiter removes a blocked waiter and returns any tokens granted to it
+// concurrently, then lets the next waiter proceed.
+func (s *const Weighted) cancelWaiter(id int64, n int64) {
+	wake := false
+	s.m.With(func(st *semState) {
+		if st.granted[id] {
+			delete(st.granted, id)
+			st.cur -= n
+		} else {
+			st.removeWaiter(id)
+		}
+		notifyWaiters(st)
+		wake = s.changed(st)
+	})
+	if wake {
+		s.wake()
+	}
+}
+
+// TryAcquire acquires the semaphore with a non-negative weight of n without
+// blocking. On success, returns true. On failure, returns false and leaves
+// the semaphore unchanged.
+func (s *const Weighted) TryAcquire(n int64) bool {
+	if n < 0 {
+		panic("semaphore: n < 0")
+	}
+	ok := false
+	s.m.With(func(st *semState) {
+		if st.size-st.cur >= n && len(st.waiters) == 0 {
+			st.cur += n
+			ok = true
+		}
+	})
+	return ok
+}
+
+// Release releases the semaphore with a non-negative weight of n.
+func (s *const Weighted) Release(n int64) {
+	if n < 0 {
+		panic("semaphore: n < 0")
+	}
+	bad := false
+	wake := false
+	s.m.With(func(st *semState) {
+		st.cur -= n
+		if st.cur < 0 {
+			st.cur += n
+			bad = true
+			return
+		}
+		notifyWaiters(st)
+		wake = s.changed(st)
+	})
+	if bad {
+		panic("semaphore: released more than held")
+	}
+	if wake {
+		s.wake()
+	}
+}

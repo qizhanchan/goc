@@ -1,0 +1,386 @@
+// Radix route tree.
+//
+// The tree structure and matching rules are modeled after gin-gonic/gin's
+// tree.go (MIT license; see LICENSE and the attribution in this package):
+// compressed static edges, named ":param" segments, trailing "*catchall"
+// wildcards, and static-before-wildcard route priority.
+package router
+
+import (
+	"mem"
+	"strings"
+)
+
+// Param is one named URL parameter extracted from the matched route.
+type Param struct {
+	Key   string
+	Value string
+}
+
+type nodeKind int
+
+const (
+	nodeStatic nodeKind = iota
+	nodeRoot
+	nodeParam
+	nodeCatchAll
+)
+
+// routeNode is one node of a compressed radix tree. Children are stored as
+// indices into the owning routeTree's node arena so that nodes never hold
+// self-referential pointers and survive Vec growth by moving.
+type routeNode struct {
+	path      string
+	indices   string
+	wildChild bool
+	kind      nodeKind
+	children  Vec[int]
+	handlers  ?chainRef
+	fullPath  string
+}
+
+// routeTree is one HTTP method's routing tree. nodes[0] is the root.
+type routeTree struct {
+	method string
+	nodes  Vec[routeNode]
+}
+
+func longestCommonPrefix(a, b string) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+// byteString returns the one-byte string for b.
+func byteString(b byte) string {
+	var arr [1]byte
+	arr[0] = b
+	return string(arr[:])
+}
+
+// addChild appends child to parent and returns its arena index. A wildcard
+// child is always kept at the end of the children list.
+func (t *routeTree) addChild(parent int, move child routeNode) int {
+	cidx := len(t.nodes)
+	t.nodes = append(t.nodes, move child)
+	kids := mem.Take(&t.nodes[parent].children)
+	wild := t.nodes[parent].wildChild
+	if wild && len(kids) > 0 {
+		last := kids[len(kids)-1]
+		kids.Truncate(len(kids) - 1)
+		kids = append(kids, cidx)
+		kids = append(kids, last)
+	} else {
+		kids = append(kids, cidx)
+	}
+	t.nodes[parent].children = move kids
+	return cidx
+}
+
+// findWildcard finds the first ':' or '*' in path, returning the wildcard
+// token, its start index, and whether the segment contains only one wildcard.
+func findWildcard(path string) (string, int, bool) {
+	for start := 0; start < len(path); start++ {
+		c := path[start]
+		if c != ':' && c != '*' {
+			continue
+		}
+		valid := true
+		for end := start + 1; end < len(path); end++ {
+			c2 := path[end]
+			if c2 == '/' {
+				return path[start:end], start, valid
+			}
+			if c2 == ':' || c2 == '*' {
+				valid = false
+			}
+		}
+		return path[start:], start, valid
+	}
+	return "", -1, false
+}
+
+// addRoute inserts path with handlers into the tree, splitting compressed
+// edges as needed. It panics on duplicate or conflicting routes.
+func (t *routeTree) addRoute(path string, fullPath string, chain chainRef) {
+	if len(t.nodes) == 0 {
+		t.nodes = append(t.nodes, routeNode{})
+	}
+	idx := 0
+	if len(t.nodes[idx].path) == 0 && len(t.nodes[idx].children) == 0 {
+		t.insertChild(idx, path, fullPath, chain)
+		t.nodes[idx].kind = nodeRoot
+		return
+	}
+
+walk:
+	for {
+		npath := t.nodes[idx].path
+		i := longestCommonPrefix(path, npath)
+
+		// Split the compressed edge if the new path ends inside it.
+		if i < len(npath) {
+			oldWild := t.nodes[idx].wildChild
+			oldIndices := t.nodes[idx].indices
+			oldChildren := mem.Take(&t.nodes[idx].children)
+			oldHandlers := t.nodes[idx].handlers
+			oldFull := t.nodes[idx].fullPath
+			child := routeNode{
+				path:      npath[i:],
+				indices:   oldIndices,
+				wildChild: oldWild,
+				kind:      nodeStatic,
+				children:  move oldChildren,
+				handlers:  oldHandlers,
+				fullPath:  oldFull,
+			}
+			cidx := len(t.nodes)
+			t.nodes = append(t.nodes, move child)
+
+			t.nodes[idx].children = Vec[int]{cidx}
+			t.nodes[idx].indices = byteString(npath[i])
+			t.nodes[idx].path = path[:i]
+			t.nodes[idx].handlers = nil
+			t.nodes[idx].wildChild = false
+		}
+
+		if i < len(path) {
+			path = path[i:]
+			c := path[0]
+
+			// Continue below a param node's static separator child.
+			if t.nodes[idx].kind == nodeParam && c == '/' && len(t.nodes[idx].children) == 1 {
+				idx = t.nodes[idx].children[0]
+				continue walk
+			}
+
+			// Try an existing static child with the same first byte.
+			ind := t.nodes[idx].indices
+			found := -1
+			for j := 0; j < len(ind); j++ {
+				if ind[j] == c {
+					found = j
+					break
+				}
+			}
+			if found >= 0 {
+				idx = t.nodes[idx].children[found]
+				continue walk
+			}
+
+			if c != ':' && c != '*' && t.nodes[idx].kind != nodeCatchAll {
+				t.nodes[idx].indices = t.nodes[idx].indices + byteString(c)
+				child := routeNode{fullPath: fullPath}
+				cidx := t.addChild(idx, move child)
+				t.insertChild(cidx, path, fullPath, chain)
+				return
+			} else if t.nodes[idx].wildChild {
+				widx := t.nodes[idx].children[len(t.nodes[idx].children)-1]
+				wpath := t.nodes[widx].path
+				if len(path) >= len(wpath) && wpath == path[:len(wpath)] &&
+					t.nodes[widx].kind != nodeCatchAll &&
+					(len(wpath) >= len(path) || path[len(wpath)] == '/') {
+					idx = widx
+					continue walk
+				}
+				pathSeg := path
+				if t.nodes[widx].kind != nodeCatchAll {
+					if slash := strings.IndexByte(pathSeg, '/'); slash >= 0 {
+						pathSeg = pathSeg[:slash]
+					}
+				}
+				panic("'" + pathSeg + "' in new path '" + fullPath +
+					"' conflicts with existing wildcard '" + wpath + "'")
+			}
+
+			t.insertChild(idx, path, fullPath, chain)
+			return
+		}
+
+		// Path exhausted: attach handlers to the current node.
+		if t.nodes[idx].handlers != nil {
+			panic("handlers are already registered for path '" + fullPath + "'")
+		}
+		t.nodes[idx].handlers = chain
+		t.nodes[idx].fullPath = fullPath
+		return
+	}
+}
+
+// insertChild inserts a remaining path that may contain wildcards below idx.
+func (t *routeTree) insertChild(idx int, path string, fullPath string, chain chainRef) {
+	for {
+		wildcard, i, valid := findWildcard(path)
+		if i < 0 {
+			break
+		}
+		if !valid {
+			panic("only one wildcard per path segment is allowed, has: '" +
+				wildcard + "' in path '" + fullPath + "'")
+		}
+		if len(wildcard) < 2 {
+			panic("wildcards must be named with a non-empty name in path '" + fullPath + "'")
+		}
+
+		if wildcard[0] == ':' {
+			if i > 0 {
+				t.nodes[idx].path = path[:i]
+				path = path[i:]
+			}
+			child := routeNode{
+				kind:     nodeParam,
+				path:     wildcard,
+				fullPath: fullPath,
+			}
+			cidx := t.addChild(idx, move child)
+			t.nodes[idx].wildChild = true
+			idx = cidx
+
+			if len(wildcard) < len(path) {
+				path = path[len(wildcard):]
+				child2 := routeNode{fullPath: fullPath}
+				cidx2 := t.addChild(idx, move child2)
+				idx = cidx2
+				continue
+			}
+
+			t.nodes[idx].handlers = chain
+			t.nodes[idx].fullPath = fullPath
+			return
+		}
+
+		// Catch-all wildcard, allowed only at the end of the path.
+		if i+len(wildcard) != len(path) {
+			panic("catch-all routes are only allowed at the end of the path in path '" + fullPath + "'")
+		}
+		npath := t.nodes[idx].path
+		if len(npath) > 0 && npath[len(npath)-1] == '/' {
+			panic("catch-all wildcard '" + path +
+				"' in new path '" + fullPath +
+				"' conflicts with existing path segment in existing prefix '" + npath + "'")
+		}
+		i--
+		if i < 0 || path[i] != '/' {
+			panic("no / before catch-all in path '" + fullPath + "'")
+		}
+		t.nodes[idx].path = path[:i]
+
+		child1 := routeNode{
+			wildChild: true,
+			kind:      nodeCatchAll,
+			fullPath:  fullPath,
+		}
+		cidx1 := t.addChild(idx, move child1)
+		t.nodes[idx].indices = "/"
+		idx = cidx1
+
+		child2 := routeNode{
+			path:     path[i:],
+			kind:     nodeCatchAll,
+			handlers: chain,
+			fullPath: fullPath,
+		}
+		cidx2 := len(t.nodes)
+		t.nodes = append(t.nodes, move child2)
+		t.nodes[idx].children = Vec[int]{cidx2}
+		return
+	}
+
+	t.nodes[idx].path = path
+	t.nodes[idx].handlers = chain
+	t.nodes[idx].fullPath = fullPath
+}
+
+type matchResult struct {
+	found    bool
+	chain    ?chainRef
+	params   Vec[Param]
+	fullPath string
+}
+
+func (t *const routeTree) match(path string) matchResult {
+	if len(t.nodes) == 0 {
+		return matchResult{}
+	}
+	params := Vec[Param]{}
+	idx := t.matchNode(0, path, &params)
+	if idx < 0 {
+		return matchResult{}
+	}
+	n := &t.nodes[idx]
+	return matchResult{
+		found:    true,
+		chain:    n.handlers,
+		params:   move params,
+		fullPath: n.fullPath,
+	}
+}
+
+// matchNode matches path below node idx and returns the index of the node
+// whose handlers serve it, or -1. It appends the parameters bound on the way
+// to params; after a failure the caller drops them.
+func (t *const routeTree) matchNode(idx int, path string, params *Vec[Param]) int {
+	n := &t.nodes[idx]
+	switch n.kind {
+	case nodeParam:
+		end := strings.IndexByte(path, '/')
+		if end < 0 {
+			end = len(path)
+		}
+		if end == 0 {
+			return -1
+		}
+		*params = append(*params, Param{Key: n.path[1:], Value: path[:end]})
+		path = path[end:]
+
+	case nodeCatchAll:
+		// The outer node is empty; the inner one holds "/*name" and takes
+		// the rest of the path with its slash, so /static/*f is not /staticx.
+		if n.path != "" {
+			if n.handlers == nil || path == "" || path[0] != '/' {
+				return -1
+			}
+			*params = append(*params, Param{Key: n.path[2:], Value: path})
+			return idx
+		}
+
+	default:
+		if !strings.HasPrefix(path, n.path) {
+			return -1
+		}
+		path = path[len(n.path):]
+	}
+	if path == "" {
+		if n.handlers == nil {
+			return -1
+		}
+		return idx
+	}
+	return t.matchChildren(idx, path, params)
+}
+
+// matchChildren tries static children first and then the wildcard child, so
+// static routes take priority over :param and *catchall routes.
+func (t *const routeTree) matchChildren(idx int, path string, params *Vec[Param]) int {
+	n := &t.nodes[idx]
+	bound := len(*params)
+	for i := 0; i < len(n.children); i++ {
+		child := n.children[i]
+		childPath := t.nodes[child].path
+		wild := n.wildChild && i == len(n.children)-1
+		if !wild && childPath != "" && path[0] != childPath[0] {
+			continue
+		}
+		if m := t.matchNode(child, path, params); m >= 0 {
+			return m
+		}
+		params.Truncate(bound)
+	}
+	return -1
+}

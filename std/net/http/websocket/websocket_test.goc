@@ -1,0 +1,1118 @@
+package websocket
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"queue"
+	"strings"
+	"sync"
+	"testing"
+	"thread"
+	"time"
+)
+
+// ---- test helpers ----------------------------------------------------------
+
+func sameBytes(a, b []const byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func makePayload(n int, seed byte) Vec[byte] {
+	p := make(Vec[byte], n)
+	for i := 0; i < n; i++ {
+		p[i] = byte((int(seed) + i) & 0xff)
+	}
+	return p
+}
+
+type bufState struct {
+	in     Vec[byte]
+	off    int
+	out    Vec[byte]
+	closed bool
+}
+
+type memRWC struct {
+	st sync.Mutex[bufState]
+}
+
+func newMemRWC() (sync.Mutex[bufState], memRWC) {
+	st := sync.NewMutex[bufState](bufState{})
+	return st, memRWC{st: st}
+}
+
+func (m *memRWC) Read(p []byte) (int, error) {
+	n := 0
+	var err error
+	m.st.With(func(s *bufState) {
+		if s.off >= len(s.in) {
+			err = io.EOF
+			return
+		}
+		n = copy(p, s.in[s.off:])
+		s.off += n
+		if n == 0 {
+			err = io.EOF
+		}
+	})
+	return n, err
+}
+
+func (m *memRWC) Write(p []const byte) (int, error) {
+	closed := false
+	m.st.With(func(s *bufState) {
+		if s.closed {
+			closed = true
+			return
+		}
+		s.out = append(s.out, p...)
+	})
+	if closed {
+		return 0, io.ErrClosedPipe
+	}
+	return len(p), nil
+}
+
+func (m *memRWC) Close() error {
+	m.st.With(func(s *bufState) {
+		s.closed = true
+	})
+	return nil
+}
+
+func putIn(st sync.Mutex[bufState], data []const byte) {
+	st.With(func(s *bufState) {
+		s.in = append(s.in, data...)
+	})
+}
+
+func setIn(st sync.Mutex[bufState], data []const byte) {
+	st.With(func(s *bufState) {
+		s.in = Vec[byte]{}
+		s.off = 0
+		s.in = append(s.in, data...)
+	})
+}
+
+func getOut(st sync.Mutex[bufState]) Vec[byte] {
+	var out Vec[byte]
+	st.With(func(s *bufState) {
+		out = append(out, s.out...)
+		s.out = Vec[byte]{}
+	})
+	return out
+}
+
+func rawFrame(op opcode, fin bool, masked bool, payload []const byte, key [4]byte) Vec[byte] {
+	var h header
+	h.fin = fin
+	h.opcode = op
+	h.payloadLength = int64(len(payload))
+	h.masked = masked
+	h.maskKey = key
+	var hdr [14]byte
+	n := encodeFrameHeader(hdr[:], &h)
+	var out Vec[byte]
+	out = append(out, hdr[:n]...)
+	if masked {
+		for i := 0; i < len(payload); i++ {
+			out = append(out, payload[i]^key[i&3])
+		}
+	} else {
+		out = append(out, payload...)
+	}
+	return out
+}
+
+type decodedFrame struct {
+	h       header
+	payload Vec[byte]
+	next    int
+}
+
+func decodeOne(data []const byte) (decodedFrame, error) {
+	var h header
+	if len(data) < 2 {
+		return decodedFrame{}, errors.New("short frame")
+	}
+	b := data[0]
+	h.fin = b&0x80 != 0
+	h.rsv1 = b&0x40 != 0
+	h.rsv2 = b&0x20 != 0
+	h.rsv3 = b&0x10 != 0
+	h.opcode = opcode(b & 0xf)
+	b = data[1]
+	h.masked = b&0x80 != 0
+	lb := b & 0x7f
+	pos := 2
+	switch {
+	case lb < 126:
+		h.payloadLength = int64(lb)
+	case lb == 126:
+		if len(data) < pos+2 {
+			return decodedFrame{}, errors.New("short frame length")
+		}
+		h.payloadLength = int64(binary.BigEndian.Uint16(data[pos : pos+2]))
+		pos += 2
+	default:
+		if len(data) < pos+8 {
+			return decodedFrame{}, errors.New("short frame length")
+		}
+		u := binary.BigEndian.Uint64(data[pos : pos+8])
+		h.payloadLength = int64(u)
+		pos += 8
+	}
+	if h.masked {
+		if len(data) < pos+4 {
+			return decodedFrame{}, errors.New("short mask key")
+		}
+		copy(h.maskKey[:], data[pos:pos+4])
+		pos += 4
+	}
+	n := int(h.payloadLength)
+	if len(data) < pos+n {
+		return decodedFrame{}, errors.New("short frame payload")
+	}
+	payload := make(Vec[byte], n)
+	copy(payload[:], data[pos:pos+n])
+	if h.masked {
+		maskBytes(payload[:], h.maskKey, 0)
+	}
+	return decodedFrame{h: h, payload: payload, next: pos + n}, nil
+}
+
+// typeNames is a compile-time check that the exported types have the expected
+// shapes (and that *Conn methods are callable on a local Conn).
+func useAPI(c *Conn, opts *AcceptOptions, dopts *DialOptions) {
+	var _ MessageType = MessageText
+	var _ MessageType = MessageBinary
+	var _ StatusCode = StatusNormalClosure
+	var _ StatusCode = StatusTLSHandshake
+	_ = opts
+	_ = dopts
+	_ = c
+}
+
+// ---- frame tests -----------------------------------------------------------
+
+func TestFrameHeaderEncoding(t *testing.T) {
+	lengths := []int64{0, 1, 125, 126, 300, 65535, 65536, 70000}
+	for _, n := range lengths {
+		for _, masked := range []bool{false, true} {
+			h := header{fin: true, opcode: opText, payloadLength: n, masked: masked, maskKey: [4]byte{1, 2, 3, 4}}
+			var buf [14]byte
+			hn := encodeFrameHeader(buf[:], &h)
+			wantH := 0
+			switch {
+			case n < 126:
+				wantH = 2
+				if buf[1]&0x7f != byte(n) {
+					t.Fatalf("len %d: on-byte length = %d", n, buf[1]&0x7f)
+				}
+			case n <= 65535:
+				wantH = 4
+				if buf[1]&0x7f != 126 {
+					t.Fatalf("len %d: 16-bit marker = %d", n, buf[1]&0x7f)
+				}
+				if got := binary.BigEndian.Uint16(buf[2:4]); int64(got) != n {
+					t.Fatalf("len %d: encoded 16-bit length %d", n, got)
+				}
+			default:
+				wantH = 10
+				if buf[1]&0x7f != 127 {
+					t.Fatalf("len %d: 64-bit marker = %d", n, buf[1]&0x7f)
+				}
+				if got := binary.BigEndian.Uint64(buf[2:10]); int64(got) != n {
+					t.Fatalf("len %d: encoded 64-bit length %d", n, got)
+				}
+			}
+			if masked {
+				wantH += 4
+				if buf[1]&0x80 == 0 {
+					t.Fatalf("len %d: mask bit not set", n)
+				}
+				if !sameBytes(buf[wantH-4:wantH], []const byte{1, 2, 3, 4}) {
+					t.Fatalf("len %d: mask key mismatch", n)
+				}
+			} else if buf[1]&0x80 != 0 {
+				t.Fatalf("len %d: mask bit set unexpectedly", n)
+			}
+			if hn != wantH {
+				t.Fatalf("len %d masked=%v: header length %d, want %d", n, masked, hn, wantH)
+			}
+			if buf[0] != 0x81 {
+				t.Fatalf("len %d: first byte %#x, want 0x81", n, buf[0])
+			}
+		}
+	}
+}
+
+func TestMaskBytesRoundTrip(t *testing.T) {
+	key := [4]byte{0x12, 0x34, 0x56, 0x78}
+	for _, n := range []int{0, 1, 2, 3, 4, 5, 17, 4096} {
+		p := makePayload(n, 7)
+		orig := make(Vec[byte], n)
+		copy(orig[:], p[:])
+		maskBytes(p[:], key, 0)
+		if sameBytes(p[:], orig[:]) && n > 0 {
+			t.Fatalf("len %d: masking changed nothing", n)
+		}
+		maskBytes(p[:], key, 0)
+		if !sameBytes(p[:], orig[:]) {
+			t.Fatalf("len %d: double masking did not restore", n)
+		}
+	}
+}
+
+func TestConnWriteReadRoundTrip(t *testing.T) {
+	cases := []struct {
+		name   string
+		typ    MessageType
+		length int
+	}{
+		{"tinyText", MessageText, 5},
+		{"emptyText", MessageText, 0},
+		{"mediumBinary", MessageBinary, 300},
+		{"boundary126", MessageBinary, 126},
+		{"boundary65535", MessageBinary, 65535},
+		{"largeBinary", MessageBinary, 70000},
+	}
+	ctx := context.Background()
+	for _, tc := range cases {
+		for _, clientWrites := range []bool{true, false} {
+			payload := makePayload(tc.length, byte(tc.length))
+			stW, rwcW := newMemRWC()
+			wconn := NewConn(Box(rwcW), clientWrites)
+			if err := wconn.Write(ctx, tc.typ, payload[:]); err != nil {
+				t.Fatalf("%s client=%v: Write: %v", tc.name, clientWrites, err)
+			}
+			out := getOut(stW)
+			if len(out) == 0 {
+				t.Fatalf("%s client=%v: no output", tc.name, clientWrites)
+			}
+			df, err := decodeOne(out[:])
+			if err != nil {
+				t.Fatalf("%s client=%v: decode: %v", tc.name, clientWrites, err)
+			}
+			if !df.h.fin || df.h.opcode != opcode(tc.typ) {
+				t.Fatalf("%s client=%v: header op=%v fin=%v", tc.name, clientWrites, df.h.opcode, df.h.fin)
+			}
+			if df.h.masked != clientWrites {
+				t.Fatalf("%s client=%v: masked=%v", tc.name, clientWrites, df.h.masked)
+			}
+			if !sameBytes(df.payload[:], payload[:]) {
+				t.Fatalf("%s client=%v: decoded payload mismatch (len %d)", tc.name, clientWrites, tc.length)
+			}
+
+			// Feed the frame to the opposite role.
+			stR, rwcR := newMemRWC()
+			rconn := NewConn(Box(rwcR), !clientWrites)
+			rconn.SetReadLimit(-1)
+			putIn(stR, out[:])
+			typ, msg, rerr := rconn.Read(ctx)
+			if rerr != nil {
+				t.Fatalf("%s client=%v: Read: %v", tc.name, clientWrites, rerr)
+			}
+			if typ != tc.typ {
+				t.Fatalf("%s client=%v: type %v, want %v", tc.name, clientWrites, typ, tc.typ)
+			}
+			if !sameBytes(msg[:], payload[:]) {
+				t.Fatalf("%s client=%v: payload mismatch", tc.name, clientWrites)
+			}
+		}
+	}
+}
+
+func TestFragmentedMessagesAndInterleavedControl(t *testing.T) {
+	key := [4]byte{0xaa, 0xbb, 0xcc, 0xdd}
+	st, rwc := newMemRWC()
+	conn := NewConn(Box(rwc), false)
+
+	// Text message split across 3 fragments with interleaved Ping.
+	var data Vec[byte]
+	data = append(data, rawFrame(opText, false, true, []const byte("Hel"), key)...)
+	data = append(data, rawFrame(opPing, true, true, []const byte("ping-payload"), key)...)
+	data = append(data, rawFrame(opContinuation, false, true, []const byte("lo, "), key)...)
+	data = append(data, rawFrame(opContinuation, true, true, []const byte("world"), key)...)
+	putIn(st, data[:])
+
+	typ, msg, err := conn.Read(context.Background())
+	if err != nil {
+		t.Fatalf("Read fragmented text: %v", err)
+	}
+	if typ != MessageText || string(msg[:]) != "Hello, world" {
+		t.Fatalf("got type=%v msg=%q, want text Hello, world", typ, string(msg[:]))
+	}
+	out := getOut(st)
+	pf, err := decodeOne(out[:])
+	if err != nil {
+		t.Fatalf("decode pong: %v", err)
+	}
+	if pf.h.opcode != opPong || !pf.h.fin || pf.h.masked {
+		t.Fatalf("pong header: op=%v fin=%v masked=%v", pf.h.opcode, pf.h.fin, pf.h.masked)
+	}
+	if string(pf.payload[:]) != "ping-payload" {
+		t.Fatalf("pong payload %q", string(pf.payload[:]))
+	}
+
+	// Binary message with interleaved Pong.
+	b1 := Vec[byte]{1, 2, 3}
+	b2 := Vec[byte]{4, 5, 6}
+	var bin Vec[byte]
+	bin = append(bin, rawFrame(opBinary, false, true, b1[:], key)...)
+	bin = append(bin, rawFrame(opPong, true, true, []const byte("x"), key)...)
+	bin = append(bin, rawFrame(opContinuation, true, true, b2[:], key)...)
+	setIn(st, bin[:])
+	typ, msg2, err := conn.Read(context.Background())
+	if err != nil {
+		t.Fatalf("Read fragmented binary: %v", err)
+	}
+	if typ != MessageBinary {
+		t.Fatalf("binary type = %v", typ)
+	}
+	want := []const byte{1, 2, 3, 4, 5, 6}
+	if !sameBytes(msg2[:], want) {
+		t.Fatalf("binary payload = %v", msg2[:])
+	}
+}
+
+func TestUTF8Validation(t *testing.T) {
+	key := [4]byte{1, 2, 3, 4}
+	st, rwc := newMemRWC()
+	conn := NewConn(Box(rwc), false)
+
+	// Valid UTF-8 text succeeds.
+	putIn(st, rawFrame(opText, true, true, []const byte("héllo"), key)...)
+	typ, msg, err := conn.Read(context.Background())
+	if err != nil || typ != MessageText || string(msg[:]) != "héllo" {
+		t.Fatalf("valid UTF-8: typ=%v msg=%q err=%v", typ, string(msg[:]), err)
+	}
+
+	// Invalid UTF-8 in a text message is rejected with 1007 and a close frame.
+	bad := Vec[byte]{0xff, 0xfe, 0xfd}
+	putIn(st, rawFrame(opText, true, true, bad[:], key)...)
+	_, _, err = conn.Read(context.Background())
+	if err == nil {
+		t.Fatal("invalid UTF-8 text accepted")
+	}
+	if CloseStatus(err) != StatusInvalidFramePayloadData {
+		t.Fatalf("CloseStatus = %v, want %v (err %v)", CloseStatus(err), StatusInvalidFramePayloadData, err)
+	}
+	out := getOut(st)
+	pf, derr := decodeOne(out[:])
+	if derr != nil {
+		t.Fatalf("decode close: %v", derr)
+	}
+	if pf.h.opcode != opClose {
+		t.Fatalf("output opcode = %v, want close", pf.h.opcode)
+	}
+	ce, perr := parseClosePayload(pf.payload[:])
+	if perr != nil || ce.Code != StatusInvalidFramePayloadData {
+		t.Fatalf("close payload code=%v err=%v", ce.Code, perr)
+	}
+
+	// Invalid UTF-8 is fine in a binary message.
+	st2, rwc2 := newMemRWC()
+	conn2 := NewConn(Box(rwc2), false)
+	putIn(st2, rawFrame(opBinary, true, true, bad[:], key)...)
+	typ, msg, err = conn2.Read(context.Background())
+	if err != nil || typ != MessageBinary || !sameBytes(msg[:], bad[:]) {
+		t.Fatalf("binary invalid UTF-8: typ=%v err=%v", typ, err)
+	}
+
+	// Invalid UTF-8 in a close reason is a protocol error.
+	st3, rwc3 := newMemRWC()
+	conn3 := NewConn(Box(rwc3), false)
+	closeBad := Vec[byte]{0x03, 0xe8, 0xff}
+	putIn(st3, rawFrame(opClose, true, true, closeBad[:], key)...)
+	_, _, err = conn3.Read(context.Background())
+	if err == nil || CloseStatus(err) != StatusProtocolError {
+		t.Fatalf("invalid close reason: err=%v status=%v", err, CloseStatus(err))
+	}
+}
+
+func TestReadLimit(t *testing.T) {
+	key := [4]byte{9, 8, 7, 6}
+	ctx := context.Background()
+
+	// Default limit is 32768: a 32769-byte message fails with 1009.
+	big := makePayload(32769, 1)
+	st, rwc := newMemRWC()
+	conn := NewConn(Box(rwc), false)
+	putIn(st, rawFrame(opBinary, true, true, big[:], key)...)
+	_, _, err := conn.Read(ctx)
+	if err == nil {
+		t.Fatal("message over default limit accepted")
+	}
+	if !errors.Is(err, ErrMessageTooBig) {
+		t.Fatalf("error %v does not wrap ErrMessageTooBig", err)
+	}
+	if CloseStatus(err) != StatusMessageTooBig {
+		t.Fatalf("CloseStatus = %v, want %v", CloseStatus(err), StatusMessageTooBig)
+	}
+	out := getOut(st)
+	pf, derr := decodeOne(out[:])
+	if derr != nil || pf.h.opcode != opClose {
+		t.Fatalf("expected close frame, got op=%v err=%v", pf.h.opcode, derr)
+	}
+	ce, perr := parseClosePayload(pf.payload[:])
+	if perr != nil || ce.Code != StatusMessageTooBig {
+		t.Fatalf("close payload code=%v err=%v", ce.Code, perr)
+	}
+
+	// Exactly the limit succeeds.
+	exact := makePayload(32768, 2)
+	st2, rwc2 := newMemRWC()
+	conn2 := NewConn(Box(rwc2), false)
+	putIn(st2, rawFrame(opBinary, true, true, exact[:], key)...)
+	_, msg, err := conn2.Read(ctx)
+	if err != nil || len(msg) != 32768 {
+		t.Fatalf("exact-limit message: len=%d err=%v", len(msg), err)
+	}
+
+	// Custom limit with fragmented total exceeding it.
+	st3, rwc3 := newMemRWC()
+	conn3 := NewConn(Box(rwc3), false)
+	conn3.SetReadLimit(5)
+	var frag Vec[byte]
+	frag = append(frag, rawFrame(opBinary, false, true, []const byte("abc"), key)...)
+	frag = append(frag, rawFrame(opContinuation, true, true, []const byte("def"), key)...)
+	putIn(st3, frag[:])
+	_, _, err = conn3.Read(ctx)
+	if err == nil || !errors.Is(err, ErrMessageTooBig) || CloseStatus(err) != StatusMessageTooBig {
+		t.Fatalf("fragmented limit: err=%v status=%v", err, CloseStatus(err))
+	}
+
+	// Disabling the limit (-1) accepts large messages.
+	st4, rwc4 := newMemRWC()
+	conn4 := NewConn(Box(rwc4), false)
+	conn4.SetReadLimit(-1)
+	large := makePayload(70000, 3)
+	putIn(st4, rawFrame(opBinary, true, true, large[:], key)...)
+	_, msg2, err := conn4.Read(ctx)
+	if err != nil || !sameBytes(msg2[:], large[:]) {
+		t.Fatalf("limit disabled: len=%d err=%v", len(msg2), err)
+	}
+}
+
+func TestProtocolErrors(t *testing.T) {
+	key := [4]byte{0x11, 0x22, 0x33, 0x44}
+	ctx := context.Background()
+
+	checkProtocolClose := func(data []const byte, isClientConn bool, label string) {
+		st, rwc := newMemRWC()
+		conn := NewConn(Box(rwc), isClientConn)
+		putIn(st, data)
+		_, _, err := conn.Read(ctx)
+		if err == nil {
+			t.Fatalf("%s: accepted", label)
+		}
+		if CloseStatus(err) != StatusProtocolError {
+			t.Fatalf("%s: CloseStatus=%v err=%v", label, CloseStatus(err), err)
+		}
+		out := getOut(st)
+		pf, derr := decodeOne(out[:])
+		if derr != nil || pf.h.opcode != opClose {
+			t.Fatalf("%s: no close frame (err %v)", label, derr)
+		}
+		ce, perr := parseClosePayload(pf.payload[:])
+		if perr != nil || ce.Code != StatusProtocolError {
+			t.Fatalf("%s: close code=%v err=%v", label, ce.Code, perr)
+		}
+	}
+
+	// Unmasked frame from client.
+	checkProtocolClose(rawFrame(opText, true, false, []const byte("x"), key)[:], false, "unmasked client frame")
+	// Masked frame from server.
+	checkProtocolClose(rawFrame(opText, true, true, []const byte("x"), key)[:], true, "masked server frame")
+	// RSV bit set.
+	rsv := rawFrame(opText, true, true, []const byte("x"), key)
+	rsv[0] |= 0x40
+	checkProtocolClose(rsv[:], false, "rsv set")
+	// Fragmented control frame.
+	checkProtocolClose(rawFrame(opPing, false, true, []const byte("x"), key)[:], false, "fragmented ping")
+	// Continuation without a started message.
+	checkProtocolClose(rawFrame(opContinuation, true, true, []const byte("x"), key)[:], false, "stray continuation")
+	// Unknown opcode.
+	checkProtocolClose(rawFrame(opcode(3), true, true, []const byte("x"), key)[:], false, "unknown opcode")
+	// Non-minimal 16-bit payload length.
+	nonmin := Vec[byte]{0x81, 0x80 | 126, 0, 5, 1, 2, 3, 4, 'a', 'b', 'c', 'd', 'e'}
+	checkProtocolClose(nonmin[:], false, "non-minimal length")
+	// Control frame payload > 125.
+	var h header
+	h.fin = true
+	h.opcode = opPing
+	h.payloadLength = 126
+	h.masked = true
+	h.maskKey = key
+	var hdr [14]byte
+	hn := encodeFrameHeader(hdr[:], &h)
+	var bigPing Vec[byte]
+	bigPing = append(bigPing, hdr[:hn]...)
+	bigPing = append(bigPing, make(Vec[byte], 126)...)
+	checkProtocolClose(bigPing[:], false, "oversized control")
+}
+
+func TestPingPongAndWriteReadThreads(t *testing.T) {
+	fullCtx, fullCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer fullCancel()
+
+	c1, c2 := net.Pipe()
+	client := NewConn(Box(move c1), true)
+	server := NewConn(Box(move c2), false)
+	defer client.CloseNow()
+	defer server.CloseNow()
+
+	type readResult struct {
+		typ  MessageType
+		data Vec[byte]
+		err  error
+	}
+	srvRes := queue.New[readResult](1)
+	cliRes := queue.New[readResult](1)
+	srvErr := sync.NewMutex[error](nil)
+	cliErr := sync.NewMutex[error](nil)
+
+	srvConn := server
+	srvResCap := srvRes
+	srvErrCap := srvErr
+	hSrv := thread.Spawn(Box(move func() {
+		typ, data, err := srvConn.Read(fullCtx)
+		srvResCap.Send(readResult{typ: typ, data: move data, err: err})
+		if err != nil {
+			return
+		}
+		werr := srvConn.Write(fullCtx, MessageText, []const byte("reply"))
+		srvErrCap.With(func(p *error) { *p = werr })
+	}))
+
+	cliConn := client
+	cliResCap := cliRes
+	cliErrCap := cliErr
+	hCli := thread.Spawn(Box(move func() {
+		typ, data, err := cliConn.Read(fullCtx)
+		cliResCap.Send(readResult{typ: typ, data: move data, err: err})
+		if err != nil {
+			cliErrCap.With(func(p *error) { *p = err })
+		}
+	}))
+
+	if err := client.Ping(fullCtx); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if err := client.Write(fullCtx, MessageText, []const byte("hi")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	hSrv.Join()
+	hCli.Join()
+
+	sres := srvRes.Recv() ?? readResult{}
+	cres := cliRes.Recv() ?? readResult{}
+	if sres.err != nil || sres.typ != MessageText || string(sres.data[:]) != "hi" {
+		t.Fatalf("server read: typ=%v msg=%q err=%v", sres.typ, string(sres.data[:]), sres.err)
+	}
+	if cres.err != nil || cres.typ != MessageText || string(cres.data[:]) != "reply" {
+		t.Fatalf("client read: typ=%v msg=%q err=%v", cres.typ, string(cres.data[:]), cres.err)
+	}
+	if e := srvErr.Get(); e != nil {
+		t.Fatalf("server write: %v", e)
+	}
+	if e := cliErr.Get(); e != nil {
+		t.Fatalf("client read err: %v", e)
+	}
+}
+
+func TestPingContextCancel(t *testing.T) {
+	st, rwc := newMemRWC()
+	conn := NewConn(Box(rwc), true)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	err := conn.Ping(ctx)
+	if err == nil {
+		t.Fatal("Ping succeeded with no peer")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Ping err = %v, want context deadline exceeded", err)
+	}
+	_ = st
+}
+
+func TestCloseHandshake(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c1, c2 := net.Pipe()
+	client := NewConn(Box(move c1), true)
+	server := NewConn(Box(move c2), false)
+
+	srvErr := sync.NewMutex[error](nil)
+	srvConn := server
+	srvErrCap := srvErr
+	h := thread.Spawn(Box(move func() {
+		_, _, err := srvConn.Read(ctx)
+		srvErrCap.With(func(p *error) { *p = err })
+	}))
+
+	if err := client.Close(StatusNormalClosure, "bye"); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	h.Join()
+	gotErr := srvErr.Get()
+	if CloseStatus(gotErr) != StatusNormalClosure {
+		t.Fatalf("server Read err = %v, CloseStatus = %v", gotErr, CloseStatus(gotErr))
+	}
+	ce := errors.As[CloseError](gotErr)
+	if ce == nil || ce.Reason != "bye" {
+		t.Fatalf("server CloseError = %v", ce)
+	}
+	// Close is idempotent.
+	if err := client.Close(StatusNormalClosure, "bye"); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	// After close, writes fail with net.ErrClosed.
+	if err := client.Write(ctx, MessageText, []const byte("x")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Write after close = %v, want net.ErrClosed", err)
+	}
+}
+
+func TestCloseNow(t *testing.T) {
+	st, rwc := newMemRWC()
+	conn := NewConn(Box(rwc), true)
+	if err := conn.CloseNow(); err != nil {
+		t.Fatalf("CloseNow: %v", err)
+	}
+	if err := conn.Write(context.Background(), MessageText, []const byte("x")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Write after CloseNow = %v, want net.ErrClosed", err)
+	}
+	if out := getOut(st); len(out) != 0 {
+		t.Fatalf("CloseNow wrote %d bytes", len(out))
+	}
+	// Idempotent CloseNow.
+	if err := conn.CloseNow(); err != nil {
+		t.Fatalf("second CloseNow: %v", err)
+	}
+}
+
+func TestCloseStatus(t *testing.T) {
+	if got := CloseStatus(nil); got != -1 {
+		t.Fatalf("CloseStatus(nil) = %v", got)
+	}
+	if got := CloseStatus(errors.New("plain")); got != -1 {
+		t.Fatalf("CloseStatus(plain) = %v", got)
+	}
+	e := CloseError{Code: StatusPolicyViolation, Reason: "nope"}
+	wrapped := fmt.Errorf("wrapped: %w", Box(e))
+	if got := CloseStatus(wrapped); got != StatusPolicyViolation {
+		t.Fatalf("CloseStatus(wrapped) = %v", got)
+	}
+	if !strings.Contains(e.Error(), "1008") || !strings.Contains(e.Error(), "nope") {
+		t.Fatalf("CloseError.Error() = %q", e.Error())
+	}
+}
+
+// ---- handshake tests -------------------------------------------------------
+
+func readRequestFromString(raw string) (http.Request, error) {
+	sr := strings.NewReader(raw)
+	br := bufio.NewReader(&sr)
+	return http.ReadRequest(&br)
+}
+
+func validRequest() http.Request {
+	raw := "GET /chat HTTP/1.1\r\n" +
+		"Host: example.com\r\n" +
+		"Connection: keep-alive, Upgrade\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Sec-WebSocket-Version: 13\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"\r\n"
+	req, err := readRequestFromString(raw)
+	if err != nil {
+		panic(err)
+	}
+	return req
+}
+
+func TestAcceptRFCExampleAndRejections(t *testing.T) {
+	// RFC 6455 example accept value.
+	if got := secWebSocketAccept("dGhlIHNhbXBsZSBub25jZQ=="); got != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
+		t.Fatalf("secWebSocketAccept = %q", got)
+	}
+
+	// AcceptConn over an in-memory transport writes a valid 101 response.
+	st, rwc := newMemRWC()
+	req := validRequest()
+	opts := AcceptOptions{Subprotocols: Vec[string]{"chat"}}
+	req.Header.Set("Sec-WebSocket-Protocol", "foo, chat")
+	conn, err := AcceptConn(Box(rwc), &req, &opts)
+	if err != nil {
+		t.Fatalf("AcceptConn: %v", err)
+	}
+	if conn.Subprotocol() != "chat" {
+		t.Fatalf("subprotocol = %q", conn.Subprotocol())
+	}
+	out := getOut(st)
+	sr := stringsReader{data: move out}
+	br := bufio.NewReader(&sr)
+	resp, err := http.ReadResponse(&br, nil)
+	if err != nil {
+		t.Fatalf("ReadResponse: %v", err)
+	}
+	if resp.StatusCode != 101 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if resp.Header.Get("Sec-WebSocket-Accept") != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
+		t.Fatalf("accept header = %q", resp.Header.Get("Sec-WebSocket-Accept"))
+	}
+	if resp.Header.Get("Sec-WebSocket-Protocol") != "chat" {
+		t.Fatalf("protocol header = %q", resp.Header.Get("Sec-WebSocket-Protocol"))
+	}
+
+	// Missing Upgrade header is rejected with 400/426.
+	badReq := validRequest()
+	badReq.Header.Del("Upgrade")
+	st2, rwc2 := newMemRWC()
+	_, err = AcceptConn(Box(rwc2), &badReq, nil)
+	if err == nil {
+		t.Fatal("request without Upgrade accepted")
+	}
+	if out2 := getOut(st2); len(out2) == 0 || !strings.Contains(string(out2[:]), "426") {
+		t.Fatalf("expected 426 response, got %q", string(out2[:]))
+	}
+
+	// Bad Sec-WebSocket-Key.
+	badKey := validRequest()
+	badKey.Header.Set("Sec-WebSocket-Key", "not-base64!")
+	_, err = AcceptConn(Box(memRWC{st: sync.NewMutex[bufState](bufState{})}), &badKey, nil)
+	if err == nil {
+		t.Fatal("invalid key accepted")
+	}
+
+	// Cross-origin request rejected by default.
+	originReq := validRequest()
+	originReq.Header.Set("Origin", "http://evil.example")
+	st3, rwc3 := newMemRWC()
+	_, err = AcceptConn(Box(rwc3), &originReq, nil)
+	if err == nil || !strings.Contains(err.Error(), "not authorized") {
+		t.Fatalf("cross origin err = %v", err)
+	}
+	if out3 := getOut(st3); len(out3) == 0 || !strings.Contains(string(out3[:]), "403") {
+		t.Fatalf("expected 403 response, got %q", string(out3[:]))
+	}
+
+	// Same host origin is allowed.
+	sameReq := validRequest()
+	sameReq.Header.Set("Origin", "http://example.com")
+	_, err = AcceptConn(Box(memRWC{st: sync.NewMutex[bufState](bufState{})}), &sameReq, nil)
+	if err != nil {
+		t.Fatalf("same-host origin rejected: %v", err)
+	}
+
+	// Pattern-allowed origin.
+	patReq := validRequest()
+	patReq.Header.Set("Origin", "http://app.example.org")
+	patOpts := AcceptOptions{OriginPatterns: Vec[string]{"*.example.org"}}
+	_, err = AcceptConn(Box(memRWC{st: sync.NewMutex[bufState](bufState{})}), &patReq, &patOpts)
+	if err != nil {
+		t.Fatalf("pattern origin rejected: %v", err)
+	}
+
+	// InsecureSkipVerify allows any origin.
+	insReq := validRequest()
+	insReq.Header.Set("Origin", "http://evil.example")
+	insOpts := AcceptOptions{InsecureSkipVerify: true}
+	_, err = AcceptConn(Box(memRWC{st: sync.NewMutex[bufState](bufState{})}), &insReq, &insOpts)
+	if err != nil {
+		t.Fatalf("InsecureSkipVerify rejected: %v", err)
+	}
+}
+
+type stringsReader struct {
+	data Vec[byte]
+	off  int
+}
+
+func (r *stringsReader) Read(p []byte) (int, error) {
+	if r.off >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.off:])
+	r.off += n
+	return n, nil
+}
+
+type testRW struct {
+	h    http.Header
+	code int
+	body Vec[byte]
+}
+
+func (w *testRW) Header() *http.Header { return &w.h }
+func (w *testRW) Write(p []const byte) (int, error) {
+	w.body = append(w.body, p...)
+	return len(p), nil
+}
+func (w *testRW) WriteHeader(code int) { w.code = code }
+
+func TestAcceptHijackUnsupported(t *testing.T) {
+	req := validRequest()
+	rw := testRW{h: http.Header{}, code: 200}
+	_, err := Accept(&rw, &req, nil)
+	if err == nil {
+		t.Fatal("Accept succeeded without Hijacker support")
+	}
+	if !errors.Is(err, ErrHijackUnsupported) {
+		t.Fatalf("Accept err = %v, want ErrHijackUnsupported", err)
+	}
+	if rw.code != http.StatusNotImplemented {
+		t.Fatalf("response code = %d, want 501", rw.code)
+	}
+}
+
+// unsafe @assume(Sendable, Shareable): only touched under the mutex below.
+unsafe @assume(Sendable, Shareable)
+type lockedListener struct {
+	ln net.Listener
+}
+
+func acceptLocked(locked sync.Mutex[lockedListener]) (net.Conn, error) {
+	var nc ?net.Conn = nil
+	var aerr error
+	locked.With(func(l *lockedListener) {
+		c, e := l.ln.Accept()
+		if e != nil {
+			aerr = e
+		} else {
+			nc = move c
+		}
+	})
+	if aerr != nil {
+		return _, aerr
+	}
+	if nc == nil {
+		return _, errors.New("accept returned nil connection")
+	}
+	c := move nc
+	return move c, nil
+}
+
+func spawnServer(move ln net.Listener, move opts AcceptOptions, info sync.Mutex[serverInfo], echo bool) thread.Handle {
+	locked := sync.NewMutex[lockedListener](lockedListener{ln: move ln})
+	infoCap := info
+	return thread.Spawn(Box(move func() {
+		nc, aerr := acceptLocked(locked)
+		if aerr != nil {
+			infoCap.With(func(s *serverInfo) { s.err = aerr })
+			return
+		}
+		var box Box[net.Conn] = Box(move nc)
+		var req http.Request
+		var rerr error
+		{
+			br := bufio.NewReader(&box)
+			req, rerr = http.ReadRequest(&br)
+		}
+		if rerr != nil {
+			infoCap.With(func(s *serverInfo) { s.err = rerr })
+			box.Close()
+			return
+		}
+		infoCap.With(func(s *serverInfo) {
+			s.key = req.Header.Get("Sec-WebSocket-Key")
+			s.origin = req.Header.Get("Origin")
+			s.host = req.Host
+		})
+		ws, werr := AcceptConn(move box, &req, &opts)
+		if werr != nil {
+			infoCap.With(func(s *serverInfo) {
+				s.acceptErr = werr
+				s.err = werr
+			})
+			return
+		}
+		ws.SetReadLimit(-1)
+		infoCap.With(func(s *serverInfo) {
+			s.accepted = true
+			s.subprotocol = ws.Subprotocol()
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for {
+			typ, data, rerr2 := ws.Read(ctx)
+			if rerr2 != nil {
+				infoCap.With(func(s *serverInfo) { s.closeErr = rerr2 })
+				break
+			}
+			if echo {
+				if e := ws.Write(ctx, typ, data[:]); e != nil {
+					infoCap.With(func(s *serverInfo) { s.err = e })
+					break
+				}
+			}
+		}
+	}))
+}
+
+type serverInfo struct {
+	key         string
+	origin      string
+	host        string
+	accepted    bool
+	subprotocol string
+	acceptErr   error
+	closeErr    error
+	err         error
+}
+
+func TestHandshakeLoopbackDialAccept(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	addr := ln.Addr()
+
+	info := sync.NewMutex[serverInfo](serverInfo{})
+	sopts := AcceptOptions{Subprotocols: Vec[string]{"chat", "superchat"}}
+	h := spawnServer(move ln, move sopts, info, true)
+
+	hdr := http.Header{}
+	hdr.Set("Origin", "http://"+addr)
+	hdr.Set("X-Custom", "yes")
+	dopts := DialOptions{Subprotocols: Vec[string]{"foo", "chat"}, HTTPHeader: move hdr}
+	client, resp, derr := Dial(ctx, "ws://"+addr+"/chat?room=1", &dopts)
+	if derr != nil {
+		t.Fatalf("Dial: %v", derr)
+	}
+	if resp.StatusCode != 101 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if client.Subprotocol() != "chat" {
+		t.Fatalf("client subprotocol = %q", client.Subprotocol())
+	}
+	si := info.Get()
+	if resp.Header.Get("Sec-WebSocket-Accept") != secWebSocketAccept(si.key) {
+		t.Fatalf("bad accept header %q for key %q", resp.Header.Get("Sec-WebSocket-Accept"), si.key)
+	}
+	if si.origin != "http://"+addr {
+		t.Fatalf("server saw origin %q", si.origin)
+	}
+
+	// Echo text.
+	if err := client.Write(ctx, MessageText, []const byte("hello")); err != nil {
+		t.Fatalf("Write text: %v", err)
+	}
+	typ, msg, rerr := client.Read(ctx)
+	if rerr != nil || typ != MessageText || string(msg[:]) != "hello" {
+		t.Fatalf("Read text: typ=%v msg=%q err=%v", typ, string(msg[:]), rerr)
+	}
+	// Echo binary.
+	bin := Vec[byte]{0, 1, 2, 250, 251}
+	if err := client.Write(ctx, MessageBinary, bin[:]); err != nil {
+		t.Fatalf("Write binary: %v", err)
+	}
+	typ, msg, rerr = client.Read(ctx)
+	if rerr != nil || typ != MessageBinary || !sameBytes(msg[:], bin[:]) {
+		t.Fatalf("Read binary: typ=%v err=%v", typ, rerr)
+	}
+	// Close handshake.
+	if err := client.Close(StatusNormalClosure, "done"); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	h.Join()
+	si = info.Get()
+	if !si.accepted {
+		t.Fatalf("server did not accept: %v", si.err)
+	}
+	if si.subprotocol != "chat" {
+		t.Fatalf("server subprotocol = %q", si.subprotocol)
+	}
+	if CloseStatus(si.closeErr) != StatusNormalClosure {
+		t.Fatalf("server close err = %v (status %v)", si.closeErr, CloseStatus(si.closeErr))
+	}
+}
+
+func TestOriginRejectionLoopback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	addr := ln.Addr()
+	info := sync.NewMutex[serverInfo](serverInfo{})
+	h := spawnServer(move ln, AcceptOptions{}, info, false)
+
+	hdr := http.Header{}
+	hdr.Set("Origin", "http://evil.example")
+	dopts := DialOptions{HTTPHeader: move hdr}
+	_, resp, derr := Dial(ctx, "ws://"+addr+"/", &dopts)
+	if derr == nil {
+		t.Fatal("cross-origin Dial succeeded")
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("resp status = %d, want 403", resp.StatusCode)
+	}
+	h.Join()
+	si := info.Get()
+	if si.accepted || si.acceptErr == nil {
+		t.Fatalf("server unexpectedly accepted: %+v", si)
+	}
+	if !strings.Contains(si.acceptErr.Error(), "not authorized") {
+		t.Fatalf("server error = %v", si.acceptErr)
+	}
+}
+
+func TestHandshakeClientMaskingAndLargeMessageLoopback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	addr := ln.Addr()
+	info := sync.NewMutex[serverInfo](serverInfo{})
+	h := spawnServer(move ln, AcceptOptions{InsecureSkipVerify: true}, info, true)
+	client, _, derr := Dial(ctx, "ws://"+addr+"/large", nil)
+	if derr != nil {
+		t.Fatalf("Dial: %v", derr)
+	}
+	client.SetReadLimit(-1)
+	payload := makePayload(70000, 42)
+	if err := client.Write(ctx, MessageBinary, payload[:]); err != nil {
+		t.Fatalf("Write large: %v", err)
+	}
+	typ, msg, rerr := client.Read(ctx)
+	if rerr != nil || typ != MessageBinary || !sameBytes(msg[:], payload[:]) {
+		t.Fatalf("Read large: typ=%v len=%d err=%v", typ, len(msg), rerr)
+	}
+	if err := client.Close(StatusNormalClosure, ""); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	h.Join()
+	if si := info.Get(); !si.accepted {
+		t.Fatalf("server accept failed: %v", si.err)
+	}
+	// Dial with a non-ws scheme fails.
+	_, _, e := Dial(ctx, "ftp://"+addr+"/", nil)
+	if e == nil {
+		t.Fatal("Dial accepted ftp scheme")
+	}
+}

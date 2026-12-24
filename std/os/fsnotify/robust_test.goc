@@ -1,0 +1,252 @@
+package fsnotify_test
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"os/fsnotify"
+	"queue"
+	"strconv"
+	"testing"
+	"thread"
+	"time"
+)
+
+// within fails the test, instead of hanging it, when f takes over 5 seconds.
+func within(t *testing.T, what string, move f func() & Owned & Sendable) bool {
+	t.Helper()
+	done := queue.New[bool](1)
+	d := done
+	g := move f
+	thread.Go(Box(move func() {
+		g()
+		d.Send(true)
+	}))
+	_, ok := done.RecvTimeout(5 * time.Second)
+	if !ok {
+		t.Errorf("%s hangs", what)
+	}
+	return ok
+}
+
+// quiet fails the test if an event on name with op comes within d.
+func quiet(t *testing.T, w fsnotify.Watcher, name string, op fsnotify.Op, d time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return
+		}
+		ev, err := w.NextEventTimeout(left)
+		if err != nil || ev == nil {
+			return
+		}
+		if ev.Name == name && ev.Has(op) {
+			t.Errorf("unexpected %s", ev.String())
+			return
+		}
+	}
+}
+
+func write(t *testing.T, path string) {
+	t.Helper()
+	if err := os.WriteFile(path, "x", 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mkfifo(path string) error {
+	cmd := exec.Command("mkfifo", path)
+	return cmd.Run()
+}
+
+// Opening a pipe to watch it waited for a writer, with the watcher locked.
+func TestNamedPipeInDir(t *testing.T) {
+	if skipWasm(t) {
+		return
+	}
+	dir := t.TempDir()
+	if err := mkfifo(dir + "/before"); err != nil {
+		t.Skipf("mkfifo: %v", err)
+		return
+	}
+	if err := os.Symlink("before", dir+"/link"); err != nil {
+		t.Fatal(err)
+	}
+	w := newTestWatcher(t)
+	if !within(t, "Add", move func() { _ = w.Add(dir) }) {
+		return
+	}
+	if !within(t, "Add of a pipe", move func() { _ = w.Add(dir + "/before") }) {
+		return
+	}
+	if err := mkfifo(dir + "/later"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, w, dir+"/later", fsnotify.Create)
+	write(t, dir+"/file")
+	waitEvent(t, w, dir+"/file", fsnotify.Create)
+	// A pipe has no watch, so its going has to be noticed for the next Create.
+	if err := os.Remove(dir + "/later"); err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir+"/file2")
+	waitEvent(t, w, dir+"/file2", fsnotify.Create)
+	write(t, dir+"/later")
+	waitEvent(t, w, dir+"/later", fsnotify.Create)
+	within(t, "Close", move func() { _ = w.Close() })
+}
+
+// Editors save by renaming a new file over the old one. The new one must be
+// announced and watched.
+func TestAtomicReplaceInDir(t *testing.T) {
+	if skipWasm(t) {
+		return
+	}
+	dir := t.TempDir()
+	path := dir + "/f"
+	write(t, path)
+	w := newTestWatcher(t)
+	defer w.Close()
+	if err := w.Add(dir); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 50 && !t.Failed(); i++ {
+		tmp := dir + "/tmp" + strconv.Itoa(i)
+		write(t, tmp)
+		if err := os.Rename(tmp, path); err != nil {
+			t.Fatal(err)
+		}
+		waitEvent(t, w, path, fsnotify.Create)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString("more")
+		f.Close()
+		waitEvent(t, w, path, fsnotify.Write)
+	}
+}
+
+// Removing a file's own watch leaves the one its directory needs.
+func TestRemoveEntryOfWatchedDir(t *testing.T) {
+	if skipWasm(t) {
+		return
+	}
+	dir := t.TempDir()
+	path := dir + "/f"
+	write(t, path)
+	if err := os.Mkdir(dir+"/sub", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir+"/sub/g")
+	w := newTestWatcher(t)
+	defer w.Close()
+	if err := w.Add(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Remove(path); !errors.Is(err, fsnotify.ErrNonExistentWatch) {
+		t.Errorf("Remove of a path that was not added = %v", err)
+	}
+	for _, p := range []string{path, dir + "/sub"} {
+		if err := w.Add(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, dir+"/new")
+	waitEvent(t, w, dir+"/new", fsnotify.Create)
+	write(t, dir+"/sub/g")
+	quiet(t, w, path, fsnotify.Create, 100*time.Millisecond)
+	write(t, path)
+	waitEvent(t, w, path, fsnotify.Write)
+}
+
+// Closing the wake pipe does not end a read of it while a child has it open.
+func TestCloseWithChildRunning(t *testing.T) {
+	if skipWasm(t) {
+		return
+	}
+	w := newTestWatcher(t)
+	cmd := exec.Command("sleep", "20")
+	if err := cmd.Start(); err != nil {
+		t.Skipf("sleep: %v", err)
+		return
+	}
+	within(t, "Close", move func() { _ = w.Close() })
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+}
+
+func countFDs() int {
+	ents, err := os.ReadDir("/dev/fd")
+	if err != nil {
+		return -1
+	}
+	return len(ents)
+}
+
+func TestNoDescriptorLeak(t *testing.T) {
+	if skipWasm(t) {
+		return
+	}
+	dir := t.TempDir()
+	for i := 0; i < 10; i++ {
+		write(t, dir+"/f"+strconv.Itoa(i))
+	}
+	before := countFDs()
+	for i := 0; i < 20; i++ {
+		w := newTestWatcher(t)
+		if err := w.Add(dir); err != nil {
+			t.Fatal(err)
+		}
+		if i%2 == 0 {
+			_ = w.Close()
+		}
+	}
+	if after := countFDs(); after != before {
+		t.Errorf("%d descriptors before, %d after", before, after)
+	}
+}
+
+// Add, Remove, Close and file changes from several threads.
+func TestConcurrentUse(t *testing.T) {
+	if skipWasm(t) {
+		return
+	}
+	dir := t.TempDir()
+	w := newTestWatcher(t)
+	hs := Vec[thread.Handle]{}
+	for g := 0; g < 4; g++ {
+		ww, d, id := w, dir, g
+		hs = append(hs, thread.Spawn(Box(move func() {
+			p := d + "/f" + strconv.Itoa(id)
+			for i := 0; i < 200; i++ {
+				_ = os.WriteFile(p, "x", 0o644)
+				_ = ww.Add(d)
+				_ = ww.Add(p)
+				_ = os.Remove(p)
+				_ = ww.Remove(p)
+				if i%10 == 0 {
+					_ = ww.Remove(d)
+				}
+				for {
+					ev, err := ww.NextEventTimeout(0)
+					if err != nil || ev == nil {
+						break
+					}
+				}
+			}
+			if id == 0 {
+				_ = ww.Close()
+			}
+		})))
+	}
+	for i := 0; i < len(hs); i++ {
+		hs[i].Join()
+	}
+	_ = w.Close()
+}

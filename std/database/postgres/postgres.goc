@@ -1,0 +1,404 @@
+// Package postgres is a pure-goc PostgreSQL v3 wire-protocol driver for
+// database/sql, on std/exec (like std/database/mysql).
+//
+//	db, err := postgres.Open(ex, "postgres://app:secret@127.0.0.1:5432/shop?sslmode=disable")
+//	rows, err := await db.Query("SELECT id, name FROM product WHERE price_cents < $1", 1000)
+//
+// It accepts both PostgreSQL URI DSNs (postgres:// and postgresql://) and
+// libpq keyword=value DSNs. Authentication supports trust (AuthenticationOk),
+// cleartext password, MD5 password, and SCRAM-SHA-256 (RFC 5802/7677).
+// Queries use the extended query protocol (Parse/Bind/Describe/Execute/Sync)
+// with server-side prepared statements; transactions and simple commands use
+// the simple query protocol ('Q'). TLS is supported for sslmode=require
+// (encrypted, certificate not verified) and sslmode=verify-full (certificate
+// chain and host name verified); sslmode=disable is the default.
+//
+// Values: NULL is driver.Value.NullV; bool is BoolV; int2/int4/int8 are
+// Int64V; float4/float8 are Float64V; bytea is BytesV; date, timestamp and
+// timestamptz are TimeV (UTC); text/varchar/char/bpchar/json/jsonb/uuid and
+// numeric are StringV.
+//
+// Not supported: COPY, LISTEN/NOTIFY callbacks, cursors/portal suspension,
+// multiple result sets, GSS/SSPI/OAuth authentication, SCRAM channel binding
+// (SCRAM-SHA-256-PLUS), Unix domain sockets, and sslmode values other than
+// disable/require/verify-full. Host names in a DSN are resolved in Connect
+// (blocking the calling executor task); IP addresses and localhost do not
+// need a lookup.
+//
+// Portions of the protocol and authentication implementation are modeled
+// after jackc/pgx (MIT license; see LICENSE.pgx).
+package postgres
+
+import (
+	"database/sql"
+	"errors"
+	"exec"
+	"net/netip"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config says where and as whom to connect. Take the password from the
+// environment or a secret store; do not write it into the program.
+type Config struct {
+	Addr            netip.AddrPort // resolved when Host is an IP or localhost; otherwise zero
+	Host            string
+	Port            uint16
+	User            string
+	Password        string
+	DB              string
+	SSLMode         string // "disable" (default), "require", or "verify-full"
+	ConnectTimeout  time.Duration
+	ApplicationName string
+	Options         string
+}
+
+func defaultConfig() Config {
+	return Config{Host: "localhost", Port: 5432, SSLMode: "disable"}
+}
+
+func isDSNSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
+}
+
+func parsePortSetting(v string) (uint16, error) {
+	if v == "" {
+		return 0, nil
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' {
+			return 0, errors.New("postgres: invalid port " + strconv.Quote(v))
+		}
+	}
+	n, err := strconv.ParseUint(v, 10, 16)
+	if err != nil || n == 0 {
+		return 0, errors.New("postgres: invalid port " + strconv.Quote(v))
+	}
+	return uint16(n), nil
+}
+
+func applySetting(cfg *Config, key string, val string) error {
+	switch key {
+	case "host":
+		if val != "" {
+			cfg.Host = val
+		}
+	case "hostaddr":
+		// libpq's hostaddr overrides the address used for the TCP connection
+		// while host remains the name used for TLS verification. Used only
+		// when host was not explicitly given.
+		if val != "" && cfg.Host == "localhost" {
+			cfg.Host = val
+		}
+	case "port":
+		p, err := parsePortSetting(val)
+		if err != nil {
+			return err
+		}
+		if p != 0 {
+			cfg.Port = p
+		}
+	case "user":
+		cfg.User = val
+	case "password":
+		cfg.Password = val
+	case "dbname", "database":
+		cfg.DB = val
+	case "sslmode":
+		if val == "" {
+			return nil
+		}
+		switch val {
+		case "disable", "require", "verify-full":
+			cfg.SSLMode = val
+		default:
+			return errors.New("postgres: unsupported sslmode " + strconv.Quote(val) + " (want disable, require, or verify-full)")
+		}
+	case "connect_timeout":
+		if val == "" {
+			return nil
+		}
+		n, err := strconv.ParseInt(val, 10, 64)
+		if err != nil || n < 0 {
+			return errors.New("postgres: invalid connect_timeout " + strconv.Quote(val))
+		}
+		cfg.ConnectTimeout = time.Duration(n) * time.Second
+	case "application_name":
+		cfg.ApplicationName = val
+	case "options":
+		cfg.Options = val
+	default:
+		return errors.New("postgres: unknown DSN parameter " + strconv.Quote(key))
+	}
+	return nil
+}
+
+func splitURLHost(hostport string) (string, string, error) {
+	if hostport == "" {
+		return "", "", nil
+	}
+	if strings.HasPrefix(hostport, "[") {
+		end := strings.IndexByte(hostport, ']')
+		if end < 0 {
+			return "", "", errors.New("postgres: invalid IPv6 host in DSN")
+		}
+		host := hostport[1:end]
+		rest := hostport[end+1:]
+		if rest == "" {
+			return host, "", nil
+		}
+		if rest[0] != ':' {
+			return "", "", errors.New("postgres: invalid host in DSN")
+		}
+		return host, rest[1:], nil
+	}
+	colon := strings.IndexByte(hostport, ':')
+	if colon < 0 {
+		return hostport, "", nil
+	}
+	if strings.IndexByte(hostport[colon+1:], ':') >= 0 {
+		return "", "", errors.New("postgres: IPv6 host in DSN must be enclosed in brackets")
+	}
+	return hostport[:colon], hostport[colon+1:], nil
+}
+
+func parseURI(dsn string, cfg *Config) error {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		// url.Error quotes the whole DSN, with its password.
+		return errors.New("postgres: invalid URI DSN")
+	}
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return errors.New("postgres: DSN scheme must be postgres or postgresql")
+	}
+	if u.Opaque != "" {
+		return errors.New("postgres: invalid URI DSN")
+	}
+	if u.User != nil {
+		cfg.User = u.User.Username()
+		if p := u.User.Password(); p != nil {
+			cfg.Password = p
+		}
+	}
+	host, portStr, herr := splitURLHost(u.Host)
+	if herr != nil {
+		return herr
+	}
+	if host != "" {
+		cfg.Host = host
+	}
+	if portStr != "" {
+		p, perr := parsePortSetting(portStr)
+		if perr != nil {
+			return perr
+		}
+		cfg.Port = p
+	}
+	path := u.Path
+	if strings.HasPrefix(path, "/") {
+		path = path[1:]
+	}
+	if path != "" {
+		cfg.DB = path
+	}
+	if u.RawQuery != "" {
+		q, qerr := url.ParseQuery(u.RawQuery)
+		if qerr != nil {
+			return errors.New("postgres: invalid DSN query: " + qerr.Error())
+		}
+		for k := range q {
+			if err := applySetting(cfg, k, q.Get(k)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func parseKeywordValue(dsn string, cfg *Config) error {
+	s := dsn
+	pos := 0
+	for {
+		for pos < len(s) && isDSNSpace(s[pos]) {
+			pos++
+		}
+		if pos >= len(s) {
+			return nil
+		}
+		keyStart := pos
+		for pos < len(s) && !isDSNSpace(s[pos]) && s[pos] != '=' {
+			pos++
+		}
+		key := s[keyStart:pos]
+		if key == "" {
+			return errors.New("postgres: invalid keyword/value DSN")
+		}
+		for pos < len(s) && isDSNSpace(s[pos]) {
+			pos++
+		}
+		if pos >= len(s) || s[pos] != '=' {
+			return errors.New("postgres: missing '=' after " + strconv.Quote(key) + " in DSN")
+		}
+		pos++
+		for pos < len(s) && isDSNSpace(s[pos]) {
+			pos++
+		}
+		val := ""
+		if pos < len(s) && s[pos] == '\'' {
+			pos++
+			start := pos
+			for pos < len(s) && s[pos] != '\'' && s[pos] != '\\' {
+				pos++
+			}
+			if pos < len(s) && s[pos] == '\'' {
+				val = s[start:pos]
+				pos++
+			} else {
+				buf := Vec[byte]{}
+				buf = append(buf, []const byte(s[start:pos])...)
+				closed := false
+				for pos < len(s) {
+					c := s[pos]
+					if c == '\\' {
+						pos++
+						if pos >= len(s) {
+							return errors.New("postgres: unterminated quoted value in DSN")
+						}
+						buf = append(buf, s[pos])
+						pos++
+					} else if c == '\'' {
+						pos++
+						closed = true
+						break
+					} else {
+						buf = append(buf, c)
+						pos++
+					}
+				}
+				if !closed {
+					return errors.New("postgres: unterminated quoted value in DSN")
+				}
+				val = string(buf[:])
+			}
+		} else {
+			start := pos
+			for pos < len(s) && !isDSNSpace(s[pos]) && s[pos] != '\\' {
+				pos++
+			}
+			if pos >= len(s) || isDSNSpace(s[pos]) {
+				val = s[start:pos]
+			} else {
+				buf := Vec[byte]{}
+				buf = append(buf, []const byte(s[start:pos])...)
+				for pos < len(s) && !isDSNSpace(s[pos]) {
+					c := s[pos]
+					if c == '\\' {
+						pos++
+						if pos >= len(s) {
+							break
+						}
+						buf = append(buf, s[pos])
+						pos++
+					} else {
+						buf = append(buf, c)
+						pos++
+					}
+				}
+				val = string(buf[:])
+			}
+		}
+		if err := applySetting(cfg, key, val); err != nil {
+			return err
+		}
+	}
+}
+
+func finalizeConfig(cfg *Config) error {
+	if cfg.Host == "" {
+		cfg.Host = "localhost"
+	}
+	if cfg.Port == 0 {
+		cfg.Port = 5432
+	}
+	if cfg.SSLMode == "" {
+		cfg.SSLMode = "disable"
+	}
+	if cfg.User == "" {
+		if u := os.Getenv("USER"); u != "" {
+			cfg.User = u
+		} else if u := os.Getenv("USERNAME"); u != "" {
+			cfg.User = u
+		}
+	}
+	h := cfg.Host
+	if h == "localhost" {
+		h = "127.0.0.1"
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		cfg.Addr = netip.AddrPortFrom(ip, cfg.Port)
+	} else {
+		cfg.Addr = netip.AddrPort{}
+	}
+	return nil
+}
+
+// ParseDSN parses either a PostgreSQL URI
+//
+//	postgres://user:password@host:port/dbname?sslmode=disable&connect_timeout=5
+//
+// or a libpq keyword=value string
+//
+//	host=localhost port=5432 user=jack password=secret dbname=mydb sslmode=require
+//
+// Supported parameters: host, hostaddr, port, user, password, dbname (or
+// database), sslmode (disable, require, verify-full), connect_timeout (whole
+// seconds), application_name, options. Defaults: host=localhost, port=5432,
+// sslmode=disable.
+func ParseDSN(dsn string) (Config, error) {
+	if strings.IndexByte(dsn, 0) >= 0 {
+		return Config{}, errors.New("postgres: NUL byte in DSN")
+	}
+	if dsn == "" {
+		return Config{}, errors.New("postgres: empty DSN")
+	}
+	cfg := defaultConfig()
+	var err error
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		err = parseURI(dsn, &cfg)
+	} else {
+		err = parseKeywordValue(dsn, &cfg)
+	}
+	if err != nil {
+		return Config{}, err
+	}
+	if err := finalizeConfig(&cfg); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// NewConnector returns what sql.OpenDB takes: a function that opens a
+// connection with cfg on ex.
+func NewConnector(ex exec.Rt, move cfg Config) Box[async func() (Conn, error)] {
+	return Box(move async func() (Conn, error) {
+		return await Connect(&ex, &cfg)
+	})
+}
+
+// OpenDB returns a database handle for cfg on ex: a pool of connections of
+// ex's thread. It does not connect yet.
+func OpenDB(ex exec.Rt, move cfg Config) sql.DB[Conn] {
+	return sql.OpenDB[Conn](NewConnector(ex, move cfg))
+}
+
+// Open parses dsn (see ParseDSN) and returns a database handle on ex.
+func Open(ex exec.Rt, dsn string) (sql.DB[Conn], error) {
+	cfg, err := ParseDSN(dsn)
+	if err != nil {
+		return _, err
+	}
+	return OpenDB(ex, move cfg), nil
+}

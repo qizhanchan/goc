@@ -1,0 +1,167 @@
+// PostgreSQL authentication: cleartext, MD5, and SCRAM-SHA-256.
+//
+// The SCRAM-SHA-256 exchange follows RFC 5802 and RFC 7677, as PostgreSQL
+// and pgx implement it. Portions modeled after jackc/pgx (MIT license; see
+// LICENSE.pgx).
+
+package postgres
+
+import (
+	"crypto/hmac"
+	"crypto/md5"
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"strconv"
+	"strings"
+)
+
+const (
+	scramSHA256Name     = "SCRAM-SHA-256"
+	scramSHA256PlusName = "SCRAM-SHA-256-PLUS"
+	maxScramIterations  = 10000000
+)
+
+func md5Auth(user string, password string, salt []const byte) string {
+	h1 := md5.Sum([]const byte(password + user))
+	inner := hex.EncodeToString(h1[:])
+	buf := Vec[byte]{}
+	buf = append(buf, []const byte(inner)...)
+	buf = append(buf, salt...)
+	h2 := md5.Sum(buf[:])
+	return "md5" + hex.EncodeToString(h2[:])
+}
+
+func scramNonce() (string, error) {
+	buf := make(Vec[byte], 18)
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return base64.RawStdEncoding.EncodeToString(buf[:]), nil
+}
+
+func hmacSHA256(key []const byte, msg string) Vec[byte] {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]const byte(msg))
+	return mac.Sum(Vec[byte]{})
+}
+
+func scramSaltedPassword(password string, salt []const byte, iterations int) (Vec[byte], error) {
+	return pbkdf2.Key(sha256.New, password, salt, iterations, 32)
+}
+
+func scramClientProof(saltedPassword []const byte, authMessage string) Vec[byte] {
+	clientKey := hmacSHA256(saltedPassword, "Client Key")
+	storedKey := sha256.Sum256(clientKey[:])
+	clientSignature := hmacSHA256(storedKey[:], authMessage)
+	proof := make(Vec[byte], len(clientKey))
+	for i := 0; i < len(clientKey); i++ {
+		proof[i] = clientKey[i] ^ clientSignature[i]
+	}
+	return proof
+}
+
+func scramServerSignature(saltedPassword []const byte, authMessage string) Vec[byte] {
+	serverKey := hmacSHA256(saltedPassword, "Server Key")
+	return hmacSHA256(serverKey[:], authMessage)
+}
+
+func parseSASLMechanisms(body []const byte) (Vec[string], error) {
+	mechs := Vec[string]{}
+	pos := 0
+	for pos < len(body) && body[pos] != 0 {
+		j := pos
+		for j < len(body) && body[j] != 0 {
+			j++
+		}
+		if j >= len(body) {
+			return Vec[string]{}, errProto
+		}
+		mechs = append(mechs, string(body[pos:j]))
+		pos = j + 1
+	}
+	return mechs, nil
+}
+
+func selectSASLMechanism(mechs []const string) (string, error) {
+	for _, m := range mechs {
+		if m == scramSHA256Name {
+			return scramSHA256Name, nil
+		}
+	}
+	for _, m := range mechs {
+		if m == scramSHA256PlusName {
+			return "", errors.New("postgres: server only offers SCRAM-SHA-256-PLUS (channel binding), which is not supported")
+		}
+	}
+	return "", errors.New("postgres: server does not support SCRAM-SHA-256")
+}
+
+// parseServerFirstMessage validates a SCRAM server-first-message and returns
+// the combined nonce, decoded salt, and iteration count.
+func parseServerFirstMessage(msg string, clientNonce string) (string, Vec[byte], int, error) {
+	rest, ok := strings.CutPrefix(msg, "r=")
+	if !ok {
+		return "", Vec[byte]{}, 0, errors.New("postgres: invalid SCRAM server-first-message: no r=")
+	}
+	i := strings.IndexByte(rest, ',')
+	if i < 0 {
+		return "", Vec[byte]{}, 0, errors.New("postgres: invalid SCRAM server-first-message: no s=")
+	}
+	combined := rest[:i]
+	rest = rest[i+1:]
+	if !strings.HasPrefix(combined, clientNonce) {
+		return "", Vec[byte]{}, 0, errors.New("postgres: invalid SCRAM nonce: does not start with client nonce")
+	}
+	if len(combined) <= len(clientNonce) {
+		return "", Vec[byte]{}, 0, errors.New("postgres: invalid SCRAM nonce: no server nonce")
+	}
+	rest, ok = strings.CutPrefix(rest, "s=")
+	if !ok {
+		return "", Vec[byte]{}, 0, errors.New("postgres: invalid SCRAM server-first-message: no s=")
+	}
+	i = strings.IndexByte(rest, ',')
+	if i < 0 {
+		return "", Vec[byte]{}, 0, errors.New("postgres: invalid SCRAM server-first-message: no i=")
+	}
+	saltStr := rest[:i]
+	rest = rest[i+1:]
+	rest, ok = strings.CutPrefix(rest, "i=")
+	if !ok {
+		return "", Vec[byte]{}, 0, errors.New("postgres: invalid SCRAM server-first-message: no i=")
+	}
+	iterations, err := strconv.Atoi(rest)
+	if err != nil || iterations <= 0 {
+		return "", Vec[byte]{}, 0, errors.New("postgres: invalid SCRAM iteration count")
+	}
+	if iterations > maxScramIterations {
+		return "", Vec[byte]{}, 0, errors.New("postgres: SCRAM iteration count too high")
+	}
+	salt, err := base64.StdEncoding.DecodeString(saltStr)
+	if err != nil {
+		return "", Vec[byte]{}, 0, errors.New("postgres: invalid SCRAM salt")
+	}
+	return combined, salt, iterations, nil
+}
+
+func verifyServerFinalMessage(msg string, expected []const byte) error {
+	if strings.HasPrefix(msg, "e=") {
+		return errors.New("postgres: SCRAM authentication failed: " + msg[2:])
+	}
+	rest, ok := strings.CutPrefix(msg, "v=")
+	if !ok {
+		return errors.New("postgres: invalid SCRAM server-final-message")
+	}
+	sig, err := base64.StdEncoding.DecodeString(rest)
+	if err != nil {
+		return errors.New("postgres: invalid SCRAM server signature encoding")
+	}
+	if subtle.ConstantTimeCompare(sig[:], expected) != 1 {
+		return errors.New("postgres: invalid SCRAM ServerSignature")
+	}
+	return nil
+}

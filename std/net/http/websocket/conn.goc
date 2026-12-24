@@ -1,0 +1,763 @@
+package websocket
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"queue"
+	"strconv"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+const defaultReadLimit = 32768
+
+// Conn represents a WebSocket connection.
+// All methods may be called concurrently. A Conn is a handle: copies share
+// the same connection.
+type Conn struct {
+	tr          transportHandle
+	isClient    bool
+	subprotocol string
+
+	limit     sync.Mutex[int64]
+	readLock  tokenLock
+	writeLock tokenLock
+	rs        sync.Mutex[readState]
+	state     sync.Mutex[connState]
+	closeDone queue.Queue[bool]
+}
+
+// NewConn returns a Conn over rwc. isClient selects client-side masking and
+// peer mask validation. It performs no handshake; it is the transport-level
+// constructor useful for pipes and in-memory test pairs.
+func NewConn(move rwc Box[io.ReadWriteCloser], isClient bool) Conn {
+	return newConnWithTransport(newTransportHandle(move rwc), isClient, "")
+}
+
+func newConnWithTransport(tr transportHandle, isClient bool, subprotocol string) Conn {
+	return Conn{
+		tr:          tr,
+		isClient:    isClient,
+		subprotocol: subprotocol,
+		limit:       sync.NewMutex[int64](defaultReadLimit),
+		readLock:    newTokenLock(),
+		writeLock:   newTokenLock(),
+		rs:          sync.NewMutex[readState](readState{}),
+		state:       sync.NewMutex[connState](connState{}),
+		closeDone:   queue.New[bool](1),
+	}
+}
+
+// Subprotocol returns the negotiated subprotocol. An empty string means the
+// default protocol.
+func (c *const Conn) Subprotocol() string {
+	return c.subprotocol
+}
+
+// SetReadLimit sets the maximum size in bytes of a single message Read will
+// accept. By default it is 32768 bytes. Set to -1 to disable the limit.
+func (c *const Conn) SetReadLimit(n int64) {
+	if n < 0 {
+		n = -1
+	}
+	c.limit.With(func(v *int64) {
+		*v = n
+	})
+}
+
+func (c *const Conn) readLimit() int64 {
+	return c.limit.Get()
+}
+
+func (c *const Conn) shutdown() error {
+	first := false
+	c.state.With(func(s *connState) {
+		if s.closed {
+			return
+		}
+		s.closed = true
+		first = true
+		for i := 0; i < len(s.pings); i++ {
+			s.pings[i].q.TrySend(true)
+		}
+		s.pings = Vec[pingEntry]{}
+	})
+	if !first {
+		return nil
+	}
+	c.closeDone.TrySend(true)
+	return c.tr.Close()
+}
+
+// CloseNow closes the WebSocket connection without attempting a close
+// handshake.
+func (c *const Conn) CloseNow() error {
+	err := c.shutdown()
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
+func (c *const Conn) startWatch(ctx context.Context) ?Box[func() bool & Sendable] {
+	if !ctx.CanBeCanceled() {
+		return nil
+	}
+	cc := *c
+	s := context.AfterFunc(ctx, Box(move func() {
+		cc.shutdown()
+	}))
+	return s
+}
+
+func stopWatch(s ?Box[func() bool & Sendable]) {
+	if s != nil {
+		s()
+	}
+}
+
+// Ping sends a ping to the peer and waits for the matching pong. It must be
+// called concurrently with Read (or CloseRead-style reading) because Pong
+// frames are processed by Read.
+func (c *const Conn) Ping(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("failed to ping: %w", err)
+	}
+	watch := c.startWatch(ctx)
+	defer stopWatch(move watch)
+
+	q := queue.New[bool](1)
+	var id string
+	c.state.With(func(s *connState) {
+		s.pingSeq++
+		id = strconv.FormatUint(s.pingSeq, 10)
+		s.pings = append(s.pings, pingEntry{id: id, q: q})
+	})
+
+	if err := c.writeFrame(ctx, opPing, true, []const byte(id)); err != nil {
+		c.takePing(id)
+		if e := ctx.Err(); e != nil {
+			return fmt.Errorf("failed to ping: %w", e)
+		}
+		return fmt.Errorf("failed to ping: %w", err)
+	}
+
+	_ = q.Recv()
+	present := c.takePing(id)
+	if e := ctx.Err(); e != nil {
+		return fmt.Errorf("failed to ping: %w", e)
+	}
+	if present {
+		return nil
+	}
+	return fmt.Errorf("failed to ping: %w", net.ErrClosed)
+}
+
+func (c *const Conn) takePing(id string) bool {
+	found := false
+	c.state.With(func(s *connState) {
+		keep := Vec[pingEntry]{}
+		for i := 0; i < len(s.pings); i++ {
+			if s.pings[i].id == id {
+				found = true
+			} else {
+				keep = append(keep, s.pings[i])
+			}
+		}
+		s.pings = move keep
+	})
+	return found
+}
+
+func (c *const Conn) deliverPong(payload []const byte) {
+	id := string(payload)
+	c.state.With(func(s *connState) {
+		for i := 0; i < len(s.pings); i++ {
+			if s.pings[i].id == id {
+				s.pings[i].q.TrySend(true)
+			}
+		}
+	})
+}
+
+// Write writes a complete message of type typ to the connection.
+func (c *const Conn) Write(ctx context.Context, typ MessageType, p []const byte) error {
+	if typ != MessageText && typ != MessageBinary {
+		return fmt.Errorf("failed to write msg: invalid message type %v", typ)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("failed to write msg: %w", err)
+	}
+	watch := c.startWatch(ctx)
+	defer stopWatch(move watch)
+	if err := c.writeLock.lock(ctx); err != nil {
+		return fmt.Errorf("failed to write msg: %w", err)
+	}
+	defer c.writeLock.unlock()
+
+	if err := c.writeFrameLocked(ctx, opcode(typ), true, p); err != nil {
+		if e := ctx.Err(); e != nil {
+			return fmt.Errorf("failed to write msg: %w", e)
+		}
+		return fmt.Errorf("failed to write msg: %w", err)
+	}
+	return nil
+}
+
+// writeFrame acquires the write lock and writes one frame.
+func (c *const Conn) writeFrame(ctx context.Context, op opcode, fin bool, payload []const byte) error {
+	if err := c.writeLock.lock(ctx); err != nil {
+		return err
+	}
+	defer c.writeLock.unlock()
+	return c.writeFrameLocked(ctx, op, fin, payload)
+}
+
+// controlTimeout bounds writing a close frame and waiting for the peer's.
+const controlTimeout = 5 * time.Second
+
+// writeControl writes a control frame outside any caller's context. If the
+// peer does not take it within controlTimeout the connection is shut down,
+// which is what ends a Write blocked in the transport.
+func (c *const Conn) writeControl(op opcode, payload []const byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), controlTimeout)
+	watch := c.startWatch(ctx)
+	err := c.writeFrame(ctx, op, true, payload)
+	stopWatch(move watch)
+	cancel()
+	return err
+}
+
+// writeFrameLocked writes one frame. The caller must hold writeLock. An error
+// after the frame was started shuts the connection down: the peer would take
+// the next frame for the rest of this one.
+func (c *const Conn) writeFrameLocked(ctx context.Context, op opcode, fin bool, payload []const byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var closed, closeSent bool
+	c.state.With(func(s *connState) {
+		closed = s.closed
+		closeSent = s.closeSent
+	})
+	if closed {
+		return net.ErrClosed
+	}
+	if closeSent && op != opClose {
+		return net.ErrClosed
+	}
+
+	var h header
+	h.fin = fin
+	h.opcode = op
+	h.payloadLength = int64(len(payload))
+	if c.isClient {
+		h.masked = true
+		var key [4]byte
+		if _, err := rand.Read(key[:]); err != nil {
+			return fmt.Errorf("failed to generate masking key: %w", err)
+		}
+		h.maskKey = key
+	}
+	var err error
+	if h.masked {
+		err = c.writeMasked(ctx, &h, payload)
+	} else {
+		err = c.writeUnmasked(ctx, &h, payload)
+	}
+	if err != nil {
+		c.shutdown()
+	}
+	return err
+}
+
+// writeUnmasked writes the header with a small payload in one write, or
+// before a large one, which is not copied.
+func (c *const Conn) writeUnmasked(ctx context.Context, h *const header, payload []const byte) error {
+	var buf [1024]byte
+	n := encodeFrameHeader(buf[:], h)
+	if len(payload) <= len(buf)-n {
+		n += copy(buf[n:], payload)
+		return c.writeRaw(ctx, buf[:n])
+	}
+	if err := c.writeRaw(ctx, buf[:n]); err != nil {
+		return err
+	}
+	return c.writeRaw(ctx, payload)
+}
+
+// writeMasked writes the header and the payload masked with h.maskKey, a
+// buffer at a time.
+func (c *const Conn) writeMasked(ctx context.Context, h *const header, payload []const byte) error {
+	var buf [4096]byte
+	n := encodeFrameHeader(buf[:], h)
+	off := 0
+	for {
+		m := copy(buf[n:], payload[off:])
+		maskBytes(buf[n:n+m], h.maskKey, off)
+		if err := c.writeRaw(ctx, buf[:n+m]); err != nil {
+			return err
+		}
+		off += m
+		if off == len(payload) {
+			return nil
+		}
+		n = 0
+	}
+}
+
+func (c *const Conn) writeRaw(ctx context.Context, p []const byte) error {
+	for len(p) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, err := c.tr.Write(p)
+		if n > 0 {
+			p = p[n:]
+		}
+		if err != nil {
+			if len(p) == 0 {
+				return nil
+			}
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
+func truncateReason(reason string) string {
+	if len(reason) <= maxCloseReason {
+		return reason
+	}
+	// Keep valid UTF-8 by trimming whole runes.
+	n := maxCloseReason
+	for n > 0 && !utf8.RuneStart(reason[n]) {
+		n--
+	}
+	return reason[:n]
+}
+
+func (c *const Conn) writeErrorClose(code StatusCode, reason string) {
+	var need bool
+	c.state.With(func(s *connState) {
+		if s.closed || s.closeSent {
+			return
+		}
+		s.closeSent = true
+		need = true
+	})
+	if !need {
+		return
+	}
+	p, err := closePayload(code, truncateReason(reason))
+	if err != nil {
+		return
+	}
+	_ = c.writeControl(opClose, p[:])
+}
+
+func (c *const Conn) failProtocol(code StatusCode, reason string) error {
+	c.writeErrorClose(code, reason)
+	c.shutdown()
+	return Box(CloseError{Code: code, Reason: reason})
+}
+
+func (c *const Conn) failTooBig() error {
+	reason := "message too big"
+	c.writeErrorClose(StatusMessageTooBig, reason)
+	c.shutdown()
+	ce := CloseError{Code: StatusMessageTooBig, Reason: reason}
+	return fmt.Errorf("%w: %w", ErrMessageTooBig, Box(ce))
+}
+
+// Read reads the next complete message from the connection. Control frames
+// are handled automatically: Pings get a Pong reply, Pongs wake Ping, and a
+// Close frame completes the close handshake and is returned as a CloseError.
+func (c *const Conn) Read(ctx context.Context) (MessageType, Vec[byte], error) {
+	if err := ctx.Err(); err != nil {
+		return 0, Vec[byte]{}, err
+	}
+	if err := c.readLock.lock(ctx); err != nil {
+		return 0, Vec[byte]{}, err
+	}
+	defer c.readLock.unlock()
+
+	if err := ctx.Err(); err != nil {
+		return 0, Vec[byte]{}, err
+	}
+	watch := c.startWatch(ctx)
+	defer stopWatch(move watch)
+
+	var typ MessageType
+	var msg Vec[byte]
+	var rerr error
+	c.rs.With(func(rs *readState) {
+		typ, msg, rerr = c.readMessageLocked(ctx, rs)
+	})
+	if rerr != nil {
+		if e := ctx.Err(); e != nil {
+			return 0, Vec[byte]{}, e
+		}
+		return 0, Vec[byte]{}, rerr
+	}
+	return typ, msg, nil
+}
+
+func (c *const Conn) readMessageLocked(ctx context.Context, rs *readState) (MessageType, Vec[byte], error) {
+	var msg Vec[byte]
+	var msgType MessageType
+	fragmented := false
+	var total int64
+
+	for {
+		h, err := c.readFrameHeader(ctx, rs)
+		if err != nil {
+			if e := ctx.Err(); e != nil {
+				return 0, Vec[byte]{}, e
+			}
+			if fe := errors.As[frameError](err); fe != nil {
+				return 0, Vec[byte]{}, c.failProtocol(StatusProtocolError, fe.msg)
+			}
+			c.shutdown()
+			return 0, Vec[byte]{}, err
+		}
+
+		if h.rsv1 || h.rsv2 || h.rsv3 {
+			return 0, Vec[byte]{}, c.failProtocol(StatusProtocolError, "received frame with reserved bits set")
+		}
+		if !c.isClient && !h.masked {
+			return 0, Vec[byte]{}, c.failProtocol(StatusProtocolError, "received unmasked frame from client")
+		}
+		if c.isClient && h.masked {
+			return 0, Vec[byte]{}, c.failProtocol(StatusProtocolError, "received masked frame from server")
+		}
+
+		switch h.opcode {
+		case opClose, opPing, opPong:
+			if !h.fin {
+				return 0, Vec[byte]{}, c.failProtocol(StatusProtocolError, "received fragmented control frame")
+			}
+			if h.payloadLength > maxControlPayload {
+				return 0, Vec[byte]{}, c.failProtocol(StatusProtocolError, "received control frame with payload too big")
+			}
+			payload := make(Vec[byte], int(h.payloadLength))
+			if len(payload) > 0 {
+				if err := c.readRaw(ctx, rs, payload[:]); err != nil {
+					if e := ctx.Err(); e != nil {
+						return 0, Vec[byte]{}, e
+					}
+					c.shutdown()
+					return 0, Vec[byte]{}, err
+				}
+				if h.masked {
+					maskBytes(payload[:], h.maskKey, 0)
+				}
+			}
+			switch h.opcode {
+			case opPing:
+				if err := c.writeFrame(ctx, opPong, true, payload[:]); err != nil {
+					if e := ctx.Err(); e != nil {
+						return 0, Vec[byte]{}, e
+					}
+					// If a close was already sent, ignore the pong failure.
+					var closed bool
+					c.state.With(func(s *connState) { closed = s.closed })
+					if !closed {
+						c.shutdown()
+						return 0, Vec[byte]{}, err
+					}
+				}
+			case opPong:
+				c.deliverPong(payload[:])
+			case opClose:
+				ce, perr := parseClosePayload(payload[:])
+				if perr != nil {
+					return 0, Vec[byte]{}, c.failProtocol(StatusProtocolError, "invalid close payload: "+perr.Error())
+				}
+				needEcho := false
+				c.state.With(func(s *connState) {
+					s.closeReceived = true
+					s.recvCode = ce.Code
+					s.recvReason = ce.Reason
+					if !s.closeSent {
+						s.closeSent = true
+						needEcho = true
+					}
+				})
+				c.closeDone.TrySend(true)
+				if needEcho {
+					echo, cerr := closePayload(ce.Code, ce.Reason)
+					if cerr == nil {
+						_ = c.writeControl(opClose, echo[:])
+					}
+				}
+				c.shutdown()
+				return 0, Vec[byte]{}, fmt.Errorf("received close frame: %w", Box(CloseError{Code: ce.Code, Reason: ce.Reason}))
+			}
+			continue
+
+		case opContinuation:
+			if !fragmented {
+				return 0, Vec[byte]{}, c.failProtocol(StatusProtocolError, "received continuation frame without text or binary frame")
+			}
+			if err := c.readDataFragment(ctx, rs, &h, &msg, &total); err != nil {
+				return 0, Vec[byte]{}, err
+			}
+			if h.fin {
+				fragmented = false
+				if err := c.validateTextMessage(msgType, msg[:]); err != nil {
+					return 0, Vec[byte]{}, err
+				}
+				return msgType, msg, nil
+			}
+
+		case opText, opBinary:
+			if fragmented {
+				return 0, Vec[byte]{}, c.failProtocol(StatusProtocolError, "received new data frame before previous message finished")
+			}
+			msgType = MessageType(h.opcode)
+			msg = Vec[byte]{}
+			total = 0
+			if err := c.readDataFragment(ctx, rs, &h, &msg, &total); err != nil {
+				return 0, Vec[byte]{}, err
+			}
+			if h.fin {
+				if err := c.validateTextMessage(msgType, msg[:]); err != nil {
+					return 0, Vec[byte]{}, err
+				}
+				return msgType, msg, nil
+			}
+			fragmented = true
+
+		default:
+			return 0, Vec[byte]{}, c.failProtocol(StatusProtocolError, fmt.Sprintf("received unknown opcode %v", h.opcode))
+		}
+	}
+}
+
+func (c *const Conn) readDataFragment(ctx context.Context, rs *readState, h *const header, msg *Vec[byte], total *int64) error {
+	limit := c.readLimit()
+	if limit >= 0 && (h.payloadLength > limit || *total > limit-h.payloadLength) {
+		return c.failTooBig()
+	}
+	// The length is only a claim: beyond the first piece, memory grows with
+	// what has arrived.
+	payload := make(Vec[byte], int(min(h.payloadLength, 1<<20)))
+	if len(payload) > 0 {
+		got := 0
+		for {
+			if err := c.readRaw(ctx, rs, payload[got:]); err != nil {
+				if e := ctx.Err(); e != nil {
+					return e
+				}
+				c.shutdown()
+				return err
+			}
+			got = len(payload)
+			left := h.payloadLength - int64(got)
+			if left == 0 {
+				break
+			}
+			payload = append(payload, make(Vec[byte], int(min(left, int64(got))))...)
+		}
+		if h.masked {
+			maskBytes(payload[:], h.maskKey, 0)
+		}
+	}
+	if len(*msg) == 0 {
+		*msg = move payload
+	} else if len(payload) > 0 {
+		*msg = append(*msg, payload[:]...)
+	}
+	*total += h.payloadLength
+	return nil
+}
+
+func (c *const Conn) validateTextMessage(typ MessageType, msg []const byte) error {
+	if typ != MessageText {
+		return nil
+	}
+	if utf8.Valid(msg) {
+		return nil
+	}
+	reason := "invalid UTF-8 in text message"
+	c.writeErrorClose(StatusInvalidFramePayloadData, reason)
+	c.shutdown()
+	return fmt.Errorf("received text message with invalid UTF-8: %w", Box(CloseError{Code: StatusInvalidFramePayloadData, Reason: reason}))
+}
+
+// Close performs the WebSocket close handshake with the given status code
+// and reason, then closes the transport.
+func (c *const Conn) Close(code StatusCode, reason string) error {
+	if code != StatusNoStatusRcvd && !validWireCloseCode(code) {
+		return fmt.Errorf("failed to close WebSocket: status code %v cannot be set", code)
+	}
+	if len(reason) > maxCloseReason {
+		return fmt.Errorf("failed to close WebSocket: reason too long")
+	}
+	if !utf8.ValidString(reason) {
+		return fmt.Errorf("failed to close WebSocket: reason is not valid UTF-8")
+	}
+
+	var already bool
+	c.state.With(func(s *connState) {
+		if s.closed || s.closeSent {
+			already = true
+		} else {
+			s.closeSent = true
+		}
+	})
+	if already {
+		return nil
+	}
+
+	payload, err := closePayload(code, reason)
+	if err != nil {
+		return fmt.Errorf("failed to close WebSocket: %w", err)
+	}
+
+	if werr := c.writeControl(opClose, payload[:]); werr != nil {
+		c.shutdown()
+		return fmt.Errorf("failed to close WebSocket: %w", werr)
+	}
+
+	// If we can own the reader, read until the peer's close frame. Otherwise
+	// an active Read is receiving it and will signal closeDone.
+	if c.readLock.tryLock() {
+		var got bool
+		var ce CloseError
+		var rerr error
+		rctx, rcancel := context.WithTimeout(context.Background(), controlTimeout)
+		cc := *c
+		stop := context.AfterFunc(rctx, Box(move func() {
+			cc.shutdown()
+		}))
+		c.rs.With(func(rs *readState) {
+			ce, got, rerr = c.waitCloseFrame(rctx, rs)
+		})
+		stop()
+		rcancel()
+		c.readLock.unlock()
+		if got {
+			c.recordCloseReceived(ce)
+			c.shutdown()
+			if ce.Code != code {
+				return fmt.Errorf("failed to close WebSocket: %w", Box(CloseError{Code: ce.Code, Reason: ce.Reason}))
+			}
+			return nil
+		}
+		c.shutdown()
+		if rerr != nil {
+			if rctx.Err() != nil {
+				return fmt.Errorf("failed to close WebSocket: %w", context.DeadlineExceeded)
+			}
+			return fmt.Errorf("failed to close WebSocket: %w", rerr)
+		}
+		return fmt.Errorf("failed to close WebSocket: %w", net.ErrClosed)
+	}
+
+	// Another thread is reading and will handle the peer's close frame.
+	_, ok := c.closeDone.RecvTimeout(controlTimeout)
+	c.shutdown()
+	var got bool
+	var rcode StatusCode
+	var rreason string
+	c.state.With(func(s *connState) {
+		got = s.closeReceived
+		rcode = s.recvCode
+		rreason = s.recvReason
+	})
+	if !got {
+		if !ok {
+			return fmt.Errorf("failed to close WebSocket: %w", context.DeadlineExceeded)
+		}
+		return fmt.Errorf("failed to close WebSocket: %w", net.ErrClosed)
+	}
+	if rcode != code {
+		return fmt.Errorf("failed to close WebSocket: %w", Box(CloseError{Code: rcode, Reason: rreason}))
+	}
+	return nil
+}
+
+func (c *const Conn) recordCloseReceived(ce CloseError) {
+	c.state.With(func(s *connState) {
+		s.closeReceived = true
+		s.recvCode = ce.Code
+		s.recvReason = ce.Reason
+	})
+	c.closeDone.TrySend(true)
+}
+
+func (c *const Conn) discardPayload(ctx context.Context, rs *readState, n int64) error {
+	var buf [4096]byte
+	for n > 0 {
+		m := int64(len(buf))
+		if n < m {
+			m = n
+		}
+		if err := c.readRaw(ctx, rs, buf[:int(m)]); err != nil {
+			return err
+		}
+		n -= m
+	}
+	return nil
+}
+
+func (c *const Conn) waitCloseFrame(ctx context.Context, rs *readState) (CloseError, bool, error) {
+	for {
+		h, err := c.readFrameHeader(ctx, rs)
+		if err != nil {
+			return CloseError{}, false, err
+		}
+		if h.rsv1 || h.rsv2 || h.rsv3 {
+			return CloseError{}, false, errors.New("received frame with reserved bits set")
+		}
+		if !c.isClient && !h.masked {
+			return CloseError{}, false, errors.New("received unmasked frame from client")
+		}
+		if c.isClient && h.masked {
+			return CloseError{}, false, errors.New("received masked frame from server")
+		}
+		switch h.opcode {
+		case opClose:
+			if !h.fin || h.payloadLength > maxControlPayload {
+				return CloseError{}, false, errors.New("invalid close frame")
+			}
+			payload := make(Vec[byte], int(h.payloadLength))
+			if len(payload) > 0 {
+				if err := c.readRaw(ctx, rs, payload[:]); err != nil {
+					return CloseError{}, false, err
+				}
+				if h.masked {
+					maskBytes(payload[:], h.maskKey, 0)
+				}
+			}
+			ce, perr := parseClosePayload(payload[:])
+			if perr != nil {
+				return CloseError{}, false, perr
+			}
+			return ce, true, nil
+		case opPing, opPong:
+			if !h.fin || h.payloadLength > maxControlPayload {
+				return CloseError{}, false, errors.New("invalid control frame")
+			}
+			if err := c.discardPayload(ctx, rs, h.payloadLength); err != nil {
+				return CloseError{}, false, err
+			}
+		case opText, opBinary, opContinuation:
+			if err := c.discardPayload(ctx, rs, h.payloadLength); err != nil {
+				return CloseError{}, false, err
+			}
+		default:
+			return CloseError{}, false, fmt.Errorf("received unknown opcode %v", h.opcode)
+		}
+	}
+}

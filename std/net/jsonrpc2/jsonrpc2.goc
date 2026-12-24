@@ -1,0 +1,516 @@
+// Package jsonrpc2 implements JSON-RPC 2.0, the message protocol used by
+// MCP, ACP, LSP and DAP. It is independent of package net/rpc/jsonrpc, which
+// implements JSON-RPC 1.0 for the net/rpc service model.
+//
+// The package provides the protocol types (ID, Error, Request, Response and
+// their JSON codecs, single and batch), two byte transports (LineStream for
+// newline-delimited JSON as used by MCP and ACP over stdio, and HeaderStream
+// for Content-Length framing as used by LSP and DAP), an in-memory
+// Transport pair for tests, and Conn, a bidirectional peer that may call the
+// other side while serving calls from it (needed by MCP sampling/roots and
+// ACP fs/terminal/request_permission callbacks).
+//
+// Differences from Go JSON-RPC libraries:
+//   - goc has no `any` at run time and no runtime reflection: dynamic
+//     payloads use json.Raw and typed helpers are generic over concrete types.
+//   - ID is an enum with Int, Str and Null variants. (goc forbids an enum
+//     variant and a method from sharing a name, Spec8 2.1, so the string
+//     variant is named Str while the String method renders the ID.)
+//   - A Transport is Sendable and Shareable and its methods take *const
+//     receivers; implementations synchronize their own state.
+//   - Incoming handlers run on worker threads, never on the reader thread,
+//     so a handler may call back into the peer without deadlocking.
+package jsonrpc2
+
+import (
+	"encoding/json"
+	"errors"
+	"strconv"
+)
+
+// Version is the only JSON-RPC version spoken by this package.
+const Version = "2.0"
+
+// Standard JSON-RPC 2.0 error codes.
+const (
+	CodeParseError     int64 = -32700
+	CodeInvalidRequest int64 = -32600
+	CodeMethodNotFound int64 = -32601
+	CodeInvalidParams  int64 = -32602
+	CodeInternalError  int64 = -32603
+)
+
+// ErrClosed is returned by operations on a closed Conn or Transport.
+var ErrClosed = errors.New("jsonrpc2: connection closed")
+
+// ID identifies a JSON-RPC request. The zero value is Null. JSON-RPC IDs are
+// numbers (kept as int64), strings, or null; a notification has no ID at
+// all, represented by a nil Request.ID.
+type ID enum {
+	default Null
+	Int     int64
+	Str     string
+}
+
+// Equal reports whether id and other are equal.
+func (id ID) Equal(other ID) bool { return id == other }
+
+// IsNull reports whether id is Null.
+func (id ID) IsNull() bool { return id == ID.Null }
+
+// String returns a textual rendering of id: its decimal digits, its string
+// payload, or "null".
+func (id ID) String() string {
+	switch v := id.(type) {
+	case Int:
+		return strconv.FormatInt(v, 10)
+	case Str:
+		return v
+	case Null:
+		return "null"
+	}
+	return "null"
+}
+
+// Key returns a string that uniquely identifies id among both integer and
+// string IDs, suitable for use as a map key (e.g. matching responses to
+// pending calls).
+func (id ID) Key() string {
+	switch v := id.(type) {
+	case Int:
+		return "i:" + strconv.FormatInt(v, 10)
+	case Str:
+		return "s:" + v
+	case Null:
+		return "n:"
+	}
+	return "n:"
+}
+
+// MarshalJSON implements json.Marshaler.
+func (id ID) MarshalJSON() (Vec[byte], error) {
+	switch v := id.(type) {
+	case Int:
+		return Vec[byte](strconv.FormatInt(v, 10)), nil
+	case Str:
+		s := v
+		return json.Marshal(&s)
+	case Null:
+		return Vec[byte]("null"), nil
+	}
+	return Vec[byte]("null"), nil
+}
+
+// UnmarshalJSON implements json.Unmarshaler. It accepts a JSON string, an
+// integer number, or null and rejects all other values.
+func (id *ID) UnmarshalJSON(data []const byte) error {
+	parsed, err := parseIDBytes(data)
+	if err != nil {
+		return err
+	}
+	*id = parsed
+	return nil
+}
+
+func trimJSONBytes(data []const byte) []const byte {
+	start := 0
+	end := len(data)
+	for start < end && (data[start] == ' ' || data[start] == '\t' || data[start] == '\n' || data[start] == '\r') {
+		start++
+	}
+	for end > start && (data[end-1] == ' ' || data[end-1] == '\t' || data[end-1] == '\n' || data[end-1] == '\r') {
+		end--
+	}
+	return data[start:end]
+}
+
+func parseIDBytes(data []const byte) (ID, error) {
+	b := trimJSONBytes(data)
+	if len(b) == 0 {
+		return _, errors.New("jsonrpc2: empty id")
+	}
+	if len(b) == 4 && b[0] == 'n' && b[1] == 'u' && b[2] == 'l' && b[3] == 'l' {
+		return ID.Null, nil
+	}
+	if b[0] == '"' {
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return _, errors.New("jsonrpc2: invalid string id")
+		}
+		return ID.Str(s), nil
+	}
+	if b[0] == '-' || (b[0] >= '0' && b[0] <= '9') {
+		s := string(b)
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return _, errors.New("jsonrpc2: invalid numeric id")
+		}
+		return ID.Int(n), nil
+	}
+	return _, errors.New("jsonrpc2: id must be a number, string or null")
+}
+
+// Error is a JSON-RPC error object. It implements error so handlers may
+// return it (boxed with Box) and Call returns it as the error value.
+type Error struct {
+	Code    int64     `json:"code"`
+	Message string    `json:"message"`
+	Data    ?json.Raw `json:"data,omitempty"`
+}
+
+// Error implements error.
+func (e Error) Error() string {
+	msg := e.Message
+	if msg == "" {
+		msg = defaultErrorMessage(e.Code)
+	}
+	return strconv.FormatInt(e.Code, 10) + ": " + msg
+}
+
+func defaultErrorMessage(code int64) string {
+	switch code {
+	case CodeParseError:
+		return "Parse error"
+	case CodeInvalidRequest:
+		return "Invalid Request"
+	case CodeMethodNotFound:
+		return "Method not found"
+	case CodeInvalidParams:
+		return "Invalid params"
+	case CodeInternalError:
+		return "Internal error"
+	}
+	return "JSON-RPC error"
+}
+
+func defaultedMessage(code int64, msg string) string {
+	if msg != "" {
+		return msg
+	}
+	return defaultErrorMessage(code)
+}
+
+// NewError returns an error with the given code, message and optional data.
+// If message is empty the standard message for code is used.
+func NewError(code int64, message string, data ?json.Raw) Error {
+	return Error{Code: code, Message: defaultedMessage(code, message), Data: data}
+}
+
+// ParseError returns a -32700 Parse error.
+func ParseError(msg string) Error {
+	return NewError(CodeParseError, msg, nil)
+}
+
+// InvalidRequestError returns a -32600 Invalid Request error.
+func InvalidRequestError(msg string) Error {
+	return NewError(CodeInvalidRequest, msg, nil)
+}
+
+// MethodNotFoundError returns a -32601 Method not found error. If method is
+// non-empty it is included in the message.
+func MethodNotFoundError(method string) Error {
+	msg := "Method not found"
+	if method != "" {
+		msg = msg + ": " + method
+	}
+	return NewError(CodeMethodNotFound, msg, nil)
+}
+
+// InvalidParamsError returns a -32602 Invalid params error.
+func InvalidParamsError(msg string) Error {
+	return NewError(CodeInvalidParams, msg, nil)
+}
+
+// InternalError returns a -32603 Internal error.
+func InternalError(msg string) Error {
+	return NewError(CodeInternalError, msg, nil)
+}
+
+// Request is a JSON-RPC request. ID == nil means it is a notification: the
+// server must not reply to it. A request whose JSON "id" member is null has
+// a non-nil ID of ID.Null and is answered with id null.
+type Request struct {
+	ID     ?ID       `json:"id,omitempty"`
+	Method string    `json:"method"`
+	Params ?json.Raw `json:"params,omitempty"`
+}
+
+// IsNotification reports whether r has no ID and is therefore a
+// notification.
+func (r *const Request) IsNotification() bool { return r.ID == nil }
+
+type requestWire struct {
+	JSONRPC string    `json:"jsonrpc"`
+	Method  string    `json:"method"`
+	Params  ?json.Raw `json:"params,omitempty"`
+	ID      ?ID       `json:"id,omitempty"`
+}
+
+// MarshalJSON implements json.Marshaler, always writing "jsonrpc":"2.0",
+// omitting id for notifications and params when absent.
+func (r Request) MarshalJSON() (Vec[byte], error) {
+	w := requestWire{JSONRPC: Version, Method: r.Method, Params: r.Params, ID: r.ID}
+	return json.Marshal(&w)
+}
+
+// UnmarshalJSON implements json.Unmarshaler. It distinguishes an absent id
+// (a notification) from an id that is present and null (ID.Null).
+func (r *Request) UnmarshalJSON(data []const byte) error {
+	req, err := decodeRequestObject(data)
+	if err != nil {
+		return err
+	}
+	*r = req
+	return nil
+}
+
+// Response is a JSON-RPC response. A successful response carries Result; an
+// error response carries Error.
+type Response struct {
+	ID     ID        `json:"id"`
+	Result ?json.Raw `json:"result,omitempty"`
+	Error  ?Error    `json:"error,omitempty"`
+}
+
+type responseWire struct {
+	JSONRPC string    `json:"jsonrpc"`
+	ID      ID        `json:"id"`
+	Result  ?json.Raw `json:"result,omitempty"`
+	Error   ?Error    `json:"error,omitempty"`
+}
+
+// MarshalJSON implements json.Marshaler, always writing "jsonrpc":"2.0"
+// and id, and either result (at least null) or error.
+func (r Response) MarshalJSON() (Vec[byte], error) {
+	w := responseWire{JSONRPC: Version, ID: r.ID}
+	if e := r.Error; e != nil {
+		w.Error = e
+	} else if res := r.Result; res != nil {
+		w.Result = res
+	} else {
+		var nullRaw json.Raw = "null"
+		var opt ?json.Raw = nullRaw
+		w.Result = opt
+	}
+	return json.Marshal(&w)
+}
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (r *Response) UnmarshalJSON(data []const byte) error {
+	resp, err := decodeResponseObject(data)
+	if err != nil {
+		return err
+	}
+	*r = resp
+	return nil
+}
+
+// Message is a decoded single JSON-RPC message: either a Request or a
+// Response. The zero value Invalid is used for a malformed item of a batch.
+type Message enum {
+	default Invalid
+	Request Request
+	Response Response
+}
+
+type rawEnvelope struct {
+	JSONRPC json.Raw `json:"jsonrpc"`
+	ID      json.Raw `json:"id"`
+	Method  json.Raw `json:"method"`
+	Params  json.Raw `json:"params"`
+	Result  json.Raw `json:"result"`
+	Err     json.Raw `json:"error"`
+}
+
+func decodeEnvelope(data []const byte) (rawEnvelope, error) {
+	var env rawEnvelope
+	if err := json.Unmarshal(data, &env); err != nil {
+		return _, errors.New("jsonrpc2: invalid JSON message: " + err.Error())
+	}
+	return env, nil
+}
+
+func checkVersion(raw json.Raw) error {
+	if raw == "" {
+		return errors.New("jsonrpc2: missing jsonrpc version")
+	}
+	var s string
+	if err := json.Unmarshal([]const byte(raw), &s); err != nil {
+		return errors.New("jsonrpc2: invalid jsonrpc version")
+	}
+	if s != Version {
+		return errors.New("jsonrpc2: unsupported jsonrpc version " + strconv.Quote(s))
+	}
+	return nil
+}
+
+func isNullRaw(raw json.Raw) bool {
+	b := trimJSONBytes([]const byte(raw))
+	return len(b) == 4 && b[0] == 'n' && b[1] == 'u' && b[2] == 'l' && b[3] == 'l'
+}
+
+func decodeRequestObject(data []const byte) (Request, error) {
+	env, err := decodeEnvelope(data)
+	if err != nil {
+		return _, err
+	}
+	if env.Method == "" {
+		return _, errors.New("jsonrpc2: request has no method")
+	}
+	if err := checkVersion(env.JSONRPC); err != nil {
+		return _, err
+	}
+	var method string
+	if err := json.Unmarshal([]const byte(env.Method), &method); err != nil {
+		return _, errors.New("jsonrpc2: request method must be a string")
+	}
+	var idOpt ?ID = nil
+	if env.ID != "" {
+		id, err := parseIDBytes([]const byte(env.ID))
+		if err != nil {
+			return _, err
+		}
+		idOpt = id
+	}
+	var paramsOpt ?json.Raw = nil
+	if env.Params != "" {
+		paramsOpt = env.Params
+	}
+	return Request{ID: idOpt, Method: method, Params: paramsOpt}, nil
+}
+
+func decodeResponseObject(data []const byte) (Response, error) {
+	env, err := decodeEnvelope(data)
+	if err != nil {
+		return _, err
+	}
+	if err := checkVersion(env.JSONRPC); err != nil {
+		return _, err
+	}
+	if env.Method != "" {
+		return _, errors.New("jsonrpc2: message is a request, not a response")
+	}
+	if env.ID == "" {
+		return _, errors.New("jsonrpc2: response has no id")
+	}
+	id, err := parseIDBytes([]const byte(env.ID))
+	if err != nil {
+		return _, err
+	}
+	hasResult := env.Result != ""
+	hasError := env.Err != "" && !isNullRaw(env.Err)
+	if hasResult && hasError {
+		return _, errors.New("jsonrpc2: response has both result and error")
+	}
+	if hasError {
+		eb := trimJSONBytes([]const byte(env.Err))
+		if len(eb) == 0 || eb[0] != '{' {
+			return _, errors.New("jsonrpc2: response error must be an object")
+		}
+		var e Error
+		if err := json.Unmarshal(eb, &e); err != nil {
+			return _, errors.New("jsonrpc2: invalid response error object: " + err.Error())
+		}
+		var opt ?Error = e
+		return Response{ID: id, Error: opt}, nil
+	}
+	if !hasResult {
+		return _, errors.New("jsonrpc2: response has neither result nor error")
+	}
+	raw := env.Result
+	var p ?json.Raw = raw
+	return Response{ID: id, Result: p}, nil
+}
+
+func decodeSingle(data []const byte) (Message, error) {
+	b := trimJSONBytes(data)
+	if len(b) == 0 {
+		return Message.Invalid, errors.New("jsonrpc2: empty message")
+	}
+	if b[0] == '[' {
+		return Message.Invalid, errors.New("jsonrpc2: batch message is an array")
+	}
+	if b[0] != '{' {
+		return Message.Invalid, errors.New("jsonrpc2: message must be a JSON object")
+	}
+	env, err := decodeEnvelope(b)
+	if err != nil {
+		return Message.Invalid, err
+	}
+	if env.Method != "" {
+		req, err := decodeRequestObject(b)
+		if err != nil {
+			return Message.Invalid, err
+		}
+		return Message.Request(req), nil
+	}
+	resp, err := decodeResponseObject(b)
+	if err != nil {
+		return Message.Invalid, err
+	}
+	return Message.Response(resp), nil
+}
+
+// EncodeRequest marshals a single Request.
+func EncodeRequest(req *const Request) (Vec[byte], error) {
+	return json.Marshal(req)
+}
+
+// EncodeResponse marshals a single Response.
+func EncodeResponse(resp *const Response) (Vec[byte], error) {
+	return json.Marshal(resp)
+}
+
+// EncodeRequestBatch marshals reqs as a JSON array of requests (an empty
+// slice encodes as []). Each request, including notifications, is encoded
+// with its "jsonrpc":"2.0" member.
+func EncodeRequestBatch(reqs []const Request) (Vec[byte], error) {
+	out := Vec[Request]{}
+	for i := 0; i < len(reqs); i++ {
+		out = append(out, reqs[i])
+	}
+	return json.Marshal(&out)
+}
+
+// EncodeResponseBatch marshals resps as a JSON array of responses.
+func EncodeResponseBatch(resps []const Response) (Vec[byte], error) {
+	out := Vec[Response]{}
+	for i := 0; i < len(resps); i++ {
+		out = append(out, resps[i])
+	}
+	return json.Marshal(&out)
+}
+
+// DecodeMessage decodes one JSON-RPC object (request or response). A JSON
+// array is rejected; use DecodeBatch for a batch.
+func DecodeMessage(data []const byte) (Message, error) {
+	return decodeSingle(data)
+}
+
+// DecodeBatch decodes a JSON array of messages. JSON syntax errors and a
+// non-array input return an error; an element that is valid JSON but not a
+// valid JSON-RPC message becomes Message.Invalid so a caller can answer it
+// with an Invalid Request error while still handling the valid elements.
+func DecodeBatch(data []const byte) (Vec[Message], error) {
+	b := trimJSONBytes(data)
+	if len(b) == 0 {
+		return _, errors.New("jsonrpc2: empty batch")
+	}
+	if b[0] != '[' {
+		return _, errors.New("jsonrpc2: batch must be a JSON array")
+	}
+	var raws Vec[json.Raw]
+	if err := json.Unmarshal(b, &raws); err != nil {
+		return _, errors.New("jsonrpc2: invalid JSON batch: " + err.Error())
+	}
+	out := Vec[Message]{}
+	for i := 0; i < len(raws); i++ {
+		msg, err := decodeSingle([]const byte(raws[i]))
+		if err != nil {
+			out = append(out, Message.Invalid)
+		} else {
+			out = append(out, msg)
+		}
+	}
+	return out, nil
+}

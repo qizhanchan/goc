@@ -1,0 +1,833 @@
+// Typed YAML codecs built on the Node tree.
+//
+// goc has no runtime reflection, so typed encoding and decoding walk the
+// struct fields with compile-time meta reflection. The existing Marshal and
+// MarshalIndent functions stay as they are for backwards compatibility:
+// they write a *Node tree. The generic entry points here encode a typed
+// value into a Node tree (Encode), write a typed value as YAML bytes
+// (MarshalStruct), and decode nodes or bytes into a typed value (Decode,
+// UnmarshalNode, Unmarshal, UnmarshalString).
+
+package yaml
+
+import (
+	"errors"
+	"math"
+	"mem"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Decode decodes n into *out using yaml.v3's decoding rules. A DocumentNode
+// is decoded through its root; a zero Node does nothing. Decoding into a
+// Node field copies the raw subtree, including anchors, aliases and styles.
+// Merged keys (<<) are applied through Node.Entries, duplicate keys are
+// reported, and type errors are collected as a TypeError.
+func Decode[T any](n *const Node, out *T) error {
+	const if meta.TypeID[T]() == meta.TypeID[Node]() {
+		*out = n.Clone()
+		return nil
+	} else {
+		if n.Kind == 0 {
+			return nil
+		}
+		if n.Kind == DocumentNode {
+			root := n.Root()
+			if root == nil {
+				return nil
+			}
+			return decodeValue(root, out)
+		}
+		return decodeValue(n, out)
+	}
+}
+
+// UnmarshalNode is an alias for Decode: it decodes a Node tree into *out.
+func UnmarshalNode[T any](n *const Node, out *T) error {
+	return Decode(n, out)
+}
+
+// Unmarshal parses src and decodes the first YAML document into *out.
+func Unmarshal[T any](src []const byte, out *T) error {
+	doc, err := Parse(src)
+	if err != nil {
+		return err
+	}
+	return Decode(&doc, out)
+}
+
+// UnmarshalString parses s and decodes the first YAML document into *out.
+func UnmarshalString[T any](s string, out *T) error {
+	return Unmarshal([]const byte(s), out)
+}
+
+// Encode encodes *v into a Node tree. The returned node is the root value
+// node (not a DocumentNode), as yaml.v3's Node.Encode stores it: a struct is
+// a MappingNode, a Vec or array a SequenceNode, and a scalar a ScalarNode.
+// Values of type Node are copied through as-is.
+func Encode[T any](v *const T) (Node, error) {
+	return encodeValue(v)
+}
+
+// MarshalStruct encodes *v and writes the resulting Node tree as YAML bytes.
+// It is the typed counterpart of Marshal; Marshal itself remains the
+// function that writes a *Node so existing callers keep working unchanged.
+func MarshalStruct[T any](v *const T) (Vec[byte], error) {
+	node, err := Encode(v)
+	if err != nil {
+		return Vec[byte]{}, err
+	}
+	return Marshal(&node)
+}
+
+// tagInfo is a parsed `yaml:"..."` struct field tag.
+type tagInfo struct {
+	name      string
+	skip      bool
+	omitEmpty bool
+	omitZero  bool
+}
+
+// parseTag parses a yaml struct tag. As in yaml.v3, a field without an
+// explicit key uses its lowercased field name.
+func parseTag(fieldName string, tag string) tagInfo {
+	var t tagInfo
+	if tag == "-" {
+		t.skip = true
+		return t
+	}
+	i := 0
+	for i < len(tag) && tag[i] != ',' {
+		i++
+	}
+	t.name = tag[:i]
+	if t.name == "" {
+		t.name = strings.ToLower(fieldName)
+	}
+	for i < len(tag) {
+		i++
+		j := i
+		for j < len(tag) && tag[j] != ',' {
+			j++
+		}
+		opt := tag[i:j]
+		switch opt {
+		case "omitempty":
+			t.omitEmpty = true
+		case "omitzero":
+			t.omitZero = true
+		}
+		i = j
+	}
+	return t
+}
+
+func isExportedName(name string) bool {
+	return len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z'
+}
+
+func isNullNode(n *const Node) bool {
+	t := n.Target()
+	if t.Kind == 0 {
+		return true
+	}
+	return n.IsNull()
+}
+
+// retargetErr replaces a type-mismatch error's target type name with T's,
+// keeping explicit-tag errors (which have no line) as they are.
+func retargetErr(n *const Node, err error, goType string) error {
+	te := errors.As[TypeError](err)
+	if te != nil && te.Line != 0 {
+		return Box(n.TypeErrorFor(goType))
+	}
+	return err
+}
+
+// floatInRange reports whether n is not a float outside [min, max). The Node
+// accessors saturate one below the range, as yaml.v3 does on arm64; a typed
+// decode reports it instead.
+func floatInRange(n *const Node, min, max float64) bool {
+	r, err := n.resolved()
+	return err != nil || r.Kind != RFloat || r.Float >= min && r.Float < max
+}
+
+func decodeValue[T any](n *const Node, dst *T) error {
+	const if meta.TypeID[T]() == meta.TypeID[Node]() {
+		*dst = n.Clone()
+		return nil
+	} else if meta.TypeID[T]() == meta.TypeID[time.Time]() {
+		return decodeTime(n, dst)
+	} else if meta.TypeID[T]() == meta.TypeID[time.Duration]() {
+		return decodeDuration(n, dst)
+	} else {
+		const switch meta.Kind[T]() {
+		case meta.Bool:
+			b, err := n.Bool()
+			if err != nil {
+				return retargetErr(n, err, meta.TypeName[T]())
+			}
+			if b != nil {
+				bv := b
+				*dst = T(bv)
+			}
+			return nil
+		case meta.Int:
+			x, err := n.Int64()
+			if err != nil {
+				return retargetErr(n, err, meta.TypeName[T]())
+			}
+			if x == nil {
+				return nil
+			}
+			val := x
+			if !floatInRange(n, -0x1p63, 0x1p63) {
+				return Box(n.TypeErrorFor(meta.TypeName[T]()))
+			}
+			bits := int(unsafe.Sizeof(*dst)) * 8
+			if bits < 64 {
+				min := -(int64(1) << (bits - 1))
+				max := (int64(1) << (bits - 1)) - 1
+				if val < min || val > max {
+					return Box(n.TypeErrorFor(meta.TypeName[T]()))
+				}
+			}
+			*dst = T(val)
+			return nil
+		case meta.Uint:
+			x, err := n.Uint64()
+			if err != nil {
+				return retargetErr(n, err, meta.TypeName[T]())
+			}
+			if x == nil {
+				return nil
+			}
+			val := x
+			if !floatInRange(n, 0, 0x1p64) {
+				return Box(n.TypeErrorFor(meta.TypeName[T]()))
+			}
+			bits := int(unsafe.Sizeof(*dst)) * 8
+			if bits < 64 && val > (uint64(1)<<bits)-1 {
+				return Box(n.TypeErrorFor(meta.TypeName[T]()))
+			}
+			*dst = T(val)
+			return nil
+		case meta.Float:
+			x, err := n.Float64()
+			if err != nil {
+				return retargetErr(n, err, meta.TypeName[T]())
+			}
+			if x != nil {
+				xv := x
+				f := T(xv)
+				if math.IsInf(float64(f), 0) && !math.IsInf(xv, 0) {
+					return Box(n.TypeErrorFor(meta.TypeName[T]()))
+				}
+				*dst = f
+			}
+			return nil
+		case meta.String:
+			s, err := n.Str()
+			if err != nil {
+				return retargetErr(n, err, meta.TypeName[T]())
+			}
+			if s != nil {
+				sv := s
+				*dst = T(sv)
+			}
+			return nil
+		case meta.Vec:
+			return decodeVec(n, dst)
+		case meta.Array:
+			return decodeArray(n, dst)
+		case meta.Map:
+			return decodeMap(n, dst)
+		case meta.Optional:
+			return decodeOptOf(n, dst)
+		case meta.Struct:
+			return decodeStruct(n, dst)
+		default:
+			return errors.New("yaml: cannot decode into " + meta.TypeName[T]() + ": unsupported type")
+		}
+	}
+}
+
+// parseYAMLTimestamp parses the layouts yaml.v3 recognizes for a timestamp.
+func parseYAMLTimestamp(s string) (time.Time, bool) {
+	var zero time.Time
+	layouts := [4]string{
+		"2006-1-2T15:4:5.999999999Z07:00",
+		"2006-1-2t15:4:5.999999999Z07:00",
+		"2006-1-2 15:4:5.999999999",
+		"2006-1-2",
+	}
+	for i := 0; i < len(layouts); i++ {
+		t, err := time.Parse(layouts[i], s)
+		if err == nil {
+			return t, true
+		}
+	}
+	return zero, false
+}
+
+func decodeTime[T any](n *const Node, dst *T) error {
+	const if meta.TypeID[T]() == meta.TypeID[time.Time]() {
+		if isNullNode(n) {
+			return nil
+		}
+		t := n.Target()
+		if t.Kind != ScalarNode {
+			return n.typeErr("time.Time")
+		}
+		raw, err := n.Str()
+		if err != nil {
+			return err
+		}
+		if raw == nil {
+			return nil
+		}
+		text := raw
+		tag := t.ShortTag()
+		if tag == TimestampTag {
+			tm, ok := parseYAMLTimestamp(text)
+			if !ok {
+				return n.typeErr("time.Time")
+			}
+			*dst = T(tm)
+			return nil
+		}
+		if tag == StrTag {
+			tm, perr := time.Parse(time.RFC3339Nano, text)
+			if perr != nil {
+				return n.typeErr("time.Time")
+			}
+			*dst = T(tm)
+			return nil
+		}
+		return n.typeErr("time.Time")
+	}
+	return nil
+}
+
+func decodeDuration[T any](n *const Node, dst *T) error {
+	const if meta.TypeID[T]() == meta.TypeID[time.Duration]() {
+		if isNullNode(n) {
+			return nil
+		}
+		t := n.Target()
+		if t.Kind != ScalarNode || t.ShortTag() != StrTag {
+			return n.typeErr("time.Duration")
+		}
+		raw, err := n.Str()
+		if err != nil {
+			return err
+		}
+		if raw == nil {
+			return nil
+		}
+		d, perr := time.ParseDuration(raw)
+		if perr != nil {
+			return n.typeErr("time.Duration")
+		}
+		*dst = T(d)
+		return nil
+	}
+	return nil
+}
+
+// plainVec and plainMap give a defined container type's value as its
+// underlying predeclared type.
+func plainVec[E any](move v Vec[E]) Vec[E] {
+	return v
+}
+
+func plainMap[K comparable & Copy, V any](move m map[K]V) map[K]V {
+	return m
+}
+
+func decodeVec[T any](n *const Node, dst *T) error {
+	const if meta.Kind[T]() == meta.Vec {
+		v := plainVec(mem.Take(dst))
+		err := decodeVecOf(n, &v)
+		*dst = T(move v)
+		return err
+	} else {
+		return nil
+	}
+}
+
+func decodeVecOf[E any](n *const Node, dst *Vec[E]) error {
+	if isNullNode(n) {
+		*dst = Vec[E]{}
+		return nil
+	}
+	const if meta.Implements[E, Zero]() {
+		return decodeVecElems(n, dst)
+	} else {
+		return errors.New("yaml: unsupported vector element type " + meta.TypeName[E]())
+	}
+}
+
+func decodeVecElems[E Zero](n *const Node, dst *Vec[E]) error {
+	t := n.Target()
+	if t.Kind != SequenceNode {
+		return n.typeErr("[]" + meta.TypeName[E]())
+	}
+	out := Vec[E]{}
+	var errs Errors
+	for i := 0; i < len(t.Content); i++ {
+		var x E
+		err := decodeValue(&t.Content[i], &x)
+		if err != nil {
+			if !errs.Add(err) {
+				*dst = move out
+				return err
+			}
+			continue
+		}
+		out = append(out, move x)
+	}
+	*dst = move out
+	return errs.Err()
+}
+
+func decodeArray[T any](n *const Node, dst *T) error {
+	const if meta.Kind[T]() == meta.Array {
+		return decodeArrayElems(n, (*dst)[:])
+	} else {
+		return nil
+	}
+}
+
+func decodeArrayElems[E any](n *const Node, dst []E) error {
+	if isNullNode(n) {
+		return nil
+	}
+	t := n.Target()
+	if t.Kind != SequenceNode {
+		return n.typeErr("[" + strconv.Itoa(len(dst)) + "]" + meta.TypeName[E]())
+	}
+	if len(t.Content) != len(dst) {
+		return errors.New("yaml: invalid array: want " + strconv.Itoa(len(dst)) +
+			" elements but got " + strconv.Itoa(len(t.Content)))
+	}
+	var errs Errors
+	for i := 0; i < len(dst); i++ {
+		if err := decodeValue(&t.Content[i], &dst[i]); err != nil {
+			if !errs.Add(err) {
+				return err
+			}
+		}
+	}
+	return errs.Err()
+}
+
+func decodeMap[T any](n *const Node, dst *T) error {
+	const if meta.Kind[T]() == meta.Map {
+		m := plainMap(mem.Take(dst))
+		err := decodeMapOf(n, &m)
+		*dst = T(move m)
+		return err
+	} else {
+		return nil
+	}
+}
+
+func decodeMapOf[K comparable & Copy & Owned, V any](n *const Node, dst *map[K]V) error {
+	const if meta.Kind[K]() == meta.String {
+		if isNullNode(n) {
+			*dst = map[K]V{}
+			return nil
+		}
+		t := n.Target()
+		if t.Kind != MappingNode && t.Kind != AliasNode {
+			return n.typeErr("map[" + meta.TypeName[K]() + "]" + meta.TypeName[V]())
+		}
+		return n.Entries(func(k *const Node, v *const Node) error {
+			return decodeMapEntry(k, v, dst)
+		})
+	} else {
+		return errors.New("yaml: map key type must be string, found " + meta.TypeName[K]())
+	}
+}
+
+func decodeMapEntry[K comparable & Copy & Owned, V any](k *const Node, v *const Node, dst *map[K]V) error {
+	const if meta.Kind[K]() == meta.String {
+		ks, err := k.Str()
+		if err != nil {
+			return err
+		}
+		key := K(ks ?? "")
+		const if meta.Implements[V, Zero]() {
+			var x V
+			if err := decodeValue(v, &x); err != nil {
+				return err
+			}
+			(*dst)[key] = move x
+			return nil
+		} else {
+			return errors.New("yaml: unsupported map value type " + meta.TypeName[V]())
+		}
+	} else {
+		return errors.New("yaml: unsupported map key type " + meta.TypeName[K]())
+	}
+}
+
+func decodeOptOf[E any](n *const Node, dst *?E) error {
+	const if meta.Implements[E, Zero]() {
+		return decodeOpt(n, dst)
+	} else {
+		return errors.New("yaml: unsupported optional type " + meta.TypeName[?E]())
+	}
+}
+
+func decodeOpt[E Zero](n *const Node, dst *?E) error {
+	if isNullNode(n) {
+		*dst = nil
+		return nil
+	}
+	// Decode into any existing value, as Go reuses the pointee.
+	var cur ?E
+	cur, *dst = *dst, cur
+	var x E
+	if cur != nil {
+		x = move cur
+	}
+	err := decodeValue(n, &x)
+	*dst = move x
+	return err
+}
+
+func decodeStruct[T any](n *const Node, dst *T) error {
+	if isNullNode(n) {
+		return nil
+	}
+	t := n.Target()
+	if t.Kind != MappingNode {
+		return n.typeErr(meta.TypeName[T]())
+	}
+	return n.Entries(func(k *const Node, v *const Node) error {
+		ks, err := k.Str()
+		if err != nil {
+			return err
+		}
+		if ks == nil {
+			return nil
+		}
+		key := ks
+		_, derr := decodeStructField(key, v, dst)
+		return derr
+	})
+}
+
+func decodeStructField[T any](name string, v *const Node, dst *T) (bool, error) {
+	const for _, f := range meta.Fields[T]() {
+		const if f.Tag("yaml") != "-" {
+			tag := parseTag(f.Name, f.Tag("yaml"))
+			if isExportedName(f.Name) && tag.name == name {
+				return true, decodeValue(v, f.Of(dst))
+			}
+		}
+	}
+	return false, nil
+}
+
+// --- encoding from typed values ---
+
+func nodeIsZero(n *const Node) bool {
+	return n.Kind == 0 && n.Style == 0 && n.Tag == "" && n.Value == "" &&
+		n.Anchor == "" && n.Alias == nil && len(n.Content) == 0 &&
+		n.Line == 0 && n.Column == 0
+}
+
+// stringNode is a string's node, double-quoted where yaml.v3's encoder quotes
+// a Go string that reads as itself but not to a YAML 1.1 parser (yes, 1:30),
+// and for "<<", which would read as a merge key.
+func stringNode(s string) Node {
+	n := NewString(s)
+	if s == "<<" || isOldBool(s) || isBase60Float(s) {
+		n.Style = DoubleQuotedStyle
+	}
+	return n
+}
+
+func isOldBool(s string) bool {
+	switch s {
+	case "y", "Y", "yes", "Yes", "YES", "on", "On", "ON",
+		"n", "N", "no", "No", "NO", "off", "Off", "OFF":
+		return true
+	}
+	return false
+}
+
+// isBase60Float matches ^[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\.[0-9_]*)?$.
+func isBase60Float(s string) bool {
+	digit := func(i int) bool { return i < len(s) && s[i] >= '0' && s[i] <= '9' }
+	i := 0
+	if i < len(s) && (s[i] == '-' || s[i] == '+') {
+		i++
+	}
+	if !digit(i) {
+		return false
+	}
+	for digit(i) || i < len(s) && s[i] == '_' {
+		i++
+	}
+	if i >= len(s) || s[i] != ':' {
+		return false
+	}
+	for i < len(s) && s[i] == ':' {
+		i++
+		if !digit(i) {
+			return false
+		}
+		if s[i] <= '5' && digit(i+1) {
+			i++
+		}
+		i++
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		for digit(i) || i < len(s) && s[i] == '_' {
+			i++
+		}
+	}
+	return i == len(s)
+}
+
+func encodeValue[T any](v *const T) (Node, error) {
+	const if meta.TypeID[T]() == meta.TypeID[Node]() {
+		if nodeIsZero(v) {
+			return NewNull(), nil
+		}
+		return v.Clone(), nil
+	} else if meta.TypeID[T]() == meta.TypeID[time.Time]() {
+		var t time.Time = *v
+		return NewScalar("", t.Format(time.RFC3339Nano)), nil
+	} else if meta.TypeID[T]() == meta.TypeID[time.Duration]() {
+		var d time.Duration = *v
+		return NewString(d.String()), nil
+	} else {
+		const switch meta.Kind[T]() {
+		case meta.Bool:
+			return NewBool(bool(*v)), nil
+		case meta.Int:
+			return NewInt(int64(*v)), nil
+		case meta.Uint:
+			return NewScalar(IntTag, strconv.FormatUint(uint64(*v), 10)), nil
+		case meta.Float:
+			bits := int(unsafe.Sizeof(*v)) * 8
+			return floatNode(float64(*v), bits), nil
+		case meta.String:
+			return stringNode(string(*v)), nil
+		case meta.Vec:
+			return encodeVecValue(*v)
+		case meta.Array:
+			return encodeArrayValue((*v)[:])
+		case meta.Map:
+			return encodeMapValue(*v)
+		case meta.Optional:
+			return encodeOptValue(v)
+		case meta.Struct:
+			return encodeStructValue(v)
+		default:
+			return _, errors.New("yaml: unsupported type " + meta.TypeName[T]())
+		}
+	}
+}
+
+func encodeOptValue[E any](v *const ?E) (Node, error) {
+	if *v == nil {
+		return NewNull(), nil
+	}
+	return encodeValue(v)
+}
+
+func encodeVecValue[E any](v Vec[E]) (Node, error) {
+	n := NewSequence()
+	for i := 0; i < len(v); i++ {
+		x, err := encodeValue(&v[i])
+		if err != nil {
+			return _, err
+		}
+		n.Append(move x)
+	}
+	return move n, nil
+}
+
+func encodeArrayValue[E any](v []const E) (Node, error) {
+	n := NewSequence()
+	for i := 0; i < len(v); i++ {
+		x, err := encodeValue(&v[i])
+		if err != nil {
+			return _, err
+		}
+		n.Append(move x)
+	}
+	return move n, nil
+}
+
+type yamlMapKey struct {
+	name string
+}
+
+func encodeMapValue[K comparable & Copy, V any](v map[K]V) (Node, error) {
+	const if meta.Kind[K]() == meta.String {
+		names := Vec[yamlMapKey]{}
+		for k, _ := range v {
+			names = append(names, yamlMapKey{name: string(k)})
+		}
+		slices.SortFunc(names[:], func(a, b yamlMapKey) int {
+			if a.name < b.name {
+				return -1
+			}
+			if a.name > b.name {
+				return 1
+			}
+			return 0
+		})
+		n := NewMapping()
+		for i := 0; i < len(names); i++ {
+			key := K(names[i].name)
+			p := &v[key]
+			if p == nil {
+				continue
+			}
+			val, err := encodeValue(p)
+			if err != nil {
+				return _, err
+			}
+			n.Append(stringNode(names[i].name))
+			n.Append(move val)
+		}
+		return move n, nil
+	} else {
+		return _, errors.New("yaml: map key type must be string, found " + meta.TypeName[K]())
+	}
+}
+
+func encodeStructValue[T any](v *const T) (Node, error) {
+	n := NewMapping()
+	const for _, f := range meta.Fields[T]() {
+		const if f.Tag("yaml") != "-" {
+			tag := parseTag(f.Name, f.Tag("yaml"))
+			if isExportedName(f.Name) {
+				omit := false
+				x := f.Of(v)
+				if tag.omitEmpty && isEmptyValue(x) {
+					omit = true
+				}
+				if tag.omitZero && isZeroValue(x) {
+					omit = true
+				}
+				if !omit {
+					child, err := encodeValue(x)
+					if err != nil {
+						return _, err
+					}
+					n.Set(tag.name, move child)
+				}
+			}
+		}
+	}
+	return move n, nil
+}
+
+type isZeroer interface {
+	IsZero() bool
+}
+
+func optIsNil[E any](v *const ?E) bool {
+	return *v == nil
+}
+
+// isEmptyValue reports whether *v is empty for omitempty.
+func isEmptyValue[T any](v *const T) bool {
+	const if meta.Kind[T]() == meta.Optional {
+		return optIsNil(v)
+	} else if meta.Implements[T, isZeroer]() {
+		var z *const isZeroer = v
+		return z.IsZero()
+	} else {
+		const switch meta.Kind[T]() {
+		case meta.Bool:
+			return !bool(*v)
+		case meta.Int:
+			return *v == 0
+		case meta.Uint:
+			return *v == 0
+		case meta.Float:
+			return *v == 0
+		case meta.String:
+			return len(*v) == 0
+		case meta.Vec:
+			return len(*v) == 0
+		case meta.Slice:
+			return len(*v) == 0
+		case meta.Map:
+			return len(*v) == 0
+		case meta.Struct:
+			const for _, f := range meta.Fields[T]() {
+				if isExportedName(f.Name) && !isEmptyValue(f.Of(v)) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+// arrayIsZero reports whether every element of v is zero.
+func arrayIsZero[E any](v []const E) bool {
+	for i := 0; i < len(v); i++ {
+		if !isZeroValue(&v[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// isZeroValue reports whether *v is the zero value of its type, for
+// omitzero (with IsZero taking precedence, as Go's encoding/json does).
+func isZeroValue[T any](v *const T) bool {
+	const if meta.Kind[T]() == meta.Optional {
+		return optIsNil(v)
+	} else if meta.Implements[T, isZeroer]() {
+		var z *const isZeroer = v
+		return z.IsZero()
+	} else {
+		const switch meta.Kind[T]() {
+		case meta.Bool:
+			return !bool(*v)
+		case meta.Int:
+			return *v == 0
+		case meta.Uint:
+			return *v == 0
+		case meta.Float:
+			return *v == 0
+		case meta.String:
+			return len(*v) == 0
+		case meta.Vec:
+			return len(*v) == 0
+		case meta.Slice:
+			return len(*v) == 0
+		case meta.Map:
+			return len(*v) == 0
+		case meta.Array:
+			return arrayIsZero((*v)[:])
+		case meta.Struct:
+			const for _, f := range meta.Fields[T]() {
+				if isExportedName(f.Name) && !isZeroValue(f.Of(v)) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+}

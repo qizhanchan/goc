@@ -1,0 +1,305 @@
+package redis_test
+
+import (
+	"database/redis"
+	"errors"
+	"eventloop"
+	"exec"
+	"future"
+	"net/netip"
+	"net/resp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// scripted runs fn against a server that answers the i-th command it gets on
+// a connection with replies[i], whatever the command is. fn has 20 seconds.
+func scripted(t *testing.T, replies []const string, fn async func(*testing.T, exec.Rt, netip.AddrPort)) {
+	ex, err := exec.New()
+	if err != nil {
+		t.Fatalf("exec.New: %v", err)
+		return
+	}
+	defer ex.Close()
+	g, err := eventloop.NewGroup(netip.MustParseAddrPort("127.0.0.1:0"), 1)
+	if err != nil {
+		t.Fatalf("eventloop.NewGroup: %v", err)
+		return
+	}
+	ln, err := ex.Listen(&g, 0)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+		return
+	}
+	addr := g.Addr()
+	r := 0
+	err = ex.Block(async func() {
+		r = await future.Race3(async func() int {
+			for {
+				c, err := await ln.Accept()
+				if err != nil {
+					return 0
+				}
+				script := Vec[string]{}
+				for _, s := range replies {
+					script.push(s)
+				}
+				ex.Spawn(future.New(serveScript(ex, move script, move c)))
+			}
+		}, async func() int {
+			await fn(t, ex, addr)
+			return 1
+		}, async func() int {
+			await ex.Sleep(20 * time.Second)
+			return 2
+		})
+	})
+	if err != nil || r != 1 {
+		t.Errorf("test did not finish (%d): %v", r, err)
+	}
+}
+
+async func serveScript(ex exec.Rt, move script Vec[string], move c exec.Conn) {
+	defer c.Close()
+	buf := Vec[byte]{}
+	tmp := make(Vec[byte], 4096)
+	i := 0
+	for {
+		n, err := await c.Read(tmp[:])
+		if err != nil || n == 0 {
+			return
+		}
+		buf = append(buf, tmp[:n]...)
+		for {
+			_, used, ok := extParse(buf[:])
+			if !ok {
+				break
+			}
+			rest := Vec[byte]{}
+			rest = append(rest, buf[used:]...)
+			buf = move rest
+			if i < len(script) {
+				// In pieces, as a slow network delivers them.
+				out := script[i]
+				for len(out) > 0 {
+					n := min(len(out), 16<<10)
+					if err := await c.WriteAll([]const byte(out[:n])); err != nil {
+						return
+					}
+					out = out[n:]
+					if len(out) > 0 {
+						await ex.Sleep(20 * time.Microsecond)
+					}
+				}
+			}
+			i++
+		}
+	}
+}
+
+func subFrame(kind, name string, n int) string {
+	return "*3\r\n$" + strconv.Itoa(len(kind)) + "\r\n" + kind + "\r\n$" + strconv.Itoa(len(name)) + "\r\n" + name + "\r\n:" + strconv.Itoa(n) + "\r\n"
+}
+
+func msgFrame(channel, payload string) string {
+	return "*3\r\n$7\r\nmessage\r\n$" + strconv.Itoa(len(channel)) + "\r\n" + channel + "\r\n$" + strconv.Itoa(len(payload)) + "\r\n" + payload + "\r\n"
+}
+
+func TestTxPipelineMultiErrorKeepsConnInStep(t *testing.T) {
+	scripted(t, []const string{
+		"-ERR no MULTI here\r\n", "+OK\r\n", ":7\r\n", "-ERR EXEC without MULTI\r\n",
+		"$5\r\nright\r\n",
+	}, async func(t *testing.T, ex exec.Rt, addr netip.AddrPort) {
+		rdb := redis.NewClient(ex, redis.Options{Addr: addr})
+		tp := rdb.TxPipeline()
+		_ = tp.Queue("SET", "a", "1")
+		_ = tp.Queue("INCR", "b")
+		if _, err := await tp.Exec(); err == nil || !strings.Contains(err.Error(), "no MULTI here") {
+			t.Errorf("Exec error = %v", err)
+		}
+		// The connection went back to the pool: its next reply must be GET's.
+		v, err := await rdb.Get("k")
+		if err != nil || v == nil || string(v[:]) != "right" {
+			t.Errorf("Get after a failed MULTI = %v, %v", v, err)
+		}
+	})
+}
+
+func TestTxStaysArmedWhenMultiFails(t *testing.T) {
+	scripted(t, []const string{
+		"+OK\r\n",
+		"-ERR no\r\n", "+OK\r\n", "-ERR EXEC without MULTI\r\n",
+		"+OK\r\n", "+PONG\r\n",
+	}, async func(t *testing.T, ex exec.Rt, addr netip.AddrPort) {
+		c, err := await redis.Dial(&ex, &redis.Options{Addr: addr})
+		if err != nil {
+			t.Errorf("Dial: %v", err)
+			return
+		}
+		tx, err := await c.Watch("k")
+		if err != nil {
+			t.Errorf("Watch: %v", err)
+			return
+		}
+		tp := tx.TxPipeline()
+		_ = tp.Queue("SET", "k", "1")
+		if _, err := await tp.Exec(); err == nil {
+			t.Errorf("Exec succeeded")
+		}
+		if err := await tx.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+		// UNWATCH took the fifth reply; PING gets the sixth.
+		r, err := await tx.Do("PING")
+		if err != nil || r.String() != "PONG" {
+			t.Errorf("PING = %q, %v: Close did not send UNWATCH", r.String(), err)
+		}
+	})
+}
+
+func TestPubSubMessagesBetweenConfirmations(t *testing.T) {
+	scripted(t, []const string{
+		subFrame("subscribe", "a", 1),
+		msgFrame("a", "m1") + subFrame("subscribe", "b", 2),
+		msgFrame("a", "m2") + subFrame("unsubscribe", "a", 1) + msgFrame("b", "m3") + subFrame("unsubscribe", "b", 0),
+		"+PONG\r\n",
+	}, async func(t *testing.T, ex exec.Rt, addr netip.AddrPort) {
+		c, err := await redis.Dial(&ex, &redis.Options{Addr: addr})
+		if err != nil {
+			t.Errorf("Dial: %v", err)
+			return
+		}
+		{
+			ps := c.PubSub()
+			if err := await ps.Subscribe("a"); err != nil {
+				t.Errorf("Subscribe a: %v", err)
+			}
+			if err := await ps.Subscribe("b"); err != nil {
+				t.Errorf("Subscribe b: %v", err)
+			}
+			if err := await ps.Unsubscribe(); err != nil {
+				t.Errorf("Unsubscribe: %v", err)
+			}
+			for _, want := range []const string{"m1", "m2", "m3"} {
+				r := await future.Race(async func() string {
+					m, err := await ps.ReceiveMessage()
+					if err != nil {
+						return "error: " + err.Error()
+					}
+					return m.Payload
+				}, async func() string {
+					await ex.Sleep(time.Second)
+					return "nothing"
+				})
+				if r != want {
+					t.Errorf("message = %q, want %q", r, want)
+				}
+			}
+		}
+		if err := await c.Ping(); err != nil {
+			t.Errorf("Ping after Unsubscribe: %v", err)
+		}
+	})
+}
+
+func TestLargePipelineReply(t *testing.T) {
+	const n = 300000
+	b := Vec[byte]("*" + strconv.Itoa(n) + "\r\n")
+	for i := 0; i < n; i++ {
+		b = append(b, "$3\r\nabc\r\n"...)
+	}
+	start := time.Now()
+	scripted(t, []const string{string(b)}, async func(t *testing.T, ex exec.Rt, addr netip.AddrPort) {
+		rdb := redis.NewClient(ex, redis.Options{Addr: addr})
+		p := rdb.Pipeline()
+		_ = p.Queue("LRANGE", "l", "0", "-1")
+		vals, err := await p.Exec()
+		if err != nil || len(vals) != 1 {
+			t.Errorf("Exec: %d values, %v", len(vals), err)
+			return
+		}
+		switch a := vals[0].(type) {
+		case resp.Value.Array:
+			if len(a) != n {
+				t.Errorf("%d elements", len(a))
+			}
+		default:
+			t.Errorf("not an array")
+		}
+	})
+	t.Logf("%v", time.Since(start))
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("a %d element reply took %v", n, d)
+	}
+}
+
+func TestParseURLRefusesTLS(t *testing.T) {
+	// Options cannot ask for TLS: using them would send the password in clear.
+	if _, err := redis.ParseURL("rediss://user:hunter2@127.0.0.1:6379/2"); !errors.Is(err, redis.ErrTLSUnsupported) {
+		t.Errorf("ParseURL(rediss) = %v", err)
+	}
+}
+
+func TestParseURLErrorHidesPassword(t *testing.T) {
+	for _, u := range []const string{"redis://u:hunter2@[::1", "redis://u:hunter2@h:1\x01/", "redis://u:hunter2@127.0.0.1:x/", "redis://u:hunter2%zz@h/"} {
+		if _, err := redis.ParseURL(u); err == nil || strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("ParseURL(%q): %v", u, err)
+		}
+	}
+}
+
+func TestSubMillisecondTTL(t *testing.T) {
+	runExt(t, async func(t *testing.T, ex exec.Rt, addr netip.AddrPort) {
+		rdb := redis.NewClient(ex, redis.Options{Addr: addr})
+		if ok, err := await rdb.SetNX("n", "v", 10*time.Microsecond); err != nil || !ok {
+			t.Errorf("SetNX: %v, %v", ok, err)
+		}
+		if ttl, err := await rdb.PTTL("n"); err != nil || ttl != time.Millisecond {
+			t.Errorf("PTTL after SetNX = %v, %v", ttl, err)
+		}
+		if err := await rdb.SetEX("e", "v", 1500*time.Microsecond); err != nil {
+			t.Errorf("SetEX: %v", err)
+		}
+		if ttl, err := await rdb.PTTL("e"); err != nil || ttl != 2*time.Millisecond {
+			t.Errorf("PTTL after SetEX = %v, %v", ttl, err)
+		}
+	})
+}
+
+func TestSetAndExpireRoundTTLUp(t *testing.T) {
+	runExt(t, async func(t *testing.T, ex exec.Rt, addr netip.AddrPort) {
+		rdb := redis.NewClient(ex, redis.Options{Addr: addr})
+		if err := await rdb.Set("k", []const byte("v"), 10*time.Microsecond); err != nil {
+			t.Errorf("Set: %v", err)
+		}
+		if ttl, err := await rdb.PTTL("k"); err != nil || ttl != time.Millisecond {
+			t.Errorf("PTTL after Set = %v, %v", ttl, err)
+		}
+	})
+}
+
+// The reply of a cancelled command must not become the next command's.
+func TestCancelledCommandBreaksConn(t *testing.T) {
+	scripted(t, []const string{"", "$3\r\nold\r\n$3\r\nnew\r\n"}, async func(t *testing.T, ex exec.Rt, addr netip.AddrPort) {
+		c, err := await redis.Dial(&ex, &redis.Options{Addr: addr})
+		if err != nil {
+			t.Errorf("Dial: %v", err)
+			return
+		}
+		_ = await future.Race(async func() int {
+			_, _ = await c.Do("GET", "old")
+			return 0
+		}, async func() int {
+			await ex.Sleep(20 * time.Millisecond)
+			return 1
+		})
+		if r, err := await c.Do("GET", "new"); err == nil {
+			t.Errorf("Do after a cancelled one = %q", string(r.Str))
+		}
+		if !c.Broken() {
+			t.Errorf("the connection still counts as good")
+		}
+	})
+}

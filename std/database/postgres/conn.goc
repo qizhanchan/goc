@@ -1,0 +1,982 @@
+// Connection state, PostgreSQL handshake/authentication, and the
+// database/sql/driver.Conn implementation.
+
+package postgres
+
+import (
+	"context"
+	"crypto/tls"
+	"database/sql/driver"
+	"encoding/base64"
+	"errors"
+	"exec"
+	"future"
+	"io"
+	"mem"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// ErrTxCommitRollback is returned by Commit when the server answered it with
+// ROLLBACK, as it does for a transaction that an earlier error aborted.
+var ErrTxCommitRollback = errors.New("postgres: commit resulted in rollback")
+
+type stmtInfo struct {
+	name    string
+	query   string
+	nParams int
+}
+
+// transport is either a plain TCP connection or a TLS-wrapped one.
+type transport enum {
+	default none
+	plain   exec.Conn
+	secure  tls.AsyncConn
+}
+
+async func tRead(t *transport, b []byte) (int, error) {
+	switch v := t.(type) {
+	case none:
+		return 0, errors.New("postgres: connection is not open")
+	case plain:
+		return await v.Read(b)
+	case secure:
+		return await v.Read(b)
+	}
+}
+
+async func tWriteAll(t *transport, b []const byte) error {
+	switch v := t.(type) {
+	case none:
+		return errors.New("postgres: connection is not open")
+	case plain:
+		return await v.WriteAll(b)
+	case secure:
+		return await v.WriteAll(b)
+	}
+}
+
+func tTryWrite(t *transport, b []const byte) (int, error) {
+	switch v := t.(type) {
+	case none:
+		return 0, errors.New("postgres: connection is not open")
+	case plain:
+		return v.TryWrite(b)
+	case secure:
+		return v.TryWrite(b)
+	}
+}
+
+func tClose(t *transport) {
+	switch v := t.(type) {
+	case none:
+	case plain:
+		v.Close()
+	case secure:
+		_ = v.Close()
+	}
+}
+
+// A Conn is one connection; it meets driver.Conn. It belongs to the thread
+// of the executor it was opened on. A Conn that failed in the middle of an
+// exchange is broken: its next operation returns driver.ErrBadConn.
+type Conn struct {
+	t         transport
+	buf       Vec[byte] // buf[lo:n] is read but not parsed yet
+	lo        int
+	n         int
+	body      Vec[byte]
+	out       Vec[byte]
+	stmts     map[int64]stmtInfo
+	paramOIDs map[int64]Vec[uint32]
+	nextH     int64
+	nextName  int64
+	toClose   Vec[string]
+	cols      Vec[Column]
+	inRows    bool
+	skipRows  bool
+
+	pendingOut Vec[byte]
+	rollbacks  int
+
+	broken bool
+	closed bool
+
+	pid    uint32
+	secret uint32
+}
+
+type connectResult struct {
+	c   ?Conn
+	err error
+}
+
+// Connect opens a connection with cfg on ex and authenticates. It gives up
+// after cfg.ConnectTimeout, if that is not zero (the time of a host name
+// lookup, which blocks, is not cut short).
+async func Connect(ex *const exec.Rt, cfg *const Config) (Conn, error) {
+	if cfg.ConnectTimeout <= 0 {
+		return await connect(ex, cfg)
+	}
+	r := await future.Race(async func() connectResult {
+		c, err := await connect(ex, cfg)
+		if err != nil {
+			return connectResult{err: err}
+		}
+		return connectResult{c: move c}
+	}, async func() connectResult {
+		await ex.Sleep(cfg.ConnectTimeout)
+		return connectResult{err: errors.New("postgres: connect timeout after " + cfg.ConnectTimeout.String())}
+	})
+	if r.err != nil {
+		return _, r.err
+	}
+	if c := move r.c; c != nil {
+		return move c, nil
+	}
+	return _, driver.ErrBadConn
+}
+
+async func connect(ex *const exec.Rt, cfg *const Config) (Conn, error) {
+	addr := cfg.Addr
+	if !addr.IsValid() {
+		ips, err := net.DefaultResolver.LookupNetIP(context.Background(), "ip", cfg.Host)
+		if err != nil {
+			return _, errors.New("postgres: resolve " + strconv.Quote(cfg.Host) + ": " + err.Error())
+		}
+		if len(ips) == 0 {
+			return _, errors.New("postgres: no address found for " + strconv.Quote(cfg.Host))
+		}
+		addr = netip.AddrPortFrom(ips[0], cfg.Port)
+	}
+	tc, err := await ex.Dial(addr)
+	if err != nil {
+		return _, err
+	}
+	var tr transport
+	if cfg.SSLMode == "require" || cfg.SSLMode == "verify-full" {
+		req := appendSSLRequest(Vec[byte]{})
+		if err := await tc.WriteAll(req[:]); err != nil {
+			tc.Close()
+			return _, err
+		}
+		var resp [1]byte
+		n, rerr := await tc.Read(resp[:])
+		if rerr != nil || n != 1 {
+			tc.Close()
+			if rerr != nil {
+				return _, rerr
+			}
+			return _, errors.New("postgres: server closed during SSL negotiation")
+		}
+		if resp[0] != 'S' {
+			tc.Close()
+			return _, errors.New("postgres: server does not support SSL (sslmode=" + cfg.SSLMode + ")")
+		}
+		insecure := cfg.SSLMode == "require"
+		tconf := tls.Config{ServerName: cfg.Host, InsecureSkipVerify: insecure}
+		ac := tls.AsyncClient(move tc, sync.NewRef(move tconf))
+		if err := await ac.Handshake(); err != nil {
+			return _, err
+		}
+		tr = transport.secure(move ac)
+	} else {
+		tr = transport.plain(move tc)
+	}
+	conn := Conn{
+		t:         move tr,
+		buf:       make(Vec[byte], 4096),
+		stmts:     map[int64]stmtInfo{},
+		paramOIDs: map[int64]Vec[uint32]{},
+	}
+	if err := await conn.handshake(cfg); err != nil {
+		conn.Close()
+		return _, err
+	}
+	return move conn, nil
+}
+
+async func (c *Conn) fill() error {
+	if c.lo > 0 {
+		copy(c.buf[:], c.buf[c.lo:c.n])
+		c.n -= c.lo
+		c.lo = 0
+	}
+	if c.n == len(c.buf) {
+		c.buf = append(c.buf, make(Vec[byte], len(c.buf))...)
+	}
+	r, err := await tRead(&c.t, c.buf[c.n:])
+	if err != nil {
+		c.broken = true
+		return err
+	}
+	if r == 0 {
+		c.broken = true
+		return io.ErrUnexpectedEOF
+	}
+	c.n += r
+	return nil
+}
+
+async func (c *Conn) need(k int) error {
+	for c.n-c.lo < k {
+		if err := await c.fill(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readMsg reads one typed backend message into c.body.
+async func (c *Conn) readMsg() (byte, error) {
+	if err := await c.need(5); err != nil {
+		return 0, err
+	}
+	typ := c.buf[c.lo]
+	ln := int(be32(c.buf[c.lo+1 : c.lo+5]))
+	if ln < 4 || ln > maxMessageLen {
+		c.broken = true
+		return 0, errProto
+	}
+	bodyLen := ln - 4
+	if err := await c.need(5 + bodyLen); err != nil {
+		return 0, err
+	}
+	c.body.Clear()
+	c.body = append(c.body, c.buf[c.lo+5:c.lo+5+bodyLen]...)
+	c.lo += 5 + bodyLen
+	return typ, nil
+}
+
+async func (c *Conn) writeOut() error {
+	if len(c.out) == 0 {
+		return nil
+	}
+	if err := await tWriteAll(&c.t, c.out[:]); err != nil {
+		c.broken = true
+		return err
+	}
+	return nil
+}
+
+func (c *Conn) fail(err error) error {
+	c.broken = true
+	if !c.closed {
+		tClose(&c.t)
+		c.closed = true
+	}
+	return err
+}
+
+func (c *Conn) errorFromBody() error {
+	e, err := parseErrorResponse(c.body[:])
+	if err != nil {
+		return errProto
+	}
+	return Box(e)
+}
+
+// Close closes the connection. It does not wait for the server.
+func (c *Conn) Close() error {
+	if !c.closed {
+		if !c.broken {
+			frame := Vec[byte]{'X', 0, 0, 0, 4}
+			_, _ = tTryWrite(&c.t, frame[:])
+		}
+		tClose(&c.t)
+		c.closed = true
+	}
+	c.broken = true
+	return nil
+}
+
+// --- handshake / authentication ---------------------------------------------
+
+async func (c *Conn) sendPassword(pw string) error {
+	c.out.Clear()
+	appendPassword(&c.out, pw)
+	if err := await c.writeOut(); err != nil {
+		return err
+	}
+	return nil
+}
+
+async func (c *Conn) scramAuth(password string, mechs []const string) error {
+	mech, err := selectSASLMechanism(mechs)
+	if err != nil {
+		return err
+	}
+	nonce, err := scramNonce()
+	if err != nil {
+		return err
+	}
+	bare := "n=,r=" + nonce
+	first := "n,," + bare
+	c.out.Clear()
+	appendSASLInitialResponse(&c.out, mech, first)
+	if err := await c.writeOut(); err != nil {
+		return err
+	}
+
+	typ, err := await c.readMsg()
+	if err != nil {
+		return err
+	}
+	if typ == 'E' {
+		return c.errorFromBody()
+	}
+	if typ != 'R' || len(c.body) < 4 || be32(c.body[0:4]) != authSASLContinue {
+		return errProto
+	}
+	serverFirst := string(c.body[4:])
+	combined, salt, iterations, perr := parseServerFirstMessage(serverFirst, nonce)
+	if perr != nil {
+		return perr
+	}
+	salted, serr := scramSaltedPassword(password, salt[:], iterations)
+	if serr != nil {
+		return serr
+	}
+	withoutProof := "c=biws,r=" + combined
+	authMsg := bare + "," + serverFirst + "," + withoutProof
+	proof := scramClientProof(salted[:], authMsg)
+	proofB64 := base64.StdEncoding.EncodeToString(proof[:])
+	final := withoutProof + ",p=" + proofB64
+	c.out.Clear()
+	appendSASLResponse(&c.out, final)
+	if err := await c.writeOut(); err != nil {
+		return err
+	}
+
+	typ, err = await c.readMsg()
+	if err != nil {
+		return err
+	}
+	if typ == 'E' {
+		return c.errorFromBody()
+	}
+	if typ != 'R' || len(c.body) < 4 || be32(c.body[0:4]) != authSASLFinal {
+		return errProto
+	}
+	expected := scramServerSignature(salted[:], authMsg)
+	if err := verifyServerFinalMessage(string(c.body[4:]), expected[:]); err != nil {
+		return err
+	}
+	return nil
+}
+
+async func (c *Conn) handshake(cfg *const Config) error {
+	params := Vec[string]{"user", cfg.User}
+	if cfg.DB != "" {
+		params = append(params, "database", cfg.DB)
+	}
+	params = append(params, "client_encoding", "UTF8")
+	if cfg.ApplicationName != "" {
+		params = append(params, "application_name", cfg.ApplicationName)
+	}
+	if cfg.Options != "" {
+		params = append(params, "options", cfg.Options)
+	}
+	for i := 0; i < len(params); i++ {
+		if strings.IndexByte(params[i], 0) >= 0 {
+			return errors.New("postgres: NUL byte in startup parameter")
+		}
+	}
+	c.out.Clear()
+	c.out = appendStartup(c.out, params[:])
+	if err := await c.writeOut(); err != nil {
+		return err
+	}
+	authenticated := false
+	for {
+		typ, err := await c.readMsg()
+		if err != nil {
+			return err
+		}
+		body := c.body[:]
+		switch typ {
+		case 'R':
+			if len(body) < 4 {
+				return errProto
+			}
+			at := be32(body[0:4])
+			switch at {
+			case authOK:
+				authenticated = true
+			case authCleartextPassword:
+				if err := await c.sendPassword(cfg.Password); err != nil {
+					return err
+				}
+			case authMD5Password:
+				if len(body) < 8 {
+					return errProto
+				}
+				if err := await c.sendPassword(md5Auth(cfg.User, cfg.Password, body[4:8])); err != nil {
+					return err
+				}
+			case authSASL:
+				mechs, merr := parseSASLMechanisms(body[4:])
+				if merr != nil {
+					return merr
+				}
+				if err := await c.scramAuth(cfg.Password, mechs[:]); err != nil {
+					return err
+				}
+			default:
+				return errors.New("postgres: unsupported authentication type " + strconv.Itoa(int(at)))
+			}
+		case 'E':
+			e, perr := parseErrorResponse(body)
+			if perr != nil {
+				return perr
+			}
+			return Box(e)
+		case 'S':
+			// ParameterStatus: ignored
+		case 'K':
+			if len(body) >= 8 {
+				c.pid = be32(body[0:4])
+				c.secret = be32(body[4:8])
+			}
+		case 'N':
+			// NoticeResponse: ignored
+		case 'Z':
+			if !authenticated {
+				return errProto
+			}
+			return nil
+		default:
+			return errProto
+		}
+	}
+}
+
+// --- connection readiness and response draining -----------------------------
+
+async func (c *Conn) drainToReady() error {
+	_, err := await c.drainRest()
+	return err
+}
+
+// drainRest reads up to ReadyForQuery and returns the first error the server
+// reported on the way (nil if none), then the connection's own error. The
+// server can report one after CommandComplete: the implicit transaction
+// commits at Sync, where a deferred constraint may fail.
+async func (c *Conn) drainRest() (error, error) {
+	var serverErr error
+	for {
+		typ, err := await c.readMsg()
+		if err != nil {
+			return serverErr, err
+		}
+		switch typ {
+		case 'Z':
+			c.inRows = false
+			return serverErr, nil
+		case 'N', 'S', 'A', 'K', 'C', 'D', 'T', 'I', '1', '2', '3', 't', 'n':
+		case 'E':
+			if serverErr == nil {
+				serverErr = c.errorFromBody()
+			}
+		default:
+			return serverErr, errProto
+		}
+	}
+}
+
+async func (c *Conn) drainClose() error {
+	var retErr error
+	for {
+		typ, err := await c.readMsg()
+		if err != nil {
+			return err
+		}
+		switch typ {
+		case 'Z':
+			c.inRows = false
+			return retErr
+		case '3', 'N', 'S', 'A', 'K':
+		case 'E':
+			if retErr == nil {
+				retErr = c.errorFromBody()
+			}
+		default:
+			return errProto
+		}
+	}
+}
+
+// ready flushes pending bytes, skips unread rows, drains pending rollbacks,
+// and closes evicted/closed statements before a new command.
+async func (c *Conn) ready() error {
+	if c.broken {
+		return driver.ErrBadConn
+	}
+	if len(c.pendingOut) > 0 {
+		buf := mem.Take(&c.pendingOut)
+		if err := await tWriteAll(&c.t, buf[:]); err != nil {
+			return c.fail(err)
+		}
+	}
+	if c.skipRows {
+		c.skipRows = false
+		if c.inRows {
+			if err := await c.drainToReady(); err != nil {
+				return c.fail(err)
+			}
+		}
+	}
+	if c.inRows {
+		return errors.New("postgres: a command while a result set is open")
+	}
+	for c.rollbacks > 0 {
+		c.rollbacks--
+		if err := await c.drainToReady(); err != nil {
+			return c.fail(err)
+		}
+	}
+	if len(c.toClose) > 0 {
+		c.out.Clear()
+		for _, name := range c.toClose {
+			appendClose(&c.out, 'S', name)
+		}
+		c.toClose.Clear()
+		appendSync(&c.out)
+		if err := await c.writeOut(); err != nil {
+			return c.fail(err)
+		}
+		if err := await c.drainClose(); err != nil {
+			return c.fail(err)
+		}
+	}
+	return nil
+}
+
+// --- simple query protocol ---------------------------------------------------
+
+async func (c *Conn) ExecSimple(query string) (driver.Result, error) {
+	tag, err := await c.execTag(query)
+	if err != nil {
+		return _, err
+	}
+	return commandResult(tag), nil
+}
+
+// execTag runs query with the simple protocol and returns the last command
+// tag.
+async func (c *Conn) execTag(query string) (string, error) {
+	if err := await c.ready(); err != nil {
+		return _, err
+	}
+	c.out.Clear()
+	appendQuery(&c.out, query)
+	if err := await c.writeOut(); err != nil {
+		return _, c.fail(err)
+	}
+	tag := ""
+	var retErr error
+	for {
+		typ, err := await c.readMsg()
+		if err != nil {
+			return _, c.fail(err)
+		}
+		switch typ {
+		case 'C':
+			tag = parseCommandComplete(c.body[:])
+		case 'I':
+		case 'T', 'D', 'N', 'S', 'A', 'K', '1', '2', '3', 't', 'n':
+		case 'E':
+			if retErr == nil {
+				retErr = c.errorFromBody()
+			}
+		case 'Z':
+			c.inRows = false
+			if retErr != nil {
+				return _, retErr
+			}
+			return tag, nil
+		default:
+			return _, c.fail(errProto)
+		}
+	}
+}
+
+// QuerySimple runs a query with the simple query protocol ('Q') and returns
+// the column names; rows are read with Next.
+async func (c *Conn) QuerySimple(query string) (Vec[string], error) {
+	if err := await c.ready(); err != nil {
+		return _, err
+	}
+	c.out.Clear()
+	appendQuery(&c.out, query)
+	if err := await c.writeOut(); err != nil {
+		return _, c.fail(err)
+	}
+	names := Vec[string]{}
+	c.cols.Clear()
+	for {
+		typ, err := await c.readMsg()
+		if err != nil {
+			return _, c.fail(err)
+		}
+		switch typ {
+		case 'T':
+			cols, perr := parseRowDescription(c.body[:])
+			if perr != nil {
+				return _, c.fail(perr)
+			}
+			c.cols = move cols
+			c.inRows = true
+			for i := 0; i < len(c.cols); i++ {
+				names = append(names, c.cols[i].Name)
+			}
+			return names, nil
+		case 'C', 'I':
+			serverErr, err := await c.drainRest()
+			if err != nil {
+				return _, c.fail(err)
+			}
+			if serverErr != nil {
+				return _, serverErr
+			}
+			return names, nil
+		case 'E':
+			e := c.errorFromBody()
+			if err := await c.drainToReady(); err != nil {
+				return _, c.fail(err)
+			}
+			return Vec[string]{}, e
+		case 'N', 'S', 'A', 'K':
+		case 'Z':
+			c.inRows = false
+			return names, nil
+		default:
+			return _, c.fail(errProto)
+		}
+	}
+}
+
+// --- extended query protocol -------------------------------------------------
+
+async func (c *Conn) Prepare(query string) (driver.Stmt, error) {
+	if err := await c.ready(); err != nil {
+		return _, err
+	}
+	c.nextH++
+	h := c.nextH
+	c.nextName++
+	name := "s" + strconv.Itoa(int(c.nextName))
+	c.out.Clear()
+	c.out = appendParse(c.out, name, query, []const uint32{})
+	appendDescribe(&c.out, 'S', name)
+	appendSync(&c.out)
+	if err := await c.writeOut(); err != nil {
+		return _, c.fail(err)
+	}
+	oids := Vec[uint32]{}
+	var retErr error
+	for {
+		typ, err := await c.readMsg()
+		if err != nil {
+			return _, c.fail(err)
+		}
+		switch typ {
+		case '1', 'T', 'n':
+		case 't':
+			parsed, perr := parseParameterDescription(c.body[:])
+			if perr != nil {
+				return _, c.fail(perr)
+			}
+			oids = move parsed
+		case 'E':
+			if retErr == nil {
+				retErr = c.errorFromBody()
+			}
+		case 'N', 'S', 'A', 'K':
+		case 'Z':
+			c.inRows = false
+			if retErr != nil {
+				return _, retErr
+			}
+			nParams := len(oids)
+			c.stmts[h] = stmtInfo{name: name, query: query, nParams: nParams}
+			c.paramOIDs[h] = move oids
+			return driver.Stmt{ID: h, NumInput: nParams}, nil
+		default:
+			return _, c.fail(errProto)
+		}
+	}
+}
+
+func (c *Conn) CloseStmt(st driver.Stmt) error {
+	if p := &c.stmts[st.ID]; p != nil {
+		name := p.name
+		delete(c.stmts, st.ID)
+		delete(c.paramOIDs, st.ID)
+		c.toClose = append(c.toClose, name)
+	}
+	return nil
+}
+
+func (c *Conn) buildBindExecute(id int64, name string, args []const driver.Value) error {
+	c.out.Clear()
+	{
+		var oids []const uint32 = []const uint32{}
+		if p := &c.paramOIDs[id]; p != nil {
+			oids = (*p)[:]
+		}
+		out := mem.Take(&c.out)
+		var err error
+		out, err = appendBind(move out, "", name, oids, args)
+		c.out = move out
+		if err != nil {
+			return err
+		}
+	}
+	appendDescribe(&c.out, 'P', "")
+	appendExecute(&c.out, "", 0)
+	appendSync(&c.out)
+	return nil
+}
+
+func (c *Conn) stmtFor(st driver.Stmt) (stmtInfo, error) {
+	if p := &c.stmts[st.ID]; p != nil {
+		return *p, nil
+	}
+	return stmtInfo{}, errors.New("postgres: statement is closed")
+}
+
+func (c *Conn) checkArgs(info stmtInfo, args []const driver.Value) error {
+	if len(args) != info.nParams {
+		return errors.New("postgres: the statement takes " + strconv.Itoa(info.nParams) + " arguments, got " + strconv.Itoa(len(args)))
+	}
+	return nil
+}
+
+async func (c *Conn) Exec(st driver.Stmt, args []const driver.Value) (driver.Result, error) {
+	if err := await c.ready(); err != nil {
+		return _, err
+	}
+	info, ierr := c.stmtFor(st)
+	if ierr != nil {
+		return _, ierr
+	}
+	if err := c.checkArgs(info, args); err != nil {
+		return _, err
+	}
+	if err := c.buildBindExecute(st.ID, info.name, args); err != nil {
+		return _, err
+	}
+	if err := await c.writeOut(); err != nil {
+		return _, c.fail(err)
+	}
+	tag := ""
+	var retErr error
+	for {
+		typ, err := await c.readMsg()
+		if err != nil {
+			return _, c.fail(err)
+		}
+		switch typ {
+		case 'C':
+			tag = parseCommandComplete(c.body[:])
+		case 'I':
+		case '2', '1', '3', 'T', 'D', 'N', 'S', 'A', 'K', 't', 'n':
+		case 'E':
+			if retErr == nil {
+				retErr = c.errorFromBody()
+			}
+		case 'Z':
+			c.inRows = false
+			if retErr != nil {
+				return _, retErr
+			}
+			return commandResult(tag), nil
+		default:
+			return _, c.fail(errProto)
+		}
+	}
+}
+
+async func (c *Conn) Query(st driver.Stmt, args []const driver.Value) (Vec[string], error) {
+	if err := await c.ready(); err != nil {
+		return _, err
+	}
+	info, ierr := c.stmtFor(st)
+	if ierr != nil {
+		return _, ierr
+	}
+	if err := c.checkArgs(info, args); err != nil {
+		return _, err
+	}
+	if err := c.buildBindExecute(st.ID, info.name, args); err != nil {
+		return _, err
+	}
+	if err := await c.writeOut(); err != nil {
+		return _, c.fail(err)
+	}
+	names := Vec[string]{}
+	c.cols.Clear()
+	for {
+		typ, err := await c.readMsg()
+		if err != nil {
+			return _, c.fail(err)
+		}
+		switch typ {
+		case '2', '1', '3', 't', 'N', 'S', 'A', 'K':
+		case 'n':
+		case 'T':
+			cols, perr := parseRowDescription(c.body[:])
+			if perr != nil {
+				return _, c.fail(perr)
+			}
+			c.cols = move cols
+			c.inRows = true
+			for i := 0; i < len(c.cols); i++ {
+				names = append(names, c.cols[i].Name)
+			}
+			return names, nil
+		case 'C', 'I':
+			serverErr, err := await c.drainRest()
+			if err != nil {
+				return _, c.fail(err)
+			}
+			if serverErr != nil {
+				return _, serverErr
+			}
+			return names, nil
+		case 'E':
+			e := c.errorFromBody()
+			if err := await c.drainToReady(); err != nil {
+				return _, c.fail(err)
+			}
+			return Vec[string]{}, e
+		case 'Z':
+			c.inRows = false
+			return names, nil
+		default:
+			return _, c.fail(errProto)
+		}
+	}
+}
+
+async func (c *Conn) Next(dest []driver.Value) error {
+	if !c.inRows {
+		return io.EOF
+	}
+	for {
+		typ, err := await c.readMsg()
+		if err != nil {
+			return c.fail(err)
+		}
+		switch typ {
+		case 'D':
+			if err := decodeDataRow(c.body[:], c.cols[:], dest); err != nil {
+				return err
+			}
+			return nil
+		case 'C', 'I':
+			serverErr, err := await c.drainRest()
+			if err != nil {
+				return c.fail(err)
+			}
+			if serverErr != nil {
+				return serverErr
+			}
+			return io.EOF
+		case 'E':
+			e := c.errorFromBody()
+			if err := await c.drainToReady(); err != nil {
+				return c.fail(err)
+			}
+			return e
+		case 'Z':
+			c.inRows = false
+			return io.EOF
+		case 'N', 'S', 'A', 'K', '1', '2', '3', 't', 'n':
+		default:
+			return c.fail(errProto)
+		}
+	}
+}
+
+func (c *Conn) CloseRows() error {
+	if c.inRows {
+		c.skipRows = true
+	}
+	return nil
+}
+
+// --- transactions ------------------------------------------------------------
+
+async func (c *Conn) Begin(opts driver.TxOptions) error {
+	q := "BEGIN"
+	switch int(opts.Isolation) {
+	case 0:
+	case 1:
+		q += " ISOLATION LEVEL READ UNCOMMITTED"
+	case 2:
+		q += " ISOLATION LEVEL READ COMMITTED"
+	case 4:
+		q += " ISOLATION LEVEL REPEATABLE READ"
+	case 6:
+		q += " ISOLATION LEVEL SERIALIZABLE"
+	default:
+		return errors.New("postgres: unsupported isolation level " + strconv.Itoa(int(opts.Isolation)))
+	}
+	if opts.ReadOnly {
+		q += " READ ONLY"
+	}
+	_, err := await c.ExecSimple(q)
+	return err
+}
+
+// Commit commits the transaction. If an earlier error aborted it the server
+// rolls back instead, and Commit returns ErrTxCommitRollback.
+async func (c *Conn) Commit() error {
+	tag, err := await c.execTag("COMMIT")
+	if err != nil {
+		return err
+	}
+	if tag == "ROLLBACK" {
+		return ErrTxCommitRollback
+	}
+	return nil
+}
+
+async func (c *Conn) Rollback() error {
+	_, err := await c.ExecSimple("ROLLBACK")
+	return err
+}
+
+// AbortTx sends ROLLBACK now without waiting for the reply (ready reads it
+// before the next command), so the server releases the transaction's locks
+// at once. With rows still open it closes the connection instead; the server
+// rolls back when the connection closes.
+func (c *Conn) AbortTx() error {
+	if c.broken || c.closed {
+		return nil
+	}
+	if c.inRows {
+		return c.Close()
+	}
+	frame := Vec[byte]{}
+	appendQuery(&frame, "ROLLBACK")
+	sent := 0
+	if len(c.pendingOut) == 0 {
+		n, err := tTryWrite(&c.t, frame[:])
+		if err != nil {
+			c.fail(err)
+			return nil
+		}
+		sent = n
+	}
+	if sent < len(frame) {
+		c.pendingOut = append(c.pendingOut, frame[sent:]...)
+	}
+	c.rollbacks++
+	return nil
+}

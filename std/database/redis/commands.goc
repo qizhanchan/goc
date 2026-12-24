@@ -1,0 +1,1002 @@
+package redis
+
+// High-frequency go-redis commands built on the RESP2 Conn and Client in
+// redis.goc. Values are strings (as in go-redis); the original byte-oriented
+// Get/Set/Incr/MGet/Del/Exists/Expire methods are unchanged.
+//
+// Missing keys, fields, members or scores return a nil ?T with a nil error.
+// Redis error replies are returned as Error (via the Conn/Client Do methods).
+// Every command is available on both *Conn (one connection) and
+// *const Client (a pooled connection per command).
+
+import (
+	"errors"
+	"mem"
+	"strconv"
+	"time"
+)
+
+// ZMember is one member of a sorted set with its score.
+type ZMember struct {
+	Score  float64
+	Member string
+}
+
+// --- reply helpers -----------------------------------------------------------
+
+func replyNullableString(cmd string, move r Reply, err error) (?string, error) {
+	if err != nil {
+		return _, err
+	}
+	switch r.Kind {
+	case KindNil:
+		return nil, nil
+	case KindBulk, KindStatus:
+		return string(r.Str[:]), nil
+	}
+	return _, wrongKind(cmd, &r)
+}
+
+func replyString(cmd string, move r Reply, err error) (string, error) {
+	s, sErr := replyNullableString(cmd, move r, err)
+	if sErr != nil {
+		return _, sErr
+	}
+	if s == nil {
+		return _, errors.New("redis: nil reply to " + cmd)
+	}
+	return s, nil
+}
+
+func replyStringAt(cmd string, r *const Reply) (string, error) {
+	switch r.Kind {
+	case KindBulk, KindStatus:
+		return string(r.Str[:]), nil
+	case KindNil:
+		return _, errors.New("redis: nil reply to " + cmd)
+	}
+	return _, wrongKind(cmd, r)
+}
+
+func replyStrings(cmd string, move r Reply, err error) (Vec[string], error) {
+	if err != nil {
+		return _, err
+	}
+	if r.Kind != KindArray {
+		return _, wrongKind(cmd, &r)
+	}
+	out := Vec[string]{}
+	for i := 0; i < len(r.Array); i++ {
+		el := &r.Array[i]
+		switch el.Kind {
+		case KindBulk, KindStatus:
+			out.push(string(el.Str[:]))
+		case KindNil:
+			out.push("")
+		default:
+			return _, wrongKind(cmd, el)
+		}
+	}
+	return move out, nil
+}
+
+func replyIntBool(cmd string, move r Reply, err error) (bool, error) {
+	n, nerr := intOf(cmd, move r, err)
+	if nerr != nil {
+		return _, nerr
+	}
+	return n == 1, nil
+}
+
+func replyStatus(cmd string, move r Reply, err error) error {
+	if err != nil {
+		return err
+	}
+	if r.Kind != KindStatus && r.Kind != KindBulk {
+		return wrongKind(cmd, &r)
+	}
+	return nil
+}
+
+// ttlMillis formats a positive ttl in milliseconds, rounded up: rounding down
+// would shorten it, and one under a millisecond would be 0, an error in PX.
+func ttlMillis(ttl time.Duration) string {
+	ms := ttl.Milliseconds()
+	if ttl > time.Duration(ms)*time.Millisecond {
+		ms++
+	}
+	return strconv.FormatInt(ms, 10)
+}
+
+func formatFloat(f float64) string {
+	return strconv.FormatFloat(f, 'g', -1, 64)
+}
+
+func parseFloatReply(cmd string, s string) (float64, error) {
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return _, errors.New("redis: invalid float reply to " + cmd + ": " + strconv.Quote(s))
+	}
+	return f, nil
+}
+
+// --- Strings / keys ----------------------------------------------------------
+
+// SetNX sets key to val only if key does not exist. It reports whether the
+// key was set. A ttl above zero gives the key that expiry.
+async func (c *Conn) SetNX(key string, val string, ttl time.Duration) (bool, error) {
+	args := Vec[string]{"SET", key, val}
+	if ttl > 0 {
+		args.push("PX")
+		args.push(ttlMillis(ttl))
+	}
+	args.push("NX")
+	r, err := await c.DoArgs(args[:])
+	if err != nil {
+		return _, err
+	}
+	switch r.Kind {
+	case KindNil:
+		return false, nil
+	case KindStatus, KindBulk:
+		return true, nil
+	}
+	return _, wrongKind("SETNX", &r)
+}
+
+async func (cl *const Client) SetNX(key string, val string, ttl time.Duration) (bool, error) {
+	args := Vec[string]{"SET", key, val}
+	if ttl > 0 {
+		args.push("PX")
+		args.push(ttlMillis(ttl))
+	}
+	args.push("NX")
+	r, err := await cl.DoArgs(args[:])
+	if err != nil {
+		return _, err
+	}
+	switch r.Kind {
+	case KindNil:
+		return false, nil
+	case KindStatus, KindBulk:
+		return true, nil
+	}
+	return _, wrongKind("SETNX", &r)
+}
+
+// SetEX sets key to val with an expiry. The TTL must be positive.
+async func (c *Conn) SetEX(key string, val string, ttl time.Duration) error {
+	if ttl <= 0 {
+		return errors.New("redis: SETEX requires a positive TTL")
+	}
+	r, err := await c.Do("SET", key, val, "PX", ttlMillis(ttl))
+	return replyStatus("SETEX", move r, err)
+}
+
+async func (cl *const Client) SetEX(key string, val string, ttl time.Duration) error {
+	if ttl <= 0 {
+		return errors.New("redis: SETEX requires a positive TTL")
+	}
+	r, err := await cl.Do("SET", key, val, "PX", ttlMillis(ttl))
+	return replyStatus("SETEX", move r, err)
+}
+
+// MSet sets several keys to values. The arguments alternate key, value and
+// must therefore be even in number.
+async func (c *Conn) MSet(pairs ...string) error {
+	if len(pairs)%2 != 0 {
+		return errors.New("redis: MSET requires key/value pairs")
+	}
+	args := Vec[string]{"MSET"}
+	for i := 0; i < len(pairs); i++ {
+		args.push(pairs[i])
+	}
+	r, err := await c.DoArgs(args[:])
+	return replyStatus("MSET", move r, err)
+}
+
+async func (cl *const Client) MSet(pairs ...string) error {
+	if len(pairs)%2 != 0 {
+		return errors.New("redis: MSET requires key/value pairs")
+	}
+	args := Vec[string]{"MSET"}
+	for i := 0; i < len(pairs); i++ {
+		args.push(pairs[i])
+	}
+	r, err := await cl.DoArgs(args[:])
+	return replyStatus("MSET", move r, err)
+}
+
+// TTL returns the remaining time to live of key. -2s means the key does not
+// exist and -1s means it has no expiry (matching go-redis's DurationCmd).
+async func (c *Conn) TTL(key string) (time.Duration, error) {
+	r, err := await c.Do("TTL", key)
+	n, nerr := intOf("TTL", move r, err)
+	if nerr != nil {
+		return _, nerr
+	}
+	return time.Duration(n) * time.Second, nil
+}
+
+async func (cl *const Client) TTL(key string) (time.Duration, error) {
+	r, err := await cl.Do("TTL", key)
+	n, nerr := intOf("TTL", move r, err)
+	if nerr != nil {
+		return _, nerr
+	}
+	return time.Duration(n) * time.Second, nil
+}
+
+// PTTL returns the remaining time to live of key in milliseconds. -2ms
+// means missing and -1ms means no expiry.
+async func (c *Conn) PTTL(key string) (time.Duration, error) {
+	r, err := await c.Do("PTTL", key)
+	n, nerr := intOf("PTTL", move r, err)
+	if nerr != nil {
+		return _, nerr
+	}
+	return time.Duration(n) * time.Millisecond, nil
+}
+
+async func (cl *const Client) PTTL(key string) (time.Duration, error) {
+	r, err := await cl.Do("PTTL", key)
+	n, nerr := intOf("PTTL", move r, err)
+	if nerr != nil {
+		return _, nerr
+	}
+	return time.Duration(n) * time.Millisecond, nil
+}
+
+// Persist removes key's expiry; it reports whether an expiry was removed.
+async func (c *Conn) Persist(key string) (bool, error) {
+	r, err := await c.Do("PERSIST", key)
+	return replyIntBool("PERSIST", move r, err)
+}
+
+async func (cl *const Client) Persist(key string) (bool, error) {
+	r, err := await cl.Do("PERSIST", key)
+	return replyIntBool("PERSIST", move r, err)
+}
+
+// Type returns the type of key ("string", "list", ..., or "none").
+async func (c *Conn) Type(key string) (string, error) {
+	r, err := await c.Do("TYPE", key)
+	return replyString("TYPE", move r, err)
+}
+
+async func (cl *const Client) Type(key string) (string, error) {
+	r, err := await cl.Do("TYPE", key)
+	return replyString("TYPE", move r, err)
+}
+
+// Rename renames key to newKey.
+async func (c *Conn) Rename(key string, newKey string) error {
+	r, err := await c.Do("RENAME", key, newKey)
+	return replyStatus("RENAME", move r, err)
+}
+
+async func (cl *const Client) Rename(key string, newKey string) error {
+	r, err := await cl.Do("RENAME", key, newKey)
+	return replyStatus("RENAME", move r, err)
+}
+
+// Unlink deletes keys asynchronously and returns how many existed.
+async func (c *Conn) Unlink(keys ...string) (int64, error) {
+	args := Vec[string]{"UNLINK"}
+	for i := 0; i < len(keys); i++ {
+		args.push(keys[i])
+	}
+	r, err := await c.DoArgs(args[:])
+	return intOf("UNLINK", move r, err)
+}
+
+async func (cl *const Client) Unlink(keys ...string) (int64, error) {
+	args := Vec[string]{"UNLINK"}
+	for i := 0; i < len(keys); i++ {
+		args.push(keys[i])
+	}
+	r, err := await cl.DoArgs(args[:])
+	return intOf("UNLINK", move r, err)
+}
+
+// --- Hashes ------------------------------------------------------------------
+
+// HGet returns the value of field in the hash at key, nil if absent.
+async func (c *Conn) HGet(key string, field string) (?string, error) {
+	r, err := await c.Do("HGET", key, field)
+	return replyNullableString("HGET", move r, err)
+}
+
+async func (cl *const Client) HGet(key string, field string) (?string, error) {
+	r, err := await cl.Do("HGET", key, field)
+	return replyNullableString("HGET", move r, err)
+}
+
+// HSet sets one or more field/value pairs in the hash at key. Pairs are
+// written field, value, field, value... and must be even in number.
+async func (c *Conn) HSet(key string, pairs ...string) (int64, error) {
+	if len(pairs)%2 != 0 {
+		return _, errors.New("redis: HSET requires field/value pairs")
+	}
+	args := Vec[string]{"HSET", key}
+	for i := 0; i < len(pairs); i++ {
+		args.push(pairs[i])
+	}
+	r, err := await c.DoArgs(args[:])
+	return intOf("HSET", move r, err)
+}
+
+async func (cl *const Client) HSet(key string, pairs ...string) (int64, error) {
+	if len(pairs)%2 != 0 {
+		return _, errors.New("redis: HSET requires field/value pairs")
+	}
+	args := Vec[string]{"HSET", key}
+	for i := 0; i < len(pairs); i++ {
+		args.push(pairs[i])
+	}
+	r, err := await cl.DoArgs(args[:])
+	return intOf("HSET", move r, err)
+}
+
+// HDel deletes fields from the hash at key and returns how many existed.
+async func (c *Conn) HDel(key string, fields ...string) (int64, error) {
+	args := Vec[string]{"HDEL", key}
+	for i := 0; i < len(fields); i++ {
+		args.push(fields[i])
+	}
+	r, err := await c.DoArgs(args[:])
+	return intOf("HDEL", move r, err)
+}
+
+async func (cl *const Client) HDel(key string, fields ...string) (int64, error) {
+	args := Vec[string]{"HDEL", key}
+	for i := 0; i < len(fields); i++ {
+		args.push(fields[i])
+	}
+	r, err := await cl.DoArgs(args[:])
+	return intOf("HDEL", move r, err)
+}
+
+// HExists reports whether field exists in the hash at key.
+async func (c *Conn) HExists(key string, field string) (bool, error) {
+	r, err := await c.Do("HEXISTS", key, field)
+	return replyIntBool("HEXISTS", move r, err)
+}
+
+async func (cl *const Client) HExists(key string, field string) (bool, error) {
+	r, err := await cl.Do("HEXISTS", key, field)
+	return replyIntBool("HEXISTS", move r, err)
+}
+
+// HGetAll returns all field/value pairs in the hash at key.
+async func (c *Conn) HGetAll(key string) (map[string]string, error) {
+	r, err := await c.Do("HGETALL", key)
+	if err != nil {
+		return _, err
+	}
+	if r.Kind != KindArray {
+		return _, wrongKind("HGETALL", &r)
+	}
+	if len(r.Array)%2 != 0 {
+		return _, errors.New("redis: malformed HGETALL reply")
+	}
+	out := map[string]string{}
+	for i := 0; i+1 < len(r.Array); i += 2 {
+		k, kerr := replyStringAt("HGETALL", &r.Array[i])
+		if kerr != nil {
+			return _, kerr
+		}
+		v, verr := replyStringAt("HGETALL", &r.Array[i+1])
+		if verr != nil {
+			return _, verr
+		}
+		out[k] = v
+	}
+	return move out, nil
+}
+
+async func (cl *const Client) HGetAll(key string) (map[string]string, error) {
+	r, err := await cl.Do("HGETALL", key)
+	if err != nil {
+		return _, err
+	}
+	if r.Kind != KindArray {
+		return _, wrongKind("HGETALL", &r)
+	}
+	if len(r.Array)%2 != 0 {
+		return _, errors.New("redis: malformed HGETALL reply")
+	}
+	out := map[string]string{}
+	for i := 0; i+1 < len(r.Array); i += 2 {
+		k, kerr := replyStringAt("HGETALL", &r.Array[i])
+		if kerr != nil {
+			return _, kerr
+		}
+		v, verr := replyStringAt("HGETALL", &r.Array[i+1])
+		if verr != nil {
+			return _, verr
+		}
+		out[k] = v
+	}
+	return move out, nil
+}
+
+// HKeys returns all field names in the hash at key.
+async func (c *Conn) HKeys(key string) (Vec[string], error) {
+	r, err := await c.Do("HKEYS", key)
+	return replyStrings("HKEYS", move r, err)
+}
+
+async func (cl *const Client) HKeys(key string) (Vec[string], error) {
+	r, err := await cl.Do("HKEYS", key)
+	return replyStrings("HKEYS", move r, err)
+}
+
+// HVals returns all values in the hash at key.
+async func (c *Conn) HVals(key string) (Vec[string], error) {
+	r, err := await c.Do("HVALS", key)
+	return replyStrings("HVALS", move r, err)
+}
+
+async func (cl *const Client) HVals(key string) (Vec[string], error) {
+	r, err := await cl.Do("HVALS", key)
+	return replyStrings("HVALS", move r, err)
+}
+
+// HLen returns the number of fields in the hash at key.
+async func (c *Conn) HLen(key string) (int64, error) {
+	r, err := await c.Do("HLEN", key)
+	return intOf("HLEN", move r, err)
+}
+
+async func (cl *const Client) HLen(key string) (int64, error) {
+	r, err := await cl.Do("HLEN", key)
+	return intOf("HLEN", move r, err)
+}
+
+// HIncrBy increments field in the hash at key by incr and returns the new
+// integer value.
+async func (c *Conn) HIncrBy(key string, field string, incr int64) (int64, error) {
+	r, err := await c.Do("HINCRBY", key, field, strconv.FormatInt(incr, 10))
+	return intOf("HINCRBY", move r, err)
+}
+
+async func (cl *const Client) HIncrBy(key string, field string, incr int64) (int64, error) {
+	r, err := await cl.Do("HINCRBY", key, field, strconv.FormatInt(incr, 10))
+	return intOf("HINCRBY", move r, err)
+}
+
+// --- Lists -------------------------------------------------------------------
+
+// LPush prepends values to the list at key and returns the new length.
+async func (c *Conn) LPush(key string, values ...string) (int64, error) {
+	args := Vec[string]{"LPUSH", key}
+	for i := 0; i < len(values); i++ {
+		args.push(values[i])
+	}
+	r, err := await c.DoArgs(args[:])
+	return intOf("LPUSH", move r, err)
+}
+
+async func (cl *const Client) LPush(key string, values ...string) (int64, error) {
+	args := Vec[string]{"LPUSH", key}
+	for i := 0; i < len(values); i++ {
+		args.push(values[i])
+	}
+	r, err := await cl.DoArgs(args[:])
+	return intOf("LPUSH", move r, err)
+}
+
+// RPush appends values to the list at key and returns the new length.
+async func (c *Conn) RPush(key string, values ...string) (int64, error) {
+	args := Vec[string]{"RPUSH", key}
+	for i := 0; i < len(values); i++ {
+		args.push(values[i])
+	}
+	r, err := await c.DoArgs(args[:])
+	return intOf("RPUSH", move r, err)
+}
+
+async func (cl *const Client) RPush(key string, values ...string) (int64, error) {
+	args := Vec[string]{"RPUSH", key}
+	for i := 0; i < len(values); i++ {
+		args.push(values[i])
+	}
+	r, err := await cl.DoArgs(args[:])
+	return intOf("RPUSH", move r, err)
+}
+
+// LPop removes and returns the first element of the list, nil if empty.
+async func (c *Conn) LPop(key string) (?string, error) {
+	r, err := await c.Do("LPOP", key)
+	return replyNullableString("LPOP", move r, err)
+}
+
+async func (cl *const Client) LPop(key string) (?string, error) {
+	r, err := await cl.Do("LPOP", key)
+	return replyNullableString("LPOP", move r, err)
+}
+
+// RPop removes and returns the last element of the list, nil if empty.
+async func (c *Conn) RPop(key string) (?string, error) {
+	r, err := await c.Do("RPOP", key)
+	return replyNullableString("RPOP", move r, err)
+}
+
+async func (cl *const Client) RPop(key string) (?string, error) {
+	r, err := await cl.Do("RPOP", key)
+	return replyNullableString("RPOP", move r, err)
+}
+
+// LLen returns the length of the list at key.
+async func (c *Conn) LLen(key string) (int64, error) {
+	r, err := await c.Do("LLEN", key)
+	return intOf("LLEN", move r, err)
+}
+
+async func (cl *const Client) LLen(key string) (int64, error) {
+	r, err := await cl.Do("LLEN", key)
+	return intOf("LLEN", move r, err)
+}
+
+// LRange returns the elements of the list between start and stop inclusive;
+// negative indices count from the end.
+async func (c *Conn) LRange(key string, start int64, stop int64) (Vec[string], error) {
+	r, err := await c.Do("LRANGE", key, strconv.FormatInt(start, 10), strconv.FormatInt(stop, 10))
+	return replyStrings("LRANGE", move r, err)
+}
+
+async func (cl *const Client) LRange(key string, start int64, stop int64) (Vec[string], error) {
+	r, err := await cl.Do("LRANGE", key, strconv.FormatInt(start, 10), strconv.FormatInt(stop, 10))
+	return replyStrings("LRANGE", move r, err)
+}
+
+// --- Sets --------------------------------------------------------------------
+
+// SAdd adds members to the set at key and returns how many were added.
+async func (c *Conn) SAdd(key string, members ...string) (int64, error) {
+	args := Vec[string]{"SADD", key}
+	for i := 0; i < len(members); i++ {
+		args.push(members[i])
+	}
+	r, err := await c.DoArgs(args[:])
+	return intOf("SADD", move r, err)
+}
+
+async func (cl *const Client) SAdd(key string, members ...string) (int64, error) {
+	args := Vec[string]{"SADD", key}
+	for i := 0; i < len(members); i++ {
+		args.push(members[i])
+	}
+	r, err := await cl.DoArgs(args[:])
+	return intOf("SADD", move r, err)
+}
+
+// SRem removes members from the set at key and returns how many were removed.
+async func (c *Conn) SRem(key string, members ...string) (int64, error) {
+	args := Vec[string]{"SREM", key}
+	for i := 0; i < len(members); i++ {
+		args.push(members[i])
+	}
+	r, err := await c.DoArgs(args[:])
+	return intOf("SREM", move r, err)
+}
+
+async func (cl *const Client) SRem(key string, members ...string) (int64, error) {
+	args := Vec[string]{"SREM", key}
+	for i := 0; i < len(members); i++ {
+		args.push(members[i])
+	}
+	r, err := await cl.DoArgs(args[:])
+	return intOf("SREM", move r, err)
+}
+
+// SMembers returns all members of the set at key.
+async func (c *Conn) SMembers(key string) (Vec[string], error) {
+	r, err := await c.Do("SMEMBERS", key)
+	return replyStrings("SMEMBERS", move r, err)
+}
+
+async func (cl *const Client) SMembers(key string) (Vec[string], error) {
+	r, err := await cl.Do("SMEMBERS", key)
+	return replyStrings("SMEMBERS", move r, err)
+}
+
+// SIsMember reports whether member belongs to the set at key.
+async func (c *Conn) SIsMember(key string, member string) (bool, error) {
+	r, err := await c.Do("SISMEMBER", key, member)
+	return replyIntBool("SISMEMBER", move r, err)
+}
+
+async func (cl *const Client) SIsMember(key string, member string) (bool, error) {
+	r, err := await cl.Do("SISMEMBER", key, member)
+	return replyIntBool("SISMEMBER", move r, err)
+}
+
+// SCard returns the cardinality of the set at key.
+async func (c *Conn) SCard(key string) (int64, error) {
+	r, err := await c.Do("SCARD", key)
+	return intOf("SCARD", move r, err)
+}
+
+async func (cl *const Client) SCard(key string) (int64, error) {
+	r, err := await cl.Do("SCARD", key)
+	return intOf("SCARD", move r, err)
+}
+
+// --- Sorted sets -------------------------------------------------------------
+
+// ZAdd adds members with scores to the sorted set at key and returns how many
+// were newly added.
+async func (c *Conn) ZAdd(key string, members ...ZMember) (int64, error) {
+	args := Vec[string]{"ZADD", key}
+	for i := 0; i < len(members); i++ {
+		args.push(formatFloat(members[i].Score))
+		args.push(members[i].Member)
+	}
+	r, err := await c.DoArgs(args[:])
+	return intOf("ZADD", move r, err)
+}
+
+async func (cl *const Client) ZAdd(key string, members ...ZMember) (int64, error) {
+	args := Vec[string]{"ZADD", key}
+	for i := 0; i < len(members); i++ {
+		args.push(formatFloat(members[i].Score))
+		args.push(members[i].Member)
+	}
+	r, err := await cl.DoArgs(args[:])
+	return intOf("ZADD", move r, err)
+}
+
+// ZRem removes members from the sorted set at key and returns how many were
+// removed.
+async func (c *Conn) ZRem(key string, members ...string) (int64, error) {
+	args := Vec[string]{"ZREM", key}
+	for i := 0; i < len(members); i++ {
+		args.push(members[i])
+	}
+	r, err := await c.DoArgs(args[:])
+	return intOf("ZREM", move r, err)
+}
+
+async func (cl *const Client) ZRem(key string, members ...string) (int64, error) {
+	args := Vec[string]{"ZREM", key}
+	for i := 0; i < len(members); i++ {
+		args.push(members[i])
+	}
+	r, err := await cl.DoArgs(args[:])
+	return intOf("ZREM", move r, err)
+}
+
+// ZRange returns the members in the rank range [start, stop] ordered by
+// ascending score (negative indices count from the end).
+async func (c *Conn) ZRange(key string, start int64, stop int64) (Vec[string], error) {
+	r, err := await c.Do("ZRANGE", key, strconv.FormatInt(start, 10), strconv.FormatInt(stop, 10))
+	return replyStrings("ZRANGE", move r, err)
+}
+
+async func (cl *const Client) ZRange(key string, start int64, stop int64) (Vec[string], error) {
+	r, err := await cl.Do("ZRANGE", key, strconv.FormatInt(start, 10), strconv.FormatInt(stop, 10))
+	return replyStrings("ZRANGE", move r, err)
+}
+
+// ZRangeByScore returns members with scores in [min, max] in ascending score
+// order. Optional limit arguments are offset and count (both must be given).
+async func (c *Conn) ZRangeByScore(key string, min string, max string, limit ...int64) (Vec[string], error) {
+	args := Vec[string]{"ZRANGEBYSCORE", key, min, max}
+	if len(limit) == 2 {
+		args.push("LIMIT")
+		args.push(strconv.FormatInt(limit[0], 10))
+		args.push(strconv.FormatInt(limit[1], 10))
+	} else if len(limit) != 0 {
+		return _, errors.New("redis: ZRangeByScore limit needs offset and count")
+	}
+	r, err := await c.DoArgs(args[:])
+	return replyStrings("ZRANGEBYSCORE", move r, err)
+}
+
+async func (cl *const Client) ZRangeByScore(key string, min string, max string, limit ...int64) (Vec[string], error) {
+	args := Vec[string]{"ZRANGEBYSCORE", key, min, max}
+	if len(limit) == 2 {
+		args.push("LIMIT")
+		args.push(strconv.FormatInt(limit[0], 10))
+		args.push(strconv.FormatInt(limit[1], 10))
+	} else if len(limit) != 0 {
+		return _, errors.New("redis: ZRangeByScore limit needs offset and count")
+	}
+	r, err := await cl.DoArgs(args[:])
+	return replyStrings("ZRANGEBYSCORE", move r, err)
+}
+
+// ZScore returns member's score in the sorted set, nil if absent.
+async func (c *Conn) ZScore(key string, member string) (?float64, error) {
+	r, err := await c.Do("ZSCORE", key, member)
+	s, serr := replyNullableString("ZSCORE", move r, err)
+	if serr != nil {
+		return _, serr
+	}
+	if s == nil {
+		return nil, nil
+	}
+	f, ferr := parseFloatReply("ZSCORE", s)
+	if ferr != nil {
+		return _, ferr
+	}
+	return f, nil
+}
+
+async func (cl *const Client) ZScore(key string, member string) (?float64, error) {
+	r, err := await cl.Do("ZSCORE", key, member)
+	s, serr := replyNullableString("ZSCORE", move r, err)
+	if serr != nil {
+		return _, serr
+	}
+	if s == nil {
+		return nil, nil
+	}
+	f, ferr := parseFloatReply("ZSCORE", s)
+	if ferr != nil {
+		return _, ferr
+	}
+	return f, nil
+}
+
+// ZCard returns the number of members in the sorted set at key.
+async func (c *Conn) ZCard(key string) (int64, error) {
+	r, err := await c.Do("ZCARD", key)
+	return intOf("ZCARD", move r, err)
+}
+
+async func (cl *const Client) ZCard(key string) (int64, error) {
+	r, err := await cl.Do("ZCARD", key)
+	return intOf("ZCARD", move r, err)
+}
+
+// ZIncrBy increments member's score by increment and returns the new score.
+async func (c *Conn) ZIncrBy(key string, increment float64, member string) (float64, error) {
+	r, err := await c.Do("ZINCRBY", key, formatFloat(increment), member)
+	s, serr := replyString("ZINCRBY", move r, err)
+	if serr != nil {
+		return _, serr
+	}
+	return parseFloatReply("ZINCRBY", s)
+}
+
+async func (cl *const Client) ZIncrBy(key string, increment float64, member string) (float64, error) {
+	r, err := await cl.Do("ZINCRBY", key, formatFloat(increment), member)
+	s, serr := replyString("ZINCRBY", move r, err)
+	if serr != nil {
+		return _, serr
+	}
+	return parseFloatReply("ZINCRBY", s)
+}
+
+// --- Scans -------------------------------------------------------------------
+
+func scanArgs(cmd string, key string, hasKey bool, cursor uint64, match string, count int64) Vec[string] {
+	args := Vec[string]{}
+	args.push(cmd)
+	if hasKey {
+		args.push(key)
+	}
+	args.push(strconv.FormatUint(cursor, 10))
+	if match != "" {
+		args.push("MATCH")
+		args.push(match)
+	}
+	if count > 0 {
+		args.push("COUNT")
+		args.push(strconv.FormatInt(count, 10))
+	}
+	return move args
+}
+
+func splitScanReply(cmd string, move r Reply, err error) (string, Reply, error) {
+	if err != nil {
+		return _, _, err
+	}
+	if r.Kind != KindArray || len(r.Array) != 2 {
+		return _, _, wrongKind(cmd, &r)
+	}
+	cursor, cerr := replyStringAt(cmd, &r.Array[0])
+	if cerr != nil {
+		return _, _, cerr
+	}
+	inner := mem.Take(&r.Array[1])
+	return cursor, move inner, nil
+}
+
+func parseCursor(cmd string, s string) (uint64, error) {
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return _, errors.New("redis: invalid cursor in " + cmd + " reply: " + strconv.Quote(s))
+	}
+	return n, nil
+}
+
+// Scan iterates keys in the database. It returns one page of keys and the
+// next cursor (0 when the iteration is complete).
+async func (c *Conn) Scan(cursor uint64, match string, count int64) (Vec[string], uint64, error) {
+	args := scanArgs("SCAN", "", false, cursor, match, count)
+	r, err := await c.DoArgs(args[:])
+	cs, inner, serr := splitScanReply("SCAN", move r, err)
+	if serr != nil {
+		return _, 0, serr
+	}
+	next, cerr := parseCursor("SCAN", cs)
+	if cerr != nil {
+		return _, 0, cerr
+	}
+	keys, kerr := replyStrings("SCAN", move inner, nil)
+	if kerr != nil {
+		return _, 0, kerr
+	}
+	return keys, next, nil
+}
+
+async func (cl *const Client) Scan(cursor uint64, match string, count int64) (Vec[string], uint64, error) {
+	args := scanArgs("SCAN", "", false, cursor, match, count)
+	r, err := await cl.DoArgs(args[:])
+	cs, inner, serr := splitScanReply("SCAN", move r, err)
+	if serr != nil {
+		return _, 0, serr
+	}
+	next, cerr := parseCursor("SCAN", cs)
+	if cerr != nil {
+		return _, 0, cerr
+	}
+	keys, kerr := replyStrings("SCAN", move inner, nil)
+	if kerr != nil {
+		return _, 0, kerr
+	}
+	return keys, next, nil
+}
+
+// HScan iterates the fields of a hash. It returns a flat list alternating
+// field, value and the next cursor.
+async func (c *Conn) HScan(key string, cursor uint64, match string, count int64) (Vec[string], uint64, error) {
+	args := scanArgs("HSCAN", key, true, cursor, match, count)
+	r, err := await c.DoArgs(args[:])
+	cs, inner, serr := splitScanReply("HSCAN", move r, err)
+	if serr != nil {
+		return _, 0, serr
+	}
+	next, cerr := parseCursor("HSCAN", cs)
+	if cerr != nil {
+		return _, 0, cerr
+	}
+	vals, verr := replyStrings("HSCAN", move inner, nil)
+	if verr != nil {
+		return _, 0, verr
+	}
+	return vals, next, nil
+}
+
+async func (cl *const Client) HScan(key string, cursor uint64, match string, count int64) (Vec[string], uint64, error) {
+	args := scanArgs("HSCAN", key, true, cursor, match, count)
+	r, err := await cl.DoArgs(args[:])
+	cs, inner, serr := splitScanReply("HSCAN", move r, err)
+	if serr != nil {
+		return _, 0, serr
+	}
+	next, cerr := parseCursor("HSCAN", cs)
+	if cerr != nil {
+		return _, 0, cerr
+	}
+	vals, verr := replyStrings("HSCAN", move inner, nil)
+	if verr != nil {
+		return _, 0, verr
+	}
+	return vals, next, nil
+}
+
+// SScan iterates the members of a set and returns one page and next cursor.
+async func (c *Conn) SScan(key string, cursor uint64, match string, count int64) (Vec[string], uint64, error) {
+	args := scanArgs("SSCAN", key, true, cursor, match, count)
+	r, err := await c.DoArgs(args[:])
+	cs, inner, serr := splitScanReply("SSCAN", move r, err)
+	if serr != nil {
+		return _, 0, serr
+	}
+	next, cerr := parseCursor("SSCAN", cs)
+	if cerr != nil {
+		return _, 0, cerr
+	}
+	vals, verr := replyStrings("SSCAN", move inner, nil)
+	if verr != nil {
+		return _, 0, verr
+	}
+	return vals, next, nil
+}
+
+async func (cl *const Client) SScan(key string, cursor uint64, match string, count int64) (Vec[string], uint64, error) {
+	args := scanArgs("SSCAN", key, true, cursor, match, count)
+	r, err := await cl.DoArgs(args[:])
+	cs, inner, serr := splitScanReply("SSCAN", move r, err)
+	if serr != nil {
+		return _, 0, serr
+	}
+	next, cerr := parseCursor("SSCAN", cs)
+	if cerr != nil {
+		return _, 0, cerr
+	}
+	vals, verr := replyStrings("SSCAN", move inner, nil)
+	if verr != nil {
+		return _, 0, verr
+	}
+	return vals, next, nil
+}
+
+// ZScan iterates the members of a sorted set. It returns members with scores
+// and the next cursor.
+async func (c *Conn) ZScan(key string, cursor uint64, match string, count int64) (Vec[ZMember], uint64, error) {
+	args := scanArgs("ZSCAN", key, true, cursor, match, count)
+	r, err := await c.DoArgs(args[:])
+	cs, inner, serr := splitScanReply("ZSCAN", move r, err)
+	if serr != nil {
+		return _, 0, serr
+	}
+	next, cerr := parseCursor("ZSCAN", cs)
+	if cerr != nil {
+		return _, 0, cerr
+	}
+	if inner.Kind != KindArray {
+		return _, 0, wrongKind("ZSCAN", &inner)
+	}
+	if len(inner.Array)%2 != 0 {
+		return _, 0, errors.New("redis: malformed ZSCAN reply")
+	}
+	out := Vec[ZMember]{}
+	for i := 0; i+1 < len(inner.Array); i += 2 {
+		member, merr := replyStringAt("ZSCAN", &inner.Array[i])
+		if merr != nil {
+			return _, 0, merr
+		}
+		scoreStr, serr2 := replyStringAt("ZSCAN", &inner.Array[i+1])
+		if serr2 != nil {
+			return _, 0, serr2
+		}
+		score, ferr := parseFloatReply("ZSCAN", scoreStr)
+		if ferr != nil {
+			return _, 0, ferr
+		}
+		out.push(ZMember{Score: score, Member: member})
+	}
+	return move out, next, nil
+}
+
+async func (cl *const Client) ZScan(key string, cursor uint64, match string, count int64) (Vec[ZMember], uint64, error) {
+	args := scanArgs("ZSCAN", key, true, cursor, match, count)
+	r, err := await cl.DoArgs(args[:])
+	cs, inner, serr := splitScanReply("ZSCAN", move r, err)
+	if serr != nil {
+		return _, 0, serr
+	}
+	next, cerr := parseCursor("ZSCAN", cs)
+	if cerr != nil {
+		return _, 0, cerr
+	}
+	if inner.Kind != KindArray {
+		return _, 0, wrongKind("ZSCAN", &inner)
+	}
+	if len(inner.Array)%2 != 0 {
+		return _, 0, errors.New("redis: malformed ZSCAN reply")
+	}
+	out := Vec[ZMember]{}
+	for i := 0; i+1 < len(inner.Array); i += 2 {
+		member, merr := replyStringAt("ZSCAN", &inner.Array[i])
+		if merr != nil {
+			return _, 0, merr
+		}
+		scoreStr, serr2 := replyStringAt("ZSCAN", &inner.Array[i+1])
+		if serr2 != nil {
+			return _, 0, serr2
+		}
+		score, ferr := parseFloatReply("ZSCAN", scoreStr)
+		if ferr != nil {
+			return _, 0, ferr
+		}
+		out.push(ZMember{Score: score, Member: member})
+	}
+	return move out, next, nil
+}

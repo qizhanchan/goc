@@ -1,0 +1,401 @@
+//goc:build !wasm
+
+package semaphore_test
+
+import (
+	"context"
+	"errors"
+	"queue"
+	"runtime"
+	"sync"
+	"sync/semaphore"
+	"testing"
+	"thread"
+	"time"
+)
+
+func expectPanic(t *testing.T, what string, f func()) {
+	t.Helper()
+	if err := runtime.Catch(f); err == nil {
+		t.Errorf("%s did not panic", what)
+	}
+}
+
+func TestWeightedBasic(t *testing.T) {
+	s := semaphore.NewWeighted(3)
+	if !s.TryAcquire(2) {
+		t.Fatalf("TryAcquire(2) failed")
+	}
+	if s.TryAcquire(2) {
+		t.Fatalf("TryAcquire(2) succeeded over capacity")
+	}
+	if !s.TryAcquire(1) {
+		t.Fatalf("TryAcquire(1) failed to fill capacity")
+	}
+	if s.TryAcquire(1) {
+		t.Fatalf("TryAcquire(1) succeeded when full")
+	}
+	s.Release(2)
+	if !s.TryAcquire(2) {
+		t.Fatalf("TryAcquire(2) failed after release")
+	}
+	if s.TryAcquire(1) {
+		t.Fatalf("TryAcquire(1) succeeded when full again")
+	}
+	s.Release(3)
+	if !s.TryAcquire(3) {
+		t.Fatalf("TryAcquire(3) failed at full capacity")
+	}
+	s.Release(3)
+}
+
+func TestAcquireBlocksUntilRelease(t *testing.T) {
+	s := semaphore.NewWeighted(2)
+	if err := s.Acquire(context.Background(), 2); err != nil {
+		t.Fatalf("initial Acquire: %v", err)
+	}
+	before := queue.New[int](1)
+	status := queue.New[int](1)
+	h := thread.Spawn(Box(move func() {
+		before.Send(1)
+		err := s.Acquire(context.Background(), 1)
+		if err == nil {
+			status.Send(0)
+		} else {
+			status.Send(1)
+		}
+	}))
+	before.Recv()
+	if _, ok := status.RecvTimeout(30 * time.Millisecond); ok {
+		t.Fatalf("Acquire returned while semaphore was full")
+	}
+	s.Release(1)
+	v, ok := status.RecvTimeout(time.Second)
+	if !ok || (v ?? 1) != 0 {
+		t.Fatalf("blocked Acquire did not succeed after Release")
+	}
+	h.Join()
+	s.Release(2)
+}
+
+func TestAcquireContextAlreadyCanceled(t *testing.T) {
+	s := semaphore.NewWeighted(1)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := s.Acquire(ctx, 1)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Acquire = %v, want context.Canceled", err)
+	}
+	if !s.TryAcquire(1) {
+		t.Fatalf("canceled Acquire changed the semaphore")
+	}
+	s.Release(1)
+}
+
+func TestAcquireContextDeadlineWhileBlocked(t *testing.T) {
+	s := semaphore.NewWeighted(1)
+	if err := s.Acquire(context.Background(), 1); err != nil {
+		t.Fatalf("initial Acquire: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := s.Acquire(ctx, 1)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Acquire = %v, want context.DeadlineExceeded", err)
+	}
+	if d := time.Since(start); d < 15*time.Millisecond {
+		t.Fatalf("Acquire returned after %v, expected to wait for deadline", d)
+	}
+	s.Release(1)
+	if !s.TryAcquire(1) {
+		t.Fatalf("semaphore left in a bad state")
+	}
+	s.Release(1)
+}
+
+func TestAcquireCancelFromThread(t *testing.T) {
+	s := semaphore.NewWeighted(1)
+	if err := s.Acquire(context.Background(), 1); err != nil {
+		t.Fatalf("initial Acquire: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	before := queue.New[int](1)
+	status := queue.New[int](1)
+	h := thread.Spawn(Box(move func() {
+		before.Send(1)
+		err := s.Acquire(ctx, 1)
+		if errors.Is(err, context.Canceled) {
+			status.Send(0)
+		} else {
+			status.Send(1)
+		}
+	}))
+	before.Recv()
+	if _, ok := status.RecvTimeout(30 * time.Millisecond); ok {
+		cancel()
+		s.Release(1)
+		h.Join()
+		t.Fatalf("Acquire returned before cancel")
+	}
+	cancel()
+	v, ok := status.RecvTimeout(time.Second)
+	if !ok || (v ?? 1) != 0 {
+		s.Release(1)
+		h.Join()
+		t.Fatalf("Acquire did not return context.Canceled")
+	}
+	h.Join()
+	// The canceled Acquire must not have acquired the token.
+	s.Release(1)
+	if !s.TryAcquire(1) {
+		t.Fatalf("canceled Acquire left tokens held")
+	}
+	s.Release(1)
+}
+
+func TestCanceledWaiterDoesNotBlockNext(t *testing.T) {
+	s := semaphore.NewWeighted(1)
+	if err := s.Acquire(context.Background(), 1); err != nil {
+		t.Fatalf("initial Acquire: %v", err)
+	}
+	ctxA, cancelA := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancelA()
+	aStarted := queue.New[int](1)
+	aStatus := queue.New[int](1)
+	bStarted := queue.New[int](1)
+	bStatus := queue.New[int](1)
+	hA := thread.Spawn(Box(move func() {
+		aStarted.Send(1)
+		err := s.Acquire(ctxA, 1)
+		if errors.Is(err, context.DeadlineExceeded) {
+			aStatus.Send(0)
+		} else {
+			aStatus.Send(1)
+		}
+	}))
+	aStarted.Recv()
+	time.Sleep(20 * time.Millisecond)
+	hB := thread.Spawn(Box(move func() {
+		bStarted.Send(1)
+		err := s.Acquire(context.Background(), 1)
+		if err == nil {
+			bStatus.Send(0)
+		} else {
+			bStatus.Send(1)
+		}
+	}))
+	bStarted.Recv()
+	av, aok := aStatus.RecvTimeout(time.Second)
+	if !aok || (av ?? 1) != 0 {
+		s.Release(1)
+		hA.Join()
+		hB.Join()
+		t.Fatalf("waiter A not canceled with deadline")
+	}
+	hA.Join()
+	if _, ok := bStatus.RecvTimeout(30 * time.Millisecond); ok {
+		s.Release(1)
+		hB.Join()
+		t.Fatalf("waiter B acquired while A still held token")
+	}
+	s.Release(1)
+	bv, bok := bStatus.RecvTimeout(time.Second)
+	if !bok || (bv ?? 1) != 0 {
+		hB.Join()
+		t.Fatalf("waiter B not granted after release")
+	}
+	hB.Join()
+	s.Release(1)
+}
+
+func TestFIFOFairness(t *testing.T) {
+	s := semaphore.NewWeighted(5)
+	if err := s.Acquire(context.Background(), 5); err != nil {
+		t.Fatalf("initial Acquire: %v", err)
+	}
+	aStarted := queue.New[int](1)
+	aDone := queue.New[int](1)
+	bStarted := queue.New[int](1)
+	bDone := queue.New[int](1)
+	hA := thread.Spawn(Box(move func() {
+		aStarted.Send(1)
+		err := s.Acquire(context.Background(), 4)
+		if err == nil {
+			aDone.Send(1)
+		} else {
+			aDone.Send(-1)
+		}
+	}))
+	aStarted.Recv()
+	time.Sleep(25 * time.Millisecond)
+	hB := thread.Spawn(Box(move func() {
+		bStarted.Send(1)
+		err := s.Acquire(context.Background(), 1)
+		if err == nil {
+			bDone.Send(1)
+		} else {
+			bDone.Send(-1)
+		}
+	}))
+	bStarted.Recv()
+	time.Sleep(25 * time.Millisecond)
+
+	// Releasing 4 fits A's request of 4 but not before it; B's smaller
+	// request must not jump ahead of A.
+	s.Release(4)
+	av, aok := aDone.RecvTimeout(time.Second)
+	if !aok || (av ?? -1) != 1 {
+		t.Fatalf("large waiter A was not granted")
+	}
+	if _, ok := bDone.RecvTimeout(30 * time.Millisecond); ok {
+		s.Release(4)
+		s.Release(1)
+		s.Release(1)
+		hA.Join()
+		hB.Join()
+		t.Fatalf("small waiter B jumped ahead of A")
+	}
+	// A holds 4 now; release them and B should be granted 1.
+	s.Release(4)
+	bv, bok := bDone.RecvTimeout(time.Second)
+	if !bok || (bv ?? -1) != 1 {
+		hA.Join()
+		hB.Join()
+		t.Fatalf("waiter B was not granted after A released")
+	}
+	hA.Join()
+	hB.Join()
+	s.Release(1)
+	s.Release(1)
+	if !s.TryAcquire(5) {
+		t.Fatalf("tokens leaked: TryAcquire(5) failed after all released")
+	}
+	s.Release(5)
+}
+
+func TestAcquireGreaterThanSize(t *testing.T) {
+	s := semaphore.NewWeighted(2)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := s.Acquire(ctx, 3)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Acquire(3) = %v, want DeadlineExceeded", err)
+	}
+	if d := time.Since(start); d < 15*time.Millisecond {
+		t.Fatalf("Acquire(3) returned early after %v", d)
+	}
+	if !s.TryAcquire(2) {
+		t.Fatalf("semaphore changed by impossible Acquire")
+	}
+	s.Release(2)
+}
+
+func TestAcquireGreaterThanSizeDoesNotBlockOthers(t *testing.T) {
+	s := semaphore.NewWeighted(2)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	before := queue.New[int](1)
+	status := queue.New[int](1)
+	h := thread.Spawn(Box(move func() {
+		before.Send(1)
+		err := s.Acquire(ctx, 3)
+		if errors.Is(err, context.DeadlineExceeded) {
+			status.Send(0)
+		} else {
+			status.Send(1)
+		}
+	}))
+	before.Recv()
+	time.Sleep(20 * time.Millisecond)
+	if !s.TryAcquire(2) {
+		cancel()
+		h.Join()
+		t.Fatalf("impossible waiter blocked TryAcquire(2)")
+	}
+	s.Release(2)
+	v, ok := status.RecvTimeout(time.Second)
+	if !ok || (v ?? 1) != 0 {
+		h.Join()
+		t.Fatalf("impossible Acquire did not time out properly")
+	}
+	h.Join()
+}
+
+func TestPanics(t *testing.T) {
+	expectPanic(t, "NewWeighted(-1)", func() { _ = semaphore.NewWeighted(-1) })
+	s := semaphore.NewWeighted(2)
+	expectPanic(t, "Release with nothing held", func() { s.Release(1) })
+	expectPanic(t, "TryAcquire(-1)", func() { _ = s.TryAcquire(-1) })
+	expectPanic(t, "Acquire(ctx, -1)", func() { _ = s.Acquire(context.Background(), -1) })
+	expectPanic(t, "Release(-1)", func() { s.Release(-1) })
+	if !s.TryAcquire(1) {
+		t.Fatalf("TryAcquire(1) failed after invalid calls")
+	}
+	expectPanic(t, "Release more than held", func() { s.Release(2) })
+	// The failed Release must not make a valid release fail afterwards.
+	s.Release(1)
+	if !s.TryAcquire(2) {
+		t.Fatalf("TryAcquire(2) failed after recovery")
+	}
+	s.Release(2)
+}
+
+type stressStats struct {
+	cur  int
+	max  int
+	over int
+}
+
+func TestConcurrentStress(t *testing.T) {
+	const limit = 3
+	const workers = 8
+	const iters = 100
+	s := semaphore.NewWeighted(limit)
+	stats := sync.NewMutex[stressStats](stressStats{})
+	hs := Vec[thread.Handle]{}
+	for w := 0; w < workers; w++ {
+		hs = append(hs, thread.Spawn(Box(move func() {
+			for i := 0; i < iters; i++ {
+				if err := s.Acquire(context.Background(), 1); err != nil {
+					stats.With(func(st *stressStats) { st.over++ })
+					continue
+				}
+				stats.With(func(st *stressStats) {
+					st.cur++
+					if st.cur > st.max {
+						st.max = st.cur
+					}
+					if st.cur > limit {
+						st.over++
+					}
+				})
+				stats.With(func(st *stressStats) { st.cur-- })
+				s.Release(1)
+			}
+		})))
+	}
+	for i := 0; i < len(hs); i++ {
+		hs[i].Join()
+	}
+	var st stressStats
+	stats.With(func(x *stressStats) { st = *x })
+	if st.over != 0 || st.max > limit || st.max < 1 {
+		t.Fatalf("stress max=%d over=%d, limit=%d", st.max, st.over, limit)
+	}
+	if !s.TryAcquire(limit) {
+		t.Fatalf("semaphore tokens leaked: TryAcquire(%d) failed", limit)
+	}
+	s.Release(limit)
+}
+
+func BenchmarkAcquireUncontended(b *testing.B) {
+	s := semaphore.NewWeighted(1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for b.Loop() {
+		_ = s.Acquire(ctx, 1)
+		s.Release(1)
+	}
+}

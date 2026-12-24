@@ -1,0 +1,317 @@
+// Linux inotify backend for fsnotify. Modeled after fsnotify's
+// backend_inotify.go (BSD license): one nonblocking inotify descriptor
+// receives all watches, and poll(2) waits on it and on a wake pipe so
+// Close wakes and joins the worker thread cleanly.
+package fsnotify
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"thread"
+)
+
+// Linux inotify and poll constants.
+const (
+	inCloexec int32 = 0x80000
+	inNonblock int32 = 0x800
+
+	inModify     uint32 = 0x00000002
+	inAttrib     uint32 = 0x00000004
+	inMovedFrom  uint32 = 0x00000040
+	inMovedTo    uint32 = 0x00000080
+	inCreate     uint32 = 0x00000100
+	inDelete     uint32 = 0x00000200
+	inDeleteSelf uint32 = 0x00000400
+	inMoveSelf   uint32 = 0x00000800
+	inUnmount    uint32 = 0x00002000
+	inQOverflow  uint32 = 0x00004000
+	inIgnored    uint32 = 0x00008000
+	inIsDir      uint32 = 0x40000000
+
+	inAll = inCreate | inModify | inDelete | inMovedFrom | inMovedTo |
+		inAttrib | inDeleteSelf | inMoveSelf
+
+	pollIn   int16 = 1
+	pollErr  int16 = 8
+	pollHup  int16 = 0x10
+	pollNval int16 = 0x20
+
+	eAgain = 11
+)
+
+type pollfd struct {
+	fd      int32
+	events  int16
+	revents int16
+}
+
+unsafe @extern("inotify_init1")
+func c_inotifyInit1(flags int32) int32
+
+unsafe @extern("inotify_add_watch")
+func c_inotifyAddWatch(fd int32, path *const byte, mask uint32) int32
+
+unsafe @extern("inotify_rm_watch")
+func c_inotifyRmWatch(fd int32, wd int32) int32
+
+unsafe @extern("read")
+func c_read(fd int32, buf []byte) int
+
+unsafe @extern("poll")
+func c_poll(fds *pollfd, nfds uint, timeout int32) int32
+
+func newWatcherLinux() (Watcher, error) {
+	const if meta.OS == "linux" {
+		fd := c_inotifyInit1(inCloexec | inNonblock)
+		if fd < 0 {
+			return _, sysErr("inotify_init1", getErrno())
+		}
+		var pipeFds [2]int32
+		if err := newWakePipe(&pipeFds); err != nil {
+			c_close(fd)
+			return _, err
+		}
+		core, h := makeCore()
+		h.st.With(func(s *watchState) {
+			s.ifd = fd
+			s.wakeR = pipeFds[0]
+			s.wakeW = pipeFds[1]
+			s.started = true
+		})
+		ref := sync.NewRef(move core)
+		t := thread.Spawn(Box(move func() { linuxWorker(h) }))
+		t.Detach()
+		return Watcher{core: ref}, nil
+	} else {
+		return _, ErrUnsupported
+	}
+}
+
+func linuxAdd(h coreHandles, name string) error {
+	const if meta.OS == "linux" {
+		path := cleanPath(name)
+		if _, err := os.Stat(path); err != nil {
+			return err
+		}
+		var addErr error
+		h.st.With(func(s *watchState) {
+			if s.closed {
+				addErr = ErrClosed
+				return
+			}
+			if _, ok := s.paths[path]; ok {
+				return
+			}
+			p := cbytes(path)
+			wd := c_inotifyAddWatch(s.ifd, &p[0], inAll)
+			if wd < 0 {
+				addErr = sysErr("inotify_add_watch", getErrno())
+				return
+			}
+			if old, exists := s.watches[wd]; exists {
+				delete(s.paths, old.name)
+			}
+			s.watches[wd] = watch{wd: wd, name: path, byUser: true}
+			s.paths[path] = wd
+		})
+		return addErr
+	} else {
+		return ErrUnsupported
+	}
+}
+
+func linuxRemove(h coreHandles, name string) error {
+	const if meta.OS == "linux" {
+		path := cleanPath(name)
+		var remErr error
+		h.st.With(func(s *watchState) {
+			if s.closed {
+				return
+			}
+			wd, ok := s.paths[path]
+			if !ok {
+				remErr = fmt.Errorf("%w: %s", ErrNonExistentWatch, path)
+				return
+			}
+			delete(s.paths, path)
+			delete(s.watches, wd)
+			if c_inotifyRmWatch(s.ifd, wd) < 0 {
+				remErr = sysErr("inotify_rm_watch", getErrno())
+			}
+		})
+		return remErr
+	} else {
+		return ErrUnsupported
+	}
+}
+
+func le32(data []const byte, off int) uint32 {
+	return uint32(data[off]) |
+		uint32(data[off+1])<<8 |
+		uint32(data[off+2])<<16 |
+		uint32(data[off+3])<<24
+}
+
+func linuxProcess(h coreHandles, data []const byte) {
+	const if meta.OS == "linux" {
+		off := 0
+		for off+16 <= len(data) {
+			wd := int32(le32(data, off))
+			mask := le32(data, off+4)
+			nameLen := int(le32(data, off+12))
+			start := off + 16
+			end := start + nameLen
+			if end > len(data) || end < start {
+				break
+			}
+			if mask&inQOverflow != 0 {
+				h.emitErr(ErrEventOverflow)
+				off = end
+				continue
+			}
+			trim := end
+			for trim > start && data[trim-1] == 0 {
+				trim--
+			}
+			rawName := ""
+			if trim > start {
+				rawName = string(data[start:trim])
+			}
+			linuxHandle(h, wd, mask, rawName)
+			off = end
+		}
+	}
+}
+
+func linuxForgetLocked(s *watchState, info watch) {
+	delete(s.paths, info.name)
+	delete(s.watches, info.wd)
+}
+
+func linuxHandle(h coreHandles, wd int32, mask uint32, rawName string) {
+	const if meta.OS == "linux" {
+		h.st.With(func(s *watchState) {
+			info, ok := s.watches[wd]
+			if !ok {
+				return
+			}
+			if mask&(inIgnored|inUnmount) != 0 {
+				linuxForgetLocked(s, info)
+				return
+			}
+			full := info.name
+			if rawName != "" {
+				full = joinPath(info.name, rawName)
+			}
+			if mask&inMoveSelf != 0 {
+				// The watched path itself was moved: end the watch, which
+				// the kernel keeps on the file under its new name.
+				linuxForgetLocked(s, info)
+				c_inotifyRmWatch(s.ifd, wd)
+			} else if mask&inDeleteSelf != 0 {
+				delete(s.paths, info.name)
+				delete(s.watches, wd)
+				// A watched parent directory already gets IN_DELETE with
+				// this entry's name; do not report it twice.
+				if _, parent := s.paths[filepath.Dir(info.name)]; parent {
+					return
+				}
+			}
+			op := Op(0)
+			if mask&(inCreate|inMovedTo) != 0 {
+				op |= Create
+			}
+			if mask&(inDeleteSelf|inDelete) != 0 {
+				op |= Remove
+			}
+			if mask&inModify != 0 {
+				op |= Write
+			}
+			if mask&(inMoveSelf|inMovedFrom) != 0 {
+				op |= Rename
+			}
+			if mask&inAttrib != 0 {
+				op |= Chmod
+			}
+			if op == 0 {
+				return
+			}
+			h.emit(Event{Name: full, Op: op})
+		})
+	}
+}
+
+func linuxWorker(h coreHandles) {
+	const if meta.OS == "linux" {
+		ifd := int32(-1)
+		wakeR := int32(-1)
+		h.st.With(func(s *watchState) {
+			ifd = s.ifd
+			wakeR = s.wakeR
+		})
+		var fds [2]pollfd
+		fds[0].fd = ifd
+		fds[0].events = pollIn
+		fds[1].fd = wakeR
+		fds[1].events = pollIn
+		buf := make(Vec[byte], 4096)
+		running := true
+		for running {
+			fds[0].revents = 0
+			fds[1].revents = 0
+			r := c_poll(&fds[0], 2, -1)
+			if r < 0 {
+				e := getErrno()
+				if e == eIntr {
+					continue
+				}
+				h.emitErr(sysErr("poll", e))
+				break
+			}
+			if fds[1].revents != 0 {
+				running = false
+				break
+			}
+			if fds[0].revents != 0 {
+				if fds[0].revents&(pollErr|pollNval) != 0 {
+					h.emitErr(sysErr("poll inotify", 0))
+					break
+				}
+				for {
+					n := c_read(ifd, buf[:])
+					if n < 0 {
+						e := getErrno()
+						if e == eIntr {
+							continue
+						}
+						if e == eAgain {
+							break
+						}
+						h.emitErr(sysErr("read", e))
+						running = false
+						break
+					}
+					if n == 0 {
+						break
+					}
+					linuxProcess(h, buf[:n])
+				}
+			}
+		}
+		h.st.With(func(s *watchState) {
+			s.watches.Clear()
+			s.paths.Clear()
+			if s.ifd >= 0 {
+				c_close(s.ifd)
+				s.ifd = -1
+			}
+			if s.wakeR >= 0 {
+				c_close(s.wakeR)
+				s.wakeR = -1
+			}
+		})
+		h.ended.Close()
+	}
+}

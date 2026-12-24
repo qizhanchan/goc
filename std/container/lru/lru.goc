@@ -1,0 +1,791 @@
+// Package lru implements a fixed-size least-recently-used cache, modeled
+// after github.com/hashicorp/golang-lru/v2 and adapted to goc's ownership
+// and borrowing rules.
+//
+// Entries live in a single Vec, linked by indices rather than raw pointers,
+// so the cache needs no garbage collector and no unsafe code. Lookups return
+// read-only borrows of stored values (Get, Peek), and insertion moves the
+// value into the cache, allowing move-only value types without requiring
+// Copy or a zero value. An optional onEvict callback is stored as a boxed
+// function and receives ownership of the removed value.
+//
+// ExpirableCache adds a time-to-live to each entry. Expiration is checked on
+// Get and Peek and explicitly reclaimed by DeleteExpired; there is no
+// background goroutine or ticker to stop. SyncCache wraps the cache in a
+// sync.Mutex handle for use from multiple threads.
+package lru
+
+import (
+	"errors"
+	"sync"
+	"time"
+)
+
+const noIndex = -1
+
+var errBadSize = errors.New("lru: must provide a positive size")
+
+// Entry is a key and value removed from a cache. The caller owns Value.
+type Entry[K comparable & Copy, V any] struct {
+	Key   K
+	Value V
+}
+
+// Oldest is a read-only view of the least recently used entry.
+type Oldest[K comparable & Copy, V any] struct {
+	Key   K
+	Value *const V
+}
+
+type node[K comparable & Copy, V any] struct {
+	key  K
+	val  V
+	prev int // toward newer entries (toward head)
+	next int // toward older entries (toward tail)
+}
+
+// cacheState owns the entries, the key index and the LRU list. It has no
+// callback field so it can be placed in a sync.Mutex and shared when K and V
+// are Sendable.
+type cacheState[K comparable & Copy, V any] struct {
+	nodes Vec[node[K, V]]
+	index map[K]int
+	head  int // most recently used, or noIndex
+	tail  int // least recently used, or noIndex
+	size  int // capacity, > 0
+}
+
+func newState[K comparable & Copy, V any](size int) cacheState[K, V] {
+	return cacheState[K, V]{index: map[K]int{}, head: noIndex, tail: noIndex, size: size}
+}
+
+func (s *cacheState[K, V]) unlink(i int) {
+	p := s.nodes[i].prev
+	n := s.nodes[i].next
+	if p != noIndex {
+		s.nodes[p].next = n
+	} else {
+		s.head = n
+	}
+	if n != noIndex {
+		s.nodes[n].prev = p
+	} else {
+		s.tail = p
+	}
+	s.nodes[i].prev = noIndex
+	s.nodes[i].next = noIndex
+}
+
+func (s *cacheState[K, V]) pushFront(i int) {
+	s.nodes[i].prev = noIndex
+	s.nodes[i].next = s.head
+	if s.head != noIndex {
+		s.nodes[s.head].prev = i
+	} else {
+		s.tail = i
+	}
+	s.head = i
+}
+
+func (s *cacheState[K, V]) moveToFront(i int) {
+	if s.head == i {
+		return
+	}
+	s.unlink(i)
+	s.pushFront(i)
+}
+
+// removeAt unlinks node i and moves it out of the slab. Swapping with the
+// last node keeps removal O(1) and avoids needing a zero value for V.
+func (s *cacheState[K, V]) removeAt(i int) node[K, V] from *s {
+	s.unlink(i)
+	last := len(s.nodes) - 1
+	if i != last {
+		s.nodes[i], s.nodes[last] = s.nodes[last], s.nodes[i]
+		s.index[s.nodes[i].key] = i
+		p := s.nodes[i].prev
+		n := s.nodes[i].next
+		if p != noIndex {
+			s.nodes[p].next = i
+		} else {
+			s.head = i
+		}
+		if n != noIndex {
+			s.nodes[n].prev = i
+		} else {
+			s.tail = i
+		}
+	}
+	old := s.nodes.Pop() ?? panic("lru: empty node slot")
+	delete(s.index, old.key)
+	return old
+}
+
+// put inserts or updates key. Callers enforce capacity; updating an
+// existing key replaces its value and promotes it to most recently used.
+func (s *cacheState[K, V]) put(move key K, move value V) {
+	if i, ok := s.index[key]; ok {
+		s.moveToFront(i)
+		s.nodes[i].val = move value
+		return
+	}
+	i := len(s.nodes)
+	s.nodes = append(s.nodes, node[K, V]{key: key, val: move value, prev: noIndex, next: noIndex})
+	s.pushFront(i)
+	s.index[key] = i
+}
+
+func (s *cacheState[K, V]) get(key K) ?*const V {
+	i, ok := s.index[key]
+	if !ok {
+		return nil
+	}
+	s.moveToFront(i)
+	return &s.nodes[i].val
+}
+
+func (s *const cacheState[K, V]) peek(key K) ?*const V {
+	i, ok := s.index[key]
+	if !ok {
+		return nil
+	}
+	return &s.nodes[i].val
+}
+
+func (s *const cacheState[K, V]) contains(key K) bool {
+	_, ok := s.index[key]
+	return ok
+}
+
+func (s *cacheState[K, V]) remove(key K) ?Entry[K, V] from *s {
+	i, ok := s.index[key]
+	if !ok {
+		return nil
+	}
+	old := s.removeAt(i)
+	return Entry[K, V]{Key: old.key, Value: move old.val}
+}
+
+func (s *cacheState[K, V]) removeOldest() ?Entry[K, V] from *s {
+	if s.tail == noIndex {
+		return nil
+	}
+	old := s.removeAt(s.tail)
+	return Entry[K, V]{Key: old.key, Value: move old.val}
+}
+
+func (s *const cacheState[K, V]) oldest() ?Oldest[K, V] {
+	if s.tail == noIndex {
+		return nil
+	}
+	i := s.tail
+	return Oldest[K, V]{Key: s.nodes[i].key, Value: &s.nodes[i].val}
+}
+
+func (s *const cacheState[K, V]) keys() Vec[K] {
+	var out Vec[K]
+	for i := s.tail; i != noIndex; i = s.nodes[i].prev {
+		out = append(out, s.nodes[i].key)
+	}
+	return out
+}
+
+func (s *const cacheState[K, V]) values() Vec[*const V] {
+	var out Vec[*const V]
+	for i := s.tail; i != noIndex; i = s.nodes[i].prev {
+		out = append(out, &s.nodes[i].val)
+	}
+	return out
+}
+
+func (s *cacheState[K, V]) reset() {
+	s.nodes = Vec[node[K, V]]{}
+	s.index = map[K]int{}
+	s.head = noIndex
+	s.tail = noIndex
+}
+
+func (s *cacheState[K, V]) resize(size int) int {
+	evicted := 0
+	for len(s.nodes) > size {
+		e := s.removeOldest()
+		if e == nil {
+			break
+		}
+		evicted++
+	}
+	s.size = size
+	return evicted
+}
+
+// Cache is a fixed-size LRU cache. The zero value is an empty cache of size
+// zero and is not usable until initialized with New or NewWithEvict.
+type Cache[K comparable & Copy, V any] struct {
+	state   cacheState[K, V]
+	onEvict ?Box[func(K, move V)]
+}
+
+// New creates an LRU cache of the given positive size.
+func New[K comparable & Copy, V any](size int) (Cache[K, V], error) {
+	return NewWithEvict[K, V](size, nil)
+}
+
+// NewWithEvict creates an LRU cache of the given positive size and calls
+// onEvict, when non-nil, with ownership of each evicted or removed value.
+func NewWithEvict[K comparable & Copy, V any](size int, move onEvict ?Box[func(K, move V)]) (Cache[K, V], error) {
+	if size <= 0 {
+		return Cache[K, V]{}, errBadSize
+	}
+	return Cache[K, V]{state: newState[K, V](size), onEvict: move onEvict}, nil
+}
+
+func (c *Cache[K, V]) notify(key K, move val V) {
+	if c.onEvict != nil {
+		c.onEvict(key, move val)
+	}
+}
+
+// Add adds key with value to the cache, moving value in. It reports whether
+// an eviction occurred. Updating an existing key replaces its value and
+// promotes it to most recently used without calling onEvict for the old
+// value.
+func (c *Cache[K, V]) Add(move key K, move value V) bool {
+	evicted := false
+	var old ?Entry[K, V] = nil
+	if !c.state.contains(key) && len(c.state.nodes) == c.state.size {
+		old = c.state.removeOldest()
+		evicted = true
+	}
+	c.state.put(move key, move value)
+	if old != nil {
+		c.notify(old.Key, move old.Value)
+	}
+	return evicted
+}
+
+// Put is an alias for Add.
+func (c *Cache[K, V]) Put(move key K, move value V) bool {
+	return c.Add(move key, move value)
+}
+
+// Get looks up key, promotes it to most recently used, and returns a
+// read-only borrow of its value, or nil if absent.
+func (c *Cache[K, V]) Get(key K) ?*const V {
+	return c.state.get(key)
+}
+
+// Peek returns a read-only borrow of the value for key without updating its
+// recency, or nil if absent.
+func (c *const Cache[K, V]) Peek(key K) ?*const V {
+	return c.state.peek(key)
+}
+
+// Contains reports whether key is in the cache without updating recency.
+func (c *const Cache[K, V]) Contains(key K) bool {
+	return c.state.contains(key)
+}
+
+// ContainsOrAdd reports whether key is already present; if not, it adds key
+// with value and also reports whether an eviction occurred. A present key
+// is not promoted and value is discarded.
+func (c *Cache[K, V]) ContainsOrAdd(move key K, move value V) (contains bool, evicted bool) {
+	if c.state.contains(key) {
+		return true, false
+	}
+	var old ?Entry[K, V] = nil
+	if len(c.state.nodes) == c.state.size {
+		old = c.state.removeOldest()
+		evicted = true
+	}
+	c.state.put(move key, move value)
+	if old != nil {
+		c.notify(old.Key, move old.Value)
+	}
+	return false, evicted
+}
+
+// take removes key without invoking onEvict and returns its owned entry.
+func (c *Cache[K, V]) take(key K) ?Entry[K, V] from *c {
+	return c.state.remove(key)
+}
+
+// Remove deletes key if present, invokes onEvict when set with the owned
+// value, and reports whether the key was present.
+func (c *Cache[K, V]) Remove(key K) bool {
+	e := c.take(key)
+	if e == nil {
+		return false
+	}
+	c.notify(e.Key, move e.Value)
+	return true
+}
+
+// GetOldest returns a read-only view of the least recently used entry, or
+// nil when the cache is empty. It does not change recency.
+func (c *const Cache[K, V]) GetOldest() ?Oldest[K, V] {
+	return c.state.oldest()
+}
+
+// RemoveOldest removes and returns the least recently used entry, moving its
+// value to the caller, or nil when empty. Because the value goes to the
+// caller, this explicit removal does not invoke onEvict; use Remove to let
+// the callback consume a key's value.
+func (c *Cache[K, V]) RemoveOldest() ?Entry[K, V] from *c {
+	return c.state.removeOldest()
+}
+
+// Resize changes the maximum number of entries to size, evicting oldest
+// entries (and calling onEvict) when shrinking. It returns the number
+// evicted and panics if size is not positive.
+func (c *Cache[K, V]) Resize(size int) int {
+	if size <= 0 {
+		panic("lru: must provide a positive size")
+	}
+	evicted := 0
+	for len(c.state.nodes) > size {
+		e := c.state.removeOldest()
+		if e == nil {
+			break
+		}
+		evicted++
+		c.notify(e.Key, move e.Value)
+	}
+	c.state.size = size
+	return evicted
+}
+
+// Len returns the number of entries in the cache.
+func (c *const Cache[K, V]) Len() int {
+	return len(c.state.nodes)
+}
+
+// Cap returns the cache capacity.
+func (c *const Cache[K, V]) Cap() int {
+	return c.state.size
+}
+
+// Keys returns the keys from oldest to newest.
+func (c *const Cache[K, V]) Keys() Vec[K] {
+	return c.state.keys()
+}
+
+// Values returns read-only borrows of the values from oldest to newest.
+func (c *const Cache[K, V]) Values() Vec[*const V] {
+	return c.state.values()
+}
+
+// Purge removes all entries, invoking onEvict with each owned value in
+// oldest-to-newest order.
+func (c *Cache[K, V]) Purge() {
+	for len(c.state.nodes) > 0 {
+		e := c.state.removeOldest()
+		if e == nil {
+			break
+		}
+		c.notify(e.Key, move e.Value)
+	}
+	c.state.index = map[K]int{}
+}
+
+// ExpirableCache is an LRU cache whose entries expire after a fixed TTL.
+// A non-positive TTL disables expiration. Expired entries are hidden from
+// Get and Peek and are reclaimed by DeleteExpired, Purge, Resize or normal
+// cache eviction.
+type ExpirableCache[K comparable & Copy, V any] struct {
+	cache   Cache[K, V]
+	expires map[K]time.Time
+	ttl     time.Duration
+	now     Box[func() time.Time]
+	onEvict ?Box[func(K, move V)]
+}
+
+func newExpirable[K comparable & Copy, V any](size int, ttl time.Duration, move onEvict ?Box[func(K, move V)], move now Box[func() time.Time]) (ExpirableCache[K, V], error) {
+	if size <= 0 {
+		return _, errBadSize
+	}
+	return ExpirableCache[K, V]{
+		cache:   newStateBacked[K, V](size),
+		expires: map[K]time.Time{},
+		ttl:     ttl,
+		now:     move now,
+		onEvict: move onEvict,
+	}, nil
+}
+
+// newStateBacked builds a plain Cache without a callback.
+func newStateBacked[K comparable & Copy, V any](size int) Cache[K, V] {
+	return Cache[K, V]{state: newState[K, V](size)}
+}
+
+// NewExpirable creates an expirable LRU cache of the given positive size and
+// TTL. A TTL of zero or less means entries never expire.
+func NewExpirable[K comparable & Copy, V any](size int, ttl time.Duration) (ExpirableCache[K, V], error) {
+	return newExpirable[K, V](size, ttl, nil, Box(time.Now))
+}
+
+// NewExpirableWithEvict is NewExpirable with an eviction callback that owns
+// each evicted or removed value.
+func NewExpirableWithEvict[K comparable & Copy, V any](size int, ttl time.Duration, move onEvict ?Box[func(K, move V)]) (ExpirableCache[K, V], error) {
+	return newExpirable[K, V](size, ttl, move onEvict, Box(time.Now))
+}
+
+// NewExpirableWithClock is NewExpirable using now as the clock, primarily
+// for deterministic tests and custom time sources.
+func NewExpirableWithClock[K comparable & Copy, V any](size int, ttl time.Duration, move now Box[func() time.Time]) (ExpirableCache[K, V], error) {
+	return newExpirable[K, V](size, ttl, nil, move now)
+}
+
+func (c *const ExpirableCache[K, V]) expired(key K) bool {
+	if c.ttl <= 0 {
+		return false
+	}
+	deadline, ok := c.expires[key]
+	if !ok {
+		return false
+	}
+	now := c.now()
+	return now.After(deadline)
+}
+
+func (c *ExpirableCache[K, V]) notify(key K, move val V) {
+	if c.onEvict != nil {
+		c.onEvict(key, move val)
+	}
+}
+
+// Add adds or updates key with value, renewing its TTL when enabled, and
+// reports whether an eviction occurred. Updating an existing key does not
+// call onEvict.
+func (c *ExpirableCache[K, V]) Add(move key K, move value V) bool {
+	if c.cache.Contains(key) {
+		if c.ttl > 0 {
+			c.expires[key] = c.now().Add(c.ttl)
+		}
+		_ = c.cache.Add(move key, move value)
+		return false
+	}
+	evicted := false
+	if c.cache.Len() == c.cache.Cap() {
+		if old := c.cache.RemoveOldest(); old != nil {
+			evicted = true
+			delete(c.expires, old.Key)
+			c.notify(old.Key, move old.Value)
+		}
+	}
+	if c.ttl > 0 {
+		c.expires[key] = c.now().Add(c.ttl)
+	}
+	_ = c.cache.Add(move key, move value)
+	return evicted
+}
+
+// Get looks up key, checks its TTL, and promotes it to most recently used.
+// It returns a read-only borrow of the value, or nil when absent or expired.
+// An expired entry is left for DeleteExpired or eviction to reclaim.
+func (c *ExpirableCache[K, V]) Get(key K) ?*const V {
+	if !c.cache.Contains(key) || c.expired(key) {
+		return nil
+	}
+	return c.cache.Get(key)
+}
+
+// Peek behaves like Get but does not update recency.
+func (c *const ExpirableCache[K, V]) Peek(key K) ?*const V {
+	if c.expired(key) {
+		return nil
+	}
+	return c.cache.Peek(key)
+}
+
+// Contains reports whether key is stored in the cache, without checking
+// whether it has expired and without updating recency.
+func (c *const ExpirableCache[K, V]) Contains(key K) bool {
+	return c.cache.Contains(key)
+}
+
+// ContainsOrAdd reports whether key is present and has not expired, and
+// otherwise adds it, replacing an expired value.
+func (c *ExpirableCache[K, V]) ContainsOrAdd(move key K, move value V) (contains bool, evicted bool) {
+	if c.cache.Contains(key) && !c.expired(key) {
+		return true, false
+	}
+	return false, c.Add(move key, move value)
+}
+
+// Remove deletes key if present, ignores expiration, and invokes onEvict
+// with ownership of the removed value.
+func (c *ExpirableCache[K, V]) Remove(key K) bool {
+	e := c.cache.take(key)
+	if e == nil {
+		return false
+	}
+	delete(c.expires, key)
+	c.notify(e.Key, move e.Value)
+	return true
+}
+
+// DeleteExpired removes every expired entry, invoking onEvict for each
+// removed value, and returns the number removed.
+func (c *ExpirableCache[K, V]) DeleteExpired() int {
+	if c.ttl <= 0 {
+		return 0
+	}
+	now := c.now()
+	var doomed Vec[K]
+	for k, deadline := range c.expires {
+		if now.After(deadline) {
+			doomed = append(doomed, k)
+		}
+	}
+	n := 0
+	for _, k := range doomed {
+		delete(c.expires, k)
+		e := c.cache.take(k)
+		if e != nil {
+			n++
+			c.notify(e.Key, move e.Value)
+		}
+	}
+	return n
+}
+
+// GetOldest returns a read-only view of the least recently used entry,
+// without checking expiration.
+func (c *const ExpirableCache[K, V]) GetOldest() ?Oldest[K, V] {
+	return c.cache.GetOldest()
+}
+
+// RemoveOldest removes and returns the least recently used entry, ignoring
+// expiration. The value moves to the caller, so onEvict is not called.
+func (c *ExpirableCache[K, V]) RemoveOldest() ?Entry[K, V] from *c {
+	e := c.cache.RemoveOldest()
+	if e == nil {
+		return nil
+	}
+	delete(c.expires, e.Key)
+	return e
+}
+
+// Len returns the number of entries stored in the cache, including entries
+// that have expired but have not yet been removed.
+func (c *const ExpirableCache[K, V]) Len() int {
+	return c.cache.Len()
+}
+
+// Cap returns the cache capacity.
+func (c *const ExpirableCache[K, V]) Cap() int {
+	return c.cache.Cap()
+}
+
+// Keys returns all stored keys from oldest to newest, including expired
+// entries.
+func (c *const ExpirableCache[K, V]) Keys() Vec[K] {
+	return c.cache.Keys()
+}
+
+// Values returns read-only borrows of unexpired values from oldest to newest.
+func (c *const ExpirableCache[K, V]) Values() Vec[*const V] {
+	var out Vec[*const V]
+	for i := c.cache.state.tail; i != noIndex; i = c.cache.state.nodes[i].prev {
+		k := c.cache.state.nodes[i].key
+		if !c.expired(k) {
+			out = append(out, &c.cache.state.nodes[i].val)
+		}
+	}
+	return out
+}
+
+// Resize changes the maximum number of entries, evicting oldest entries and
+// invoking onEvict when shrinking. It panics if size is not positive.
+func (c *ExpirableCache[K, V]) Resize(size int) int {
+	if size <= 0 {
+		panic("lru: must provide a positive size")
+	}
+	evicted := 0
+	for c.cache.Len() > size {
+		e := c.cache.RemoveOldest()
+		if e == nil {
+			break
+		}
+		evicted++
+		delete(c.expires, e.Key)
+		c.notify(e.Key, move e.Value)
+	}
+	c.cache.state.size = size
+	return evicted
+}
+
+// Purge removes all entries, invoking onEvict for each value in
+// oldest-to-newest order.
+func (c *ExpirableCache[K, V]) Purge() {
+	for c.cache.Len() > 0 {
+		e := c.cache.RemoveOldest()
+		if e == nil {
+			break
+		}
+		delete(c.expires, e.Key)
+		c.notify(e.Key, move e.Value)
+	}
+	c.expires = map[K]time.Time{}
+}
+
+// SyncCache is a thread-safe LRU cache for Copyable, Sendable values. Copies
+// of a SyncCache share the same cache through a sync.Mutex handle, and lookup
+// methods return copies because a borrow of lock-protected storage cannot
+// escape the critical section.
+type SyncCache[K comparable & Copy & Owned & Sendable, V Copy & Owned & Sendable] struct {
+	m sync.Mutex[cacheState[K, V]]
+}
+
+// NewSync creates a thread-safe LRU cache of the given positive size.
+func NewSync[K comparable & Copy & Owned & Sendable, V Copy & Owned & Sendable](size int) (SyncCache[K, V], error) {
+	if size <= 0 {
+		return _, errBadSize
+	}
+	return SyncCache[K, V]{m: sync.NewMutex[cacheState[K, V]](newState[K, V](size))}, nil
+}
+
+// Add adds or updates key with value and reports whether an eviction
+// occurred.
+func (c *const SyncCache[K, V]) Add(key K, value V) bool {
+	evicted := false
+	c.m.With(func(s *cacheState[K, V]) {
+		if !s.contains(key) && len(s.nodes) == s.size {
+			if s.removeOldest() != nil {
+				evicted = true
+			}
+		}
+		s.put(key, value)
+	})
+	return evicted
+}
+
+// Get looks up key, promotes it, and returns a copy of its value.
+func (c *const SyncCache[K, V]) Get(key K) ?V {
+	var out ?V
+	c.m.With(func(s *cacheState[K, V]) {
+		if v := s.get(key); v != nil {
+			out = *v
+		}
+	})
+	return out
+}
+
+// Peek looks up key and returns a copy of its value without updating
+// recency.
+func (c *const SyncCache[K, V]) Peek(key K) ?V {
+	var out ?V
+	c.m.With(func(s *cacheState[K, V]) {
+		if v := s.peek(key); v != nil {
+			out = *v
+		}
+	})
+	return out
+}
+
+// Contains reports whether key is present without updating recency.
+func (c *const SyncCache[K, V]) Contains(key K) bool {
+	found := false
+	c.m.With(func(s *cacheState[K, V]) { found = s.contains(key) })
+	return found
+}
+
+// ContainsOrAdd reports whether key is present and otherwise adds it.
+func (c *const SyncCache[K, V]) ContainsOrAdd(key K, value V) (contains bool, evicted bool) {
+	c.m.With(func(s *cacheState[K, V]) {
+		if s.contains(key) {
+			contains = true
+			return
+		}
+		if len(s.nodes) == s.size {
+			if s.removeOldest() != nil {
+				evicted = true
+			}
+		}
+		s.put(key, value)
+	})
+	return contains, evicted
+}
+
+// Remove deletes key and reports whether it was present.
+func (c *const SyncCache[K, V]) Remove(key K) bool {
+	removed := false
+	c.m.With(func(s *cacheState[K, V]) {
+		if s.remove(key) != nil {
+			removed = true
+		}
+	})
+	return removed
+}
+
+// GetOldest returns a copy of the least recently used entry.
+func (c *const SyncCache[K, V]) GetOldest() ?Entry[K, V] {
+	var out ?Entry[K, V]
+	c.m.With(func(s *cacheState[K, V]) {
+		if o := s.oldest(); o != nil {
+			out = Entry[K, V]{Key: o.Key, Value: *o.Value}
+		}
+	})
+	return out
+}
+
+// RemoveOldest removes and returns a copy of the least recently used entry.
+func (c *const SyncCache[K, V]) RemoveOldest() ?Entry[K, V] {
+	var out ?Entry[K, V]
+	c.m.With(func(s *cacheState[K, V]) {
+		out = s.removeOldest()
+	})
+	return out
+}
+
+// Resize changes the maximum number of entries and returns how many were
+// evicted. It panics if size is not positive.
+func (c *const SyncCache[K, V]) Resize(size int) int {
+	if size <= 0 {
+		panic("lru: must provide a positive size")
+	}
+	evicted := 0
+	c.m.With(func(s *cacheState[K, V]) { evicted = s.resize(size) })
+	return evicted
+}
+
+// Len returns the number of entries in the cache.
+func (c *const SyncCache[K, V]) Len() int {
+	n := 0
+	c.m.With(func(s *cacheState[K, V]) { n = len(s.nodes) })
+	return n
+}
+
+// Cap returns the cache capacity.
+func (c *const SyncCache[K, V]) Cap() int {
+	n := 0
+	c.m.With(func(s *cacheState[K, V]) { n = s.size })
+	return n
+}
+
+// Keys returns copies of the keys from oldest to newest.
+func (c *const SyncCache[K, V]) Keys() Vec[K] {
+	var out Vec[K]
+	c.m.With(func(s *cacheState[K, V]) {
+		for i := s.tail; i != noIndex; i = s.nodes[i].prev {
+			out = append(out, s.nodes[i].key)
+		}
+	})
+	return out
+}
+
+// Values returns copies of the values from oldest to newest.
+func (c *const SyncCache[K, V]) Values() Vec[V] {
+	var out Vec[V]
+	c.m.With(func(s *cacheState[K, V]) {
+		for i := s.tail; i != noIndex; i = s.nodes[i].prev {
+			out = append(out, s.nodes[i].val)
+		}
+	})
+	return out
+}
+
+// Purge removes all entries.
+func (c *const SyncCache[K, V]) Purge() {
+	c.m.With(func(s *cacheState[K, V]) { s.reset() })
+}

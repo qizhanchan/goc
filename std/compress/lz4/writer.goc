@@ -1,0 +1,200 @@
+// Streaming LZ4 frame writer (an io.Writer).
+
+package lz4
+
+import (
+	"errors"
+	"io"
+)
+
+var errWriterClosed = errors.New("lz4: writer closed")
+
+// A Writer compresses data written to it into an LZ4 frame. The header is
+// written lazily on the first Write, Flush or Close; edit Header before then
+// to change the frame options. Data is buffered in blocks of
+// Header.BlockMaxSize and flushed when a block fills, on Flush, or on Close.
+type Writer struct {
+	Header FrameHeader
+	level  CompressionLevel
+	w      *io.Writer
+	buf    Vec[byte]
+	idx    int
+
+	wroteHeader bool
+	closed      bool
+	err         error
+	digest      xxh32
+	total       uint64
+}
+
+// NewWriter returns a new Writer writing an LZ4 frame to w, borrowing w.
+// It uses the default Header (4 MiB blocks, independent blocks, content
+// checksum) and Fast compression.
+func NewWriter(w *io.Writer) Writer {
+	return Writer{w: w, Header: DefaultFrameHeader(), level: Fast, digest: newXXH32()}
+}
+
+// NewWriterLevel is like NewWriter but selects the compression level.
+func NewWriterLevel(w *io.Writer, level CompressionLevel) (Writer, error) {
+	if !validLevel(level) {
+		return _, ErrInvalidCompressionLevel
+	}
+	return Writer{w: w, Header: DefaultFrameHeader(), level: level, digest: newXXH32()}, nil
+}
+
+func (z *Writer) init() error {
+	if z.wroteHeader {
+		return nil
+	}
+	if z.Header.BlockMaxSize != 0 && blockSizeIndexFor(z.Header.BlockMaxSize) == 0 {
+		z.err = ErrInvalidFrame
+		return z.err
+	}
+	z.Header = normalizeHeader(z.Header)
+	z.buf = make(Vec[byte], z.Header.BlockMaxSize)
+	z.idx = 0
+	hdrBytes := frameHeaderBytes(Vec[byte]{}, z.Header)
+	if err := writeFull(z.w, hdrBytes[:]); err != nil {
+		z.err = err
+		return err
+	}
+	z.wroteHeader = true
+	z.digest.reset()
+	z.total = 0
+	return nil
+}
+
+// flushPending compresses and writes the buffered partial block, if any.
+func (z *Writer) flushPending() error {
+	if z.idx == 0 {
+		return nil
+	}
+	if z.Header.ContentChecksum {
+		z.digest.Write(z.buf[:z.idx])
+	}
+	z.total += uint64(z.idx)
+	out := frameBlockBytes(Vec[byte]{}, z.buf[:z.idx], z.Header, z.level)
+	z.idx = 0
+	if err := writeFull(z.w, out[:]); err != nil {
+		z.err = err
+		return err
+	}
+	return nil
+}
+
+// Write compresses p and writes it to the underlying writer. It implements
+// io.Writer.
+func (z *Writer) Write(p []const byte) (int, error) {
+	if z.err != nil {
+		return 0, z.err
+	}
+	if z.closed {
+		return 0, errWriterClosed
+	}
+	if err := z.init(); err != nil {
+		return 0, err
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	total := 0
+	bsz := len(z.buf)
+	for len(p) > 0 {
+		if z.idx == 0 && len(p) >= bsz {
+			block := p[:bsz]
+			if z.Header.ContentChecksum {
+				z.digest.Write(block)
+			}
+			z.total += uint64(bsz)
+			out := frameBlockBytes(Vec[byte]{}, block, z.Header, z.level)
+			if err := writeFull(z.w, out[:]); err != nil {
+				z.err = err
+				return total, err
+			}
+			total += bsz
+			p = p[bsz:]
+			continue
+		}
+		m := copy(z.buf[z.idx:], p)
+		z.idx += m
+		total += m
+		p = p[m:]
+		if z.idx == len(z.buf) {
+			if err := z.flushPending(); err != nil {
+				return total, err
+			}
+		}
+	}
+	return total, nil
+}
+
+// Flush compresses and writes any buffered data as a block without ending
+// the frame.
+func (z *Writer) Flush() error {
+	if z.err != nil {
+		return z.err
+	}
+	if z.closed {
+		return nil
+	}
+	if err := z.init(); err != nil {
+		return err
+	}
+	return z.flushPending()
+}
+
+// Close flushes any pending data, writes the frame end mark and optional
+// content checksum, and does not close the underlying writer.
+func (z *Writer) Close() error {
+	if z.err != nil {
+		return z.err
+	}
+	if z.closed {
+		return nil
+	}
+	if err := z.init(); err != nil {
+		return err
+	}
+	if z.idx > 0 {
+		if err := z.flushPending(); err != nil {
+			return err
+		}
+	}
+	if z.Header.ContentSize > 0 && z.total != z.Header.ContentSize {
+		z.err = ErrCorrupt
+		return z.err
+	}
+	var end [4]byte
+	if err := writeFull(z.w, end[:]); err != nil {
+		z.err = err
+		return err
+	}
+	if z.Header.ContentChecksum {
+		var tail [4]byte
+		sum := z.digest.Sum32()
+		tail[0] = byte(sum)
+		tail[1] = byte(sum >> 8)
+		tail[2] = byte(sum >> 16)
+		tail[3] = byte(sum >> 24)
+		if err := writeFull(z.w, tail[:]); err != nil {
+			z.err = err
+			return err
+		}
+	}
+	z.closed = true
+	z.buf.Clear()
+	return nil
+}
+
+// Reset discards any buffered data and resets the Writer to write a fresh
+// frame to w, keeping Header and the compression level.
+func (z *Writer) Reset(move w *io.Writer) {
+	z.w = w
+	z.buf.Clear()
+	z.idx = 0
+	z.wroteHeader = false
+	z.closed = false
+	z.err = nil
+	z.digest.reset()
+	z.total = 0
+}

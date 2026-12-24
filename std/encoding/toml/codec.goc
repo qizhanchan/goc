@@ -1,0 +1,696 @@
+package toml
+
+import (
+	"errors"
+	"io"
+	"math"
+	"mem"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// MetaKind values, matching the compiler's consteval table.
+const (
+	kindSlice  = 8
+	kindVec    = 9
+	kindArray  = 10
+	kindMap    = 11
+	kindOpt    = 12
+	kindStruct = 13
+	kindEnum   = 14
+	kindPtr    = 7
+	kindBox    = 16
+)
+
+// DecodeError reports a type mismatch while decoding a TOML value into a
+// Go/goc value.
+type DecodeError struct {
+	Path string
+	Msg  string
+}
+
+func (e DecodeError) Error() string {
+	if e.Path == "" {
+		return "toml: " + e.Msg
+	}
+	return "toml: key " + strconv.Quote(e.Path) + ": " + e.Msg
+}
+
+func decodeErr(path, msg string) error {
+	return Box(DecodeError{Path: path, Msg: msg})
+}
+
+func typeErr(path, want string, v *const Value) error {
+	return decodeErr(path, "expected "+want+", found "+v.Type())
+}
+
+type isZeroer interface {
+	IsZero() bool
+}
+
+// tagInfo is a parsed `toml:"..."` struct field tag.
+type tagInfo struct {
+	name      string
+	skip      bool
+	omitEmpty bool
+	omitZero  bool
+}
+
+func parseTag(fieldName string, tag string) tagInfo {
+	var t tagInfo
+	if tag == "-" {
+		t.skip = true
+		return t
+	}
+	i := 0
+	for i < len(tag) && tag[i] != ',' {
+		i++
+	}
+	t.name = tag[:i]
+	if t.name == "" {
+		t.name = fieldName
+	}
+	for i < len(tag) {
+		i++
+		j := i
+		for j < len(tag) && tag[j] != ',' {
+			j++
+		}
+		opt := tag[i:j]
+		switch opt {
+		case "omitempty":
+			t.omitEmpty = true
+		case "omitzero":
+			t.omitZero = true
+		}
+		i = j
+	}
+	return t
+}
+
+func isExportedName(name string) bool {
+	return len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z'
+}
+
+// Unmarshal parses src and stores the TOML document in *dst using
+// compile-time meta reflection. Fields match TOML keys by name or by their
+// `toml:"name"` tag; matching falls back to case-insensitive comparison.
+// Unknown keys are ignored. `toml:"-"` skips a field; `toml:",omitempty"` and
+// `toml:",omitzero"` affect Marshal. Optional fields (?T) stay nil when the
+// key is absent.
+func Unmarshal[T any](src []const byte, dst *T) error {
+	v, err := Parse(src)
+	if err != nil {
+		return err
+	}
+	return decodeValue(&v, dst, "")
+}
+
+// Decode is an alias for Unmarshal.
+func Decode[T any](src []const byte, dst *T) error {
+	return Unmarshal(src, dst)
+}
+
+// UnmarshalString parses a TOML document held in a string.
+func UnmarshalString[T any](s string, dst *T) error {
+	return Unmarshal([]const byte(s), dst)
+}
+
+// DecodeReader reads all of r and decodes the TOML document into *dst.
+func DecodeReader[T any](r *io.Reader, dst *T) error {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	return Unmarshal(data, dst)
+}
+
+// Marshal encodes *v as a TOML v1.0 document using compile-time meta
+// reflection. Struct fields use their field name or `toml:"name"` tag.
+// Optional fields that are nil are omitted (TOML has no null). Nested
+// structs and Vec/named-slice of structs become tables and arrays of tables.
+func Marshal[T any](v *const T) (Vec[byte], error) {
+	val, err := encodeValueToValue(v)
+	if err != nil {
+		return _, err
+	}
+	if val.Kind() != KindTable {
+		return Vec[byte]{}, errors.New("toml: top-level value must be a struct or table")
+	}
+	return MarshalValue(&val)
+}
+
+// Encode is an alias for Marshal.
+func Encode[T any](v *const T) (Vec[byte], error) {
+	return Marshal(v)
+}
+
+// plainVec and plainMap give a defined container type's value as its
+// underlying predeclared type.
+func plainVec[E any](move v Vec[E]) Vec[E] {
+	return v
+}
+
+func plainMap[K comparable & Copy, V any](move m map[K]V) map[K]V {
+	return m
+}
+
+func decodeValue[T any](v *const Value, dst *T, path string) error {
+	const if meta.TypeID[T]() == meta.TypeID[Value]() {
+		*dst = v.Clone()
+		return nil
+	} else if meta.TypeID[T]() == meta.TypeID[time.Time]() {
+		return decodeTimeValue(v, dst, path)
+	} else if meta.TypeID[T]() == meta.TypeID[time.Duration]() {
+		return decodeDurationValue(v, dst, path)
+	} else {
+		const switch meta.Kind[T]() {
+		case meta.Bool:
+			switch x := (*v).(type) {
+			case Bool:
+				*dst = T(x)
+				return nil
+			default:
+				return typeErr(path, "bool", v)
+			}
+		case meta.Int:
+			switch x := (*v).(type) {
+			case Int64:
+				return setSignedInt(x, dst, path)
+			default:
+				return typeErr(path, "integer", v)
+			}
+		case meta.Uint:
+			switch x := (*v).(type) {
+			case Int64:
+				return setUnsignedInt(x, dst, path)
+			default:
+				return typeErr(path, "integer", v)
+			}
+		case meta.Float:
+			switch x := (*v).(type) {
+			case Float64:
+				f := T(x)
+				if math.IsInf(float64(f), 0) && !math.IsInf(x, 0) {
+					return decodeErr(path, "float "+strconv.FormatFloat(x, 'g', -1, 64)+" is out of range for "+meta.TypeName[T]())
+				}
+				*dst = f
+				return nil
+			case Int64:
+				*dst = T(float64(x))
+				return nil
+			default:
+				return typeErr(path, "float", v)
+			}
+		case meta.String:
+			switch x := (*v).(type) {
+			case String:
+				*dst = T(x)
+				return nil
+			default:
+				return typeErr(path, "string", v)
+			}
+		case kindVec:
+			old := plainVec(mem.Take(dst))
+			err := decodeVecOf(v, &old, path)
+			*dst = T(move old)
+			return err
+		case kindSlice:
+			return decodeErr(path, "unsupported type "+meta.TypeName[T]()+" (use Vec[T] for an owned slice)")
+		case kindArray:
+			return decodeArray(v, dst, path)
+		case kindMap:
+			m := plainMap(mem.Take(dst))
+			err := decodeMapOf(v, &m, path)
+			*dst = T(move m)
+			return err
+		case kindOpt:
+			return decodeOptOf(v, dst, path)
+		case kindPtr:
+			return decodeValue(v, *dst, path)
+		case kindBox:
+			return decodeBox(v, dst, path)
+		case kindStruct:
+			return decodeStruct(v, dst, path)
+		default:
+			return decodeErr(path, "unsupported type "+meta.TypeName[T]())
+		}
+	}
+}
+
+func decodeBox[T any](v *const Value, dst *Box[T], path string) error {
+	return decodeValue[T](v, dst, path)
+}
+
+func encodeBoxValue[E any](v *const Box[E]) (Value, error) {
+	return encodeValueToValue[E](v)
+}
+
+func setSignedInt[T any](x int64, dst *T, path string) error {
+	const if meta.Kind[T]() == meta.Int {
+		bits := int(unsafe.Sizeof(*dst)) * 8
+		if bits < 64 {
+			min := -(int64(1) << (bits - 1))
+			max := (int64(1) << (bits - 1)) - 1
+			if x < min || x > max {
+				return decodeErr(path, "integer "+strconv.FormatInt(x, 10)+" is out of range for "+meta.TypeName[T]())
+			}
+		}
+		*dst = T(x)
+	}
+	return nil
+}
+
+func setUnsignedInt[T any](x int64, dst *T, path string) error {
+	const if meta.Kind[T]() == meta.Uint {
+		if x < 0 {
+			return decodeErr(path, "integer "+strconv.FormatInt(x, 10)+" is out of range for "+meta.TypeName[T]())
+		}
+		bits := int(unsafe.Sizeof(*dst)) * 8
+		if bits < 64 && uint64(x) > (uint64(1)<<bits)-1 {
+			return decodeErr(path, "integer "+strconv.FormatInt(x, 10)+" is out of range for "+meta.TypeName[T]())
+		}
+		*dst = T(uint64(x))
+	}
+	return nil
+}
+
+func decodeTimeValue[T any](v *const Value, dst *T, path string) error {
+	const if meta.TypeID[T]() == meta.TypeID[time.Time]() {
+		switch x := (*v).(type) {
+		case DateTime:
+			*dst = T(x)
+			return nil
+		case LocalDateTime:
+			*dst = T(x)
+			return nil
+		case LocalDate:
+			*dst = T(x)
+			return nil
+		case LocalTime:
+			*dst = T(x)
+			return nil
+		case String:
+			t, err := time.Parse(time.RFC3339, string(x))
+			if err != nil {
+				return decodeErr(path, "invalid RFC 3339 time "+strconv.Quote(string(x)))
+			}
+			*dst = T(t)
+			return nil
+		default:
+			return typeErr(path, "datetime", v)
+		}
+	}
+	return nil
+}
+
+func decodeDurationValue[T any](v *const Value, dst *T, path string) error {
+	const if meta.TypeID[T]() == meta.TypeID[time.Duration]() {
+		switch x := (*v).(type) {
+		case String:
+			d, err := time.ParseDuration(string(x))
+			if err != nil {
+				return decodeErr(path, "invalid duration "+strconv.Quote(string(x)))
+			}
+			*dst = T(d)
+			return nil
+		case Int64:
+			*dst = T(time.Duration(x))
+			return nil
+		default:
+			return typeErr(path, "duration string or integer", v)
+		}
+	}
+	return nil
+}
+
+func decodeVecOf[E any](v *const Value, dst *Vec[E], path string) error {
+	arr := v.AsArray()
+	if arr == nil {
+		return typeErr(path, "array", v)
+	}
+	out := Vec[E]{}
+	const if meta.Implements[E, Zero]() {
+		for i := 0; i < len(arr); i++ {
+			var x E
+			if err := decodeValue(&arr[i], &x, path+"["+strconv.Itoa(i)+"]"); err != nil {
+				return err
+			}
+			out = append(out, move x)
+		}
+	} else {
+		return decodeErr(path, "unsupported element type "+meta.TypeName[E]())
+	}
+	*dst = move out
+	return nil
+}
+
+func decodeArray[T any](v *const Value, dst *T, path string) error {
+	const if meta.Kind[T]() == meta.Array {
+		return decodeArrayElems(v, (*dst)[:], path)
+	} else {
+		return nil
+	}
+}
+
+func decodeArrayElems[E any](v *const Value, dst []E, path string) error {
+	arr := v.AsArray()
+	if arr == nil {
+		return typeErr(path, "array", v)
+	}
+	if len(arr) != len(dst) {
+		return decodeErr(path, "array length mismatch: expected "+strconv.Itoa(len(dst))+" elements, found "+strconv.Itoa(len(arr)))
+	}
+	for i := 0; i < len(dst); i++ {
+		if err := decodeValue(&arr[i], &dst[i], path+"["+strconv.Itoa(i)+"]"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func decodeMapOf[K comparable & Copy & Owned, V any](v *const Value, dst *map[K]V, path string) error {
+	const if meta.Kind[K]() == meta.String {
+		tbl := v.AsTable()
+		if tbl == nil {
+			return typeErr(path, "table", v)
+		}
+		for i := 0; i < tbl.Len(); i++ {
+			e := tbl.EntryAt(i) ?? panic("toml: missing map entry")
+			key := K(e.Key)
+			const if meta.Implements[V, Zero]() {
+				var x V
+				if err := decodeValue(&e.Value, &x, joinPath(path, e.Key)); err != nil {
+					return err
+				}
+				(*dst)[key] = move x
+			} else {
+				return decodeErr(path, "unsupported map value type "+meta.TypeName[V]())
+			}
+		}
+		return nil
+	} else {
+		return decodeErr(path, "map key type must be string, found "+meta.TypeName[K]())
+	}
+}
+
+func decodeOptOf[E any](v *const Value, dst *?E, path string) error {
+	const if meta.Implements[E, Zero]() {
+		return decodeOpt(v, dst, path)
+	} else {
+		return decodeErr(path, "unsupported optional type "+meta.TypeName[?E]())
+	}
+}
+
+func decodeOpt[E Zero](v *const Value, dst *?E, path string) error {
+	var cur ?E
+	cur, *dst = *dst, cur
+	var x E
+	if cur != nil {
+		x = move cur
+	}
+	err := decodeValue(v, &x, path)
+	*dst = move x
+	return err
+}
+
+func decodeStruct[T any](v *const Value, dst *T, path string) error {
+	tbl := v.AsTable()
+	if tbl == nil {
+		return typeErr(path, "table", v)
+	}
+	for i := 0; i < tbl.Len(); i++ {
+		e := tbl.EntryAt(i) ?? panic("toml: missing struct entry")
+		matched, err := decodeFieldNamed(e.Key, &e.Value, dst, joinPath(path, e.Key))
+		if err != nil {
+			return err
+		}
+		_ = matched // unknown keys are ignored
+	}
+	return nil
+}
+
+func decodeFieldNamed[T any](name string, v *const Value, dst *T, path string) (bool, error) {
+	const for _, f := range meta.Fields[T]() {
+		const if f.Tag("toml") != "-" {
+			tag := parseTag(f.Name, f.Tag("toml"))
+			if isExportedName(f.Name) && tag.name == name {
+				return true, decodeValue(v, f.Of(dst), path)
+			}
+		}
+	}
+	const for _, f := range meta.Fields[T]() {
+		const if f.Tag("toml") != "-" {
+			tag := parseTag(f.Name, f.Tag("toml"))
+			if isExportedName(f.Name) && strings.EqualFold(tag.name, name) {
+				return true, decodeValue(v, f.Of(dst), path)
+			}
+		}
+	}
+	return false, nil
+}
+
+// --- encoding from typed values ---
+
+func encodeValueToValue[T any](v *const T) (Value, error) {
+	const if meta.TypeID[T]() == meta.TypeID[Value]() {
+		return v.Clone(), nil
+	} else if meta.TypeID[T]() == meta.TypeID[time.Time]() {
+		return Value.DateTime(*v), nil
+	} else if meta.TypeID[T]() == meta.TypeID[time.Duration]() {
+		return Value.String((*v).String()), nil
+	} else {
+		const switch meta.Kind[T]() {
+		case meta.Bool:
+			return Value.Bool(bool(*v)), nil
+		case meta.Int:
+			return Value.Int64(int64(*v)), nil
+		case meta.Uint:
+			u := uint64(*v)
+			if u > uint64(math.MaxInt64) {
+				return _, errors.New("toml: unsigned integer " + strconv.FormatUint(u, 10) + " overflows int64")
+			}
+			return Value.Int64(int64(u)), nil
+		case meta.Float:
+			return Value.Float64(float64(*v)), nil
+		case meta.String:
+			return Value.String(string(*v)), nil
+		case kindVec:
+			return encodeVecValue(*v)
+		case kindSlice:
+			return encodeSliceValue(*v)
+		case kindArray:
+			return encodeArrayValue((*v)[:])
+		case kindMap:
+			return encodeMapValue(*v)
+		case kindOpt:
+			return encodeOptValue(v)
+		case kindPtr:
+			return encodeValueToValue(*v)
+		case kindBox:
+			return encodeBoxValue(v)
+		case kindStruct:
+			return encodeStructToValue(v)
+		default:
+			return _, errors.New("toml: unsupported type " + meta.TypeName[T]())
+		}
+	}
+}
+
+func encodeOptValue[E any](v *const ?E) (Value, error) {
+	if *v == nil {
+		return Value.Null, nil
+	}
+	return encodeValueToValue(v)
+}
+
+func encodeVecValue[E any](v Vec[E]) (Value, error) {
+	arr := Vec[Value]{}
+	for i := 0; i < len(v); i++ {
+		x, err := encodeValueToValue(&v[i])
+		if err != nil {
+			return _, err
+		}
+		if x.IsNull() {
+			return _, errors.New("toml: cannot encode nil element in array")
+		}
+		arr = append(arr, move x)
+	}
+	return Value.Array(move arr), nil
+}
+
+func encodeSliceValue[E any](v []const E) (Value, error) {
+	arr := Vec[Value]{}
+	for i := 0; i < len(v); i++ {
+		x, err := encodeValueToValue(&v[i])
+		if err != nil {
+			return _, err
+		}
+		if x.IsNull() {
+			return _, errors.New("toml: cannot encode nil element in array")
+		}
+		arr = append(arr, move x)
+	}
+	return Value.Array(move arr), nil
+}
+
+func encodeArrayValue[E any](v []const E) (Value, error) {
+	return encodeSliceValue(v)
+}
+
+type mapKeyEntry struct {
+	name string
+}
+
+func encodeMapValue[K comparable & Copy, V any](v map[K]V) (Value, error) {
+	const if meta.Kind[K]() == meta.String {
+		names := Vec[mapKeyEntry]{}
+		for k, _ := range v {
+			names = append(names, mapKeyEntry{name: string(k)})
+		}
+		slices.SortFunc(names[:], func(a, b mapKeyEntry) int {
+			if a.name < b.name {
+				return -1
+			}
+			if a.name > b.name {
+				return 1
+			}
+			return 0
+		})
+		tbl := NewTable()
+		for i := 0; i < len(names); i++ {
+			key := K(names[i].name)
+			p := &v[key]
+			if p == nil {
+				continue
+			}
+			val, err := encodeValueToValue(p)
+			if err != nil {
+				return _, err
+			}
+			if val.IsNull() {
+				continue
+			}
+			tbl.Set(names[i].name, move val)
+		}
+		return Value.Table(move tbl), nil
+	} else {
+		return _, errors.New("toml: map key type must be string, found " + meta.TypeName[K]())
+	}
+}
+
+func encodeStructToValue[T any](v *const T) (Value, error) {
+	tbl := NewTable()
+	const for _, f := range meta.Fields[T]() {
+		const if f.Tag("toml") != "-" {
+			tag := parseTag(f.Name, f.Tag("toml"))
+			if isExportedName(f.Name) {
+				omit := false
+				if tag.omitEmpty && isEmptyValue(f.Of(v)) {
+					omit = true
+				}
+				if tag.omitZero && isZeroValue(f.Of(v)) {
+					omit = true
+				}
+				if !omit {
+					val, err := encodeValueToValue(f.Of(v))
+					if err != nil {
+						return _, err
+					}
+					if !val.IsNull() {
+						tbl.Set(tag.name, move val)
+					}
+				}
+			}
+		}
+	}
+	return Value.Table(move tbl), nil
+}
+
+func isNilOpt[E any](v *const ?E) bool {
+	return *v == nil
+}
+
+func isEmptyValue[T any](v *const T) bool {
+	const if meta.Kind[T]() == kindOpt {
+		return isNilOpt(v)
+	}
+	const switch meta.Kind[T]() {
+	case meta.Bool:
+		return !bool(*v)
+	case meta.Int:
+		return *v == 0
+	case meta.Uint:
+		return *v == 0
+	case meta.Float:
+		return *v == 0 && !math.Signbit(float64(*v))
+	case meta.String:
+		return len(*v) == 0
+	case kindSlice:
+		return len(*v) == 0
+	case kindVec:
+		return len(*v) == 0
+	case kindMap:
+		return len(*v) == 0
+	case kindStruct:
+		const if meta.Implements[T, isZeroer]() {
+			return (*v).IsZero()
+		}
+		const for _, f := range meta.Fields[T]() {
+			if !isEmptyValue(f.Of(v)) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func arrayIsZero[E any](v []const E) bool {
+	for i := 0; i < len(v); i++ {
+		if !isZeroValue(&v[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isZeroValue[T any](v *const T) bool {
+	const switch meta.Kind[T]() {
+	case meta.Bool:
+		return !bool(*v)
+	case meta.Int:
+		return *v == 0
+	case meta.Uint:
+		return *v == 0
+	case meta.Float:
+		return *v == 0 && !math.Signbit(float64(*v))
+	case meta.String:
+		return len(*v) == 0
+	case kindSlice:
+		return len(*v) == 0
+	case kindVec:
+		return len(*v) == 0
+	case kindMap:
+		return len(*v) == 0
+	case kindOpt:
+		return isNilOpt(v)
+	case kindArray:
+		return arrayIsZero((*v)[:])
+	case kindStruct:
+		const if meta.Implements[T, isZeroer]() {
+			return (*v).IsZero()
+		}
+		const for _, f := range meta.Fields[T]() {
+			if !isZeroValue(f.Of(v)) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}

@@ -1,0 +1,1889 @@
+package postgres
+
+import (
+	"database/sql"
+	"database/sql/driver"
+	"encoding/base64"
+	"errors"
+	"eventloop"
+	"exec"
+	"fmt"
+	"future"
+	"io"
+	"net/netip"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// ---------------------------------------------------------------------------
+// In-process mock PostgreSQL server
+// ---------------------------------------------------------------------------
+
+type mockConfig struct {
+	auth     string // "trust", "cleartext", "md5", "scram"
+	user     string
+	password string
+}
+
+type mockStmt struct {
+	name    string
+	query   string
+	oids    Vec[uint32]
+	nParams int
+}
+
+type mockParam struct {
+	null bool
+	data Vec[byte]
+}
+
+type mockPortal struct {
+	name   string
+	query  string
+	params Vec[mockParam]
+}
+
+type cell struct {
+	null bool
+	text string
+}
+
+type mockSession struct {
+	cfg             mockConfig
+	startupDone     bool
+	authed          bool
+	authPhase       string
+	scramFirstBare  string
+	scramServerFact string
+	scramCombined   string
+	scramSalted     Vec[byte]
+	stmts           Vec[mockStmt]
+	portals         Vec[mockPortal]
+	tx              byte
+	ignoreUntilSync bool
+}
+
+func sMsg(out *Vec[byte], typ byte, body []const byte) {
+	sp := startMsg(out, typ)
+	*out = append(*out, body...)
+	endMsg(out, sp)
+}
+
+func sAuth(out *Vec[byte], code uint32) {
+	body := Vec[byte]{}
+	putBE32(&body, code)
+	sMsg(out, 'R', body[:])
+}
+
+func sAuthData(out *Vec[byte], code uint32, data string) {
+	body := Vec[byte]{}
+	putBE32(&body, code)
+	body = append(body, []const byte(data)...)
+	sMsg(out, 'R', body[:])
+}
+
+func sField(body *Vec[byte], code byte, val string) {
+	*body = append(*body, code)
+	*body = append(*body, []const byte(val)...)
+	*body = append(*body, 0)
+}
+
+func sErr(out *Vec[byte], severity, code, message, detail, hint string, position int, table, column, constraint string) {
+	body := Vec[byte]{}
+	if severity != "" {
+		sField(&body, 'S', severity)
+		sField(&body, 'V', severity)
+	}
+	sField(&body, 'C', code)
+	sField(&body, 'M', message)
+	if detail != "" {
+		sField(&body, 'D', detail)
+	}
+	if hint != "" {
+		sField(&body, 'H', hint)
+	}
+	if position != 0 {
+		sField(&body, 'P', strconv.Itoa(position))
+	}
+	if table != "" {
+		sField(&body, 't', table)
+	}
+	if column != "" {
+		sField(&body, 'c', column)
+	}
+	if constraint != "" {
+		sField(&body, 'n', constraint)
+	}
+	sField(&body, 's', "public")
+	sField(&body, 'F', "exec.c")
+	sField(&body, 'L', "123")
+	sField(&body, 'R', "exec_constraint")
+	body = append(body, 0)
+	sMsg(out, 'E', body[:])
+}
+
+func sSimpleErr(out *Vec[byte], code, msg string) {
+	sErr(out, "ERROR", code, msg, "", "", 0, "", "", "")
+}
+
+func sReady(out *Vec[byte], tx byte) {
+	body := Vec[byte]{tx}
+	sMsg(out, 'Z', body[:])
+}
+
+func sCmd(out *Vec[byte], tag string) {
+	body := Vec[byte]{}
+	body = append(body, []const byte(tag)...)
+	body = append(body, 0)
+	sMsg(out, 'C', body[:])
+}
+
+func sParamStatus(out *Vec[byte], name, value string) {
+	body := Vec[byte]{}
+	body = append(body, []const byte(name)...)
+	body = append(body, 0)
+	body = append(body, []const byte(value)...)
+	body = append(body, 0)
+	sMsg(out, 'S', body[:])
+}
+
+func sAuthComplete(out *Vec[byte], tx byte) {
+	sAuth(out, authOK)
+	sParamStatus(out, "server_version", "16.0")
+	sParamStatus(out, "client_encoding", "UTF8")
+	k := Vec[byte]{}
+	putBE32(&k, 1234)
+	putBE32(&k, 5678)
+	sMsg(out, 'K', k[:])
+	sReady(out, tx)
+}
+
+func sRowDescription(out *Vec[byte], cols []const Column, format int16) {
+	body := Vec[byte]{}
+	putBE16(&body, uint16(len(cols)))
+	for i := 0; i < len(cols); i++ {
+		c := cols[i]
+		body = append(body, []const byte(c.Name)...)
+		body = append(body, 0)
+		putBE32(&body, 0)
+		putBE16(&body, 0)
+		putBE32(&body, c.TypeOID)
+		putBE16(&body, 0xffff)
+		putBE32(&body, 0xffffffff)
+		putBE16(&body, uint16(format))
+	}
+	sMsg(out, 'T', body[:])
+}
+
+func sDataRow(out *Vec[byte], values []const cell) {
+	body := Vec[byte]{}
+	putBE16(&body, uint16(len(values)))
+	for i := 0; i < len(values); i++ {
+		if values[i].null {
+			putBE32(&body, 0xffffffff)
+			continue
+		}
+		putBE32(&body, uint32(len(values[i].text)))
+		body = append(body, []const byte(values[i].text)...)
+	}
+	sMsg(out, 'D', body[:])
+}
+
+func sParamDesc(out *Vec[byte], oids []const uint32) {
+	body := Vec[byte]{}
+	putBE16(&body, uint16(len(oids)))
+	for i := 0; i < len(oids); i++ {
+		putBE32(&body, oids[i])
+	}
+	sMsg(out, 't', body[:])
+}
+
+func readCStr(b []const byte, pos *int) (string, bool) {
+	start := *pos
+	i := start
+	for i < len(b) && b[i] != 0 {
+		i++
+	}
+	if i >= len(b) {
+		return "", false
+	}
+	*pos = i + 1
+	return string(b[start:i]), true
+}
+
+func readBE16At(b []const byte, pos *int) (uint16, bool) {
+	i := *pos
+	if i+2 > len(b) {
+		return 0, false
+	}
+	*pos = i + 2
+	return be16(b[i : i+2]), true
+}
+
+func readBE32At(b []const byte, pos *int) (uint32, bool) {
+	i := *pos
+	if i+4 > len(b) {
+		return 0, false
+	}
+	*pos = i + 4
+	return be32(b[i : i+4]), true
+}
+
+func mockParamCount(query string) int {
+	maxN := 0
+	for i := 0; i < len(query); i++ {
+		if query[i] != '$' {
+			continue
+		}
+		j := i + 1
+		n := 0
+		for j < len(query) && query[j] >= '0' && query[j] <= '9' {
+			n = n*10 + int(query[j]-'0')
+			j++
+		}
+		if j > i+1 && n > maxN {
+			maxN = n
+		}
+	}
+	return maxN
+}
+
+func mockHasRows(query string) bool {
+	return query == "SELECT simple" || query == "SELECT types" || query == "SELECT multi" ||
+		query == "SELECT null_row" || strings.HasPrefix(query, "SELECT $1")
+}
+
+func simpleCols() Vec[Column] {
+	return Vec[Column]{
+		{Name: "id", TypeOID: OIDInt4},
+		{Name: "name", TypeOID: OIDText},
+	}
+}
+
+func typesCols() Vec[Column] {
+	return Vec[Column]{
+		{Name: "b", TypeOID: OIDBool},
+		{Name: "i2", TypeOID: OIDInt2},
+		{Name: "i4", TypeOID: OIDInt4},
+		{Name: "i8", TypeOID: OIDInt8},
+		{Name: "f4", TypeOID: OIDFloat4},
+		{Name: "f8", TypeOID: OIDFloat8},
+		{Name: "t", TypeOID: OIDText},
+		{Name: "by", TypeOID: OIDBytea},
+		{Name: "u", TypeOID: OIDUUID},
+		{Name: "ts", TypeOID: OIDTimestamptz},
+		{Name: "d", TypeOID: OIDDate},
+		{Name: "j", TypeOID: OIDJSONB},
+		{Name: "n", TypeOID: OIDNumeric},
+	}
+}
+
+func mockCols(query string) (Vec[Column], bool) {
+	if query == "SELECT simple" {
+		return simpleCols(), true
+	}
+	if query == "SELECT types" {
+		return typesCols(), true
+	}
+	if query == "SELECT multi" {
+		return Vec[Column]{{Name: "n", TypeOID: OIDInt4}}, true
+	}
+	if query == "SELECT null_row" {
+		return Vec[Column]{{Name: "a", TypeOID: OIDInt4}, {Name: "b", TypeOID: OIDText}}, true
+	}
+	if strings.HasPrefix(query, "SELECT $1::bytea") {
+		return Vec[Column]{{Name: "b", TypeOID: OIDBytea}}, true
+	}
+	if strings.HasPrefix(query, "SELECT $1::int4, $2::text") {
+		return Vec[Column]{{Name: "a", TypeOID: OIDInt4}, {Name: "b", TypeOID: OIDText}}, true
+	}
+	return Vec[Column]{}, false
+}
+
+func mockOids(query string, n int) Vec[uint32] {
+	oids := make(Vec[uint32], 0, n)
+	for i := 0; i < n; i++ {
+		oid := uint32(0)
+		if strings.Contains(query, "bytea") {
+			oid = OIDBytea
+		}
+		oids = append(oids, oid)
+	}
+	return oids
+}
+
+func findStmt(s *mockSession, name string) int {
+	for i := 0; i < len(s.stmts); i++ {
+		if s.stmts[i].name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func findPortal(s *mockSession, name string) int {
+	for i := 0; i < len(s.portals); i++ {
+		if s.portals[i].name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *mockSession) failExtended(out *Vec[byte], code, msg string) bool {
+	sErr(out, "ERROR", code, msg, "", "", 0, "", "", "")
+	s.ignoreUntilSync = true
+	return true
+}
+
+func (s *mockSession) handleStartup(body []const byte, out *Vec[byte]) bool {
+	if len(body) < 4 || be32(body[0:4]) != ProtocolVersion30 {
+		return false
+	}
+	s.startupDone = true
+	switch s.cfg.auth {
+	case "trust":
+		sAuthComplete(out, s.tx)
+		s.authed = true
+	case "cleartext":
+		sAuth(out, authCleartextPassword)
+		s.authPhase = "cleartext"
+	case "md5":
+		body := Vec[byte]{}
+		putBE32(&body, authMD5Password)
+		body = append(body, 1, 2, 3, 4)
+		sMsg(out, 'R', body[:])
+		s.authPhase = "md5"
+	case "scram":
+		body := Vec[byte]{}
+		putBE32(&body, authSASL)
+		body = append(body, []const byte("SCRAM-SHA-256")...)
+		body = append(body, 0, 0)
+		sMsg(out, 'R', body[:])
+		s.authPhase = "scram-first"
+	default:
+		return false
+	}
+	return true
+}
+
+func (s *mockSession) handleAuth(typ byte, body []const byte, out *Vec[byte]) bool {
+	if typ != 'p' {
+		sSimpleErr(out, "08P01", "expected password message")
+		return true
+	}
+	switch s.authPhase {
+	case "cleartext":
+		pos := 0
+		pw, ok := readCStr(body, &pos)
+		if !ok || pw != s.cfg.password {
+			sErr(out, "FATAL", "28P01", "password authentication failed", "", "", 0, "", "", "")
+			return true
+		}
+		sAuthComplete(out, s.tx)
+		s.authed = true
+	case "md5":
+		pos := 0
+		pw, ok := readCStr(body, &pos)
+		salt := []const byte{1, 2, 3, 4}
+		if !ok || pw != md5Auth(s.cfg.user, s.cfg.password, salt) {
+			sErr(out, "FATAL", "28P01", "password authentication failed", "", "", 0, "", "", "")
+			return true
+		}
+		sAuthComplete(out, s.tx)
+		s.authed = true
+	case "scram-first":
+		pos := 0
+		mech, ok := readCStr(body, &pos)
+		if !ok || mech != scramSHA256Name {
+			return s.failExtended(out, "28000", "unsupported SASL mechanism")
+		}
+		dl, ok := readBE32At(body, &pos)
+		if !ok || int32(dl) < 0 || pos+int(int32(dl)) > len(body) {
+			return s.failExtended(out, "08P01", "bad SASLInitialResponse")
+		}
+		first := string(body[pos : pos+int(int32(dl))])
+		if !strings.HasPrefix(first, "n,,") {
+			return s.failExtended(out, "08P01", "bad SCRAM client-first-message")
+		}
+		bare := first[3:]
+		if !strings.HasPrefix(bare, "n=,r=") {
+			return s.failExtended(out, "08P01", "bad SCRAM client-first-message")
+		}
+		cnonce := bare[5:]
+		if len(cnonce) < 8 {
+			return s.failExtended(out, "08P01", "client nonce too short")
+		}
+		s.scramFirstBare = bare
+		salt := []const byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+		s.scramCombined = cnonce + "servernonce123"
+		s.scramServerFact = "r=" + s.scramCombined + ",s=" + base64.StdEncoding.EncodeToString(salt) + ",i=4096"
+		salted, serr := scramSaltedPassword(s.cfg.password, salt, 4096)
+		if serr != nil {
+			return false
+		}
+		s.scramSalted = move salted
+		s.authPhase = "scram-final"
+		sAuthData(out, authSASLContinue, s.scramServerFact)
+	case "scram-final":
+		final := string(body)
+		idx := strings.LastIndex(final, ",p=")
+		if idx < 0 {
+			return s.failExtended(out, "08P01", "bad SCRAM client-final-message")
+		}
+		withoutProof := final[:idx]
+		proofB64 := final[idx+3:]
+		if withoutProof != "c=biws,r="+s.scramCombined {
+			return s.failExtended(out, "08P01", "bad SCRAM client-final-message")
+		}
+		authMsg := s.scramFirstBare + "," + s.scramServerFact + "," + withoutProof
+		expected := scramClientProof(s.scramSalted[:], authMsg)
+		expB64 := base64.StdEncoding.EncodeToString(expected[:])
+		if proofB64 != expB64 {
+			sErr(out, "FATAL", "28P01", "password authentication failed", "", "", 0, "", "", "")
+			return true
+		}
+		sig := scramServerSignature(s.scramSalted[:], authMsg)
+		sigB64 := base64.StdEncoding.EncodeToString(sig[:])
+		sAuthData(out, authSASLFinal, "v="+sigB64)
+		sAuthComplete(out, s.tx)
+		s.authed = true
+	}
+	return true
+}
+
+func simpleTag(query string) string {
+	switch {
+	case strings.HasPrefix(query, "UPDATE"):
+		return "UPDATE 3"
+	case strings.HasPrefix(query, "INSERT"):
+		return "INSERT 0 1"
+	case strings.HasPrefix(query, "DELETE"):
+		return "DELETE 2"
+	}
+	return "OK"
+}
+
+func (s *mockSession) handleSimple(query string, out *Vec[byte]) bool {
+	switch {
+	case query == "" || query == ";":
+		sMsg(out, 'I', []const byte{})
+		sReady(out, s.tx)
+	case strings.HasPrefix(query, "BEGIN"):
+		s.tx = 'T'
+		sCmd(out, "BEGIN")
+		sReady(out, s.tx)
+	case strings.HasPrefix(query, "COMMIT"):
+		s.tx = 'I'
+		sCmd(out, "COMMIT")
+		sReady(out, s.tx)
+	case strings.HasPrefix(query, "ROLLBACK"):
+		s.tx = 'I'
+		sCmd(out, "ROLLBACK")
+		sReady(out, s.tx)
+	case query == "FAIL":
+		sErr(out, "ERROR", "23505", "duplicate key value violates unique constraint",
+			"Key (id)=(1) already exists.", "try another id", 42, "items", "id", "items_pkey")
+		sReady(out, s.tx)
+	case query == "SELECT simple":
+		cols := simpleCols()
+		sRowDescription(out, cols[:], 0)
+		sDataRow(out, []const cell{{text: "1"}, {text: "alice"}})
+		sDataRow(out, []const cell{{text: "2"}, {text: "bob"}})
+		sCmd(out, "SELECT 2")
+		sReady(out, s.tx)
+	case query == "SELECT empty":
+		sCmd(out, "SELECT 0")
+		sReady(out, s.tx)
+	default:
+		sCmd(out, simpleTag(query))
+		sReady(out, s.tx)
+	}
+	return true
+}
+
+func (s *mockSession) handleParse(body []const byte, out *Vec[byte]) bool {
+	pos := 0
+	name, ok := readCStr(body, &pos)
+	if !ok {
+		return s.failExtended(out, "08P01", "bad Parse")
+	}
+	query, ok := readCStr(body, &pos)
+	if !ok {
+		return s.failExtended(out, "08P01", "bad Parse")
+	}
+	nOids, ok := readBE16At(body, &pos)
+	if !ok {
+		return s.failExtended(out, "08P01", "bad Parse")
+	}
+	oids := make(Vec[uint32], 0, int(nOids))
+	for i := 0; i < int(nOids); i++ {
+		oid, ok2 := readBE32At(body, &pos)
+		if !ok2 {
+			return s.failExtended(out, "08P01", "bad Parse")
+		}
+		oids = append(oids, oid)
+	}
+	if strings.HasPrefix(query, "PARSE_FAIL") {
+		return s.failExtended(out, "42601", "syntax error at or near \"PARSE_FAIL\"")
+	}
+	nParams := mockParamCount(query)
+	derived := mockOids(query, nParams)
+	for i := 0; i < len(derived) && i < len(oids); i++ {
+		if oids[i] != 0 {
+			derived[i] = oids[i]
+		}
+	}
+	st := mockStmt{name: name, query: query, oids: move derived, nParams: nParams}
+	idx := findStmt(s, name)
+	if idx >= 0 {
+		s.stmts[idx] = move st
+	} else {
+		s.stmts = append(s.stmts, move st)
+	}
+	sMsg(out, '1', []const byte{})
+	return true
+}
+
+func (s *mockSession) handleBind(body []const byte, out *Vec[byte]) bool {
+	pos := 0
+	portalName, ok := readCStr(body, &pos)
+	if !ok {
+		return s.failExtended(out, "08P01", "bad Bind")
+	}
+	stmtName, ok := readCStr(body, &pos)
+	if !ok {
+		return s.failExtended(out, "08P01", "bad Bind")
+	}
+	nFmt, ok := readBE16At(body, &pos)
+	if !ok || pos+2*int(nFmt) > len(body) {
+		return s.failExtended(out, "08P01", "bad Bind")
+	}
+	pos += 2 * int(nFmt)
+	nParams, ok := readBE16At(body, &pos)
+	if !ok {
+		return s.failExtended(out, "08P01", "bad Bind")
+	}
+	params := make(Vec[mockParam], 0, int(nParams))
+	for i := 0; i < int(nParams); i++ {
+		ln, ok2 := readBE32At(body, &pos)
+		if !ok2 {
+			return s.failExtended(out, "08P01", "bad Bind parameter")
+		}
+		l32 := int32(ln)
+		if l32 == -1 {
+			params = append(params, mockParam{null: true})
+			continue
+		}
+		if l32 < 0 || pos+int(l32) > len(body) {
+			return s.failExtended(out, "08P01", "bad Bind parameter")
+		}
+		data := Vec[byte]{}
+		data = append(data, body[pos:pos+int(l32)]...)
+		pos += int(l32)
+		params = append(params, mockParam{null: false, data: move data})
+	}
+	nRes, ok := readBE16At(body, &pos)
+	if !ok || pos+2*int(nRes) > len(body) {
+		return s.failExtended(out, "08P01", "bad Bind")
+	}
+	idx := findStmt(s, stmtName)
+	if idx < 0 {
+		return s.failExtended(out, "26000", "prepared statement does not exist")
+	}
+	query := s.stmts[idx].query
+	p := mockPortal{name: portalName, query: query, params: move params}
+	pidx := findPortal(s, portalName)
+	if pidx >= 0 {
+		s.portals[pidx] = move p
+	} else {
+		s.portals = append(s.portals, move p)
+	}
+	sMsg(out, '2', []const byte{})
+	return true
+}
+
+func (s *mockSession) handleDescribe(body []const byte, out *Vec[byte]) bool {
+	if len(body) < 2 {
+		return s.failExtended(out, "08P01", "bad Describe")
+	}
+	objType := body[0]
+	pos := 1
+	name, ok := readCStr(body, &pos)
+	if !ok {
+		return s.failExtended(out, "08P01", "bad Describe")
+	}
+	if objType == 'S' {
+		idx := findStmt(s, name)
+		if idx < 0 {
+			return s.failExtended(out, "26000", "prepared statement does not exist")
+		}
+		oids := s.stmts[idx].oids[:]
+		sParamDesc(out, oids)
+		query := s.stmts[idx].query
+		cols, has := mockCols(query)
+		if has {
+			sRowDescription(out, cols[:], 0)
+		} else {
+			sMsg(out, 'n', []const byte{})
+		}
+		return true
+	}
+	if objType == 'P' {
+		pidx := findPortal(s, name)
+		if pidx < 0 {
+			return s.failExtended(out, "34000", "portal does not exist")
+		}
+		cols, has := mockCols(s.portals[pidx].query)
+		if has {
+			sRowDescription(out, cols[:], 0)
+		} else {
+			sMsg(out, 'n', []const byte{})
+		}
+		return true
+	}
+	return s.failExtended(out, "08P01", "bad Describe object type")
+}
+
+func sendRowsForPortal(query string, params []const mockParam, out *Vec[byte]) string {
+	if query == "SELECT simple" {
+		sDataRow(out, []const cell{{text: "1"}, {text: "alice"}})
+		sDataRow(out, []const cell{{text: "2"}, {text: "bob"}})
+		return "SELECT 2"
+	}
+	if query == "SELECT types" {
+		sDataRow(out, []const cell{
+			{text: "t"}, {text: "-12"}, {text: "123456"}, {text: "9007199254740993"},
+			{text: "1.5"}, {text: "-2.25"}, {text: "hello"}, {text: "\\xdeadbeef"},
+			{text: "550e8400-e29b-41d4-a716-446655440000"}, {text: "2024-01-02 03:04:05.123456+00"},
+			{text: "2024-01-02"}, {text: "{\"a\":1}"}, {text: "123.45"},
+		})
+		return "SELECT 1"
+	}
+	if query == "SELECT multi" {
+		sDataRow(out, []const cell{{text: "10"}})
+		sDataRow(out, []const cell{{text: "20"}})
+		sDataRow(out, []const cell{{text: "30"}})
+		return "SELECT 3"
+	}
+	if query == "SELECT null_row" {
+		sDataRow(out, []const cell{{null: true}, {null: true}})
+		return "SELECT 1"
+	}
+	if strings.HasPrefix(query, "SELECT $1") {
+		cells := make(Vec[cell], 0, len(params))
+		for i := 0; i < len(params); i++ {
+			if params[i].null {
+				cells = append(cells, cell{null: true})
+			} else {
+				cells = append(cells, cell{text: string(params[i].data[:])})
+			}
+		}
+		sDataRow(out, cells[:])
+		return "SELECT 1"
+	}
+	return "SELECT 0"
+}
+
+func (s *mockSession) handleExecute(body []const byte, out *Vec[byte]) bool {
+	pos := 0
+	portalName, ok := readCStr(body, &pos)
+	if !ok {
+		return s.failExtended(out, "08P01", "bad Execute")
+	}
+	if _, ok2 := readBE32At(body, &pos); !ok2 {
+		return s.failExtended(out, "08P01", "bad Execute")
+	}
+	pidx := findPortal(s, portalName)
+	if pidx < 0 {
+		return s.failExtended(out, "34000", "portal does not exist")
+	}
+	query := s.portals[pidx].query
+	if query == "FAIL" {
+		sErr(out, "ERROR", "23505", "duplicate key value violates unique constraint",
+			"Key (id)=(1) already exists.", "try another id", 42, "items", "id", "items_pkey")
+		s.ignoreUntilSync = true
+		return true
+	}
+	if mockHasRows(query) {
+		tag := sendRowsForPortal(query, s.portals[pidx].params[:], out)
+		sCmd(out, tag)
+		return true
+	}
+	sCmd(out, simpleTag(query))
+	return true
+}
+
+func (s *mockSession) handleClose(body []const byte, out *Vec[byte]) bool {
+	if len(body) < 2 {
+		return s.failExtended(out, "08P01", "bad Close")
+	}
+	objType := body[0]
+	pos := 1
+	name, ok := readCStr(body, &pos)
+	if !ok {
+		return s.failExtended(out, "08P01", "bad Close")
+	}
+	if objType == 'S' {
+		idx := findStmt(s, name)
+		if idx >= 0 {
+			s.stmts.Remove(idx)
+		}
+	} else if objType == 'P' {
+		idx := findPortal(s, name)
+		if idx >= 0 {
+			s.portals.Remove(idx)
+		}
+	}
+	sMsg(out, '3', []const byte{})
+	return true
+}
+
+func (s *mockSession) handle(typ byte, body []const byte, out *Vec[byte]) bool {
+	if !s.authed {
+		return s.handleAuth(typ, body, out)
+	}
+	if typ == 'X' {
+		return false
+	}
+	if s.ignoreUntilSync {
+		if typ == 'S' {
+			s.ignoreUntilSync = false
+			sReady(out, s.tx)
+		}
+		return true
+	}
+	switch typ {
+	case 'Q':
+		pos := 0
+		q, ok := readCStr(body, &pos)
+		if !ok {
+			return false
+		}
+		return s.handleSimple(q, out)
+	case 'P':
+		return s.handleParse(body, out)
+	case 'B':
+		return s.handleBind(body, out)
+	case 'D':
+		return s.handleDescribe(body, out)
+	case 'E':
+		return s.handleExecute(body, out)
+	case 'S':
+		sReady(out, s.tx)
+		return true
+	case 'C':
+		return s.handleClose(body, out)
+	case 'H':
+		return true
+	default:
+		return s.failExtended(out, "08P01", "unknown message type")
+	}
+}
+
+async func serveMock(cfg mockConfig, move c exec.Conn) {
+	defer c.Close()
+	sess := mockSession{cfg: cfg, tx: 'I'}
+	buf := Vec[byte]{}
+	tmp := make(Vec[byte], 4096)
+	for {
+		for {
+			if !sess.startupDone {
+				if len(buf) < 4 {
+					break
+				}
+				ln := int(be32(buf[0:4]))
+				if ln < 8 || ln > 1<<24 {
+					return
+				}
+				if len(buf) < ln {
+					break
+				}
+				code := be32(buf[4:8])
+				if code == sslRequestCode {
+					resp := Vec[byte]{'N'}
+					rest := Vec[byte]{}
+					rest = append(rest, buf[ln:]...)
+					buf = move rest
+					if err := await c.WriteAll(resp[:]); err != nil {
+						return
+					}
+					continue
+				}
+				body := Vec[byte]{}
+				body = append(body, buf[4:ln]...)
+				rest := Vec[byte]{}
+				rest = append(rest, buf[ln:]...)
+				buf = move rest
+				out := Vec[byte]{}
+				if !sess.handleStartup(body[:], &out) {
+					return
+				}
+				if err := await c.WriteAll(out[:]); err != nil {
+					return
+				}
+				continue
+			}
+			if len(buf) < 5 {
+				break
+			}
+			typ := buf[0]
+			ln := int(be32(buf[1:5]))
+			if ln < 4 || ln > 1<<24 {
+				return
+			}
+			if len(buf) < 1+ln {
+				break
+			}
+			body := Vec[byte]{}
+			body = append(body, buf[5:1+ln]...)
+			rest := Vec[byte]{}
+			rest = append(rest, buf[1+ln:]...)
+			buf = move rest
+			out := Vec[byte]{}
+			if !sess.handle(typ, body[:], &out) {
+				return
+			}
+			if len(out) > 0 {
+				if err := await c.WriteAll(out[:]); err != nil {
+					return
+				}
+			}
+		}
+		n, err := await c.Read(tmp[:])
+		if err != nil || n == 0 {
+			return
+		}
+		buf = append(buf, tmp[:n]...)
+	}
+}
+
+func runWithMock(cfg mockConfig, body async func(ex exec.Rt, addr netip.AddrPort)) {
+	ex, err := exec.New()
+	if err != nil {
+		panic("exec.New: " + err.Error())
+	}
+	g, err := eventloop.NewGroup(netip.MustParseAddrPort("127.0.0.1:0"), 1)
+	if err != nil {
+		ex.Close()
+		panic("eventloop.NewGroup: " + err.Error())
+	}
+	ln, err := ex.Listen(&g, 0)
+	if err != nil {
+		ex.Close()
+		panic("Listen: " + err.Error())
+	}
+	addr := g.Addr()
+	runErr := ex.Block(async func() {
+		_ = await future.Race(async func() int {
+			for {
+				c, e := await ln.Accept()
+				if e != nil {
+					return 0
+				}
+				ex.Spawn(future.New(serveMock(cfg, move c)))
+			}
+		}, async func() int {
+			await body(ex, addr)
+			return 1
+		})
+	})
+	if runErr != nil {
+		panic("runWithMock: " + runErr.Error())
+	}
+	ln.Close()
+	ex.Close()
+}
+
+func dsnFor(addr netip.AddrPort, user, password, db, params string) string {
+	s := "postgres://" + user
+	if password != "" {
+		s += ":" + password
+	}
+	s += "@" + addr.String() + "/" + db
+	if params != "" {
+		s += "?" + params
+	}
+	return s
+}
+
+// ---------------------------------------------------------------------------
+// DSN parsing tests
+// ---------------------------------------------------------------------------
+
+func TestParseDSNURI(t *testing.T) {
+	cfg, err := ParseDSN("postgres://app:s3cret@127.0.0.1:5432/shop?sslmode=require&connect_timeout=5&application_name=myapp")
+	if err != nil {
+		t.Fatalf("ParseDSN: %v", err)
+	}
+	if cfg.Host != "127.0.0.1" || cfg.Port != 5432 || cfg.Addr.String() != "127.0.0.1:5432" {
+		t.Errorf("host/port/addr = %q %d %q", cfg.Host, cfg.Port, cfg.Addr.String())
+	}
+	if cfg.User != "app" || cfg.Password != "s3cret" || cfg.DB != "shop" {
+		t.Errorf("user/pass/db = %q %q %q", cfg.User, cfg.Password, cfg.DB)
+	}
+	if cfg.SSLMode != "require" || cfg.ConnectTimeout != 5*time.Second || cfg.ApplicationName != "myapp" {
+		t.Errorf("options = %q %v %q", cfg.SSLMode, cfg.ConnectTimeout, cfg.ApplicationName)
+	}
+
+	// postgresql:// scheme, percent-encoded user/password/db, IPv6.
+	cfg, err = ParseDSN("postgresql://us%20er:p%40ss@[::1]:5433/my%20db?sslmode=verify-full")
+	if err != nil {
+		t.Fatalf("ParseDSN ipv6: %v", err)
+	}
+	if cfg.User != "us er" || cfg.Password != "p@ss" || cfg.DB != "my db" {
+		t.Errorf("decoded fields = %q %q %q", cfg.User, cfg.Password, cfg.DB)
+	}
+	if cfg.Addr.String() != "[::1]:5433" || cfg.SSLMode != "verify-full" {
+		t.Errorf("ipv6 addr/mode = %q %q", cfg.Addr.String(), cfg.SSLMode)
+	}
+
+	// Defaults.
+	cfg, err = ParseDSN("postgres://localhost/db")
+	if err != nil {
+		t.Fatalf("ParseDSN defaults: %v", err)
+	}
+	if cfg.Host != "localhost" || cfg.Port != 5432 || cfg.Addr.String() != "127.0.0.1:5432" {
+		t.Errorf("default host/port/addr = %q %d %q", cfg.Host, cfg.Port, cfg.Addr.String())
+	}
+	if cfg.SSLMode != "disable" || cfg.ConnectTimeout != 0 {
+		t.Errorf("default options = %q %v", cfg.SSLMode, cfg.ConnectTimeout)
+	}
+
+	// URI with no authority defaults host to localhost.
+	cfg, err = ParseDSN("postgres:///db?sslmode=disable")
+	if err != nil {
+		t.Fatalf("ParseDSN no host: %v", err)
+	}
+	if cfg.Host != "localhost" || cfg.Addr.String() != "127.0.0.1:5432" || cfg.DB != "db" {
+		t.Errorf("no-host config = %+v", cfg)
+	}
+
+	// Query parameters override URI components.
+	cfg, err = ParseDSN("postgres://u@127.0.0.1:5432/old?user=other&dbname=new&port=5433&sslmode=disable")
+	if err != nil {
+		t.Fatalf("ParseDSN query override: %v", err)
+	}
+	if cfg.User != "other" || cfg.DB != "new" || cfg.Port != 5433 || cfg.Addr.String() != "127.0.0.1:5433" {
+		t.Errorf("overrides = %q %q %d %q", cfg.User, cfg.DB, cfg.Port, cfg.Addr.String())
+	}
+}
+
+func TestParseDSNKeywordValue(t *testing.T) {
+	cfg, err := ParseDSN("user=jack password='sooper\\\\secret' host=127.0.0.1 port=5433 dbname=mydb sslmode=verify-full connect_timeout=7 application_name=pgtest")
+	if err != nil {
+		t.Fatalf("ParseDSN keyword: %v", err)
+	}
+	if cfg.User != "jack" || cfg.Password != "sooper\\secret" || cfg.Host != "127.0.0.1" ||
+		cfg.Port != 5433 || cfg.DB != "mydb" || cfg.SSLMode != "verify-full" ||
+		cfg.ConnectTimeout != 7*time.Second || cfg.ApplicationName != "pgtest" {
+		t.Errorf("keyword config = %+v", cfg)
+	}
+
+	cfg, err = ParseDSN("host = localhost user = 'jack\\'s' password=dbname=foo")
+	if err != nil {
+		// password is "dbname=foo" with no spaces; this is valid.
+		t.Fatalf("ParseDSN keyword 2: %v", err)
+	}
+	if cfg.Password != "dbname=foo" || cfg.User != "jack's" || cfg.Host != "localhost" {
+		t.Errorf("keyword config 2: user=%q password=%q host=%q", cfg.User, cfg.Password, cfg.Host)
+	}
+
+	// Defaults and empty values.
+	cfg, err = ParseDSN("port= dbname= shop")
+	if err == nil {
+		t.Fatalf("expected error for bare token 'shop'")
+	}
+	cfg, err = ParseDSN("host=localhost")
+	if err != nil {
+		t.Fatalf("ParseDSN host only: %v", err)
+	}
+	if cfg.Port != 5432 || cfg.SSLMode != "disable" || cfg.Addr.String() != "127.0.0.1:5432" {
+		t.Errorf("keyword defaults = %+v", cfg)
+	}
+}
+
+func TestParseDSNInvalid(t *testing.T) {
+	bad := []string{
+		"",
+		"mysql://u@127.0.0.1/db",
+		"nonsense",
+		"postgres://u@127.0.0.1:abc/db",
+		"postgres://u@127.0.0.1:0/db",
+		"postgres://u@127.0.0.1:70000/db",
+		"postgres://u@127.0.0.1/db?sslmode=prefer",
+		"postgres://u@127.0.0.1/db?bogus=1",
+		"postgres://u@127.0.0.1/db?connect_timeout=-1",
+		"postgres://u@127.0.0.1/db?connect_timeout=x",
+		"host",
+		"user='unterminated",
+		"user=jack ss lmode=disable",
+		"host=127.0.0.1 port=notaport",
+		"host=127.0.0.1 sslmode=allow",
+		"host=127.0.0.1\x00user=x",
+	}
+	for _, dsn := range bad {
+		if _, err := ParseDSN(dsn); err == nil {
+			t.Errorf("ParseDSN(%q) succeeded, want error", dsn)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Authentication tests
+// ---------------------------------------------------------------------------
+
+func TestMD5AuthFormula(t *testing.T) {
+	got := md5Auth("postgres", "secret", []const byte{1, 2, 3, 4})
+	want := "md5bb41a296aab6baccb36ff243a562abff"
+	if got != want {
+		t.Errorf("md5Auth = %q, want %q", got, want)
+	}
+}
+
+// RFC 7677 section 3 test vector (SCRAM-SHA-256 with username "user" and
+// password "pencil").
+func TestSCRAMRFC7677(t *testing.T) {
+	saltB64 := "W22ZaJ0SNY7soEsUEjb6gQ=="
+	salt, err := base64.StdEncoding.DecodeString(saltB64)
+	if err != nil {
+		t.Fatalf("decode salt: %v", err)
+	}
+	salted, err := scramSaltedPassword("pencil", salt[:], 4096)
+	if err != nil {
+		t.Fatalf("pbkdf2: %v", err)
+	}
+	clientFirstBare := "n=user,r=rOprNGfwEbeRWgbNEkqO"
+	serverFirst := "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+	withoutProof := "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+	authMsg := clientFirstBare + "," + serverFirst + "," + withoutProof
+	proof := scramClientProof(salted[:], authMsg)
+	gotProof := base64.StdEncoding.EncodeToString(proof[:])
+	wantProof := "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+	if gotProof != wantProof {
+		t.Errorf("client proof = %q, want %q", gotProof, wantProof)
+	}
+	sig := scramServerSignature(salted[:], authMsg)
+	gotSig := base64.StdEncoding.EncodeToString(sig[:])
+	wantSig := "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+	if gotSig != wantSig {
+		t.Errorf("server signature = %q, want %q", gotSig, wantSig)
+	}
+}
+
+func TestAuthCleartext(t *testing.T) {
+	cfgSrv := mockConfig{auth: "cleartext", user: "u", password: "p"}
+	runWithMock(cfgSrv, async func(ex exec.Rt, addr netip.AddrPort) {
+		cfg, err := ParseDSN(dsnFor(addr, "u", "p", "db", "sslmode=disable"))
+		if err != nil {
+			t.Fatalf("ParseDSN: %v", err)
+			return
+		}
+		c, err := await Connect(&ex, &cfg)
+		if err != nil {
+			t.Fatalf("Connect cleartext: %v", err)
+			return
+		}
+		res, err := await c.ExecSimple("UPDATE t SET x=1")
+		c.Close()
+		if err != nil || res.RowsAffected != 3 {
+			t.Errorf("after cleartext auth: result=%+v err=%v", res, err)
+		}
+
+		// Wrong password must fail with a PgError from the server.
+		bad, err := ParseDSN(dsnFor(addr, "u", "wrong", "db", "sslmode=disable"))
+		if err != nil {
+			t.Fatalf("ParseDSN bad: %v", err)
+			return
+		}
+		bc, cerr := await Connect(&ex, &bad)
+		if cerr == nil {
+			bc.Close()
+			t.Errorf("Connect with wrong cleartext password succeeded")
+		} else if pe := errors.As[PgError](cerr); pe == nil || pe.Code != "28P01" {
+			t.Errorf("wrong password error = %v (want PgError 28P01)", cerr)
+		}
+	})
+}
+
+func TestAuthMD5(t *testing.T) {
+	cfgSrv := mockConfig{auth: "md5", user: "postgres", password: "secret"}
+	runWithMock(cfgSrv, async func(ex exec.Rt, addr netip.AddrPort) {
+		cfg, err := ParseDSN(dsnFor(addr, "postgres", "secret", "db", "sslmode=disable"))
+		if err != nil {
+			t.Fatalf("ParseDSN: %v", err)
+			return
+		}
+		c, err := await Connect(&ex, &cfg)
+		if err != nil {
+			t.Fatalf("Connect md5: %v", err)
+			return
+		}
+		_, err = await c.ExecSimple("SELECT simple")
+		c.Close()
+		if err != nil {
+			t.Errorf("after md5 auth: %v", err)
+		}
+		bad, _ := ParseDSN(dsnFor(addr, "postgres", "nope", "db", "sslmode=disable"))
+		bc, cerr := await Connect(&ex, &bad)
+		if cerr == nil {
+			bc.Close()
+			t.Errorf("Connect with wrong md5 password succeeded")
+		}
+	})
+}
+
+func TestAuthSCRAM(t *testing.T) {
+	cfgSrv := mockConfig{auth: "scram", user: "scramuser", password: "pencil"}
+	runWithMock(cfgSrv, async func(ex exec.Rt, addr netip.AddrPort) {
+		cfg, err := ParseDSN(dsnFor(addr, "scramuser", "pencil", "db", "sslmode=disable"))
+		if err != nil {
+			t.Fatalf("ParseDSN: %v", err)
+			return
+		}
+		c, err := await Connect(&ex, &cfg)
+		if err != nil {
+			t.Fatalf("Connect SCRAM: %v", err)
+			return
+		}
+		res, qerr := await c.ExecSimple("INSERT INTO t VALUES (1)")
+		c.Close()
+		if qerr != nil || res.RowsAffected != 1 {
+			t.Errorf("after SCRAM auth: result=%+v err=%v", res, qerr)
+		}
+		bad, _ := ParseDSN(dsnFor(addr, "scramuser", "wrong", "db", "sslmode=disable"))
+		bc, cerr := await Connect(&ex, &bad)
+		if cerr == nil {
+			bc.Close()
+			t.Errorf("Connect with wrong SCRAM password succeeded")
+		} else if pe := errors.As[PgError](cerr); pe == nil || pe.Code != "28P01" {
+			t.Errorf("wrong SCRAM password error = %v (want PgError 28P01)", cerr)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Wire encoding vectors
+// ---------------------------------------------------------------------------
+
+func TestWireEncodingVectors(t *testing.T) {
+	ssl := appendSSLRequest(Vec[byte]{})
+	wantSSL := []const byte{0, 0, 0, 8, 4, 210, 22, 47}
+	if len(ssl) != len(wantSSL) {
+		t.Fatalf("SSLRequest length = %d", len(ssl))
+	}
+	for i := 0; i < len(wantSSL); i++ {
+		if ssl[i] != wantSSL[i] {
+			t.Errorf("SSLRequest[%d] = %d, want %d", i, ssl[i], wantSSL[i])
+		}
+	}
+
+	startup := appendStartup(Vec[byte]{}, []const string{"user", "jack", "database", "mydb"})
+	wantLen := 4 + 4 + 5 + 5 + 9 + 5 + 1
+	if len(startup) != wantLen {
+		t.Errorf("StartupMessage len = %d, want %d", len(startup), wantLen)
+	}
+	if be32(startup[0:4]) != uint32(wantLen) || be32(startup[4:8]) != ProtocolVersion30 {
+		t.Errorf("StartupMessage header = %d/%d", be32(startup[0:4]), be32(startup[4:8]))
+	}
+	if string(startup[8:13]) != "user\x00" {
+		t.Errorf("StartupMessage params = %q", startup[8:])
+	}
+
+	// Parse message byte layout.
+	p := appendParse(Vec[byte]{}, "s1", "SELECT $1", []const uint32{23})
+	if p[0] != 'P' || int(be32(p[1:5])) != len(p)-1 {
+		t.Errorf("Parse framing: type=%c len=%d total=%d", p[0], be32(p[1:5]), len(p))
+	}
+	if string(p[5:9]) != "s1\x00S" {
+		t.Errorf("Parse prefix = %q", p[5:])
+	}
+
+	// Bind with one int and one NULL parameter.
+	out, err := appendBind(Vec[byte]{}, "", "s1", []const uint32{23, 25},
+		[]const driver.Value{driver.Value.Int64V(42), driver.Value.NullV})
+	if err != nil {
+		t.Fatalf("appendBind: %v", err)
+	}
+	if out[0] != 'B' || int(be32(out[1:5])) != len(out)-1 {
+		t.Errorf("Bind framing: type=%c len=%d total=%d", out[0], be32(out[1:5]), len(out))
+	}
+	// BindComplete and Sync exact bytes.
+	if out[0] != 'B' {
+		t.Errorf("Bind type = %c", out[0])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Type codecs
+// ---------------------------------------------------------------------------
+
+func checkStringValue(t *testing.T, v driver.Value, want string) {
+	t.Helper()
+	switch x := v.(type) {
+	case StringV:
+		if x != want {
+			t.Errorf("value = %q, want %q", x, want)
+		}
+	default:
+		t.Errorf("value type = %T, want StringV(%q)", v, want)
+	}
+}
+
+func checkTimeValue(t *testing.T, v driver.Value, want time.Time) {
+	t.Helper()
+	switch x := v.(type) {
+	case TimeV:
+		if !time.Time(x).Equal(want) {
+			t.Errorf("time value = %v, want %v", time.Time(x), want)
+		}
+	default:
+		t.Errorf("value type = %T, want TimeV(%v)", v, want)
+	}
+}
+
+func checkInt64Value(t *testing.T, v driver.Value, want int64) {
+	t.Helper()
+	switch x := v.(type) {
+	case Int64V:
+		if x != want {
+			t.Errorf("int value = %d, want %d", x, want)
+		}
+	default:
+		t.Errorf("value type = %T, want Int64V(%d)", v, want)
+	}
+}
+
+func TestDecodeTextTypes(t *testing.T) {
+	v, err := decodeField(OIDBool, 0, false, []const byte("t"))
+	if err != nil || v != driver.Value.BoolV(true) {
+		t.Errorf("bool t = %v %v", v, err)
+	}
+	v, err = decodeField(OIDBool, 0, false, []const byte("f"))
+	if err != nil || v != driver.Value.BoolV(false) {
+		t.Errorf("bool f = %v %v", v, err)
+	}
+	v, err = decodeField(OIDInt2, 0, false, []const byte("-12"))
+	if err != nil || v != driver.Value.Int64V(-12) {
+		t.Errorf("int2 = %v %v", v, err)
+	}
+	v, err = decodeField(OIDInt4, 0, false, []const byte("123456"))
+	if err != nil || v != driver.Value.Int64V(123456) {
+		t.Errorf("int4 = %v %v", v, err)
+	}
+	v, err = decodeField(OIDInt8, 0, false, []const byte("9007199254740993"))
+	if err != nil || v != driver.Value.Int64V(9007199254740993) {
+		t.Errorf("int8 = %v %v", v, err)
+	}
+	v, err = decodeField(OIDFloat4, 0, false, []const byte("1.5"))
+	if err != nil || v != driver.Value.Float64V(1.5) {
+		t.Errorf("float4 = %v %v", v, err)
+	}
+	v, err = decodeField(OIDFloat8, 0, false, []const byte("-2.25"))
+	if err != nil || v != driver.Value.Float64V(-2.25) {
+		t.Errorf("float8 = %v %v", v, err)
+	}
+	v, err = decodeField(OIDText, 0, false, []const byte("hello"))
+	if err != nil {
+		t.Errorf("text err = %v", err)
+	} else {
+		checkStringValue(t, v, "hello")
+	}
+	v, err = decodeField(OIDBytea, 0, false, []const byte("\\xdeadbeef"))
+	if err != nil || v != driver.Value.BytesV("\xde\xad\xbe\xef") {
+		t.Errorf("bytea = %v %v", v, err)
+	}
+	v, err = decodeField(OIDUUID, 0, false, []const byte("550e8400-e29b-41d4-a716-446655440000"))
+	if err != nil {
+		t.Errorf("uuid err = %v", err)
+	} else {
+		checkStringValue(t, v, "550e8400-e29b-41d4-a716-446655440000")
+	}
+	v, err = decodeField(OIDTimestamptz, 0, false, []const byte("2024-01-02 03:04:05.123456+00"))
+	wantTime := time.Date(2024, time.Month(1), 2, 3, 4, 5, 123456000, time.UTC)
+	if err != nil {
+		t.Errorf("timestamptz err = %v", err)
+	} else {
+		checkTimeValue(t, v, wantTime)
+	}
+	v, err = decodeField(OIDTimestamp, 0, false, []const byte("2024-01-02 03:04:05"))
+	if err != nil {
+		t.Errorf("timestamp err = %v", err)
+	} else {
+		checkTimeValue(t, v, time.Date(2024, time.Month(1), 2, 3, 4, 5, 0, time.UTC))
+	}
+	v, err = decodeField(OIDTimestamptz, 0, false, []const byte("2024-01-02 03:04:05+05:30"))
+	if err != nil {
+		t.Errorf("timestamptz offset err = %v", err)
+	} else {
+		checkTimeValue(t, v, time.Date(2024, time.Month(1), 1, 21, 34, 5, 0, time.UTC))
+	}
+	v, err = decodeField(OIDDate, 0, false, []const byte("2024-01-02"))
+	wantDate := time.Date(2024, time.Month(1), 2, 0, 0, 0, 0, time.UTC)
+	if err != nil {
+		t.Errorf("date err = %v", err)
+	} else {
+		checkTimeValue(t, v, wantDate)
+	}
+	v, err = decodeField(OIDJSONB, 0, false, []const byte("{\"a\":1}"))
+	if err != nil {
+		t.Errorf("jsonb err = %v", err)
+	} else {
+		checkStringValue(t, v, "{\"a\":1}")
+	}
+	v, err = decodeField(OIDNumeric, 0, false, []const byte("123.45"))
+	if err != nil {
+		t.Errorf("numeric err = %v", err)
+	} else {
+		checkStringValue(t, v, "123.45")
+	}
+	v, err = decodeField(OIDInt4, 0, true, []const byte{})
+	if err != nil || v != driver.Value.NullV {
+		t.Errorf("null = %v %v", v, err)
+	}
+}
+
+func TestDecodeBinaryTypes(t *testing.T) {
+	v, err := decodeField(OIDBool, 1, false, []const byte{1})
+	if err != nil || v != driver.Value.BoolV(true) {
+		t.Errorf("binary bool = %v %v", v, err)
+	}
+	v, err = decodeField(OIDInt2, 1, false, []const byte{0xff, 0xf4})
+	if err != nil || v != driver.Value.Int64V(-12) {
+		t.Errorf("binary int2 = %v %v", v, err)
+	}
+	v, err = decodeField(OIDInt4, 1, false, []const byte{0, 1, 0xe2, 0x40})
+	if err != nil || v != driver.Value.Int64V(123456) {
+		t.Errorf("binary int4 = %v %v", v, err)
+	}
+	v, err = decodeField(OIDInt8, 1, false, []const byte{0, 0, 0, 0, 0, 0, 0, 42})
+	if err != nil || v != driver.Value.Int64V(42) {
+		t.Errorf("binary int8 = %v %v", v, err)
+	}
+	// float4 1.5 = 0x3fc00000, float8 -2.25 = 0xc002000000000000.
+	v, err = decodeField(OIDFloat4, 1, false, []const byte{0x3f, 0xc0, 0, 0})
+	if err != nil || v != driver.Value.Float64V(1.5) {
+		t.Errorf("binary float4 = %v %v", v, err)
+	}
+	v, err = decodeField(OIDFloat8, 1, false, []const byte{0xc0, 0x02, 0, 0, 0, 0, 0, 0})
+	if err != nil || v != driver.Value.Float64V(-2.25) {
+		t.Errorf("binary float8 = %v %v", v, err)
+	}
+	v, err = decodeField(OIDBytea, 1, false, []const byte{1, 2, 3})
+	if err != nil || v != driver.Value.BytesV("\x01\x02\x03") {
+		t.Errorf("binary bytea = %v %v", v, err)
+	}
+	uuidBytes := []const byte{
+		0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4,
+		0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00,
+	}
+	v, err = decodeField(OIDUUID, 1, false, uuidBytes)
+	if err != nil {
+		t.Errorf("binary uuid err = %v", err)
+	} else {
+		checkStringValue(t, v, "550e8400-e29b-41d4-a716-446655440000")
+	}
+	// date 2024-01-02: days since 2000-01-01 = 8767.
+	dateBin := []const byte{0, 0, 0x22, 0x3f}
+	v, err = decodeField(OIDDate, 1, false, dateBin)
+	wantDate := time.Date(2024, time.Month(1), 2, 0, 0, 0, 0, time.UTC)
+	if err != nil {
+		t.Errorf("binary date err = %v", err)
+	} else {
+		checkTimeValue(t, v, wantDate)
+	}
+	// timestamptz 2024-01-02 03:04:05.123456 UTC:
+	// microseconds since 2000-01-01 = 757479845123456 = 0x0002B0EC8517D580.
+	tsBin := []const byte{0x00, 0x02, 0xb0, 0xec, 0x85, 0x17, 0xd5, 0x80}
+	v, err = decodeField(OIDTimestamptz, 1, false, tsBin)
+	wantTs := time.Date(2024, time.Month(1), 2, 3, 4, 5, 123456000, time.UTC)
+	if err != nil {
+		t.Errorf("binary timestamptz err = %v", err)
+	} else {
+		checkTimeValue(t, v, wantTs)
+	}
+	// jsonb binary: version byte 1 followed by JSON text.
+	v, err = decodeField(OIDJSONB, 1, false, []const byte{1, '{', '"', 'a', '"', ':', '1', '}'})
+	if err != nil {
+		t.Errorf("binary jsonb err = %v", err)
+	} else {
+		checkStringValue(t, v, "{\"a\":1}")
+	}
+}
+
+func TestEncodeParams(t *testing.T) {
+	p, err := encodeParam(OIDBytea, driver.Value.BytesV("\x01\x02\xff"))
+	if err != nil || string(p[:]) != "\\x0102ff" {
+		t.Errorf("bytea param = %q %v", p[:], err)
+	}
+	p, err = encodeParam(OIDText, driver.Value.BytesV("raw"))
+	if err != nil || string(p[:]) != "raw" {
+		t.Errorf("text []byte param = %q %v", p[:], err)
+	}
+	p, err = encodeParam(OIDInt4, driver.Value.Int64V(-42))
+	if err != nil || string(p[:]) != "-42" {
+		t.Errorf("int param = %q %v", p[:], err)
+	}
+	p, err = encodeParam(OIDBool, driver.Value.BoolV(true))
+	if err != nil || string(p[:]) != "t" {
+		t.Errorf("bool param = %q %v", p[:], err)
+	}
+	p, err = encodeParam(OIDFloat8, driver.Value.Float64V(1.5))
+	if err != nil || string(p[:]) != "1.5" {
+		t.Errorf("float param = %q %v", p[:], err)
+	}
+	ts := time.Date(2024, time.Month(1), 2, 3, 4, 5, 0, time.UTC)
+	p, err = encodeParam(OIDTimestamptz, driver.Value.TimeV(ts))
+	if err != nil || string(p[:]) != "2024-01-02T03:04:05Z" {
+		t.Errorf("timestamptz param = %q %v", p[:], err)
+	}
+	p, err = encodeParam(OIDDate, driver.Value.TimeV(ts))
+	if err != nil || string(p[:]) != "2024-01-02" {
+		t.Errorf("date param = %q %v", p[:], err)
+	}
+}
+
+func TestDecodeDataRow(t *testing.T) {
+	cols := []const Column{
+		{Name: "a", TypeOID: OIDInt4},
+		{Name: "b", TypeOID: OIDText},
+		{Name: "c", TypeOID: OIDBytea},
+	}
+	body := Vec[byte]{}
+	putBE16(&body, 3)
+	putBE32(&body, 2)
+	body = append(body, '4', '2')
+	putBE32(&body, 0xffffffff) // NULL
+	putBE32(&body, 6)
+	body = append(body, []const byte("\\x0102")...)
+	dest := make(Vec[driver.Value], 3)
+	if err := decodeDataRow(body[:], cols, dest[:]); err != nil {
+		t.Fatalf("decodeDataRow: %v", err)
+	}
+	if dest[0] != driver.Value.Int64V(42) || dest[1] != driver.Value.NullV ||
+		dest[2] != driver.Value.BytesV("\x01\x02") {
+		t.Errorf("decoded row = %v %v %v", dest[0], dest[1], dest[2])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Simple and extended protocol tests
+// ---------------------------------------------------------------------------
+
+func TestSimpleQueryAndErrors(t *testing.T) {
+	cfgSrv := mockConfig{auth: "trust", user: "u"}
+	runWithMock(cfgSrv, async func(ex exec.Rt, addr netip.AddrPort) {
+		cfg, _ := ParseDSN(dsnFor(addr, "u", "", "db", "sslmode=disable"))
+		c, err := await Connect(&ex, &cfg)
+		if err != nil {
+			t.Fatalf("Connect: %v", err)
+			return
+		}
+		defer c.Close()
+
+		names, err := await c.QuerySimple("SELECT simple")
+		if err != nil {
+			t.Fatalf("QuerySimple: %v", err)
+			return
+		}
+		if len(names) != 2 || names[0] != "id" || names[1] != "name" {
+			t.Errorf("simple columns = %v", names)
+		}
+		dest := make(Vec[driver.Value], 2)
+		rowCount := 0
+		for {
+			err = await c.Next(dest[:])
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+				return
+			}
+			if rowCount == 0 {
+				if dest[0] != driver.Value.Int64V(1) || dest[1] != driver.Value.StringV("alice") {
+					t.Errorf("row 0 = %v %v", dest[0], dest[1])
+				}
+			} else if rowCount == 1 {
+				if dest[0] != driver.Value.Int64V(2) || dest[1] != driver.Value.StringV("bob") {
+					t.Errorf("row 1 = %v %v", dest[0], dest[1])
+				}
+			}
+			rowCount++
+		}
+		if rowCount != 2 {
+			t.Errorf("simple row count = %d, want 2", rowCount)
+		}
+
+		// CommandComplete affected rows for a non-query.
+		res, err := await c.ExecSimple("UPDATE t SET x=1")
+		if err != nil || res.RowsAffected != 3 {
+			t.Errorf("ExecSimple update = %+v %v", res, err)
+		}
+
+		// Empty query response.
+		res, err = await c.ExecSimple("")
+		if err != nil {
+			t.Errorf("ExecSimple empty = %v", err)
+		}
+
+		// Rich PgError fields, then connection remains usable.
+		_, err = await c.ExecSimple("FAIL")
+		if err == nil {
+			t.Fatalf("ExecSimple FAIL succeeded")
+		}
+		pe := errors.As[PgError](err)
+		if pe == nil {
+			t.Fatalf("FAIL error type = %v, want PgError", err)
+		}
+		if pe.Severity != "ERROR" || pe.SeverityUnlocalized != "ERROR" || pe.Code != "23505" ||
+			pe.Message != "duplicate key value violates unique constraint" ||
+			pe.Detail != "Key (id)=(1) already exists." || pe.Hint != "try another id" ||
+			pe.Position != 42 || pe.Table != "items" || pe.Column != "id" ||
+			pe.Constraint != "items_pkey" || pe.Schema != "public" {
+			t.Errorf("PgError fields = %+v", *pe)
+		}
+		if pe.Error() != "ERROR: duplicate key value violates unique constraint (SQLSTATE 23505)" {
+			t.Errorf("PgError.Error() = %q", pe.Error())
+		}
+		if pe.SQLState() != "23505" {
+			t.Errorf("SQLState() = %q", pe.SQLState())
+		}
+
+		// Still usable after a server error.
+		res, err = await c.ExecSimple("INSERT INTO t VALUES (1)")
+		if err != nil || res.RowsAffected != 1 {
+			t.Errorf("ExecSimple after error = %+v %v", res, err)
+		}
+	})
+}
+
+func TestExtendedQuery(t *testing.T) {
+	cfgSrv := mockConfig{auth: "trust", user: "u"}
+	runWithMock(cfgSrv, async func(ex exec.Rt, addr netip.AddrPort) {
+		cfg, _ := ParseDSN(dsnFor(addr, "u", "", "db", "sslmode=disable"))
+		c, err := await Connect(&ex, &cfg)
+		if err != nil {
+			t.Fatalf("Connect: %v", err)
+			return
+		}
+		defer c.Close()
+
+		st, err := await c.Prepare("SELECT $1::int4, $2::text")
+		if err != nil {
+			t.Fatalf("Prepare: %v", err)
+			return
+		}
+		if st.NumInput != 2 {
+			t.Errorf("NumInput = %d, want 2", st.NumInput)
+		}
+		names, err := await c.Query(st, []const driver.Value{driver.Value.Int64V(42), driver.Value.StringV("hi")})
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+			return
+		}
+		if len(names) != 2 || names[0] != "a" || names[1] != "b" {
+			t.Errorf("extended columns = %v", names)
+		}
+		dest := make(Vec[driver.Value], 2)
+		if err := await c.Next(dest[:]); err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		if dest[0] != driver.Value.Int64V(42) || dest[1] != driver.Value.StringV("hi") {
+			t.Errorf("echo row = %v %v", dest[0], dest[1])
+		}
+		if err := await c.Next(dest[:]); err != io.EOF {
+			t.Errorf("Next after last row = %v, want EOF", err)
+		}
+
+		// NULL parameters and NULL row values.
+		names, err = await c.Query(st, []const driver.Value{driver.Value.NullV, driver.Value.NullV})
+		if err != nil {
+			t.Fatalf("Query NULL: %v", err)
+		}
+		if err := await c.Next(dest[:]); err != nil {
+			t.Fatalf("Next NULL: %v", err)
+		}
+		if dest[0] != driver.Value.NullV || dest[1] != driver.Value.NullV {
+			t.Errorf("NULL row = %v %v", dest[0], dest[1])
+		}
+		if err := await c.Next(dest[:]); err != io.EOF {
+			t.Errorf("Next after NULL row = %v", err)
+		}
+
+		// bytea parameter uses OID-aware text encoding (\x...) and decoding.
+		bst, err := await c.Prepare("SELECT $1::bytea")
+		if err != nil {
+			t.Fatalf("Prepare bytea: %v", err)
+		}
+		names, err = await c.Query(bst, []const driver.Value{driver.Value.BytesV("\x01\x02\xff")})
+		if err != nil {
+			t.Fatalf("Query bytea: %v", err)
+		}
+		bdest := make(Vec[driver.Value], 1)
+		if err := await c.Next(bdest[:]); err != nil {
+			t.Fatalf("Next bytea: %v", err)
+		}
+		if bdest[0] != driver.Value.BytesV("\x01\x02\xff") {
+			t.Errorf("bytea param round-trip = %v", bdest[0])
+		}
+		if err := await c.Next(bdest[:]); err != io.EOF {
+			t.Errorf("Next bytea end = %v", err)
+		}
+
+		// Multi-row and all-types result sets.
+		mst, err := await c.Prepare("SELECT multi")
+		if err != nil {
+			t.Fatalf("Prepare multi: %v", err)
+		}
+		_, err = await c.Query(mst, []const driver.Value{})
+		if err != nil {
+			t.Fatalf("Query multi: %v", err)
+		}
+		mdest := make(Vec[driver.Value], 1)
+		sum := int64(0)
+		count := 0
+		for {
+			err = await c.Next(mdest[:])
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next multi: %v", err)
+			}
+			switch iv := mdest[0].(type) {
+			case Int64V:
+				sum += iv
+			default:
+			}
+			count++
+		}
+		if count != 3 || sum != 60 {
+			t.Errorf("multi rows count=%d sum=%d", count, sum)
+		}
+
+		tst, err := await c.Prepare("SELECT types")
+		if err != nil {
+			t.Fatalf("Prepare types: %v", err)
+		}
+		names, err = await c.Query(tst, []const driver.Value{})
+		if err != nil {
+			t.Fatalf("Query types: %v", err)
+			return
+		}
+		if len(names) != 13 {
+			t.Errorf("types names = %v", names)
+		}
+		tdest := make(Vec[driver.Value], 13)
+		if err := await c.Next(tdest[:]); err != nil {
+			t.Fatalf("Next types: %v", err)
+		}
+		if tdest[0] != driver.Value.BoolV(true) || tdest[1] != driver.Value.Int64V(-12) ||
+			tdest[2] != driver.Value.Int64V(123456) || tdest[3] != driver.Value.Int64V(9007199254740993) ||
+			tdest[4] != driver.Value.Float64V(1.5) || tdest[5] != driver.Value.Float64V(-2.25) ||
+			tdest[6] != driver.Value.StringV("hello") || tdest[7] != driver.Value.BytesV("\xde\xad\xbe\xef") {
+			t.Errorf("types row prefix = %v %v %v %v %v %v %v %v",
+				tdest[0], tdest[1], tdest[2], tdest[3], tdest[4], tdest[5], tdest[6], tdest[7])
+		}
+		checkStringValue(t, tdest[8], "550e8400-e29b-41d4-a716-446655440000")
+		wantTs := time.Date(2024, time.Month(1), 2, 3, 4, 5, 123456000, time.UTC)
+		checkTimeValue(t, tdest[9], wantTs)
+		wantDate := time.Date(2024, time.Month(1), 2, 0, 0, 0, 0, time.UTC)
+		checkTimeValue(t, tdest[10], wantDate)
+		if tdest[11] != driver.Value.StringV("{\"a\":1}") || tdest[12] != driver.Value.StringV("123.45") {
+			t.Errorf("types jsonb/numeric = %v %v", tdest[11], tdest[12])
+		}
+		if err := await c.Next(tdest[:]); err != io.EOF {
+			t.Errorf("Next types end = %v", err)
+		}
+
+		// Exec on a prepared statement (row count via CommandComplete).
+		ust, err := await c.Prepare("UPDATE t SET x = $1")
+		if err != nil {
+			t.Fatalf("Prepare update: %v", err)
+		}
+		res, err := await c.Exec(ust, []const driver.Value{driver.Value.Int64V(7)})
+		if err != nil || res.RowsAffected != 3 {
+			t.Errorf("Exec update = %+v %v", res, err)
+		}
+
+		// Execution error (PgError) and parse error leave the connection usable.
+		fst, err := await c.Prepare("FAIL")
+		if err != nil {
+			t.Fatalf("Prepare FAIL unexpectedly failed: %v", err)
+		}
+		_, err = await c.Exec(fst, []const driver.Value{})
+		if pe := errors.As[PgError](err); pe == nil || pe.Code != "23505" {
+			t.Errorf("Exec FAIL error = %v", err)
+		}
+		if _, err := await c.Prepare("PARSE_FAIL"); err == nil {
+			t.Errorf("Prepare PARSE_FAIL succeeded")
+		} else if pe := errors.As[PgError](err); pe == nil || pe.Code != "42601" {
+			t.Errorf("Prepare PARSE_FAIL error = %v", err)
+		}
+
+		// CloseStmt queues a protocol Close; the next command drains it.
+		_ = c.CloseStmt(st)
+		_ = c.CloseStmt(ust)
+		res, err = await c.ExecSimple("INSERT INTO t VALUES (1)")
+		if err != nil || res.RowsAffected != 1 {
+			t.Errorf("ExecSimple after CloseStmt = %+v %v", res, err)
+		}
+
+		// Wrong argument count is rejected client-side before sending.
+		st2, _ := await c.Prepare("SELECT $1::int4, $2::text")
+		_, err = await c.Query(st2, []const driver.Value{driver.Value.Int64V(1)})
+		if err == nil {
+			t.Errorf("Query with missing argument succeeded")
+		}
+	})
+}
+
+func TestTransactionsAndAbort(t *testing.T) {
+	cfgSrv := mockConfig{auth: "trust", user: "u"}
+	runWithMock(cfgSrv, async func(ex exec.Rt, addr netip.AddrPort) {
+		cfg, _ := ParseDSN(dsnFor(addr, "u", "", "db", "sslmode=disable"))
+		c, err := await Connect(&ex, &cfg)
+		if err != nil {
+			t.Fatalf("Connect: %v", err)
+			return
+		}
+		defer c.Close()
+
+		if err := await c.Begin(driver.TxOptions{}); err != nil {
+			t.Fatalf("Begin: %v", err)
+		}
+		if _, err := await c.ExecSimple("INSERT INTO t VALUES (1)"); err != nil {
+			t.Errorf("Exec in tx: %v", err)
+		}
+		if err := await c.Commit(); err != nil {
+			t.Errorf("Commit: %v", err)
+		}
+
+		if err := await c.Begin(driver.TxOptions{Isolation: driver.IsolationLevel(6), ReadOnly: true}); err != nil {
+			t.Fatalf("Begin serializable read-only: %v", err)
+		}
+		if err := await c.Rollback(); err != nil {
+			t.Errorf("Rollback: %v", err)
+		}
+		if err := await c.Begin(driver.TxOptions{Isolation: driver.IsolationLevel(3)}); err == nil {
+			t.Errorf("Begin unsupported isolation succeeded")
+		}
+
+		// AbortTx sends ROLLBACK without waiting; the next command drains it.
+		if err := await c.Begin(driver.TxOptions{}); err != nil {
+			t.Fatalf("Begin abort: %v", err)
+		}
+		if err := c.AbortTx(); err != nil {
+			t.Errorf("AbortTx: %v", err)
+		}
+		res, err := await c.ExecSimple("UPDATE t SET x=1")
+		if err != nil || res.RowsAffected != 3 {
+			t.Errorf("command after AbortTx = %+v %v", res, err)
+		}
+	})
+}
+
+func TestTLSRequiredRejectsNoSSL(t *testing.T) {
+	cfgSrv := mockConfig{auth: "trust", user: "u"}
+	runWithMock(cfgSrv, async func(ex exec.Rt, addr netip.AddrPort) {
+		cfg, err := ParseDSN(dsnFor(addr, "u", "", "db", "sslmode=require"))
+		if err != nil {
+			t.Fatalf("ParseDSN: %v", err)
+			return
+		}
+		c, err := await Connect(&ex, &cfg)
+		if err == nil {
+			c.Close()
+			t.Errorf("Connect with sslmode=require succeeded against a server that answered N")
+		} else if !strings.Contains(err.Error(), "SSL") {
+			t.Errorf("Connect SSL error = %v", err)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Integration with std/database/sql
+// ---------------------------------------------------------------------------
+
+func TestSQLIntegration(t *testing.T) {
+	cfgSrv := mockConfig{auth: "scram", user: "app", password: "secret"}
+	runWithMock(cfgSrv, async func(ex exec.Rt, addr netip.AddrPort) {
+		db, err := Open(ex, dsnFor(addr, "app", "secret", "shop", "sslmode=disable"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+			return
+		}
+		defer db.Close()
+
+		res, err := await db.Exec("INSERT INTO t VALUES ($1, $2)", sql.Arg(int64(7)), sql.Arg("seven"))
+		if err != nil {
+			t.Fatalf("db.Exec: %v", err)
+			return
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			t.Errorf("RowsAffected = %d %v", n, err)
+		}
+
+		rows, err := await db.Query("SELECT simple")
+		if err != nil {
+			t.Fatalf("db.Query: %v", err)
+			return
+		}
+		cols, _ := rows.Columns()
+		if len(cols) != 2 || cols[0] != "id" || cols[1] != "name" {
+			t.Errorf("Rows.Columns = %v", cols)
+		}
+		var got Vec[string]
+		for await rows.Next() {
+			var id int64
+			var name string
+			if err := rows.Scan(&id, &name); err != nil {
+				t.Errorf("Scan: %v", err)
+				continue
+			}
+			got = append(got, strconv.FormatInt(id, 10)+":"+name)
+		}
+		if err := rows.Err(); err != nil {
+			t.Errorf("rows.Err = %v", err)
+		}
+		if len(got) != 2 || got[0] != "1:alice" || got[1] != "2:bob" {
+			t.Errorf("rows = %v", got)
+		}
+
+		// QueryRow with parameters echoes the bound values.
+		row := await db.QueryRow("SELECT $1::int4, $2::text", sql.Arg(int64(9)), sql.Arg("nine"))
+		var a int64
+		var b string
+		if err := row.Scan(&a, &b); err != nil {
+			t.Errorf("QueryRow.Scan: %v", err)
+		} else if a != 9 || b != "nine" {
+			t.Errorf("QueryRow values = %d %q", a, b)
+		}
+
+		// Transaction.
+		tx, err := await db.Begin()
+		if err != nil {
+			t.Fatalf("db.Begin: %v", err)
+			return
+		}
+		if _, err := await tx.Exec("UPDATE t SET x = $1", sql.Arg(int64(1))); err != nil {
+			t.Errorf("tx.Exec: %v", err)
+		}
+		if err := await tx.Commit(); err != nil {
+			t.Errorf("tx.Commit: %v", err)
+		}
+
+		// NULL parameter through database/sql.
+		var gotA driver.Value
+		var gotB driver.Value
+		row2 := await db.QueryRow("SELECT $1::int4, $2::text", sql.Arg(driver.Value.NullV), sql.Arg(driver.Value.NullV))
+		if err := row2.Scan(&gotA, &gotB); err != nil {
+			t.Errorf("QueryRow NULL Scan: %v", err)
+		} else if gotA != driver.Value.NullV || gotB != driver.Value.NullV {
+			t.Errorf("QueryRow NULL values = %v %v", gotA, gotB)
+		}
+	})
+}

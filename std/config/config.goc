@@ -1,0 +1,669 @@
+// Core of the configuration engine: layered loading, deep merging, lookup,
+// mutation, flattening, and typed getters. Modeled after knadh/koanf's
+// koanf.go, maps/, and getters.go (MIT license; see LICENSE), adapted to
+// goc's ownership rules and typed Value tree.
+
+package config
+
+import (
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Parser parses raw bytes into a nested configuration map.
+type Parser interface {
+	Unmarshal(src []const byte) (map[string]Value, error)
+}
+
+// Marshaler optionally marshals a configuration map back to bytes. The
+// built-in parsers implement it; Parser itself only requires Unmarshal.
+type Marshaler interface {
+	Marshal(src map[string]Value) (Vec[byte], error)
+}
+
+// Provider supplies configuration either as parsed maps or raw bytes.
+type Provider interface {
+	// Read returns the parsed configuration as a nested map.
+	Read() (map[string]Value, error)
+	// ReadBytes returns raw configuration bytes for a Parser.
+	ReadBytes() (Vec[byte], error)
+}
+
+// Conf is the configuration for a Config instance.
+type Conf struct {
+	// Delim is the key path delimiter, for example "." in parent.child.key.
+	Delim string
+	// StrictMerge makes merging reject a value whose type differs from the
+	// existing value at the same key.
+	StrictMerge bool
+}
+
+// Config is the layered configuration apparatus.
+type Config struct {
+	delim string
+	conf  Conf
+	root  Value
+}
+
+func newMapValue() Value {
+	return Value.Map(map[string]Value{})
+}
+
+// New returns a new Config instance using delim as the key path delimiter.
+// An empty delimiter defaults to ".".
+func New(delim string) Config {
+	return NewWithConf(Conf{Delim: delim})
+}
+
+// NewWithConf returns a new Config instance based on conf.
+func NewWithConf(conf Conf) Config {
+	if conf.Delim == "" {
+		conf.Delim = "."
+	}
+	return Config{
+		delim: conf.Delim,
+		conf:  conf,
+		root:  newMapValue(),
+	}
+}
+
+// Delim returns the key path delimiter used by ko.
+func (ko *const Config) Delim() string {
+	return ko.delim
+}
+
+// ensureRoot returns a writable borrow of ko's root map, creating an empty
+// map if the zero Config was not constructed with New.
+func ensureRoot(ko *Config) *map[string]Value {
+	if mutableMap(&ko.root) == nil {
+		ko.root = newMapValue()
+	}
+	return mutableMap(&ko.root) ?? panic("config: root is not a map")
+}
+
+func splitPath(delim string, path string) Vec[string] {
+	if delim == "" {
+		return Vec[string]{path}
+	}
+	return strings.Split(path, delim)
+}
+
+// Load takes a Provider and an optional Parser. With a nil parser the
+// provider's Read method supplies a parsed map; otherwise ReadBytes is
+// parsed by parser. Loaded values deep-merge over the existing config.
+func (ko *Config) Load(p Provider, parser ?*const Parser) error {
+	if parser == nil {
+		mp, err := p.Read()
+		if err != nil {
+			return err
+		}
+		return ko.mergeMap(mp)
+	}
+	b, err := p.ReadBytes()
+	if err != nil {
+		return err
+	}
+	mp, err := parser.Unmarshal(b[:])
+	if err != nil {
+		return err
+	}
+	return ko.mergeMap(mp)
+}
+
+// LoadBytes parses src with parser and deep-merges the result.
+func (ko *Config) LoadBytes(src []const byte, parser *const Parser) error {
+	mp, err := parser.Unmarshal(src)
+	if err != nil {
+		return err
+	}
+	return ko.mergeMap(mp)
+}
+
+// LoadJSON parses src as JSON and merges it.
+func (ko *Config) LoadJSON(src []const byte) error {
+	p := JSONParser()
+	return ko.LoadBytes(src, p)
+}
+
+// LoadYAML parses src as YAML and merges it.
+func (ko *Config) LoadYAML(src []const byte) error {
+	p := YAMLParser()
+	return ko.LoadBytes(src, p)
+}
+
+// LoadTOML parses src as TOML and merges it.
+func (ko *Config) LoadTOML(src []const byte) error {
+	p := TOMLParser()
+	return ko.LoadBytes(src, p)
+}
+
+// LoadDotEnv parses src as a dotenv file and merges it.
+func (ko *Config) LoadDotEnv(src []const byte) error {
+	p := DotEnvParser()
+	return ko.LoadBytes(src, p)
+}
+
+// LoadINI parses src as INI and merges it.
+func (ko *Config) LoadINI(src []const byte) error {
+	p := INIParser()
+	return ko.LoadBytes(src, p)
+}
+
+// LoadFile reads path and parses it with the parser chosen from the file
+// extension (.json, .yaml/.yml, .toml, .env, .ini).
+func (ko *Config) LoadFile(path string) error {
+	p, err := parserForPath(path)
+	if err != nil {
+		return err
+	}
+	fp := FileProvider(path)
+	return ko.Load(fp, &p)
+}
+
+func (ko *Config) mergeMap(mp map[string]Value) error {
+	if len(mp) == 0 {
+		return nil
+	}
+	strict := ko.conf.StrictMerge
+	dst := ensureRoot(ko)
+	return mergeMaps(dst, &mp, strict, "")
+}
+
+func joinKey(prefix, key string, delim string) string {
+	if prefix == "" {
+		return key
+	}
+	return prefix + delim + key
+}
+
+// mergeMaps deep-merges src into dst, with src winning on conflicts.
+func mergeMaps(dst *map[string]Value, src *const map[string]Value, strict bool, prefix string) error {
+	for k := range *src {
+		sp := &(*src)[k]
+		if sp == nil {
+			continue
+		}
+		if dp := &(*dst)[k]; dp != nil {
+			childPath := joinKey(prefix, k, ".")
+			if strict {
+				if (*sp).Type() != (*dp).Type() {
+					return errors.New("config: type mismatch at key " + childPath +
+						": " + (*dp).Type() + " != " + (*sp).Type())
+				}
+			}
+			sm := sp.AsMap()
+			dm := mutableMap(dp)
+			if sm != nil && dm != nil {
+				if err := mergeMaps(dm, sm, strict, childPath); err != nil {
+					return err
+				}
+				continue
+			}
+			*dp = sp.Clone()
+		} else {
+			(*dst)[k] = sp.Clone()
+		}
+	}
+	return nil
+}
+
+// Merge merges another Config instance over this one.
+func (ko *Config) Merge(other *const Config) error {
+	om := other.root.AsMap()
+	if om == nil {
+		return nil
+	}
+	strict := ko.conf.StrictMerge
+	dst := ensureRoot(ko)
+	return mergeMaps(dst, om, strict, "")
+}
+
+// MergeAt merges another Config instance as a subtree at path.
+func (ko *Config) MergeAt(other *const Config, path string) error {
+	if path == "" {
+		return ko.Merge(other)
+	}
+	om := other.root.AsMap()
+	if om == nil {
+		return nil
+	}
+	delim := ko.delim
+	strict := ko.conf.StrictMerge
+	parts := splitPath(delim, path)
+	dst := ensureRoot(ko)
+	return mergeMapsAt(dst, parts, 0, om, strict, path)
+}
+
+func mergeMapsAt(dst *map[string]Value, parts []const string, idx int, src *const map[string]Value, strict bool, prefix string) error {
+	key := parts[idx]
+	if idx == len(parts)-1 {
+		if p := &(*dst)[key]; p != nil {
+			if cm := mutableMap(p); cm != nil {
+				return mergeMaps(cm, src, strict, prefix)
+			}
+		}
+		(*dst)[key] = newMapValue()
+		p := &(*dst)[key] ?? panic("config: missing subtree")
+		cm := mutableMap(p) ?? panic("config: subtree is not a map")
+		return mergeMaps(cm, src, strict, prefix)
+	}
+	if p := &(*dst)[key]; p != nil {
+		if cm := mutableMap(p); cm != nil {
+			return mergeMapsAt(cm, parts, idx+1, src, strict, prefix)
+		}
+	}
+	(*dst)[key] = newMapValue()
+	p := &(*dst)[key] ?? panic("config: missing subtree")
+	cm := mutableMap(p) ?? panic("config: subtree is not a map")
+	return mergeMapsAt(cm, parts, idx+1, src, strict, prefix)
+}
+
+func setMapValue(m *map[string]Value, parts []const string, idx int, move v Value) {
+	key := parts[idx]
+	if idx == len(parts)-1 {
+		(*m)[key] = move v
+		return
+	}
+	if p := &(*m)[key]; p != nil {
+		if cm := mutableMap(p); cm != nil {
+			setMapValue(cm, parts, idx+1, move v)
+			return
+		}
+	}
+	(*m)[key] = newMapValue()
+	p := &(*m)[key] ?? panic("config: missing subtree")
+	cm := mutableMap(p) ?? panic("config: subtree is not a map")
+	setMapValue(cm, parts, idx+1, move v)
+}
+
+// Set sets the value at a key path, creating intermediate maps as needed.
+func (ko *Config) Set(path string, move v Value) error {
+	if path == "" {
+		ko.root = move v
+		return nil
+	}
+	delim := ko.delim
+	parts := splitPath(delim, path)
+	dst := ensureRoot(ko)
+	setMapValue(dst, parts, 0, move v)
+	return nil
+}
+
+// Delete removes the value at path, pruning maps left empty. An empty path
+// clears the entire configuration.
+func (ko *Config) Delete(path string) {
+	if path == "" {
+		ko.root = newMapValue()
+		return
+	}
+	if ko.root.AsMap() == nil {
+		return
+	}
+	delim := ko.delim
+	parts := splitPath(delim, path)
+	dst := ensureRoot(ko)
+	deletePath(dst, parts, 0)
+}
+
+func deletePath(m *map[string]Value, parts []const string, idx int) {
+	key := parts[idx]
+	if idx == len(parts)-1 {
+		delete(*m, key)
+		return
+	}
+	if p := &(*m)[key]; p != nil {
+		if cm := mutableMap(p); cm != nil {
+			deletePath(cm, parts, idx+1)
+			if len(*cm) == 0 {
+				delete(*m, key)
+			}
+		}
+	}
+}
+
+// lookupValue finds path under v, returning a read-only borrow.
+func lookupValue(v *const Value, parts []const string, idx int) ?*const Value from v {
+	if idx >= len(parts) {
+		return v
+	}
+	m := v.AsMap()
+	if m == nil {
+		return nil
+	}
+	if p := &(*m)[parts[idx]]; p != nil {
+		return lookupValue(p, parts, idx+1)
+	}
+	return nil
+}
+
+// Get returns a read-only borrow of the value at path, or nil if absent.
+// An empty path returns the whole configuration as a map value.
+func (ko *const Config) Get(path string) ?*const Value {
+	if path == "" {
+		return &ko.root
+	}
+	parts := splitPath(ko.delim, path)
+	return lookupValue(&ko.root, parts, 0)
+}
+
+// Exists reports whether path exists.
+func (ko *const Config) Exists(path string) bool {
+	return ko.Get(path) != nil
+}
+
+// Raw returns a deep copy of the full nested config map.
+func (ko *const Config) Raw() map[string]Value {
+	if m := ko.root.AsMap(); m != nil {
+		return cloneValueMap(m)
+	}
+	return map[string]Value{}
+}
+
+func flattenInto(m *const map[string]Value, prefix string, delim string, out *map[string]Value) {
+	for k := range *m {
+		p := &(*m)[k]
+		if p == nil {
+			continue
+		}
+		key := joinKey(prefix, k, delim)
+		if cm := p.AsMap(); cm != nil && len(*cm) > 0 {
+			flattenInto(cm, key, delim, out)
+		} else {
+			(*out)[key] = p.Clone()
+		}
+	}
+}
+
+func (ko *const Config) flatten() map[string]Value {
+	out := map[string]Value{}
+	if m := ko.root.AsMap(); m != nil {
+		flattenInto(m, "", ko.delim, &out)
+	}
+	return move out
+}
+
+// Keys returns all flattened key paths sorted alphabetically.
+func (ko *const Config) Keys() Vec[string] {
+	flat := ko.flatten()
+	out := Vec[string]{}
+	for k := range flat {
+		out = append(out, k)
+	}
+	slices.Sort(out[:])
+	return move out
+}
+
+// All returns a map of all flattened key paths to their values.
+func (ko *const Config) All() map[string]Value {
+	return ko.flatten()
+}
+
+// Copy returns a deep copy of the Config instance.
+func (ko *const Config) Copy() Config {
+	out := NewWithConf(ko.conf)
+	out.root = ko.root.Clone()
+	return move out
+}
+
+// Cut returns a new Config containing the subtree at path. If path is not a
+// map (or is absent), the result is empty; an empty path copies everything.
+func (ko *const Config) Cut(path string) Config {
+	out := NewWithConf(ko.conf)
+	if path == "" {
+		out.root = ko.root.Clone()
+		return move out
+	}
+	if v := ko.Get(path); v != nil {
+		if cm := v.AsMap(); cm != nil {
+			out.root = Value.Map(cloneValueMap(cm))
+		}
+	}
+	return move out
+}
+
+// MapKeys returns the sorted keys of the map at path. An empty path uses
+// the whole configuration; non-map paths return an empty Vec.
+func (ko *const Config) MapKeys(path string) Vec[string] {
+	out := Vec[string]{}
+	var mp ?*const map[string]Value = nil
+	if path == "" {
+		mp = ko.root.AsMap()
+	} else if v := ko.Get(path); v != nil {
+		mp = v.AsMap()
+	}
+	if mp != nil {
+		for k := range *mp {
+			out = append(out, k)
+		}
+		slices.Sort(out[:])
+	}
+	return move out
+}
+
+// Marshal marshals the full raw config with p.
+func (ko *const Config) Marshal(p Marshaler) (Vec[byte], error) {
+	return p.Marshal(ko.Raw())
+}
+
+// --- typed getters ---
+
+// String returns the string value at path, or "" if absent. Non-string
+// scalars are formatted like koanf does.
+func (ko *const Config) String(path string) string {
+	if v := ko.Get(path); v != nil {
+		return valueToString(v)
+	}
+	return ""
+}
+
+// Int64 returns the int64 value at path, or 0 if absent or invalid.
+func (ko *const Config) Int64(path string) int64 {
+	if v := ko.Get(path); v != nil {
+		if n, ok := toInt64Value(v); ok {
+			return n
+		}
+	}
+	return 0
+}
+
+// Int returns the int value at path, or 0 if absent or invalid.
+func (ko *const Config) Int(path string) int {
+	n := ko.Int64(path)
+	if int64(int(n)) != n {
+		return 0
+	}
+	return int(n)
+}
+
+// Float64 returns the float64 value at path, or 0 if absent or invalid.
+func (ko *const Config) Float64(path string) float64 {
+	if v := ko.Get(path); v != nil {
+		if f, ok := toFloat64Value(v); ok {
+			return f
+		}
+	}
+	return 0
+}
+
+// Bool returns the bool value at path, or false if absent or invalid.
+func (ko *const Config) Bool(path string) bool {
+	if v := ko.Get(path); v != nil {
+		if b, ok := toBoolValue(v); ok {
+			return b
+		}
+	}
+	return false
+}
+
+// expandDurationDays rewrites "Nd" day suffixes into hours so
+// time.ParseDuration accepts them, matching koanf's Duration helper.
+func expandDurationDays(s string) string {
+	if strings.IndexByte(s, 'd') < 0 {
+		return s
+	}
+	var b strings.Builder
+	i := 0
+	for i < len(s) {
+		if s[i] == '.' || (s[i] >= '0' && s[i] <= '9') {
+			j := i
+			for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == '.') {
+				j++
+			}
+			if j < len(s) && s[j] == 'd' && j > i {
+				if f, err := strconv.ParseFloat(s[i:j], 64); err == nil {
+					b.WriteString(strconv.FormatFloat(f*24, 'f', -1, 64))
+					b.WriteByte('h')
+					i = j + 1
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func parseDurationString(s string) time.Duration {
+	if d, err := time.ParseDuration(expandDurationDays(s)); err == nil {
+		return d
+	}
+	return 0
+}
+
+// Duration returns the time.Duration value at path. Numeric values (and
+// numeric strings) are taken as nanoseconds; other strings are parsed by
+// time.ParseDuration, with a "d" suffix meaning 24 hours.
+func (ko *const Config) Duration(path string) time.Duration {
+	if v := ko.Get(path); v != nil {
+		switch x := v.(type) {
+		case Int64:
+			return time.Duration(*x)
+		case Float64:
+			return time.Duration(int64(*x))
+		case String:
+			if n, ok := toInt64Value(v); ok && n != 0 {
+				return time.Duration(n)
+			}
+			return parseDurationString(*x)
+		default:
+			return 0
+		}
+	}
+	return 0
+}
+
+// Strings returns the string array at path, converting elements to strings
+// as koanf does. A missing or non-array path returns an empty Vec.
+func (ko *const Config) Strings(path string) Vec[string] {
+	out := Vec[string]{}
+	if v := ko.Get(path); v != nil {
+		if arr := v.AsArray(); arr != nil {
+			for i := 0; i < len(arr); i++ {
+				out = append(out, valueToString(&arr[i]))
+			}
+		}
+	}
+	return move out
+}
+
+// Int64s returns the int64 array at path, or an empty Vec.
+func (ko *const Config) Int64s(path string) Vec[int64] {
+	out := Vec[int64]{}
+	if v := ko.Get(path); v != nil {
+		if arr := v.AsArray(); arr != nil {
+			for i := 0; i < len(arr); i++ {
+				n, ok := toInt64Value(&arr[i])
+				if !ok {
+					return Vec[int64]{}
+				}
+				out = append(out, n)
+			}
+		}
+	}
+	return move out
+}
+
+// Ints returns the int array at path, or an empty Vec.
+func (ko *const Config) Ints(path string) Vec[int] {
+	vals := ko.Int64s(path)
+	out := Vec[int]{}
+	for i := 0; i < len(vals); i++ {
+		if int64(int(vals[i])) != vals[i] {
+			return Vec[int]{}
+		}
+		out = append(out, int(vals[i]))
+	}
+	return move out
+}
+
+// Float64s returns the float64 array at path, or an empty Vec.
+func (ko *const Config) Float64s(path string) Vec[float64] {
+	out := Vec[float64]{}
+	if v := ko.Get(path); v != nil {
+		if arr := v.AsArray(); arr != nil {
+			for i := 0; i < len(arr); i++ {
+				f, ok := toFloat64Value(&arr[i])
+				if !ok {
+					return Vec[float64]{}
+				}
+				out = append(out, f)
+			}
+		}
+	}
+	return move out
+}
+
+// Bools returns the bool array at path, or an empty Vec.
+func (ko *const Config) Bools(path string) Vec[bool] {
+	out := Vec[bool]{}
+	if v := ko.Get(path); v != nil {
+		if arr := v.AsArray(); arr != nil {
+			for i := 0; i < len(arr); i++ {
+				b, ok := toBoolValue(&arr[i])
+				if !ok {
+					return Vec[bool]{}
+				}
+				out = append(out, b)
+			}
+		}
+	}
+	return move out
+}
+
+// StringMap returns the map at path when all values are strings, or an
+// empty map otherwise.
+func (ko *const Config) StringMap(path string) map[string]string {
+	out := map[string]string{}
+	v := ko.Get(path)
+	if v == nil {
+		return out
+	}
+	m := v.AsMap()
+	if m == nil {
+		return out
+	}
+	for k := range *m {
+		p := &(*m)[k]
+		if p == nil {
+			continue
+		}
+		s := p.AsString()
+		if s == nil {
+			return map[string]string{}
+		}
+		out[k] = s
+	}
+	return move out
+}
+
+// Bytes returns the string value at path as bytes.
+func (ko *const Config) Bytes(path string) Vec[byte] {
+	s := ko.String(path)
+	out := Vec[byte]{}
+	out = append(out, []const byte(s)...)
+	return move out
+}

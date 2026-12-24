@@ -37,16 +37,17 @@ done
 # 2.3, 2.5), and so whose tests are about what it lacks:
 #   threads and processes: thread queue exec os/exec os/signal eventloop
 #   timers (time.Timer, AfterFunc and context's deadlines run on a timer
-#     thread): context
-#   Unix permissions, devices, users and processes: os os/user
+#     thread): context time/cron
+#   Unix permissions, devices, users and processes: os os/user os/fsnotify
 #   profiling: prof runtime/pprof
 #   sockets (none on WASI 0.1; WASI 0.2 runs them): net and the packages
 #     whose tests serve or dial
 SKIP="std/thread std/queue std/exec std/os/exec std/os/signal std/eventloop
-std/context std/os std/os/user std/prof std/runtime std/runtime/pprof"
+std/context std/time/cron std/os std/os/fsnotify std/os/user std/prof std/runtime std/runtime/pprof"
 NETSKIP="std/net std/net/http std/net/http/httptest std/net/http/httptrace
 std/net/http/cookiejar std/net/rpc std/net/rpc/jsonrpc std/net/smtp std/net/mail
-std/net/textproto std/database/mysql std/database/redis std/log/syslog std/expvar"
+std/net/textproto std/net/http/client std/net/http/router std/net/http/websocket std/net/jsonrpc2 std/database/mysql
+std/database/postgres std/database/redis std/log/syslog std/expvar"
 [ "$target" = wasm32-wasip1 ] && SKIP="$SKIP $NETSKIP"
 
 if [ -z "$pkgs" ]; then

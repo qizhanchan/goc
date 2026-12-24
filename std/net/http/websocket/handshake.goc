@@ -1,0 +1,201 @@
+package websocket
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha1"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"path"
+	"strings"
+)
+
+const keyGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+func headerTokens(h http.Header, key string) Vec[string] {
+	var tokens Vec[string]
+	vals := h.Values(key)
+	for i := 0; i < len(vals); i++ {
+		v := strings.TrimSpace(vals[i])
+		parts := strings.Split(v, ",")
+		for j := 0; j < len(parts); j++ {
+			tokens = append(tokens, strings.TrimSpace(parts[j]))
+		}
+	}
+	return tokens
+}
+
+func headerContainsTokenIgnoreCase(h http.Header, key, token string) bool {
+	tokens := headerTokens(h, key)
+	for i := 0; i < len(tokens); i++ {
+		if strings.EqualFold(tokens[i], token) {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyClientRequest(r *const http.Request) (int, error) {
+	if !r.ProtoAtLeast(1, 1) {
+		return http.StatusUpgradeRequired, fmt.Errorf("WebSocket protocol violation: handshake request must be at least HTTP/1.1: %q", r.Proto)
+	}
+	if !headerContainsTokenIgnoreCase(r.Header, "Connection", "Upgrade") {
+		return http.StatusUpgradeRequired, fmt.Errorf("WebSocket protocol violation: Connection header %q does not contain Upgrade", r.Header.Get("Connection"))
+	}
+	if !headerContainsTokenIgnoreCase(r.Header, "Upgrade", "websocket") {
+		return http.StatusUpgradeRequired, fmt.Errorf("WebSocket protocol violation: Upgrade header %q does not contain websocket", r.Header.Get("Upgrade"))
+	}
+	if r.Method != "GET" {
+		return http.StatusMethodNotAllowed, fmt.Errorf("WebSocket protocol violation: handshake request method is not GET but %q", r.Method)
+	}
+	if r.Header.Get("Sec-WebSocket-Version") != "13" {
+		return http.StatusBadRequest, fmt.Errorf("unsupported WebSocket protocol version (only 13 is supported): %q", r.Header.Get("Sec-WebSocket-Version"))
+	}
+	keys := r.Header.Values("Sec-WebSocket-Key")
+	if len(keys) == 0 {
+		return http.StatusBadRequest, errors.New("WebSocket protocol violation: missing Sec-WebSocket-Key")
+	}
+	if len(keys) > 1 {
+		return http.StatusBadRequest, errors.New("WebSocket protocol violation: multiple Sec-WebSocket-Key headers")
+	}
+	key := strings.TrimSpace(keys[0])
+	decoded, err := base64.StdEncoding.DecodeString(key)
+	if err != nil || len(decoded) != 16 {
+		return http.StatusBadRequest, fmt.Errorf("WebSocket protocol violation: invalid Sec-WebSocket-Key %q, must be a 16 byte base64 encoded string", key)
+	}
+	return 0, nil
+}
+
+func authenticateOrigin(r *const http.Request, patterns []const string) error {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return nil
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return fmt.Errorf("failed to parse Origin header %q: %w", origin, err)
+	}
+	if u.Host != "" && strings.EqualFold(r.Host, u.Host) {
+		return nil
+	}
+	for i := 0; i < len(patterns); i++ {
+		hostPattern := patterns[i]
+		target := u.Host
+		if strings.Contains(hostPattern, "://") {
+			target = u.Scheme + "://" + u.Host
+		}
+		matched, merr := path.Match(strings.ToLower(hostPattern), strings.ToLower(target))
+		if merr != nil {
+			return fmt.Errorf("failed to parse path pattern %q: %w", hostPattern, merr)
+		}
+		if matched {
+			return nil
+		}
+	}
+	if u.Host == "" {
+		return fmt.Errorf("request Origin %q is not a valid URL with a host", origin)
+	}
+	return fmt.Errorf("request Origin %q is not authorized for Host %q", u.Host, r.Host)
+}
+
+func selectSubprotocol(r *const http.Request, subprotocols []const string) string {
+	clientProtos := headerTokens(r.Header, "Sec-WebSocket-Protocol")
+	for i := 0; i < len(subprotocols); i++ {
+		sp := subprotocols[i]
+		for j := 0; j < len(clientProtos); j++ {
+			if strings.EqualFold(sp, clientProtos[j]) {
+				return clientProtos[j]
+			}
+		}
+	}
+	return ""
+}
+
+func secWebSocketAccept(secWebSocketKey string) string {
+	var data Vec[byte]
+	data = append(data, secWebSocketKey...)
+	data = append(data, keyGUID...)
+	sum := sha1.Sum(data[:])
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+func secWebSocketKey() (string, error) {
+	buf := make(Vec[byte], 16)
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("failed to generate Sec-WebSocket-Key: %w", err)
+	}
+	return base64.StdEncoding.EncodeToString(buf[:]), nil
+}
+
+func verifyServerResponse(expectKey string, subprotocols []const string, resp *const http.Response) (string, error) {
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		return "", fmt.Errorf("expected handshake response status code %v but got %v", http.StatusSwitchingProtocols, resp.StatusCode)
+	}
+	if !headerContainsTokenIgnoreCase(resp.Header, "Connection", "Upgrade") {
+		return "", fmt.Errorf("WebSocket protocol violation: Connection header %q does not contain Upgrade", resp.Header.Get("Connection"))
+	}
+	if !headerContainsTokenIgnoreCase(resp.Header, "Upgrade", "WebSocket") {
+		return "", fmt.Errorf("WebSocket protocol violation: Upgrade header %q does not contain websocket", resp.Header.Get("Upgrade"))
+	}
+	if resp.Header.Get("Sec-WebSocket-Accept") != secWebSocketAccept(expectKey) {
+		return "", fmt.Errorf("WebSocket protocol violation: invalid Sec-WebSocket-Accept %q, key %q",
+			resp.Header.Get("Sec-WebSocket-Accept"), expectKey)
+	}
+	if ext := resp.Header.Get("Sec-WebSocket-Extensions"); ext != "" {
+		return "", fmt.Errorf("WebSocket protocol violation: server selected unsupported extension %q", ext)
+	}
+	proto := resp.Header.Get("Sec-WebSocket-Protocol")
+	if proto != "" {
+		ok := false
+		for i := 0; i < len(subprotocols); i++ {
+			if strings.EqualFold(subprotocols[i], proto) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return "", fmt.Errorf("WebSocket protocol violation: unexpected Sec-WebSocket-Protocol from server: %q", proto)
+		}
+		return proto, nil
+	}
+	return "", nil
+}
+
+func writeTransport(ctx context.Context, tr *const transportHandle, p []const byte) error {
+	for len(p) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, err := tr.Write(p)
+		if n > 0 {
+			p = p[n:]
+		}
+		if err != nil {
+			if len(p) == 0 {
+				return nil
+			}
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
+func writeHTTPError(tr *const transportHandle, code int, msg string) {
+	text := http.StatusText(code)
+	body := msg + "\n"
+	var b Vec[byte]
+	b = append(b, "HTTP/1.1 "...)
+	b = append(b, fmt.Sprintf("%d %s\r\n", code, text)...)
+	b = append(b, "Content-Type: text/plain; charset=utf-8\r\n"...)
+	b = append(b, "Connection: close\r\n"...)
+	b = append(b, fmt.Sprintf("Content-Length: %d\r\n\r\n", len(body))...)
+	b = append(b, body...)
+	_ = writeTransport(context.Background(), tr, b[:])
+}

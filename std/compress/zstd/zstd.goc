@@ -1,0 +1,426 @@
+// Package zstd implements the Zstandard compression format (RFC 8878) in
+// pure goc, with no C bindings, no external dependencies and no mutable
+// package-level state.
+//
+// Frames use the standard Zstandard magic 0xFD2FB528, so what this package
+// writes is readable by libzstd and klauspost/compress/zstd, and vice versa.
+// The decoder supports raw, RLE and compressed blocks (raw/RLE/Huffman
+// literals, FSE sequence tables with predefined, RLE, FSE and repeat modes,
+// repeat offset history, multi-frame and skippable frames, and XXH64 content
+// checksums). The encoder emits raw, RLE and compressed blocks with LZ77
+// matching, predefined FSE sequence tables and optional Huffman literals.
+//
+// The implementation is modeled after github.com/klauspost/compress/zstd,
+// github.com/klauspost/compress/fse and github.com/klauspost/compress/huff0
+// (BSD license, see LICENSE), themselves based on Yann Collet's reference
+// implementation.
+package zstd
+
+import (
+	"errors"
+	"math/bits"
+)
+
+var (
+	// ErrCorrupt reports malformed or truncated compressed data.
+	ErrCorrupt = errors.New("zstd: corrupt input")
+
+	// ErrMagicMismatch reports a frame that does not start with the Zstandard
+	// magic number (nor a skippable-frame magic).
+	ErrMagicMismatch = errors.New("zstd: invalid magic number")
+
+	// ErrReservedBlockType reports a block with the reserved block type 3.
+	ErrReservedBlockType = errors.New("zstd: reserved block type")
+
+	// ErrChecksumMismatch reports a frame content checksum that does not
+	// match the decompressed content.
+	ErrChecksumMismatch = errors.New("zstd: content checksum mismatch")
+
+	// ErrDictionaryMissing reports a frame that names a dictionary ID while
+	// no dictionary support is configured (this package has no dictionaries).
+	ErrDictionaryMissing = errors.New("zstd: dictionary required but not available")
+
+	// ErrWindowSizeExceeded reports a frame window (or block) larger than the
+	// configured decoder maximum window.
+	ErrWindowSizeExceeded = errors.New("zstd: window size exceeds configured limit")
+
+	// ErrDecoderSizeExceeded is returned when decoding would produce more
+	// than the Decoder's WithDecoderMaxMemory limit.
+	ErrDecoderSizeExceeded = errors.New("zstd: decompressed size exceeds configured limit")
+
+	// ErrUnexpectedEOF is returned when input ends inside a frame.
+	ErrUnexpectedEOF = errors.New("zstd: unexpected EOF (truncated frame)")
+
+	// ErrWriterClosed is returned by Writer methods after Close (until Reset).
+	ErrWriterClosed = errors.New("zstd: writer closed")
+
+	// ErrNoDestination is returned by a Writer (Reader) made with a nil
+	// io.Writer (io.Reader) when it is used as a stream.
+	ErrNoDestination = errors.New("zstd: no io.Writer / io.Reader to stream to or from")
+
+	// ErrInvalidCompressionLevel reports an unknown EncoderLevel.
+	ErrInvalidCompressionLevel = errors.New("zstd: invalid compression level")
+)
+
+// Error is a structured zstd error, kept for source compatibility with the
+// libzstd-backed goc-leap package.
+type Error struct {
+	Code int
+	Name string
+}
+
+func (e *const Error) Error() string { return "zstd: " + e.Name }
+
+const (
+	frameMagic        uint32 = 0xFD2FB528
+	skippableMagicLo  uint32 = 0x184D2A50
+	skippableMagicHi  uint32 = 0x184D2A5F
+	maxCompressedBlockSize   = 128 << 10
+	maxBlockSize             = 128 << 10
+	maxMatchLen              = 131074
+	minMatchLen              = 3
+	maxWindowSizeDefault     = 128 << 20
+	maxMemoryDefault         = 64 << 30
+)
+
+// Version reports the implementation name.
+func Version() string { return "pure-goc-rfc8878" }
+
+// CompressBound is the largest compressed size of n input bytes in one frame
+// (with the standard Zstandard framing overhead and worst-case raw blocks).
+func CompressBound(n int) int {
+	if n < 0 {
+		return 0
+	}
+	blocks := (n + maxBlockSize - 1) / maxBlockSize
+	if blocks == 0 {
+		blocks = 1
+	}
+	// magic + frame header + block headers + optional checksum, with a margin.
+	return n + blocks*3 + 32
+}
+
+// Compress appends src, compressed as one frame at the given level (1..22,
+// 0 means default), to dst. Frames from Compress carry their content size and
+// no checksum (the one-shot libzstd default).
+func Compress(move dst Vec[byte], src []const byte, level int) Vec[byte] {
+	l := EncoderLevelFromZstd(level)
+	if level <= 0 {
+		l = SpeedDefault
+	}
+	e, err := NewEncoder(WithEncoderLevel(l), WithEncoderCRC(false))
+	if err != nil {
+		panic(err.Error())
+	}
+	return e.EncodeAll(src, move dst)
+}
+
+// Decompress appends the decompression of src (one or more frames, skippable
+// frames are skipped) to dst. On error dst keeps its original contents.
+func Decompress(move dst Vec[byte], src []const byte) (Vec[byte], error) {
+	d, err := NewDecoder()
+	if err != nil {
+		return move dst, err
+	}
+	return d.DecodeAll(src, move dst)
+}
+
+// growTo grows *v so len(*v) >= n, filling new bytes with zero.
+func growTo(v *Vec[byte], n int) {
+	cur := len(*v)
+	if cur >= n {
+		return
+	}
+	need := n - cur
+	if cap(*v)-cur < need {
+		// Double, so that growing block by block stays linear.
+		nv := make(Vec[byte], n, max(n, 2*cur))
+		copy(nv[:cur], (*v)[:])
+		*v = move nv
+		return
+	}
+	var zeros [1024]byte
+	for need > 0 {
+		k := need
+		if k > len(zeros) {
+			k = len(zeros)
+		}
+		*v = append(*v, zeros[:k]...)
+		need -= k
+	}
+}
+
+// extend grows v by n zero bytes, reserving room in one allocation when
+// possible.
+func extend(move v Vec[byte], n int) Vec[byte] {
+	if n <= 0 {
+		return move v
+	}
+	old := len(v)
+	if cap(v)-old < n {
+		nv := make(Vec[byte], old+n)
+		copy(nv[:old], v[:])
+		return move nv
+	}
+	var zeros [1024]byte
+	for n > 0 {
+		k := n
+		if k > len(zeros) {
+			k = len(zeros)
+		}
+		v = append(v, zeros[:k]...)
+		n -= k
+	}
+	return move v
+}
+
+// Low-level little-endian helpers.
+
+func loadLe16(b []const byte, i int) uint16 {
+	return uint16(b[i]) | uint16(b[i+1])<<8
+}
+
+func loadLe32(b []const byte, i int) uint32 {
+	return uint32(b[i]) | uint32(b[i+1])<<8 | uint32(b[i+2])<<16 | uint32(b[i+3])<<24
+}
+
+func loadLe64(b []const byte, i int) uint64 {
+	return uint64(b[i]) | uint64(b[i+1])<<8 | uint64(b[i+2])<<16 | uint64(b[i+3])<<24 |
+		uint64(b[i+4])<<32 | uint64(b[i+5])<<40 | uint64(b[i+6])<<48 | uint64(b[i+7])<<56
+}
+
+func appendLe16(move b Vec[byte], v uint16) Vec[byte] {
+	b = append(b, byte(v), byte(v>>8))
+	return move b
+}
+
+func appendLe32(move b Vec[byte], v uint32) Vec[byte] {
+	b = append(b, byte(v), byte(v>>8), byte(v>>16), byte(v>>24))
+	return move b
+}
+
+// XXH64 (seed 0) for the frame content checksum. The bulk loop follows
+// goc-leap/open-pkg/xxhash (ported from cespare/xxhash, MIT license).
+
+const (
+	xxhPrime1 uint64 = 11400714785074694791
+	xxhPrime2 uint64 = 14029467366897019727
+	xxhPrime3 uint64 = 1609587929392839161
+	xxhPrime4 uint64 = 9650029242287828579
+	xxhPrime5 uint64 = 2870177450012600261
+
+	xxhV1Init uint64 = 6983438078262162902 // prime1 + prime2 (mod 2^64)
+	xxhV4Init uint64 = 7046029288634856825 // -prime1 (mod 2^64)
+)
+
+func xxhRound(acc, input uint64) uint64 {
+	acc += input * xxhPrime2
+	acc = bits.RotateLeft64(acc, 31)
+	acc *= xxhPrime1
+	return acc
+}
+
+func xxhMergeRound(acc, val uint64) uint64 {
+	val = xxhRound(0, val)
+	acc ^= val
+	acc = acc*xxhPrime1 + xxhPrime4
+	return acc
+}
+
+func xxhU64(b []const byte, i int) uint64 {
+	s := b[i : i+8]
+	return uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+		uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+}
+
+func xxhFinalize(h uint64, b []const byte) uint64 {
+	t := b
+	for len(t) >= 8 {
+		k := uint64(t[0]) | uint64(t[1])<<8 | uint64(t[2])<<16 | uint64(t[3])<<24 |
+			uint64(t[4])<<32 | uint64(t[5])<<40 | uint64(t[6])<<48 | uint64(t[7])<<56
+		h ^= bits.RotateLeft64(k*xxhPrime2, 31) * xxhPrime1
+		h = bits.RotateLeft64(h, 27)*xxhPrime1 + xxhPrime4
+		t = t[8:]
+	}
+	if len(t) >= 4 {
+		k := uint32(t[0]) | uint32(t[1])<<8 | uint32(t[2])<<16 | uint32(t[3])<<24
+		h ^= uint64(k) * xxhPrime1
+		h = bits.RotateLeft64(h, 23)*xxhPrime2 + xxhPrime3
+		t = t[4:]
+	}
+	for i := 0; i < len(t); i++ {
+		h ^= uint64(t[i]) * xxhPrime5
+		h = bits.RotateLeft64(h, 11) * xxhPrime1
+	}
+	h ^= h >> 33
+	h *= xxhPrime2
+	h ^= h >> 29
+	h *= xxhPrime3
+	h ^= h >> 32
+	return h
+}
+
+func xxh64Sum64(b []const byte) uint64 {
+	n := len(b)
+	var h uint64
+	off := 0
+	if n >= 32 {
+		v1 := xxhV1Init
+		v2 := xxhPrime2
+		v3 := uint64(0)
+		v4 := xxhV4Init
+		end := n &^ 31
+		for off < end {
+			s := b[off : off+32]
+			v1 = xxhRound(v1, xxhU64(s, 0))
+			v2 = xxhRound(v2, xxhU64(s, 8))
+			v3 = xxhRound(v3, xxhU64(s, 16))
+			v4 = xxhRound(v4, xxhU64(s, 24))
+			off += 32
+		}
+		h = bits.RotateLeft64(v1, 1) + bits.RotateLeft64(v2, 7) +
+			bits.RotateLeft64(v3, 12) + bits.RotateLeft64(v4, 18)
+		h = xxhMergeRound(h, v1)
+		h = xxhMergeRound(h, v2)
+		h = xxhMergeRound(h, v3)
+		h = xxhMergeRound(h, v4)
+	} else {
+		h = xxhPrime5
+	}
+	h += uint64(n)
+	return xxhFinalize(h, b[off:])
+}
+
+// xxh64Digest is a streaming XXH64 (seed 0) state for frame checksums.
+type xxh64Digest struct {
+	v1    uint64
+	v2    uint64
+	v3    uint64
+	v4    uint64
+	total uint64
+	mem   [32]byte
+	n     int
+}
+
+func (d *xxh64Digest) reset() {
+	p1 := xxhPrime1
+	p2 := xxhPrime2
+	d.v1 = p1 + p2
+	d.v2 = p2
+	d.v3 = 0
+	d.v4 = uint64(0) - p1
+	d.total = 0
+	d.n = 0
+}
+
+func (d *xxh64Digest) write(b []const byte) int {
+	n := len(b)
+	d.total += uint64(n)
+	i := 0
+	if d.n > 0 {
+		need := 32 - d.n
+		if n < need {
+			for j := 0; j < n; j++ {
+				d.mem[d.n+j] = b[j]
+			}
+			d.n += n
+			return n
+		}
+		for j := 0; j < need; j++ {
+			d.mem[d.n+j] = b[j]
+		}
+		d.v1 = xxhRound(d.v1, loadLe64(d.mem[:], 0))
+		d.v2 = xxhRound(d.v2, loadLe64(d.mem[:], 8))
+		d.v3 = xxhRound(d.v3, loadLe64(d.mem[:], 16))
+		d.v4 = xxhRound(d.v4, loadLe64(d.mem[:], 24))
+		i = need
+		d.n = 0
+	}
+	for i+32 <= n {
+		d.v1 = xxhRound(d.v1, loadLe64(b, i))
+		d.v2 = xxhRound(d.v2, loadLe64(b, i+8))
+		d.v3 = xxhRound(d.v3, loadLe64(b, i+16))
+		d.v4 = xxhRound(d.v4, loadLe64(b, i+24))
+		i += 32
+	}
+	for i < n {
+		d.mem[d.n] = b[i]
+		d.n++
+		i++
+	}
+	return n
+}
+
+func (d *xxh64Digest) sum64() uint64 {
+	var h uint64
+	if d.total >= 32 {
+		v1 := d.v1
+		v2 := d.v2
+		v3 := d.v3
+		v4 := d.v4
+		h = (v1<<1 | v1>>63) + (v2<<7 | v2>>57) + (v3<<12 | v3>>52) + (v4<<18 | v4>>46)
+		h = xxhMergeRound(h, v1)
+		h = xxhMergeRound(h, v2)
+		h = xxhMergeRound(h, v3)
+		h = xxhMergeRound(h, v4)
+	} else {
+		h = d.v3 + xxhPrime5
+	}
+	h += d.total
+	i := 0
+	for i+8 <= d.n {
+		k1 := xxhRound(0, loadLe64(d.mem[:], i))
+		h ^= k1
+		h = (h<<27 | h>>37)*xxhPrime1 + xxhPrime4
+		i += 8
+	}
+	if i+4 <= d.n {
+		h ^= uint64(loadLe32(d.mem[:], i)) * xxhPrime1
+		h = (h<<23 | h>>41)*xxhPrime2 + xxhPrime3
+		i += 4
+	}
+	for i < d.n {
+		h ^= uint64(d.mem[i]) * xxhPrime5
+		h = (h<<11 | h>>53) * xxhPrime1
+		i++
+	}
+	h ^= h >> 33
+	h *= xxhPrime2
+	h ^= h >> 29
+	h *= xxhPrime3
+	h ^= h >> 32
+	return h
+}
+
+// small helpers
+
+func highBit32(v uint32) int {
+	if v == 0 {
+		return -1
+	}
+	n := 0
+	for v >>= 1; v != 0; v >>= 1 {
+		n++
+	}
+	return n
+}
+
+func mask32(n int) uint32 {
+	if n <= 0 {
+		return 0
+	}
+	if n >= 32 {
+		return ^uint32(0)
+	}
+	return (uint32(1) << uint(n)) - 1
+}
+
+func mask64(n int) uint64 {
+	if n <= 0 {
+		return 0
+	}
+	if n >= 64 {
+		return ^uint64(0)
+	}
+	return (uint64(1) << uint(n)) - 1
+}

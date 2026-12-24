@@ -1,0 +1,246 @@
+// Streaming Zstandard writer (an io.Writer).
+
+package zstd
+
+import "io"
+
+func writeFull(w *io.Writer, p []const byte) error {
+	for len(p) > 0 {
+		n, err := w.Write(p)
+		if err != nil {
+			return err
+		}
+		if n <= 0 || n > len(p) {
+			return io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return nil
+}
+
+// Writer compresses data written to it into a standard Zstandard frame.
+// It borrows the io.Writer it was made with; for EncodeAll alone use an
+// Encoder instead.
+type Writer struct {
+	enc         Encoder
+	w           ?*io.Writer
+	buf         Vec[byte]
+	histLen     int
+	out         Vec[byte]
+	digest      xxh64Digest
+	initialized bool
+	closed      bool
+	err         error
+}
+
+// NewWriter returns a Writer compressing to w. w may be nil if the Writer
+// is used only for EncodeAll.
+func NewWriter(w ?*io.Writer, opts ...EOption) (Writer, error) from w {
+	enc, err := NewEncoder(opts...)
+	if err != nil {
+		return _, err
+	}
+	var z Writer
+	z.enc = move enc
+	z.w = w
+	return move z, nil
+}
+
+func (z *Writer) maxOffset() int {
+	m := z.enc.o.window
+	if m > 1<<28 {
+		m = 1 << 28
+	}
+	return m
+}
+
+func (z *Writer) blockSize() int {
+	bs := maxBlockSize
+	if z.enc.o.window < bs {
+		bs = z.enc.o.window
+	}
+	if bs < 1 {
+		bs = 1
+	}
+	return bs
+}
+
+// EncodeAll is Encoder.EncodeAll; it must not be called while a stream is
+// being written.
+func (z *Writer) EncodeAll(src []const byte, move dst Vec[byte]) Vec[byte] {
+	return z.enc.EncodeAll(src, move dst)
+}
+
+func (z *Writer) init() error {
+	if z.initialized {
+		return nil
+	}
+	if z.w == nil {
+		return ErrNoDestination
+	}
+	z.enc.rep = [3]int{1, 4, 8}
+	z.digest.reset()
+	z.out.Clear()
+	appendFrameHeaderTo(&z.out, 0, false, z.enc.o.crc, z.enc.o.window)
+	if err := writeFull(z.w, z.out[:]); err != nil {
+		return err
+	}
+	z.initialized = true
+	return nil
+}
+
+func (z *Writer) encodePending(last bool) error {
+	blockLen := len(z.buf) - z.histLen
+	if blockLen == 0 && !last {
+		return nil
+	}
+	maxOff := z.maxOffset()
+	if blockLen > 0 {
+		z.enc.prepareHistory(z.buf[:], z.histLen)
+	} else {
+		z.enc.nextGen()
+	}
+	z.out.Clear()
+	z.enc.encodeBlock(z.buf[:], z.histLen, len(z.buf), last, &z.out, maxOff)
+	w := z.w
+	if w == nil {
+		return ErrNoDestination
+	}
+	if err := writeFull(w, z.out[:]); err != nil {
+		return err
+	}
+	if !last {
+		keep := len(z.buf)
+		if keep > maxOff {
+			keep = maxOff
+		}
+		drop := len(z.buf) - keep
+		if drop > 0 {
+			copy(z.buf[:keep], z.buf[drop:])
+			z.buf.Truncate(keep)
+		}
+		z.histLen = len(z.buf)
+	} else {
+		z.buf.Clear()
+		z.histLen = 0
+	}
+	return nil
+}
+
+// Write compresses p and writes compressed data as blocks fill up.
+func (z *Writer) Write(p []const byte) (int, error) {
+	if z.closed {
+		return 0, ErrWriterClosed
+	}
+	if z.err != nil {
+		return 0, z.err
+	}
+	if z.w == nil {
+		return 0, ErrNoDestination
+	}
+	if err := z.init(); err != nil {
+		z.err = err
+		return 0, err
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if z.enc.o.crc {
+		z.digest.write(p)
+	}
+	total := 0
+	bs := z.blockSize()
+	for len(p) > 0 {
+		pending := len(z.buf) - z.histLen
+		room := bs - pending
+		if room > len(p) {
+			room = len(p)
+		}
+		if room > 0 {
+			z.buf = append(z.buf, p[:room]...)
+			p = p[room:]
+			total += room
+		}
+		if len(z.buf)-z.histLen >= bs {
+			if err := z.encodePending(false); err != nil {
+				z.err = err
+				return total, err
+			}
+		}
+	}
+	return total, nil
+}
+
+// Flush writes out everything compressed so far without ending the frame.
+func (z *Writer) Flush() error {
+	if z.closed {
+		return ErrWriterClosed
+	}
+	if z.err != nil {
+		return z.err
+	}
+	if z.w == nil {
+		return ErrNoDestination
+	}
+	if err := z.init(); err != nil {
+		z.err = err
+		return err
+	}
+	if len(z.buf)-z.histLen > 0 {
+		if err := z.encodePending(false); err != nil {
+			z.err = err
+			return err
+		}
+	}
+	return nil
+}
+
+// Close finishes the frame (last block and optional checksum). It does not
+// close the underlying io.Writer.
+func (z *Writer) Close() error {
+	if z.closed {
+		return nil
+	}
+	if z.err != nil {
+		return z.err
+	}
+	if z.w == nil {
+		return ErrNoDestination
+	}
+	if err := z.init(); err != nil {
+		z.err = err
+		return err
+	}
+	if err := z.encodePending(true); err != nil {
+		z.err = err
+		return err
+	}
+	if z.enc.o.crc {
+		sum := uint32(z.digest.sum64() & 0xffffffff)
+		z.out.Clear()
+		z.out = appendLe32(z.out, sum)
+		w := z.w
+		if w == nil {
+			return ErrNoDestination
+		}
+		if err := writeFull(w, z.out[:]); err != nil {
+			z.err = err
+			return err
+		}
+	}
+	z.closed = true
+	return nil
+}
+
+// Reset discards the current frame and starts a new one writing to w.
+func (z *Writer) Reset(move w ?*io.Writer) {
+	z.w = w
+	z.buf.Clear()
+	z.histLen = 0
+	z.out.Clear()
+	z.enc.rep = [3]int{1, 4, 8}
+	z.digest.reset()
+	z.initialized = false
+	z.closed = false
+	z.err = nil
+}

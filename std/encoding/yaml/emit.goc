@@ -1,0 +1,1007 @@
+// Ported from gopkg.in/yaml.v3 (emitterc.go, encode.go; MIT and Apache-2.0, see LICENSE).
+
+// The writer: gopkg.in/yaml.v3's encoder (encode.go, Encoder.node) and
+// its libyaml emitter (emitterc.go) for a node tree, written as a
+// recursion over the tree instead of an event state machine. Comments are
+// not written (Node holds none); lines are not wrapped (yaml.v3's default
+// width is unlimited).
+
+package yaml
+
+import (
+	"encoding/base64"
+	"strings"
+	"unicode/utf8"
+)
+
+// Marshal writes n as yaml.v3's yaml.Marshal writes the same yaml.Node:
+// four-space indentation, styles as the nodes ask for them, tags only
+// where the text alone would read as another type.
+func Marshal(n *const Node) (Vec[byte], error) {
+	return MarshalIndent(n, 4)
+}
+
+// MarshalIndent is Marshal with indent spaces (2 to 9) per level, as
+// yaml.v3's Encoder.SetIndent.
+func MarshalIndent(n *const Node, indent int) (Vec[byte], error) {
+	var e emitter
+	e.bestIndent = indent
+	if e.bestIndent < 2 || e.bestIndent > 9 {
+		e.bestIndent = 2
+	}
+	e.indent = -1
+	e.whitespace = true
+	e.indention = true
+	if n.Kind == DocumentNode {
+		for i := 0; i < len(n.Content); i++ {
+			if err := e.document(&n.Content[i]); err != nil {
+				return _, err
+			}
+		}
+	} else if n.Kind == 0 {
+		null := NewNull()
+		if err := e.document(&null); err != nil {
+			return _, err
+		}
+	} else {
+		if err := e.document(n); err != nil {
+			return _, err
+		}
+	}
+	return move e.out, nil
+}
+
+// The emitter states yaml.v3 pushes before emitting a child; the parent's
+// state decides how far a child's block is indented.
+const (
+	stDocEnd = iota
+	stBlockSeqItem
+	stBlockMapKey
+	stBlockMapSimpleValue
+	stBlockMapValue
+	stFlowSeqItem
+	stFlowMapKey
+	stFlowMapSimpleValue
+	stFlowMapValue
+)
+
+type emitter struct {
+	out        Vec[byte]
+	bestIndent int
+	indent     int
+	indents    Vec[int]
+	column     int
+	whitespace bool
+	indention  bool
+	flowLevel  int
+
+	rootCtx      bool
+	sequenceCtx  bool
+	mappingCtx   bool
+	simpleKeyCtx bool
+}
+
+// event is what yaml.v3 analyses of a node before writing it.
+type event struct {
+	anchor    string
+	alias     bool
+	tagHandle string
+	tagSuffix string
+	value     string // the scalar's text, after any base64 encoding
+	style     int    // scalar style: 0 plain, then the constants below
+
+	multiline           bool
+	flowPlainAllowed    bool
+	blockPlainAllowed   bool
+	singleQuotedAllowed bool
+	blockAllowed        bool
+}
+
+const (
+	sPlain = iota
+	sSingle
+	sDouble
+	sLiteral
+	sFolded
+)
+
+func (e *emitter) put(c byte) {
+	e.out = append(e.out, c)
+	e.column++
+}
+
+func (e *emitter) putBreak() {
+	e.out = append(e.out, '\n')
+	e.column = 0
+	e.indention = true
+}
+
+func width(c byte) int {
+	switch {
+	case c&0x80 == 0:
+		return 1
+	case c&0xe0 == 0xc0:
+		return 2
+	case c&0xf0 == 0xe0:
+		return 3
+	case c&0xf8 == 0xf0:
+		return 4
+	}
+	return 1
+}
+
+// write writes the character at s[*i].
+func (e *emitter) write(s string, i *int) {
+	w := width(s[*i])
+	end := *i + w
+	if end > len(s) {
+		end = len(s)
+	}
+	e.out = append(e.out, []const byte(s[*i:end])...)
+	e.column++
+	*i = end
+}
+
+func (e *emitter) writeAll(s string) {
+	i := 0
+	for i < len(s) {
+		e.write(s, &i)
+	}
+}
+
+func isBreakAt(s string, i int) bool {
+	if i >= len(s) {
+		return false
+	}
+	c := s[i]
+	return c == '\r' || c == '\n' ||
+		c == 0xc2 && i+1 < len(s) && s[i+1] == 0x85 ||
+		c == 0xe2 && i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xa8 || s[i+2] == 0xa9)
+}
+
+func isSpaceAt(s string, i int) bool { return i < len(s) && s[i] == ' ' }
+
+func isBlankAt(s string, i int) bool { return i < len(s) && (s[i] == ' ' || s[i] == '\t') }
+
+func isBlankZAt(s string, i int) bool {
+	return i >= len(s) || s[i] == ' ' || s[i] == '\t' || s[i] == 0 || isBreakAt(s, i)
+}
+
+func at(s string, i int) byte {
+	if i < len(s) {
+		return s[i]
+	}
+	return 0
+}
+
+func isPrintableAt(s string, i int) bool {
+	c := s[i]
+	c1 := at(s, i+1)
+	c2 := at(s, i+2)
+	return c == 0x0a || c >= 0x20 && c <= 0x7e ||
+		c == 0xc2 && c1 >= 0xa0 ||
+		c > 0xc2 && c < 0xed ||
+		c == 0xed && c1 < 0xa0 ||
+		c == 0xee ||
+		c == 0xef && !(c1 == 0xbb && c2 == 0xbf) && !(c1 == 0xbf && (c2 == 0xbe || c2 == 0xbf))
+}
+
+func (e *emitter) writeBreak(s string, i *int) {
+	if s[*i] == '\n' {
+		e.putBreak()
+		*i++
+		return
+	}
+	e.write(s, i)
+	e.column = 0
+	e.indention = true
+}
+
+func (e *emitter) increaseIndent(flow, indentless bool, top int) {
+	e.indents = append(e.indents, e.indent)
+	if e.indent < 0 {
+		if flow {
+			e.indent = e.bestIndent
+		} else {
+			e.indent = 0
+		}
+	} else if !indentless {
+		if top == stBlockSeqItem {
+			e.indent += 2
+		} else {
+			e.indent = e.bestIndent * ((e.indent + e.bestIndent) / e.bestIndent)
+		}
+	}
+}
+
+func (e *emitter) popIndent() {
+	if n := e.indents.Pop(); n != nil {
+		e.indent = n
+	}
+}
+
+func (e *emitter) writeIndent() {
+	indent := e.indent
+	if indent < 0 {
+		indent = 0
+	}
+	if !e.indention || e.column > indent || e.column == indent && !e.whitespace {
+		e.putBreak()
+	}
+	for e.column < indent {
+		e.put(' ')
+	}
+	e.whitespace = true
+}
+
+func (e *emitter) writeIndicator(ind string, needWhitespace, isWhitespace, isIndention bool) {
+	if needWhitespace && !e.whitespace {
+		e.put(' ')
+	}
+	e.writeAll(ind)
+	e.whitespace = isWhitespace
+	e.indention = e.indention && isIndention
+}
+
+func (e *emitter) document(root *const Node) error {
+	if err := e.node(root, stDocEnd, true, false, false, false); err != nil {
+		return err
+	}
+	// Document end: the implicit end yaml.Marshal writes.
+	e.writeIndent()
+	return nil
+}
+
+// tagFor is the tag yaml.v3's encoder writes for n ("" for none), and
+// whether a !!str scalar must be quoted to keep reading as a string.
+func tagFor(n *const Node) (string, bool) {
+	tag := n.Tag
+	stag := shortTag(tag)
+	force := false
+	if tag != "" && n.Style&TaggedStyle == 0 {
+		if n.Kind == ScalarNode {
+			if stag == StrTag && n.Style&(SingleQuotedStyle|DoubleQuotedStyle|LiteralStyle|FoldedStyle) != 0 {
+				tag = ""
+			} else {
+				rtag := Resolve(n.Value).Tag
+				if rtag == stag {
+					tag = ""
+				} else if stag == StrTag {
+					tag = ""
+					force = true
+				}
+			}
+		} else {
+			rtag := ""
+			switch n.Kind {
+			case MappingNode:
+				rtag = MapTag
+			case SequenceNode:
+				rtag = SeqTag
+			}
+			if rtag == stag {
+				tag = ""
+			}
+		}
+	}
+	return tag, force
+}
+
+// analyzeTag splits a tag into the handle and suffix it is written with
+// (yaml.v3's default directives: "!" and "!!").
+func analyzeTag(ev *event, tag string) {
+	long := longTag(tag)
+	if strings.HasPrefix(long, "!") {
+		ev.tagHandle = "!"
+		ev.tagSuffix = long[1:]
+		return
+	}
+	if strings.HasPrefix(long, longTagPrefix) {
+		ev.tagHandle = "!!"
+		ev.tagSuffix = long[len(longTagPrefix):]
+		return
+	}
+	ev.tagSuffix = long
+}
+
+func encodeBase64(s string) string {
+	const lineLen = 70
+	enc := base64.StdEncoding.EncodeToString([]const byte(s))
+	if len(enc) <= lineLen {
+		return enc
+	}
+	var b Vec[byte]
+	for i := 0; i < len(enc); i += lineLen {
+		j := i + lineLen
+		if j > len(enc) {
+			j = len(enc)
+		}
+		b = append(b, []const byte(enc[i:j])...)
+		b = append(b, '\n')
+	}
+	return string(b)
+}
+
+func (e *emitter) node(n *const Node, top int, root, sequence, mapping, simpleKey bool) error {
+	e.rootCtx = root
+	e.sequenceCtx = sequence
+	e.mappingCtx = mapping
+	e.simpleKeyCtx = simpleKey
+	switch n.Kind {
+	case AliasNode:
+		if n.Value == "" {
+			return Box(Error{Msg: "alias value must not be empty"})
+		}
+		e.writeIndicator("*", true, false, false)
+		e.writeAll(n.Value)
+		e.whitespace = false
+		e.indention = false
+		return nil
+	case ScalarNode:
+		ev, err := scalarEvent(n)
+		if err != nil {
+			return err
+		}
+		return e.scalar(&ev, top)
+	case SequenceNode:
+		return e.sequence(n, top)
+	case MappingNode:
+		return e.mapping(n, top)
+	}
+	return Box(Error{Msg: "cannot encode node with unknown kind"})
+}
+
+func scalarEvent(n *const Node) (event, error) {
+	var ev event
+	ev.anchor = n.Anchor
+	tag, force := tagFor(n)
+	value := n.Value
+	if !utf8.ValidString(value) {
+		stag := shortTag(tag)
+		if stag == BinaryTag {
+			return _, Box(Error{Msg: "explicitly tagged !!binary data must be base64-encoded"})
+		}
+		if stag != "" {
+			return _, Box(Error{Msg: "cannot marshal invalid UTF-8 data as " + stag})
+		}
+		tag = BinaryTag
+		value = encodeBase64(value)
+	}
+	style := sPlain
+	switch {
+	case n.Style&DoubleQuotedStyle != 0:
+		style = sDouble
+	case n.Style&SingleQuotedStyle != 0:
+		style = sSingle
+	case n.Style&LiteralStyle != 0:
+		style = sLiteral
+	case n.Style&FoldedStyle != 0:
+		style = sFolded
+	case strings.Contains(value, "\n"):
+		style = sLiteral
+	case force:
+		style = sDouble
+	}
+	if tag != "" {
+		analyzeTag(&ev, tag)
+	}
+	ev.style = style
+	ev.value = value
+	analyzeScalar(&ev)
+	return move ev, nil
+}
+
+func analyzeScalar(ev *event) {
+	value := ev.value
+	if len(value) == 0 {
+		ev.multiline = false
+		ev.flowPlainAllowed = false
+		ev.blockPlainAllowed = true
+		ev.singleQuotedAllowed = true
+		ev.blockAllowed = false
+		return
+	}
+	blockIndicators := false
+	flowIndicators := false
+	lineBreaks := false
+	specialCharacters := false
+	tabCharacters := false
+	leadingSpace := false
+	leadingBreak := false
+	trailingSpace := false
+	trailingBreak := false
+	breakSpace := false
+	spaceBreak := false
+	previousSpace := false
+	previousBreak := false
+	if len(value) >= 3 && (value[:3] == "---" || value[:3] == "...") {
+		blockIndicators = true
+		flowIndicators = true
+	}
+	precededByWhitespace := true
+	i := 0
+	for i < len(value) {
+		w := width(value[i])
+		followedByWhitespace := i+w >= len(value) || isBlankAt(value, i+w)
+		c := value[i]
+		if i == 0 {
+			switch c {
+			case '#', ',', '[', ']', '{', '}', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`':
+				flowIndicators = true
+				blockIndicators = true
+			case '?', ':':
+				flowIndicators = true
+				if followedByWhitespace {
+					blockIndicators = true
+				}
+			case '-':
+				if followedByWhitespace {
+					flowIndicators = true
+					blockIndicators = true
+				}
+			}
+		} else {
+			switch c {
+			case ',', '?', '[', ']', '{', '}':
+				flowIndicators = true
+			case ':':
+				flowIndicators = true
+				if followedByWhitespace {
+					blockIndicators = true
+				}
+			case '#':
+				if precededByWhitespace {
+					flowIndicators = true
+					blockIndicators = true
+				}
+			}
+		}
+		if c == '\t' {
+			tabCharacters = true
+		} else if !isPrintableAt(value, i) {
+			specialCharacters = true
+		}
+		if c == ' ' {
+			if i == 0 {
+				leadingSpace = true
+			}
+			if i+w == len(value) {
+				trailingSpace = true
+			}
+			if previousBreak {
+				breakSpace = true
+			}
+			previousSpace = true
+			previousBreak = false
+		} else if isBreakAt(value, i) {
+			lineBreaks = true
+			if c != '\n' {
+				// NEL, LS and PS: breaks to YAML 1.1 parsers but not to this
+				// one (nor YAML 1.2), so write them escaped.
+				specialCharacters = true
+			}
+			if i == 0 {
+				leadingBreak = true
+			}
+			if i+w == len(value) {
+				trailingBreak = true
+			}
+			if previousSpace {
+				spaceBreak = true
+			}
+			previousSpace = false
+			previousBreak = true
+		} else {
+			previousSpace = false
+			previousBreak = false
+		}
+		precededByWhitespace = isBlankZAt(value, i)
+		i += w
+	}
+	ev.multiline = lineBreaks
+	ev.flowPlainAllowed = true
+	ev.blockPlainAllowed = true
+	ev.singleQuotedAllowed = true
+	ev.blockAllowed = true
+	if leadingSpace || leadingBreak || trailingSpace || trailingBreak {
+		ev.flowPlainAllowed = false
+		ev.blockPlainAllowed = false
+	}
+	if trailingSpace {
+		ev.blockAllowed = false
+	}
+	if breakSpace {
+		ev.flowPlainAllowed = false
+		ev.blockPlainAllowed = false
+		ev.singleQuotedAllowed = false
+	}
+	if spaceBreak || tabCharacters || specialCharacters {
+		ev.flowPlainAllowed = false
+		ev.blockPlainAllowed = false
+		ev.singleQuotedAllowed = false
+	}
+	if spaceBreak || specialCharacters {
+		ev.blockAllowed = false
+	}
+	if lineBreaks {
+		ev.flowPlainAllowed = false
+		ev.blockPlainAllowed = false
+	}
+	if flowIndicators {
+		ev.flowPlainAllowed = false
+	}
+	if blockIndicators {
+		ev.blockPlainAllowed = false
+	}
+}
+
+func (e *emitter) processAnchor(anchor string) {
+	if anchor == "" {
+		return
+	}
+	e.writeIndicator("&", true, false, false)
+	e.writeAll(anchor)
+	e.whitespace = false
+	e.indention = false
+}
+
+func (e *emitter) processTag(ev *const event) {
+	if ev.tagHandle == "" && ev.tagSuffix == "" {
+		return
+	}
+	if ev.tagHandle != "" {
+		if !e.whitespace {
+			e.put(' ')
+		}
+		e.writeAll(ev.tagHandle)
+		e.whitespace = false
+		e.indention = false
+		if ev.tagSuffix != "" {
+			e.writeTagContent(ev.tagSuffix)
+		}
+		return
+	}
+	e.writeIndicator("!<", true, false, false)
+	e.writeTagContent(ev.tagSuffix)
+	e.writeIndicator(">", false, false, false)
+}
+
+func (e *emitter) writeTagContent(value string) {
+	i := 0
+	for i < len(value) {
+		c := value[i]
+		if isAnchorChar(c) && c != '-' || c == '-' || strings.IndexByte(";/?:@&=+$,_.~*'()[]", c) >= 0 {
+			e.write(value, &i)
+			continue
+		}
+		w := width(c)
+		for k := 0; k < w && i < len(value); k++ {
+			o := value[i]
+			i++
+			e.put('%')
+			e.put(hexDigit(o >> 4))
+			e.put(hexDigit(o & 0x0f))
+		}
+	}
+	e.whitespace = false
+	e.indention = false
+}
+
+func hexDigit(d byte) byte {
+	if d < 10 {
+		return d + '0'
+	}
+	return d + 'A' - 10
+}
+
+func (e *emitter) selectStyle(ev *event) {
+	style := ev.style
+	if e.simpleKeyCtx && ev.multiline {
+		style = sDouble
+	}
+	if style == sPlain {
+		if e.flowLevel > 0 && !ev.flowPlainAllowed || e.flowLevel == 0 && !ev.blockPlainAllowed {
+			style = sSingle
+		}
+		if len(ev.value) == 0 && (e.flowLevel > 0 || e.simpleKeyCtx) {
+			style = sSingle
+		}
+	}
+	if style == sSingle && !ev.singleQuotedAllowed {
+		style = sDouble
+	}
+	if (style == sLiteral || style == sFolded) && (!ev.blockAllowed || e.flowLevel > 0 || e.simpleKeyCtx) {
+		style = sDouble
+	}
+	ev.style = style
+}
+
+func (e *emitter) scalar(ev *event, top int) error {
+	e.selectStyle(ev)
+	e.processAnchor(ev.anchor)
+	e.processTag(ev)
+	e.increaseIndent(true, false, top)
+	allowBreaks := !e.simpleKeyCtx
+	switch ev.style {
+	case sPlain:
+		e.writePlain(ev.value, allowBreaks)
+	case sSingle:
+		e.writeSingle(ev.value)
+	case sDouble:
+		e.writeDouble(ev.value)
+	case sLiteral:
+		e.writeLiteral(ev.value)
+	case sFolded:
+		e.writeFolded(ev.value)
+	}
+	e.popIndent()
+	return nil
+}
+
+func (e *emitter) writePlain(value string, allowBreaks bool) {
+	if len(value) > 0 && !e.whitespace {
+		e.put(' ')
+	}
+	breaks := false
+	i := 0
+	for i < len(value) {
+		if isSpaceAt(value, i) {
+			e.write(value, &i)
+		} else if isBreakAt(value, i) {
+			if !breaks && value[i] == '\n' {
+				e.putBreak()
+			}
+			e.writeBreak(value, &i)
+			breaks = true
+		} else {
+			if breaks {
+				e.writeIndent()
+			}
+			e.write(value, &i)
+			e.indention = false
+			breaks = false
+		}
+	}
+	if len(value) > 0 {
+		e.whitespace = false
+	}
+	e.indention = false
+}
+
+func (e *emitter) writeSingle(value string) {
+	e.writeIndicator("'", true, false, false)
+	breaks := false
+	i := 0
+	for i < len(value) {
+		if isSpaceAt(value, i) {
+			e.write(value, &i)
+		} else if isBreakAt(value, i) {
+			if !breaks && value[i] == '\n' {
+				e.putBreak()
+			}
+			e.writeBreak(value, &i)
+			breaks = true
+		} else {
+			if breaks {
+				e.writeIndent()
+			}
+			if value[i] == '\'' {
+				e.put('\'')
+			}
+			e.write(value, &i)
+			e.indention = false
+			breaks = false
+		}
+	}
+	e.writeIndicator("'", false, false, false)
+	e.whitespace = false
+	e.indention = false
+}
+
+func (e *emitter) writeDouble(value string) {
+	e.writeIndicator("\"", true, false, false)
+	i := 0
+	for i < len(value) {
+		c := value[i]
+		bom := c == 0xef && at(value, i+1) == 0xbb && at(value, i+2) == 0xbf
+		if !isPrintableAt(value, i) || bom || isBreakAt(value, i) || c == '"' || c == '\\' {
+			w := 1
+			v := int(c & 0x7f)
+			switch {
+			case c&0x80 == 0:
+				w, v = 1, int(c&0x7f)
+			case c&0xe0 == 0xc0:
+				w, v = 2, int(c&0x1f)
+			case c&0xf0 == 0xe0:
+				w, v = 3, int(c&0x0f)
+			case c&0xf8 == 0xf0:
+				w, v = 4, int(c&0x07)
+			}
+			for k := 1; k < w && i+k < len(value); k++ {
+				v = v<<6 + int(value[i+k]&0x3f)
+			}
+			i += w
+			e.put('\\')
+			switch v {
+			case 0x00:
+				e.put('0')
+			case 0x07:
+				e.put('a')
+			case 0x08:
+				e.put('b')
+			case 0x09:
+				e.put('t')
+			case 0x0a:
+				e.put('n')
+			case 0x0b:
+				e.put('v')
+			case 0x0c:
+				e.put('f')
+			case 0x0d:
+				e.put('r')
+			case 0x1b:
+				e.put('e')
+			case 0x22:
+				e.put('"')
+			case 0x5c:
+				e.put('\\')
+			case 0x85:
+				e.put('N')
+			case 0xa0:
+				e.put('_')
+			case 0x2028:
+				e.put('L')
+			case 0x2029:
+				e.put('P')
+			default:
+				digits := 0
+				if v <= 0xff {
+					e.put('x')
+					digits = 2
+				} else if v <= 0xffff {
+					e.put('u')
+					digits = 4
+				} else {
+					e.put('U')
+					digits = 8
+				}
+				for k := (digits - 1) * 4; k >= 0; k -= 4 {
+					e.put(hexDigit(byte((v >> uint(k)) & 0x0f)))
+				}
+			}
+		} else {
+			e.write(value, &i)
+		}
+	}
+	e.writeIndicator("\"", false, false, false)
+	e.whitespace = false
+	e.indention = false
+}
+
+func (e *emitter) blockHints(value string) {
+	if isBlankAt(value, 0) || isBreakAt(value, 0) {
+		// The indentation past the enclosing collection's. yaml.v3 always
+		// writes bestIndent, which is wrong inside a sequence.
+		parent := 0
+		if n := len(e.indents); n > 0 && e.indents[n-1] > 0 {
+			parent = e.indents[n-1]
+		}
+		e.writeIndicator(string(rune('0'+e.indent-parent)), false, false, false)
+	}
+	hint := ""
+	if len(value) == 0 {
+		hint = "-"
+	} else {
+		i := len(value) - 1
+		for i > 0 && value[i]&0xc0 == 0x80 {
+			i--
+		}
+		if !isBreakAt(value, i) {
+			hint = "-"
+		} else if i == 0 {
+			hint = "+"
+		} else {
+			i--
+			for i > 0 && value[i]&0xc0 == 0x80 {
+				i--
+			}
+			if isBreakAt(value, i) {
+				hint = "+"
+			}
+		}
+	}
+	if hint != "" {
+		e.writeIndicator(hint, false, false, false)
+	}
+}
+
+func (e *emitter) writeLiteral(value string) {
+	e.writeIndicator("|", true, false, false)
+	e.blockHints(value)
+	e.putBreak() // yaml.v3 leaves this out and loses a leading break
+	e.whitespace = true
+	breaks := true
+	i := 0
+	for i < len(value) {
+		if isBreakAt(value, i) {
+			e.writeBreak(value, &i)
+			breaks = true
+		} else {
+			if breaks {
+				e.writeIndent()
+			}
+			e.write(value, &i)
+			e.indention = false
+			breaks = false
+		}
+	}
+}
+
+func (e *emitter) writeFolded(value string) {
+	e.writeIndicator(">", true, false, false)
+	e.blockHints(value)
+	e.putBreak() // yaml.v3 leaves this out and loses a leading break
+	e.whitespace = true
+	breaks := true
+	leadingSpaces := true
+	i := 0
+	for i < len(value) {
+		if isBreakAt(value, i) {
+			if !breaks && !leadingSpaces && value[i] == '\n' {
+				// yaml.v3 scans from the start of the value here, not
+				// from i; kept as it is.
+				k := 0
+				for isBreakAt(value, k) {
+					k += width(value[k])
+				}
+				if !isBlankZAt(value, k) {
+					e.putBreak()
+				}
+			}
+			e.writeBreak(value, &i)
+			breaks = true
+		} else {
+			if breaks {
+				e.writeIndent()
+				leadingSpaces = isBlankAt(value, i)
+			}
+			e.write(value, &i)
+			e.indention = false
+			breaks = false
+		}
+	}
+}
+
+// keyLength is what yaml.v3's check_simple_key measures: false when the
+// node cannot be a simple key at all.
+func simpleKey(n *const Node) bool {
+	switch n.Kind {
+	case AliasNode:
+		return len(n.Value) <= 128
+	case ScalarNode:
+		ev, err := scalarEvent(n)
+		if err != nil || ev.multiline {
+			return false
+		}
+		return len(ev.anchor)+len(ev.tagHandle)+len(ev.tagSuffix)+len(ev.value) <= 128
+	case SequenceNode, MappingNode:
+		if len(n.Content) != 0 {
+			return false
+		}
+		tag, _ := tagFor(n)
+		var ev event
+		if tag != "" {
+			analyzeTag(&ev, tag)
+		}
+		return len(n.Anchor)+len(ev.tagHandle)+len(ev.tagSuffix) <= 128
+	}
+	return false
+}
+
+func (e *emitter) collectionStart(n *const Node) {
+	e.processAnchor(n.Anchor)
+	tag, _ := tagFor(n)
+	if tag != "" {
+		var ev event
+		analyzeTag(&ev, tag)
+		e.processTag(&ev)
+	}
+}
+
+func (e *emitter) sequence(n *const Node, top int) error {
+	e.collectionStart(n)
+	if e.flowLevel > 0 || n.Style&FlowStyle != 0 || len(n.Content) == 0 {
+		e.writeIndicator("[", true, true, false)
+		e.increaseIndent(true, false, top)
+		e.flowLevel++
+		for i := 0; i < len(n.Content); i++ {
+			if i > 0 {
+				e.writeIndicator(",", false, false, false)
+			}
+			if e.column == 0 {
+				e.writeIndent()
+			}
+			if err := e.node(&n.Content[i], stFlowSeqItem, false, true, false, false); err != nil {
+				return err
+			}
+		}
+		e.flowLevel--
+		e.popIndent()
+		if e.column == 0 {
+			e.writeIndent()
+		}
+		e.writeIndicator("]", false, false, false)
+		return nil
+	}
+	e.increaseIndent(false, false, top)
+	for i := 0; i < len(n.Content); i++ {
+		e.writeIndent()
+		e.writeIndicator("-", true, false, true)
+		if err := e.node(&n.Content[i], stBlockSeqItem, false, true, false, false); err != nil {
+			return err
+		}
+	}
+	e.popIndent()
+	return nil
+}
+
+func (e *emitter) mapping(n *const Node, top int) error {
+	e.collectionStart(n)
+	if e.flowLevel > 0 || n.Style&FlowStyle != 0 || len(n.Content) == 0 {
+		e.writeIndicator("{", true, true, false)
+		e.increaseIndent(true, false, top)
+		e.flowLevel++
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if i > 0 {
+				e.writeIndicator(",", false, false, false)
+			}
+			if e.column == 0 {
+				e.writeIndent()
+			}
+			k := &n.Content[i]
+			simple := simpleKey(k)
+			if simple {
+				if err := e.node(k, stFlowMapSimpleValue, false, false, true, true); err != nil {
+					return err
+				}
+				e.writeIndicator(":", false, false, false)
+			} else {
+				e.writeIndicator("?", true, false, false)
+				if err := e.node(k, stFlowMapValue, false, false, true, false); err != nil {
+					return err
+				}
+				e.writeIndicator(":", true, false, false)
+			}
+			if err := e.node(&n.Content[i+1], stFlowMapKey, false, false, true, false); err != nil {
+				return err
+			}
+		}
+		e.flowLevel--
+		e.popIndent()
+		e.writeIndicator("}", false, false, false)
+		return nil
+	}
+	e.increaseIndent(false, false, top)
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		e.writeIndent()
+		k := &n.Content[i]
+		if simpleKey(k) {
+			if err := e.node(k, stBlockMapSimpleValue, false, false, true, true); err != nil {
+				return err
+			}
+			e.writeIndicator(":", false, false, false)
+		} else {
+			e.writeIndicator("?", true, false, true)
+			if err := e.node(k, stBlockMapValue, false, false, true, false); err != nil {
+				return err
+			}
+			e.writeIndent()
+			e.writeIndicator(":", true, false, true)
+		}
+		if err := e.node(&n.Content[i+1], stBlockMapKey, false, false, true, false); err != nil {
+			return err
+		}
+	}
+	e.popIndent()
+	return nil
+}

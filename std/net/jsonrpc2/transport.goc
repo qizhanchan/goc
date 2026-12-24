@@ -1,0 +1,572 @@
+package jsonrpc2
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// Transport carries whole JSON-RPC messages between peers. ReadMessage
+// returns the raw JSON bytes of the next message, WriteMessage writes one
+// complete message, and Close ends the connection.
+//
+// Implementations must be safe for one concurrent reader (the Conn's
+// reader thread) and one or more concurrent writers (the Conn serializes
+// writes, but Close may be called from another thread at any time). The
+// methods take read-only receivers because a Transport is a Shareable
+// handle: its internal locking protects its state.
+type Transport interface {
+	Sendable
+	Shareable
+	ReadMessage() (Vec[byte], error)
+	WriteMessage(msg []const byte) error
+	Close() error
+}
+
+// streamReadState is the read side of a LineStream or HeaderStream. It is
+// only used while its stream's rd mutex is held, so its owned reader and
+// buffer travel between threads safely through the lock.
+//
+// unsafe @assume: the reader is reached only under the surrounding mutex.
+unsafe @assume(Sendable)
+type streamReadState struct {
+	r   Box[io.Reader]
+	buf Vec[byte]
+	off int
+	// scanned is how much of buf[off:] is known to hold no '\n', so that a
+	// line that comes in many reads is searched once.
+	scanned int
+	eof     error
+}
+
+// streamWriteState is the write side of a LineStream or HeaderStream.
+//
+// unsafe @assume: the writer is reached only under the surrounding mutex.
+unsafe @assume(Sendable)
+type streamWriteState struct {
+	w   Box[io.Writer]
+	err error // the first write error; the stream may end inside a message
+}
+
+// streamCloseSlot holds an optional underlying closer; Close runs once.
+//
+// unsafe @assume: reached only under the surrounding mutex.
+unsafe @assume(Sendable)
+type streamCloseSlot struct {
+	closer ?Box[io.Closer]
+	closed bool
+	err    error
+}
+
+type streamConn struct {
+	rd sync.Mutex[streamReadState]
+	wr sync.Mutex[streamWriteState]
+	cl sync.Mutex[streamCloseSlot]
+}
+
+func newStreamConn(move r Box[io.Reader], move w Box[io.Writer], move closer ?Box[io.Closer]) streamConn {
+	return streamConn{
+		rd: sync.NewMutex[streamReadState](streamReadState{r: move r, buf: Vec[byte]{}}),
+		wr: sync.NewMutex[streamWriteState](streamWriteState{w: move w}),
+		cl: sync.NewMutex[streamCloseSlot](streamCloseSlot{closer: move closer}),
+	}
+}
+
+// fill reads more bytes into s.buf. On n > 0 it returns nil and records any
+// error for later; on no data it returns the error (and records it).
+func (s *streamReadState) fill() error {
+	if s.eof != nil {
+		return s.eof
+	}
+	if s.off > 0 {
+		rest := Vec[byte]{}
+		if s.off < len(s.buf) {
+			rest = append(rest, s.buf[s.off:]...)
+		}
+		s.buf = move rest
+		s.off = 0
+	}
+	var tmp [4096]byte
+	empty := 0
+	for {
+		n, err := s.r.Read(tmp[:])
+		if n > 0 {
+			s.buf = append(s.buf, tmp[:n]...)
+			if err != nil {
+				s.eof = err
+			}
+			return nil
+		}
+		if err != nil {
+			s.eof = err
+			return err
+		}
+		empty++
+		if empty >= 100 {
+			s.eof = io.ErrNoProgress
+			return s.eof
+		}
+	}
+}
+
+// readLineRawLocked returns the next line without its trailing \n or \r\n.
+// A blank line is returned as an empty slice, not skipped. At end of input
+// it returns io.EOF after any final unterminated line has been returned.
+func readLineRawLocked(s *streamReadState) (Vec[byte], error) {
+	for {
+		if n := bytes.IndexByte(s.buf[s.off+s.scanned:], '\n'); n >= 0 {
+			i := s.off + s.scanned + n
+			s.scanned = 0
+			end := i
+			if end > s.off && s.buf[end-1] == '\r' {
+				end--
+			}
+			line := Vec[byte]{}
+			line = append(line, s.buf[s.off:end]...)
+			s.off = i + 1
+			return line, nil
+		}
+		s.scanned = len(s.buf) - s.off
+		if s.eof != nil {
+			if s.off < len(s.buf) {
+				end := len(s.buf)
+				if end > s.off && s.buf[end-1] == '\r' {
+					end--
+				}
+				line := Vec[byte]{}
+				line = append(line, s.buf[s.off:end]...)
+				s.off = len(s.buf)
+				s.scanned = 0
+				return line, nil
+			}
+			return _, s.eof
+		}
+		// No complete line yet: fill (a partial line may be buffered, so
+		// loop even if fill reports end of input).
+		_ = s.fill()
+	}
+}
+
+// readExactLocked reads exactly n bytes from the buffered stream.
+func readExactLocked(s *streamReadState, n int) (Vec[byte], error) {
+	// n is the peer's claim: memory grows with what arrives.
+	out := make(Vec[byte], 0, min(n, 64<<10))
+	for len(out) < n {
+		avail := len(s.buf) - s.off
+		if avail > 0 {
+			take := n - len(out)
+			if take > avail {
+				take = avail
+			}
+			out = append(out, s.buf[s.off:s.off+take]...)
+			s.off += take
+			continue
+		}
+		if s.eof != nil {
+			if s.eof == io.EOF {
+				return _, io.ErrUnexpectedEOF
+			}
+			return _, s.eof
+		}
+		_ = s.fill()
+	}
+	return out, nil
+}
+
+// writeAllLocked writes p. After an error every later write fails with the
+// same error: the peer would read the next message as the rest of this one.
+func writeAllLocked(s *streamWriteState, p []const byte) error {
+	if s.err == nil {
+		s.err = writeAll(s, p)
+	}
+	return s.err
+}
+
+func writeAll(s *streamWriteState, p []const byte) error {
+	off := 0
+	for off < len(p) {
+		n, err := s.w.Write(p[off:])
+		if n > 0 {
+			off += n
+		}
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
+func closeStreamConn(sc *const streamConn) error {
+	var err error
+	sc.cl.With(func(s *streamCloseSlot) {
+		if s.closed {
+			return
+		}
+		s.closed = true
+		if s.closer != nil {
+			err = s.closer.Close()
+		}
+	})
+	return err
+}
+
+// LineStream is a newline-delimited JSON (NDJSON) Transport: each message
+// is one JSON value followed by \n, as used by MCP and ACP over stdio. On
+// read it strips \r\n or \n, skips blank lines, and accepts a final line
+// without a trailing newline. Messages may be of any size.
+//
+// A LineStream is a copyable handle: copies share the same reader, writer
+// and closer. It owns the reader and writer it was given.
+type LineStream struct {
+	s streamConn
+}
+
+// NewLineStream creates a LineStream reading from r and writing to w. The
+// close method closes nothing unless NewLineStreamWithCloser was used.
+func NewLineStream(move r Box[io.Reader], move w Box[io.Writer]) LineStream {
+	return LineStream{s: newStreamConn(move r, move w, nil)}
+}
+
+// NewLineStreamWithCloser is NewLineStream with c closed by Close.
+func NewLineStreamWithCloser(move r Box[io.Reader], move w Box[io.Writer], move c Box[io.Closer]) LineStream {
+	var opt ?Box[io.Closer] = move c
+	return LineStream{s: newStreamConn(move r, move w, move opt)}
+}
+
+func isBlankLine(b []const byte) bool {
+	for i := 0; i < len(b); i++ {
+		if b[i] != ' ' && b[i] != '\t' {
+			return false
+		}
+	}
+	return true
+}
+
+// ReadMessage reads the next non-blank line.
+func (l *const LineStream) ReadMessage() (Vec[byte], error) {
+	var line Vec[byte]
+	var err error = nil
+	got := false
+	l.s.rd.With(func(s *streamReadState) {
+		for {
+			raw, rerr := readLineRawLocked(s)
+			if rerr != nil {
+				err = rerr
+				return
+			}
+			if isBlankLine(raw[:]) {
+				continue
+			}
+			line = move raw
+			got = true
+			return
+		}
+	})
+	if got {
+		return line, nil
+	}
+	return _, err
+}
+
+// WriteMessage writes msg followed by \n. A line break inside msg, which in
+// valid JSON is white space between tokens, is written as a space.
+func (l *const LineStream) WriteMessage(msg []const byte) error {
+	frame := make(Vec[byte], 0, len(msg)+1)
+	frame = append(frame, msg...)
+	for i := 0; i < len(frame); i++ {
+		if frame[i] == '\n' || frame[i] == '\r' {
+			frame[i] = ' '
+		}
+	}
+	frame = append(frame, '\n')
+	var err error = nil
+	l.s.wr.With(func(s *streamWriteState) {
+		err = writeAllLocked(s, frame[:])
+	})
+	return err
+}
+
+// Close closes the underlying closer, if any. It is idempotent.
+func (l *const LineStream) Close() error {
+	return closeStreamConn(&l.s)
+}
+
+// HeaderStream is a Content-Length framed Transport, as used by LSP and
+// DAP: each message is a block of headers ending with a blank line followed
+// by exactly Content-Length bytes. Header names are matched case-
+// insensitively; extra headers such as Content-Type are accepted and
+// ignored. Messages may be of any size.
+//
+// A HeaderStream is a copyable handle: copies share the same reader, writer
+// and closer. It owns the reader and writer it was given.
+type HeaderStream struct {
+	s streamConn
+}
+
+// NewHeaderStream creates a HeaderStream reading from r and writing to w.
+func NewHeaderStream(move r Box[io.Reader], move w Box[io.Writer]) HeaderStream {
+	return HeaderStream{s: newStreamConn(move r, move w, nil)}
+}
+
+// NewHeaderStreamWithCloser is NewHeaderStream with c closed by Close.
+func NewHeaderStreamWithCloser(move r Box[io.Reader], move w Box[io.Writer], move c Box[io.Closer]) HeaderStream {
+	var opt ?Box[io.Closer] = move c
+	return HeaderStream{s: newStreamConn(move r, move w, move opt)}
+}
+
+// ReadMessage reads one Content-Length framed message.
+func (h *const HeaderStream) ReadMessage() (Vec[byte], error) {
+	var out Vec[byte]
+	var err error = nil
+	got := false
+	h.s.rd.With(func(s *streamReadState) {
+		contentLength := -1
+		sawHeader := false
+		for {
+			line, lerr := readLineRawLocked(s)
+			if lerr != nil {
+				if lerr == io.EOF && !sawHeader {
+					err = io.EOF
+				} else if lerr == io.EOF {
+					err = io.ErrUnexpectedEOF
+				} else {
+					err = lerr
+				}
+				return
+			}
+			if len(line) == 0 {
+				if !sawHeader {
+					continue
+				}
+				break
+			}
+			sawHeader = true
+			colon := strings.IndexByte(string(line), ':')
+			if colon < 0 {
+				err = errors.New("jsonrpc2: malformed header line")
+				return
+			}
+			text := string(line)
+			name := strings.TrimSpace(text[:colon])
+			if strings.EqualFold(name, "Content-Length") {
+				val := strings.TrimSpace(text[colon+1:])
+				n, perr := strconv.Atoi(val)
+				if perr != nil || n < 0 {
+					err = errors.New("jsonrpc2: invalid Content-Length header")
+					return
+				}
+				contentLength = n
+			}
+			// Other headers (Content-Type, ...) are accepted and ignored.
+		}
+		if contentLength < 0 {
+			err = errors.New("jsonrpc2: missing Content-Length header")
+			return
+		}
+		body, berr := readExactLocked(s, contentLength)
+		if berr != nil {
+			err = berr
+			return
+		}
+		out = move body
+		got = true
+	})
+	if got {
+		return out, nil
+	}
+	return _, err
+}
+
+// WriteMessage writes a Content-Length header block and msg.
+func (h *const HeaderStream) WriteMessage(msg []const byte) error {
+	header := "Content-Length: " + strconv.Itoa(len(msg)) + "\r\n\r\n"
+	frame := Vec[byte]{}
+	frame = append(frame, header...)
+	frame = append(frame, msg...)
+	var err error = nil
+	h.s.wr.With(func(s *streamWriteState) {
+		err = writeAllLocked(s, frame[:])
+	})
+	return err
+}
+
+// Close closes the underlying closer, if any. It is idempotent.
+func (h *const HeaderStream) Close() error {
+	return closeStreamConn(&h.s)
+}
+
+// ---- In-memory transport pair for tests -------------------------------------
+
+@runtime("goc_futex_wait")
+unsafe func futexWait(addr unsafe.Ptr[atomic.Int32], expected int32, timeoutNs int64) bool
+
+@runtime("goc_futex_wake")
+unsafe func futexWake(addr unsafe.Ptr[atomic.Int32])
+
+type pipeState struct {
+	a2b Vec[Vec[byte]]
+	b2a Vec[Vec[byte]]
+	closed bool
+
+	seqA atomic.Int32
+	seqB atomic.Int32
+	waitersA int
+	waitersB int
+}
+
+// pipeCore is the shared state of a PipeTransportPair.
+//
+// unsafe @assume: besides the Mutex, the core holds raw pointers to wait
+// words inside the Mutex's value. That value lives as long as any handle
+// and does not move, and the words are atomic, so waiting on them from any
+// thread without the lock is sound (as in std/queue).
+unsafe @assume(Sendable, Shareable)
+type pipeCore struct {
+	m    sync.Mutex[pipeState]
+	seqA unsafe.Ptr[atomic.Int32]
+	seqB unsafe.Ptr[atomic.Int32]
+}
+
+// pipeTransport is one end of a PipeTransportPair (dir 0 = A, 1 = B).
+//
+// unsafe @assume: it holds only a copyable handle to pipeCore and the
+// direction; all mutable state is inside the Mutex.
+unsafe @assume(Sendable, Shareable)
+type pipeTransport struct {
+	core pipeCore
+	dir  int
+}
+
+// PipeTransportPair returns two connected in-memory Transports: a message
+// written to one is returned by ReadMessage on the other. It buffers
+// messages (no send blocking), needs no sockets or ports, and makes
+// bidirectional peer tests fast and deterministic. Closing either end
+// makes both ends drain what is buffered and then fail with ErrClosed.
+func PipeTransportPair() (Box[Transport], Box[Transport]) {
+	var s pipeState
+	m := sync.NewMutex[pipeState](move s)
+	var pA unsafe.Ptr[atomic.Int32]
+	var pB unsafe.Ptr[atomic.Int32]
+	m.With(func(st *pipeState) {
+		pA = unsafe.Of(&st.seqA)
+		pB = unsafe.Of(&st.seqB)
+	})
+	core := pipeCore{m: m, seqA: pA, seqB: pB}
+	var a Box[Transport] = Box(pipeTransport{core: core, dir: 0})
+	var b Box[Transport] = Box(pipeTransport{core: core, dir: 1})
+	return a, b
+}
+
+func (p *const pipeTransport) seqForRead() unsafe.Ptr[atomic.Int32] {
+	if p.dir == 0 {
+		return p.core.seqA
+	}
+	return p.core.seqB
+}
+
+func (p *const pipeTransport) ReadMessage() (Vec[byte], error) {
+	for {
+		seqPtr := p.seqForRead()
+		seq := unsafe(seqPtr.Raw()).Load()
+		var msg ?Vec[byte] = nil
+		var err error = nil
+		done := false
+		p.core.m.With(func(s *pipeState) {
+			if p.dir == 0 {
+				if len(s.b2a) > 0 {
+					msg = s.b2a.Remove(0)
+					done = true
+					return
+				}
+				if s.closed {
+					err = ErrClosed
+					done = true
+					return
+				}
+				s.waitersA++
+			} else {
+				if len(s.a2b) > 0 {
+					msg = s.a2b.Remove(0)
+					done = true
+					return
+				}
+				if s.closed {
+					err = ErrClosed
+					done = true
+					return
+				}
+				s.waitersB++
+			}
+		})
+		if done {
+			if msg != nil {
+				return msg, nil
+			}
+			return _, err
+		}
+		unsafe(futexWait(seqPtr, seq, -1))
+	}
+}
+
+func (p *const pipeTransport) WriteMessage(msg []const byte) error {
+	var err error = nil
+	wake := false
+	wakePtr := p.core.seqA
+	if p.dir == 0 {
+		wakePtr = p.core.seqB
+	}
+	p.core.m.With(func(s *pipeState) {
+		if s.closed {
+			err = ErrClosed
+			return
+		}
+		data := Vec[byte]{}
+		data = append(data, msg...)
+		if p.dir == 0 {
+			s.a2b = append(s.a2b, move data)
+			s.seqB.Add(1)
+			wake = s.waitersB > 0
+			s.waitersB = 0
+		} else {
+			s.b2a = append(s.b2a, move data)
+			s.seqA.Add(1)
+			wake = s.waitersA > 0
+			s.waitersA = 0
+		}
+	})
+	if wake {
+		unsafe(futexWake(wakePtr))
+	}
+	return err
+}
+
+func (p *const pipeTransport) Close() error {
+	wakeA := false
+	wakeB := false
+	p.core.m.With(func(s *pipeState) {
+		if s.closed {
+			return
+		}
+		s.closed = true
+		s.seqA.Add(1)
+		s.seqB.Add(1)
+		wakeA = s.waitersA > 0
+		wakeB = s.waitersB > 0
+		s.waitersA = 0
+		s.waitersB = 0
+	})
+	if wakeA {
+		unsafe(futexWake(p.core.seqA))
+	}
+	if wakeB {
+		unsafe(futexWake(p.core.seqB))
+	}
+	return nil
+}

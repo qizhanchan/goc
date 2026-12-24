@@ -1,0 +1,785 @@
+// Generic async DB handle, CRUD operations, hooks, transactions and
+// association batch loading for orm.
+//
+// Modeled after go-gorm/gorm (MIT license; see LICENSE). There is no
+// Migrate or AutoMigrate: schema DDL is intentionally out of scope.
+
+package orm
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"slices"
+	"strings"
+	"shared"
+)
+
+// Sentinel errors.
+var (
+	// ErrRecordNotFound is returned by First/Take when no row matches.
+	ErrRecordNotFound = errors.New("orm: record not found")
+	// ErrMissingWhereClause is returned by Update/Delete with no WHERE
+	// condition unless AllowGlobalUpdate is set.
+	ErrMissingWhereClause = errors.New("orm: WHERE conditions required")
+	// ErrPrimaryKeyRequired is returned when an operation needs a primary
+	// key and the model has none.
+	ErrPrimaryKeyRequired = errors.New("orm: primary key required")
+	// ErrNoDB is returned by execution methods on a standalone query.
+	ErrNoDB = errors.New("orm: query is not bound to a database")
+	// ErrNothingToUpdate is returned when an UPDATE has no columns.
+	ErrNothingToUpdate = errors.New("orm: no columns to update")
+	// ErrUnsupportedClause is returned by an UPDATE or DELETE whose query has
+	// a clause the statement cannot have: it would change more rows than asked.
+	ErrUnsupportedClause = errors.New("orm: JOIN, GROUP BY, HAVING, OFFSET, and LIMIT but in MySQL, do not apply to UPDATE and DELETE")
+)
+
+// DB is a database handle bound to a dialect and an underlying sql.DB[C].
+// It holds no borrows, so it can be returned from helpers freely.
+type DB[C driver.Conn & Owned] struct {
+	pool        shared.Ptr[sql.DB[C]]
+	dialect     Dialect
+	allowGlobal bool
+}
+
+// Open wraps an existing sql.DB[C] and dialect in an orm DB handle.
+func Open[C driver.Conn & Owned](move db sql.DB[C], dialect Dialect) DB[C] {
+	return DB[C]{pool: shared.NewPtr(move db), dialect: dialect, allowGlobal: false}
+}
+
+// AllowGlobalUpdate returns a handle whose Model queries permit UPDATE and
+// DELETE with no WHERE clause (the per-query AllowGlobalUpdate works too).
+func (db *const DB[C]) AllowGlobalUpdate() DB[C] {
+	n := *db
+	n.allowGlobal = true
+	return n
+}
+
+// Tx is a transaction handle passed to a Transaction callback. Create a
+// query bound to it with tx.Model[T]() (or ModelTx[T](tx)).
+type Tx[C driver.Conn & Owned] struct {
+	tx sql.Tx[C]
+	db DB[C]
+}
+
+// Commit commits the transaction.
+async func (tx *const Tx[C]) Commit() error {
+	return await tx.tx.Commit()
+}
+
+// Rollback rolls back the transaction.
+async func (tx *const Tx[C]) Rollback() error {
+	return await tx.tx.Rollback()
+}
+
+// Dialect returns the handle's SQL dialect.
+func (db *const DB[C]) Dialect() Dialect {
+	return db.dialect
+}
+
+// Close closes the underlying database pool.
+func (db *const DB[C]) Close() error {
+	return db.pool.Close()
+}
+
+// Ping verifies the database is reachable.
+async func (db *const DB[C]) Ping() error {
+	return await db.pool.Ping()
+}
+
+// ---- hooks -----------------------------------------------------------------
+
+func runBeforeCreate[T any](v *T) error {
+	const if meta.Implements[T, BeforeCreate]() {
+		return v.BeforeCreate()
+	}
+	return nil
+}
+
+func runAfterCreate[T any](v *T) error {
+	const if meta.Implements[T, AfterCreate]() {
+		return v.AfterCreate()
+	}
+	return nil
+}
+
+func runBeforeUpdate[T any](v *T) error {
+	const if meta.Implements[T, BeforeUpdate]() {
+		return v.BeforeUpdate()
+	}
+	return nil
+}
+
+func runAfterUpdate[T any](v *T) error {
+	const if meta.Implements[T, AfterUpdate]() {
+		return v.AfterUpdate()
+	}
+	return nil
+}
+
+func runBeforeDelete[T any](v *T) error {
+	const if meta.Implements[T, BeforeDelete]() {
+		return v.BeforeDelete()
+	}
+	return nil
+}
+
+func runAfterDelete[T any](v *T) error {
+	const if meta.Implements[T, AfterDelete]() {
+		return v.AfterDelete()
+	}
+	return nil
+}
+
+func runBeforeDeleteZero[T Zero]() error {
+	var v T
+	return runBeforeDelete(&v)
+}
+
+func runAfterDeleteZero[T Zero]() error {
+	var v T
+	return runAfterDelete(&v)
+}
+
+func runBeforeUpdateZero[T Zero]() error {
+	var v T
+	return runBeforeUpdate(&v)
+}
+
+func runAfterUpdateZero[T Zero]() error {
+	var v T
+	return runAfterUpdate(&v)
+}
+
+async func (q *const Query[T, C]) execVals(query string, vals []const driver.Value) (sql.Result, error) {
+	if tx := q.tx; tx != nil {
+		return await tx.tx.ExecValues(context.Background(), query, vals)
+	}
+	if q.db != nil {
+		return await q.db.pool.ExecValues(context.Background(), query, vals)
+	}
+	return _, ErrNoDB
+}
+
+async func (q *const Query[T, C]) queryVals(query string, vals []const driver.Value) (sql.Rows[C], error) from q {
+	if tx := q.tx; tx != nil {
+		return await tx.tx.QueryValues(context.Background(), query, vals)
+	}
+	if q.db != nil {
+		return await q.db.pool.QueryValues(context.Background(), query, vals)
+	}
+	return _, ErrNoDB
+}
+
+// ---- reading -----------------------------------------------------------------
+
+// firstFromQuery runs q, scans the first row into out, and returns
+// ErrRecordNotFound when there is no row.
+async func firstFromQuery[T Zero & Owned, C driver.Conn & Owned](q *const Query[T, C], out *T) error {
+	if !q.bound() {
+		return ErrNoDB
+	}
+	sqlText, args := q.BuildSelect()
+	rows, err := await q.queryVals(sqlText, args[:])
+	if err != nil {
+		return err
+	}
+	cols, err := rows.Columns()
+	if err != nil {
+		rows.Close()
+		return err
+	}
+	if !await rows.Next() {
+		rerr := rows.Err()
+		rows.Close()
+		if rerr != nil {
+			return rerr
+		}
+		return ErrRecordNotFound
+	}
+	sch := SchemaOf[T]()
+	plan := buildScanPlan(&sch, cols[:])
+	var row T
+	pos := 0
+	vals, err := rows.Values()
+	if err == nil {
+		err = scanStruct(&row, vals, plan[:], &pos)
+	}
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	*out = move row
+	return nil
+}
+
+// ---- CRUD ------------------------------------------------------------------
+
+// Create inserts *v. BeforeCreate/AfterCreate hooks run when implemented.
+// An auto-increment primary key is populated from RETURNING (Postgres,
+// SQLite) or LastInsertId (MySQL/drivers that support it).
+async func (q *const Query[T, C]) Create(v *T) error {
+	if !q.bound() {
+		return ErrNoDB
+	}
+	if err := runBeforeCreate(v); err != nil {
+		return err
+	}
+	sch := SchemaOf[T]()
+	sqlText, args, berr := buildInsertAt(q, v, &sch)
+	if berr != nil {
+		return berr
+	}
+	if q.dialect.SupportsReturning() && sch.AutoIncrement {
+		rows, err := await q.queryVals(sqlText, args[:])
+		if err != nil {
+			return err
+		}
+		if !await rows.Next() {
+			rerr := rows.Err()
+			rows.Close()
+			if rerr != nil {
+				return rerr
+			}
+			return ErrRecordNotFound
+		}
+		var idv driver.Value
+		if err := rows.Scan(&idv); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		if err := setField(v, &sch, sch.pk(), idv); err != nil {
+			return err
+		}
+	} else {
+		res, err := await q.execVals(sqlText, args[:])
+		if err != nil {
+			return err
+		}
+		if sch.AutoIncrement {
+			vals, err := fieldValues(v, &sch)
+			if err != nil {
+				return err
+			}
+			// A key the caller chose stays.
+			if id, ierr := res.LastInsertId(); ierr == nil && vals[sch.pk()].zero {
+				if err := setField(v, &sch, sch.pk(), driver.Value.Int64V(id)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return runAfterCreate(v)
+}
+
+// CreateBatch inserts all items with multi-row INSERTs: one for each run of
+// items that write the same columns (a zero auto-increment or default column
+// is left to the database, as in Create), split at the dialect's parameter
+// limit. More than one statement runs in a transaction. Hooks run per item.
+// Keys the database makes are not read back into items.
+async func (q *const Query[T, C]) CreateBatch(items []T) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if !q.bound() {
+		return ErrNoDB
+	}
+	for i := 0; i < len(items); i++ {
+		if err := runBeforeCreate(&items[i]); err != nil {
+			return err
+		}
+	}
+	sch := SchemaOf[T]()
+	stmts, err := buildBatchInserts(q, items, &sch)
+	if err != nil {
+		return err
+	}
+	if q.db != nil && q.tx == nil && len(stmts) > 1 {
+		tx, err := await q.db.pool.Begin()
+		if err != nil {
+			return err
+		}
+		for i := 0; i < len(stmts); i++ {
+			if _, err := await tx.ExecValues(context.Background(), stmts[i].sql, stmts[i].args[:]); err != nil {
+				_ = await tx.Rollback()
+				return err
+			}
+		}
+		if err := await tx.Commit(); err != nil {
+			return err
+		}
+	} else {
+		for i := 0; i < len(stmts); i++ {
+			if _, err := await q.execVals(stmts[i].sql, stmts[i].args[:]); err != nil {
+				return err
+			}
+		}
+	}
+	for i := 0; i < len(items); i++ {
+		if err := runAfterCreate(&items[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type statement struct {
+	sql  string
+	args Vec[driver.Value]
+}
+
+func buildBatchInserts[T Zero & Owned, C driver.Conn & Owned](q *const Query[T, C], items []const T, sch *const Schema) (Vec[statement], error) {
+	out := Vec[statement]{}
+	run := Vec[fieldValue]{} // the values of the items not in out yet
+	var set Vec[bool]        // the fields they write
+	params := 0
+	for i := 0; i < len(items); i++ {
+		vals, err := fieldValues(&items[i], sch)
+		if err != nil {
+			return _, err
+		}
+		s := insertFields(q, sch, vals[:])
+		n := 0
+		for _, ok := range s {
+			if ok {
+				n++
+			}
+		}
+		if len(run) > 0 && (n == 0 || params+n > q.dialect.maxParams() || !slices.Equal(s[:], set[:])) {
+			out = append(out, batchInsert(q.dialect, sch, set[:], run[:]))
+			run = Vec[fieldValue]{}
+			params = 0
+		}
+		run = append(run, vals...)
+		set = move s
+		params += n
+	}
+	out = append(out, batchInsert(q.dialect, sch, set[:], run[:]))
+	return out, nil
+}
+
+func batchInsert(d Dialect, sch *const Schema, set []const bool, rows []const fieldValue) statement {
+	sb := sqlBuilder{}
+	appendInsert(&sb, d, sch, set, rows)
+	return statement{sql: d.Rebind(string(sb.b)), args: sb.args}
+}
+
+// Find scans all matching rows into *out.
+async func (q *const Query[T, C]) Find(out *Vec[T]) error {
+	if !q.bound() {
+		return ErrNoDB
+	}
+	sqlText, args := q.BuildSelect()
+	rows, err := await q.queryVals(sqlText, args[:])
+	if err != nil {
+		return err
+	}
+	cols, err := rows.Columns()
+	if err != nil {
+		rows.Close()
+		return err
+	}
+	sch := SchemaOf[T]()
+	plan := buildScanPlan(&sch, cols[:])
+	res := Vec[T]{}
+	for await rows.Next() {
+		var row T
+		pos := 0
+		vals, err := rows.Values()
+		if err == nil {
+			err = scanStruct(&row, vals, plan[:], &pos)
+		}
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		res = append(res, move row)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	*out = move res
+	return nil
+}
+
+// First returns the first row (LIMIT 1) in the query's order, then by the
+// primary key. It returns ErrRecordNotFound when no row matches.
+async func (q *const Query[T, C]) First(out *T) error {
+	sch := SchemaOf[T]()
+	n := cloneQuery(q)
+	n.limitSet = true
+	n.limitN = 1
+	if sch.PrimaryKey != "" {
+		n.orders = append(n.orders, q.dialect.Quote(sch.PrimaryKey)+" ASC")
+	}
+	return await firstFromQuery(&n, out)
+}
+
+// Take returns one row (LIMIT 1) without imposing an order.
+async func (q *const Query[T, C]) Take(out *T) error {
+	n := cloneQuery(q)
+	n.limitSet = true
+	n.limitN = 1
+	return await firstFromQuery(&n, out)
+}
+
+// Count returns the number of rows matching the query.
+async func (q *const Query[T, C]) Count() (int64, error) {
+	if !q.bound() {
+		return 0, ErrNoDB
+	}
+	sqlText, args := q.BuildCount()
+	rows, err := await q.queryVals(sqlText, args[:])
+	if err != nil {
+		return 0, err
+	}
+	if !await rows.Next() {
+		rerr := rows.Err()
+		rows.Close()
+		if rerr != nil {
+			return 0, rerr
+		}
+		return 0, nil
+	}
+	var n int64
+	if err := rows.Scan(&n); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	return n, nil
+}
+
+// writable checks that an UPDATE or DELETE of q changes the rows it selects
+// and no more.
+func (q *const Query[T, C]) writable() error {
+	if len(q.wheres) == 0 && len(q.keyConds) == 0 && !q.allowGlobal {
+		return ErrMissingWhereClause
+	}
+	if len(q.joins) > 0 || len(q.groups) > 0 || len(q.havings) > 0 || q.offsetSet ||
+		q.limitSet && q.dialect != Dialect.MySQL {
+		return ErrUnsupportedClause
+	}
+	return nil
+}
+
+// Update applies one column = val to matching rows. It returns the number
+// of affected rows. A bare UPDATE without WHERE returns ErrMissingWhereClause.
+async func (q *const Query[T, C]) Update(column string, val driver.Value) (int64, error) {
+	if !q.bound() {
+		return 0, ErrNoDB
+	}
+	if err := q.writable(); err != nil {
+		return 0, err
+	}
+	if err := runBeforeUpdateZero[T](); err != nil {
+		return 0, err
+	}
+	vals := map[string]driver.Value{column: val}
+	sqlText, args := q.BuildUpdateMap(vals)
+	res, err := await q.execVals(sqlText, args[:])
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if err := runAfterUpdateZero[T](); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// Updates updates the non-zero, non-primary-key fields of *v. It runs
+// BeforeUpdate/AfterUpdate hooks on v when implemented.
+async func (q *const Query[T, C]) Updates(v *T) (int64, error) {
+	if !q.bound() {
+		return 0, ErrNoDB
+	}
+	if err := q.writable(); err != nil {
+		return 0, err
+	}
+	if err := runBeforeUpdate(v); err != nil {
+		return 0, err
+	}
+	sch := SchemaOf[T]()
+	sqlText, args, err := buildUpdateAt(q, v, &sch, false)
+	if err != nil {
+		return 0, err
+	}
+	if sqlText == "" {
+		return 0, ErrNothingToUpdate
+	}
+	res, err := await q.execVals(sqlText, args[:])
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if err := runAfterUpdate(v); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// UpdatesMap updates explicit column/value pairs. Sorted by column for
+// deterministic SQL.
+async func (q *const Query[T, C]) UpdatesMap(vals map[string]driver.Value) (int64, error) {
+	if !q.bound() {
+		return 0, ErrNoDB
+	}
+	if err := q.writable(); err != nil {
+		return 0, err
+	}
+	if len(vals) == 0 {
+		return 0, ErrNothingToUpdate
+	}
+	if err := runBeforeUpdateZero[T](); err != nil {
+		return 0, err
+	}
+	sqlText, args := q.BuildUpdateMap(vals)
+	if sqlText == "" {
+		return 0, ErrNothingToUpdate
+	}
+	res, err := await q.execVals(sqlText, args[:])
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if err := runAfterUpdateZero[T](); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// Save updates *v by primary key (or inserts it when the primary key is
+// zero). Updates include zero-valued fields, unlike Updates(struct). It does
+// not insert a row whose key is set and not found.
+async func (q *const Query[T, C]) Save(v *T) error {
+	if !q.bound() {
+		return ErrNoDB
+	}
+	sch := SchemaOf[T]()
+	if sch.PrimaryKey == "" {
+		return ErrPrimaryKeyRequired
+	}
+	key, err := fieldValues(v, &sch)
+	if err != nil {
+		return err
+	}
+	pk := sch.pk()
+	if key[pk].zero {
+		return await q.Create(v)
+	}
+	n := withKey(q, sch.PrimaryKey, key[pk].v)
+	if err := n.writable(); err != nil {
+		return err
+	}
+	if err := runBeforeUpdate(v); err != nil {
+		return err
+	}
+	sqlText, args, err := buildUpdateAt(&n, v, &sch, true)
+	if err != nil {
+		return err
+	}
+	if sqlText == "" {
+		return ErrNothingToUpdate
+	}
+	if _, err := await q.execVals(sqlText, args[:]); err != nil {
+		return err
+	}
+	return runAfterUpdate(v)
+}
+
+// Delete deletes matching rows, or soft-deletes them when the model has a
+// DeletedAt field and Unscoped is not set. A bare DELETE without WHERE
+// returns ErrMissingWhereClause. Hooks run with a zero model instance.
+async func (q *const Query[T, C]) Delete() (int64, error) {
+	if !q.bound() {
+		return 0, ErrNoDB
+	}
+	if err := q.writable(); err != nil {
+		return 0, err
+	}
+	if err := runBeforeDeleteZero[T](); err != nil {
+		return 0, err
+	}
+	sqlText, args := q.BuildDelete()
+	res, err := await q.execVals(sqlText, args[:])
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if err := runAfterDeleteZero[T](); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// DeleteModel deletes matching rows and runs hooks on v.
+async func (q *const Query[T, C]) DeleteModel(v *T) (int64, error) {
+	if !q.bound() {
+		return 0, ErrNoDB
+	}
+	if err := q.writable(); err != nil {
+		return 0, err
+	}
+	if err := runBeforeDelete(v); err != nil {
+		return 0, err
+	}
+	sqlText, args := q.BuildDelete()
+	res, err := await q.execVals(sqlText, args[:])
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if err := runAfterDelete(v); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// DeleteByID deletes the row whose primary key equals id.
+async func (q *const Query[T, C]) DeleteByID(id driver.Value) (int64, error) {
+	sch := SchemaOf[T]()
+	if sch.PrimaryKey == "" {
+		return 0, ErrPrimaryKeyRequired
+	}
+	n := withKey(q, sch.PrimaryKey, id)
+	return await n.Delete()
+}
+
+// ---- transactions ----------------------------------------------------------
+
+// Transaction begins a transaction, runs fn with a transaction-bound DB
+// handle, commits when fn returns nil and rolls back when it returns an
+// error (or panics, via sql.Tx's drop rollback).
+async func (db *const DB[C]) Transaction(fn async func(tx *Tx[C]) error) error {
+	tx, err := await db.pool.Begin()
+	if err != nil {
+		return err
+	}
+	h := Tx[C]{
+		tx: move tx,
+		db: *db,
+	}
+	if err := await fn(&h); err != nil {
+		_ = await h.tx.Rollback()
+		return err
+	}
+	return await h.tx.Commit()
+}
+
+// ---- associations ----------------------------------------------------------
+
+func inCondition(d Dialect, column string, n int) string {
+	b := Vec[byte]{}
+	b = append(b, []const byte(d.Quote(column))...)
+	b = append(b, []const byte(" IN (")...)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b = append(b, []const byte(", ")...)
+		}
+		b = append(b, '?')
+	}
+	b = append(b, ')')
+	return string(b)
+}
+
+// LoadHasMany batch-loads Child rows whose fkColumn value is in parentIDs
+// (`WHERE fk IN (...)`, one query per dialect parameter limit of ids),
+// grouping them by the fkColumn value read from each child. No runtime
+// reflection is used: the foreign key is extracted with compile-time meta
+// field traversal.
+async func LoadHasMany[Child Zero & Owned, C driver.Conn & Owned](db *const DB[C], fkColumn string, parentIDs []const driver.Value) (map[driver.Value]Vec[Child], error) {
+	sch := SchemaOf[Child]()
+	fk := -1
+	for i := 0; i < len(sch.Fields); i++ {
+		if strings.EqualFold(sch.Fields[i].Column, fkColumn) || sch.Fields[i].Name == fkColumn {
+			fk = i
+			break
+		}
+	}
+	if fk < 0 {
+		return _, errors.New("orm: association foreign key column " + fkColumn + " not found")
+	}
+	// Each id once: a repeated one in another query would load its rows again.
+	seen := map[driver.Value]bool{}
+	ids := Vec[driver.Value]{}
+	for _, id := range parentIDs {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	out := map[driver.Value]Vec[Child]{}
+	step := db.dialect.maxParams()
+	vals := Vec[fieldValue]{}
+	for start := 0; start < len(ids); start += step {
+		n := Model[Child](db)
+		part := ids[start:min(start+step, len(ids))]
+		n.wheres = append(n.wheres, whereClause{
+			cond: inCondition(db.dialect, sch.Fields[fk].Column, len(part)),
+			args: slices.Clone(part),
+		})
+		children := Vec[Child]{}
+		if err := await n.Find(&children); err != nil {
+			return _, err
+		}
+		slices.Reverse(children[:])
+		for {
+			next := children.Pop()
+			if next == nil {
+				break
+			}
+			var c Child = move next
+			vals.Truncate(0)
+			pos := 0
+			if err := readFields(&c, &sch, &vals, &pos); err != nil {
+				return _, err
+			}
+			key := vals[fk].v
+			if list := &out[key]; list != nil {
+				*list = append(*list, move c)
+			} else {
+				out[key] = Vec[Child]{move c}
+			}
+		}
+	}
+	return out, nil
+}
+
+// LoadHasOne batch-loads Child rows using one `WHERE keyColumn IN (...)`
+// query, keeping the first row for each keyColumn value.
+async func LoadHasOne[Child Zero & Owned, C driver.Conn & Owned](db *const DB[C], keyColumn string, parentIDs []const driver.Value) (map[driver.Value]Child, error) {
+	groups, err := await LoadHasMany[Child](db, keyColumn, parentIDs)
+	if err != nil {
+		return map[driver.Value]Child{}, err
+	}
+	out := map[driver.Value]Child{}
+	keys := Vec[driver.Value]{}
+	for k := range groups {
+		keys = append(keys, k)
+	}
+	for i := 0; i < len(keys); i++ {
+		k := keys[i]
+		if p := &groups[k]; p != nil {
+			if len(*p) > 0 {
+				item := (*p).Remove(0)
+				out[k] = move item
+			}
+		}
+	}
+	return out, nil
+}
+
+// LoadBelongsTo batch-loads Parent rows by primary key (a single
+// `WHERE pk IN (...)` query).
+async func LoadBelongsTo[Parent Zero & Owned, C driver.Conn & Owned](db *const DB[C], parentIDs []const driver.Value) (map[driver.Value]Parent, error) {
+	sch := SchemaOf[Parent]()
+	if sch.PrimaryKey == "" {
+		return map[driver.Value]Parent{}, ErrPrimaryKeyRequired
+	}
+	return await LoadHasOne[Parent](db, sch.PrimaryKey, parentIDs)
+}

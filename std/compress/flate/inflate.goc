@@ -257,7 +257,12 @@ func readSrcFrom(r ?*io.Reader, ra ?*const io.ReaderAt, raOff *int64, raEnd int6
 		return n, err
 	}
 	if r != nil {
-		return r.Read(p)
+		n, err := r.Read(p)
+		if n < 0 || n > len(p) {
+			// huffmanBlock reads the buffer unchecked up to this count.
+			panic("flate: reader returned an invalid count from Read")
+		}
+		return n, err
 	}
 	return 0, io.EOF
 }
@@ -424,10 +429,26 @@ func (dd *dictDecoder) writeByte(c byte) {
 	dd.wrPos++
 }
 
-// forwardCopy copies hist[src:src+n] to hist[dst:] one byte at a time
-// (overlapping copies repeat the pattern, as LZ77 requires).
+// forwardCopy copies hist[src:src+n] to hist[dst:] with LZ77 forward
+// (overlapping) semantics: each byte is written before it can be read as a
+// later source. For distances of at least 8 bytes, 8-byte chunks produce the
+// same bytes as the byte loop; shorter distances use the byte loop.
 func forwardCopy(h []byte, dst int, src int, n int) {
-	for i := 0; i < n; i++ {
+	dist := dst - src
+	if n < 8 || dist < 8 {
+		for i := 0; i < n; i++ {
+			h[dst+i] = h[src+i]
+		}
+		return
+	}
+	p := unsafe.SliceData(h)
+	i := 0
+	for i+8 <= n {
+		v := unsafe(unsafe.Cast[[8]byte](p.Add(src + i)).Load())
+		unsafe(unsafe.Cast[[8]byte](p.Add(dst + i)).Store(v))
+		i += 8
+	}
+	for ; i < n; i++ {
 		h[dst+i] = h[src+i]
 	}
 }
@@ -772,17 +793,88 @@ func (f *Decompressor) huffmanBlock() {
 	)
 
 	copying := f.stepState == stateDict
+
+	// Keep the bit buffer and source cursor in locals for the whole block;
+	// f.b, f.nb, f.roffset and f.src.pos are written back on every exit.
+	// h1/h2 are raw pointers because f.dict and f.err are mutated below and
+	// the borrow checker cannot see that the decoders themselves never are.
+	var h1 *huffmanDecoder
+	if f.hl == hlFixed {
+		h1 = unsafe(unsafe.Of(&fixedHuffmanDecoder).Raw())
+	} else {
+		h1 = unsafe(unsafe.Of(&f.h1).Raw())
+	}
+	h2 := h1
+	if !f.hdFixed {
+		h2 = unsafe(unsafe.Of(&f.h2).Raw())
+	}
+	b := f.b
+	nb := f.nb
+	off := f.roffset
+	pos := f.src.pos
+	end := f.src.end
+	bufp := unsafe.SliceData(f.src.buf)
+
 	for {
 		if !copying {
 			// Read literal and/or (length, distance) according to RFC section 3.2.3.
-			v, err := f.huffSym(f.hl)
-			if err != nil {
-				f.err = err
-				return
+			var v int
+			n := uint(h1.min)
+			for {
+				for nb < n {
+					if pos >= end {
+						f.src.pos = pos
+						c, err := f.src.ReadByte()
+						if err != nil {
+							f.b = b
+							f.nb = nb
+							f.roffset = off
+							f.err = noEOF(err)
+							return
+						}
+						pos = f.src.pos
+						end = f.src.end
+						bufp = unsafe.SliceData(f.src.buf)
+						off++
+						b |= uint32(c) << (nb & 31)
+						nb += 8
+						continue
+					}
+					c := unsafe(bufp.Add(pos).Load())
+					pos++
+					off++
+					b |= uint32(c) << (nb & 31)
+					nb += 8
+				}
+				chunk := h1.chunks[b&(huffmanNumChunks-1)]
+				n = uint(chunk & huffmanCountMask)
+				if n > huffmanChunkBits {
+					links := unsafe.SliceData(h1.links[int(chunk>>huffmanValueShift)][:])
+					chunk = unsafe(links.Add(int((b >> huffmanChunkBits) & h1.linkMask)).Load())
+					n = uint(chunk & huffmanCountMask)
+				}
+				if n <= nb {
+					if n == 0 {
+						f.b = b
+						f.nb = nb
+						f.roffset = off
+						f.src.pos = pos
+						f.err = Box(CorruptInputError(off))
+						return
+					}
+					b >>= n & 31
+					nb -= n
+					v = int(chunk >> huffmanValueShift)
+					break
+				}
 			}
 			if v < 256 {
 				f.dict.writeByte(byte(v))
 				if f.dict.availWrite() == 0 {
+					f.b = b
+					f.nb = nb
+					f.roffset = off
+					f.src.pos = pos
 					lo, hi := f.dict.readFlush()
 					f.setToRead(lo, hi)
 					f.step = stepHuffman
@@ -792,75 +884,188 @@ func (f *Decompressor) huffmanBlock() {
 				continue
 			}
 			if v == 256 {
+				f.b = b
+				f.nb = nb
+				f.roffset = off
+				f.src.pos = pos
 				f.finishBlock()
 				return
 			}
 			// otherwise, reference to older data
 			length, n, ok := lengthFromSym(v)
 			if !ok {
-				f.err = Box(CorruptInputError(f.roffset))
+				f.b = b
+				f.nb = nb
+				f.roffset = off
+				f.src.pos = pos
+				f.err = Box(CorruptInputError(off))
 				return
 			}
 			if n > 0 {
-				for f.nb < n {
-					err = f.moreBits()
-					if err != nil {
-						f.err = err
-						return
+				for nb < n {
+					if pos >= end {
+						f.src.pos = pos
+						c, err := f.src.ReadByte()
+						if err != nil {
+							f.b = b
+							f.nb = nb
+							f.roffset = off
+							f.err = noEOF(err)
+							return
+						}
+						pos = f.src.pos
+						end = f.src.end
+						bufp = unsafe.SliceData(f.src.buf)
+						off++
+						b |= uint32(c) << (nb & 31)
+						nb += 8
+						continue
 					}
+					c := unsafe(bufp.Add(pos).Load())
+					pos++
+					off++
+					b |= uint32(c) << (nb & 31)
+					nb += 8
 				}
-				length += int(f.b & uint32(1<<n-1))
-				f.b >>= n
-				f.nb -= n
+				length += int(b & uint32(1<<n-1))
+				b >>= n & 31
+				nb -= n
 			}
 
 			var dist int
 			if f.hdFixed {
-				for f.nb < 5 {
-					err = f.moreBits()
-					if err != nil {
-						f.err = err
-						return
+				for nb < 5 {
+					if pos >= end {
+						f.src.pos = pos
+						c, err := f.src.ReadByte()
+						if err != nil {
+							f.b = b
+							f.nb = nb
+							f.roffset = off
+							f.err = noEOF(err)
+							return
+						}
+						pos = f.src.pos
+						end = f.src.end
+						bufp = unsafe.SliceData(f.src.buf)
+						off++
+						b |= uint32(c) << (nb & 31)
+						nb += 8
+						continue
+					}
+					c := unsafe(bufp.Add(pos).Load())
+					pos++
+					off++
+					b |= uint32(c) << (nb & 31)
+					nb += 8
+				}
+				dist = int(bits.Reverse8(uint8(b & 0x1F << 3)))
+				b >>= 5
+				nb -= 5
+			} else {
+				n := uint(h2.min)
+				for {
+					for nb < n {
+						if pos >= end {
+							f.src.pos = pos
+							c, err := f.src.ReadByte()
+							if err != nil {
+								f.b = b
+								f.nb = nb
+								f.roffset = off
+								f.err = noEOF(err)
+								return
+							}
+							pos = f.src.pos
+							end = f.src.end
+							bufp = unsafe.SliceData(f.src.buf)
+							off++
+							b |= uint32(c) << (nb & 31)
+							nb += 8
+							continue
+						}
+						c := unsafe(bufp.Add(pos).Load())
+						pos++
+						off++
+						b |= uint32(c) << (nb & 31)
+						nb += 8
+					}
+					chunk := h2.chunks[b&(huffmanNumChunks-1)]
+					n = uint(chunk & huffmanCountMask)
+					if n > huffmanChunkBits {
+						links := unsafe.SliceData(h2.links[int(chunk>>huffmanValueShift)][:])
+						chunk = unsafe(links.Add(int((b >> huffmanChunkBits) & h2.linkMask)).Load())
+						n = uint(chunk & huffmanCountMask)
+					}
+					if n <= nb {
+						if n == 0 {
+							f.b = b
+							f.nb = nb
+							f.roffset = off
+							f.src.pos = pos
+							f.err = Box(CorruptInputError(off))
+							return
+						}
+						b >>= n & 31
+						nb -= n
+						dist = int(chunk >> huffmanValueShift)
+						break
 					}
 				}
-				dist = int(bits.Reverse8(uint8(f.b & 0x1F << 3)))
-				f.b >>= 5
-				f.nb -= 5
-			} else {
-				d, err2 := f.huffSym(hlDynamic + 1)
-				if err2 != nil {
-					f.err = err2
-					return
-				}
-				dist = d
 			}
 
 			switch {
 			case dist < 4:
 				dist++
 			case dist < maxNumDist:
-				nb := uint(dist-2) >> 1
+				nbExtra := uint(dist-2) >> 1
 				// have 1 bit in bottom of dist, need nb more.
-				extra := (dist & 1) << nb
-				for f.nb < nb {
-					err = f.moreBits()
-					if err != nil {
-						f.err = err
-						return
+				extra := (dist & 1) << nbExtra
+				for nb < nbExtra {
+					if pos >= end {
+						f.src.pos = pos
+						c, err := f.src.ReadByte()
+						if err != nil {
+							f.b = b
+							f.nb = nb
+							f.roffset = off
+							f.err = noEOF(err)
+							return
+						}
+						pos = f.src.pos
+						end = f.src.end
+						bufp = unsafe.SliceData(f.src.buf)
+						off++
+						b |= uint32(c) << (nb & 31)
+						nb += 8
+						continue
 					}
+					c := unsafe(bufp.Add(pos).Load())
+					pos++
+					off++
+					b |= uint32(c) << (nb & 31)
+					nb += 8
 				}
-				extra |= int(f.b & uint32(1<<nb-1))
-				f.b >>= nb
-				f.nb -= nb
-				dist = 1<<(nb+1) + 1 + extra
+				extra |= int(b & uint32(1<<nbExtra-1))
+				b >>= nbExtra & 31
+				nb -= nbExtra
+				dist = 1<<(nbExtra+1) + 1 + extra
 			default:
-				f.err = Box(CorruptInputError(f.roffset))
+				f.b = b
+				f.nb = nb
+				f.roffset = off
+				f.src.pos = pos
+				f.err = Box(CorruptInputError(off))
 				return
 			}
 
 			// No check on length; encoding can be prescient.
 			if dist > f.dict.histSize() {
-				f.err = Box(CorruptInputError(f.roffset))
+				f.b = b
+				f.nb = nb
+				f.roffset = off
+				f.src.pos = pos
+				f.err = Box(CorruptInputError(off))
 				return
 			}
 
@@ -877,6 +1082,10 @@ func (f *Decompressor) huffmanBlock() {
 		f.copyLen -= cnt
 
 		if f.dict.availWrite() == 0 || f.copyLen > 0 {
+			f.b = b
+			f.nb = nb
+			f.roffset = off
+			f.src.pos = pos
 			lo, hi := f.dict.readFlush()
 			f.setToRead(lo, hi)
 			f.step = stepHuffman // We need to continue this work
@@ -992,6 +1201,9 @@ func (f *Decompressor) huffSymWith(h *const huffmanDecoder) (int, error) {
 }
 
 // huffSymIn is Go's decompressor.huffSym over the decompressor's fields.
+// The common case (input bytes still in src's buffer) stays small so the
+// compiler can inline it into huffmanBlock; refills and errors take the
+// huffSymSlow path.
 func huffSymIn(src *ByteSource, fb *uint32, fnb *uint, roffset *int64, ferr *error, h *const huffmanDecoder) (int, error) {
 	// Since a huffmanDecoder can be empty or be composed of a degenerate tree
 	// with single element, huffSym must error on these two edge cases. In both
@@ -1000,13 +1212,55 @@ func huffSymIn(src *ByteSource, fb *uint32, fnb *uint, roffset *int64, ferr *err
 	n := uint(h.min)
 	nb := *fnb
 	b := *fb
+	pos := src.pos
+	end := src.end
+	bufp := unsafe.SliceData(src.buf)
+	off := *roffset
+	for {
+		for nb < n {
+			if pos >= end {
+				src.pos = pos
+				*roffset = off
+				return huffSymSlow(src, fb, fnb, roffset, ferr, h, n, b, nb)
+			}
+			c := unsafe(bufp.Add(pos).Load())
+			pos++
+			off++
+			b |= uint32(c) << (nb & 31)
+			nb += 8
+		}
+		chunk := h.chunks[b&(huffmanNumChunks-1)]
+		n = uint(chunk & huffmanCountMask)
+		if n > huffmanChunkBits {
+			links := unsafe.SliceData(h.links[int(chunk>>huffmanValueShift)][:])
+			chunk = unsafe(links.Add(int((b >> huffmanChunkBits) & h.linkMask)).Load())
+			n = uint(chunk & huffmanCountMask)
+		}
+		if n <= nb {
+			src.pos = pos
+			*roffset = off
+			if n == 0 {
+				*fb = b
+				*fnb = nb
+				return huffSymCorrupt(off, ferr)
+			}
+			*fb = b >> (n & 31)
+			*fnb = nb - n
+			return int(chunk >> huffmanValueShift), nil
+		}
+	}
+}
+
+// huffSymSlow continues huffSymIn when the byte buffer is empty, refilling
+// through ReadByte.
+func huffSymSlow(src *ByteSource, fb *uint32, fnb *uint, roffset *int64, ferr *error, h *const huffmanDecoder, n uint, b uint32, nb uint) (int, error) {
 	for {
 		for nb < n {
 			c, err := src.ReadByte()
 			if err != nil {
 				*fb = b
 				*fnb = nb
-				return 0, noEOF(err)
+				return huffSymReadError(err)
 			}
 			*roffset = *roffset + 1
 			b |= uint32(c) << (nb & 31)
@@ -1015,22 +1269,31 @@ func huffSymIn(src *ByteSource, fb *uint32, fnb *uint, roffset *int64, ferr *err
 		chunk := h.chunks[b&(huffmanNumChunks-1)]
 		n = uint(chunk & huffmanCountMask)
 		if n > huffmanChunkBits {
-			chunk = h.links[int(chunk>>huffmanValueShift)][int((b>>huffmanChunkBits)&h.linkMask)]
+			links := unsafe.SliceData(h.links[int(chunk>>huffmanValueShift)][:])
+			chunk = unsafe(links.Add(int((b >> huffmanChunkBits) & h.linkMask)).Load())
 			n = uint(chunk & huffmanCountMask)
 		}
 		if n <= nb {
 			if n == 0 {
 				*fb = b
 				*fnb = nb
-				var e error = Box(CorruptInputError(*roffset))
-				*ferr = e
-				return 0, e
+				return huffSymCorrupt(*roffset, ferr)
 			}
 			*fb = b >> (n & 31)
 			*fnb = nb - n
 			return int(chunk >> huffmanValueShift), nil
 		}
 	}
+}
+
+func huffSymReadError(err error) (int, error) {
+	return 0, noEOF(err)
+}
+
+func huffSymCorrupt(roffset int64, ferr *error) (int, error) {
+	var e error = Box(CorruptInputError(roffset))
+	*ferr = e
+	return 0, e
 }
 
 func makeFixedHuffmanDecoder() huffmanDecoder {

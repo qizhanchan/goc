@@ -1,0 +1,1151 @@
+// Package validator validates struct fields and standalone values from
+// `validate:"..."` struct tags using goc compile-time meta reflection
+// (`meta.Fields`, `const for`, `const switch`) and no runtime reflection or
+// mutable package-level state.
+//
+// It is modeled after github.com/go-playground/validator/v10 (MIT license;
+// see LICENSE and the attribution in this package), with explicit Validate
+// instances instead of package-level mutable registries.
+//
+// Differences from go-playground/validator/v10:
+//   - There is no runtime reflection: struct tags are read at compile time
+//     through meta.Fields and field tags are parsed at runtime.
+//   - goc's meta API requires a compile-time tag key for f.Tag(key). A
+//     Validate instance's SetTagName therefore works for the common tag
+//     keys listed in tagCandidates (including "validate", "val", "check",
+//     "valid", "binding", "form", "json", "yaml", "toml", "xml", ...);
+//     an unrecognized tag key reads no tags. The default "validate" is
+//     always supported.
+//   - `Struct` and `Var` return `InvalidTagError` for malformed or unknown
+//     validation tags instead of panicking.
+//   - Custom rules are registered per Validate instance with RegisterCustom
+//     and receive the field's string value; no FieldLevel interface exists.
+package validator
+
+import (
+	"errors"
+	"mem"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+	"uuid"
+)
+
+const defaultTagName = "validate"
+
+// FieldError reports one failed validation tag on one field.
+type FieldError struct {
+	Field     string
+	Namespace string
+	Tag       string
+	Param     string
+	Value     string
+}
+
+// Error returns a go-playground-compatible diagnostic line for the error.
+func (e FieldError) Error() string {
+	return "Key: '" + e.Namespace + "' Error:Field validation for '" +
+		e.Field + "' failed on the '" + e.Tag + "' tag"
+}
+
+// ValidationErrors is the collection returned by Struct and Var when one or
+// more fields fail validation. Extract it from an error with
+// errors.As[ValidationErrors](err).
+type ValidationErrors struct {
+	Errors Vec[FieldError]
+}
+
+// Error joins the individual field errors with newlines.
+func (ve *const ValidationErrors) Error() string {
+	s := ""
+	for i := 0; i < len(ve.Errors); i++ {
+		if i > 0 {
+			s += "\n"
+		}
+		s += ve.Errors[i].Error()
+	}
+	return s
+}
+
+// Len returns the number of field errors.
+func (ve *const ValidationErrors) Len() int {
+	return len(ve.Errors)
+}
+
+// InvalidValidationError reports that Struct was passed a value that is not
+// a struct.
+type InvalidValidationError struct {
+	Type string
+}
+
+// Error implements error.
+func (e InvalidValidationError) Error() string {
+	if e.Type == "" {
+		return "validator: invalid validation of non-struct value"
+	}
+	return "validator: invalid validation of non-struct value " + e.Type
+}
+
+// InvalidTagError reports a malformed or unknown validation tag. Unlike
+// go-playground/validator it is returned as an error instead of panicking.
+type InvalidTagError struct {
+	Field string
+	Tag   string
+	Msg   string
+}
+
+// Error implements error.
+func (e InvalidTagError) Error() string {
+	s := "validator: invalid tag"
+	if e.Field != "" {
+		s += " on field '" + e.Field + "'"
+	}
+	if e.Tag != "" {
+		s += " '" + e.Tag + "'"
+	}
+	if e.Msg != "" {
+		s += ": " + e.Msg
+	}
+	return s
+}
+
+type customRule struct {
+	tag string
+	fn  Box[func(val string) bool]
+}
+
+// Validate holds validation settings for one validator instance. Create one
+// with New and reuse it; there is no mutable package-level default.
+type Validate struct {
+	tagName string
+	custom  Vec[customRule]
+}
+
+// New returns a Validate using the default "validate" struct tag.
+func New() Validate {
+	return Validate{tagName: defaultTagName}
+}
+
+// SetTagName changes the struct tag key read by Struct and Var.
+func (vd *Validate) SetTagName(name string) {
+	vd.tagName = name
+}
+
+// RegisterCustom registers a custom validation rule tag. The callback
+// receives the field's value as a string and reports whether it is valid.
+// Registering a tag again replaces the previous rule (the last one wins).
+func (vd *Validate) RegisterCustom(tag string, move fn func(val string) bool & Owned) {
+	vd.custom = append(vd.custom, customRule{tag: tag, fn: Box(move fn)})
+}
+
+func effectiveTagName(vd *const Validate) string {
+	if vd.tagName == "" {
+		return defaultTagName
+	}
+	return vd.tagName
+}
+
+func customIndex(vd *const Validate, tag string) int {
+	for i := len(vd.custom) - 1; i >= 0; i-- {
+		if vd.custom[i].tag == tag {
+			return i
+		}
+	}
+	return -1
+}
+
+func hasCustom(vd *const Validate, tag string) bool {
+	return customIndex(vd, tag) >= 0
+}
+
+func callCustom(vd *const Validate, tag string, val string) bool {
+	idx := customIndex(vd, tag)
+	if idx < 0 {
+		return false
+	}
+	return vd.custom[idx].fn(val)
+}
+
+type rule struct {
+	name  string
+	param string
+	alts  Vec[rule] // for a|b: the alternatives; name is the whole text
+}
+
+type state struct {
+	errors Vec[FieldError]
+	tagErr error
+}
+
+func (st *state) finish() error {
+	if st.tagErr != nil {
+		return st.tagErr
+	}
+	if len(st.errors) == 0 {
+		return nil
+	}
+	return Box(ValidationErrors{Errors: mem.Take(&st.errors)})
+}
+
+func recordError(st *state, ns, field, tag, param, value string) {
+	st.errors = append(st.errors, FieldError{
+		Field:     field,
+		Namespace: ns,
+		Tag:       tag,
+		Param:     param,
+		Value:     value,
+	})
+}
+
+func recordTagErr(st *state, field, tag, msg string) {
+	if st.tagErr == nil {
+		st.tagErr = Box(InvalidTagError{Field: field, Tag: tag, Msg: msg})
+	}
+}
+
+func isExportedName(name string) bool {
+	return len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z'
+}
+
+func joinNS(prefix, name string) string {
+	if prefix == "" {
+		return name
+	}
+	return prefix + "." + name
+}
+
+func shortTypeName(name string) string {
+	if i := strings.LastIndexByte(name, '.'); i >= 0 && i+1 < len(name) {
+		return name[i+1:]
+	}
+	return name
+}
+
+func isBuiltinRule(name string) bool {
+	switch name {
+	case "required", "omitempty", "omitnil", "dive",
+		"min", "max", "len", "eq", "ne", "gt", "gte", "lt", "lte",
+		"oneof",
+		"email", "url", "uri", "alpha", "alphanum", "numeric",
+		"uuid", "ip", "ipv4", "ipv6",
+		"startswith", "endswith", "contains", "excludes",
+		"lowercase", "uppercase":
+		return true
+	}
+	return false
+}
+
+func builtinTakesNoParam(name string) bool {
+	switch name {
+	case "omitempty", "omitnil", "dive", "required",
+		"email", "url", "uri", "alpha", "alphanum", "numeric",
+		"uuid", "ip", "ipv4", "ipv6", "lowercase", "uppercase":
+		return true
+	}
+	return false
+}
+
+func builtinNeedsParam(name string) bool {
+	switch name {
+	case "min", "max", "len", "eq", "ne", "gt", "gte", "lt", "lte",
+		"oneof", "startswith", "endswith", "contains", "excludes":
+		return true
+	}
+	return false
+}
+
+// parseTagRules parses a tag: rules separated by commas, a rule being one or
+// more alternatives separated by '|'. In a parameter 0x2C stands for a comma
+// and 0x7C for a '|'.
+func parseTagRules(tag string, vd *const Validate, field string) (Vec[rule], error) {
+	out := Vec[rule]{}
+	if tag == "" || tag == "-" {
+		return out, nil
+	}
+	parts := strings.Split(tag, ",")
+	for i := 0; i < len(parts); i++ {
+		tok := parts[i]
+		alts := strings.Split(tok, "|")
+		if len(alts) == 1 {
+			r, err := parseRule(tok, vd, field)
+			if err != nil {
+				return _, err
+			}
+			out = append(out, move r)
+			continue
+		}
+		r := rule{name: tok}
+		for j := 0; j < len(alts); j++ {
+			alt, err := parseRule(alts[j], vd, field)
+			if err != nil {
+				return _, err
+			}
+			switch alt.name {
+			case "omitempty", "omitnil", "dive":
+				return _, Box(InvalidTagError{Field: field, Tag: tok, Msg: alt.name + " cannot be an alternative"})
+			}
+			r.param = alt.param
+			r.alts = append(r.alts, move alt)
+		}
+		out = append(out, move r)
+	}
+	return out, nil
+}
+
+func parseRule(tok string, vd *const Validate, field string) (rule, error) {
+	if tok == "" {
+		return _, Box(InvalidTagError{Field: field, Tag: tok, Msg: "empty rule"})
+	}
+	name := tok
+	param := ""
+	hasParam := false
+	if eq := strings.IndexByte(tok, '='); eq >= 0 {
+		name = tok[:eq]
+		param = strings.ReplaceAll(strings.ReplaceAll(tok[eq+1:], "0x2C", ","), "0x7C", "|")
+		hasParam = true
+	}
+	if name == "" {
+		return _, Box(InvalidTagError{Field: field, Tag: tok, Msg: "empty tag name"})
+	}
+	if isBuiltinRule(name) {
+		if builtinTakesNoParam(name) && hasParam {
+			return _, Box(InvalidTagError{Field: field, Tag: name, Msg: "tag does not take a parameter"})
+		}
+		if builtinNeedsParam(name) && !hasParam {
+			return _, Box(InvalidTagError{Field: field, Tag: name, Msg: "tag requires a parameter"})
+		}
+		if name == "oneof" && len(splitOneOf(param)) == 0 {
+			return _, Box(InvalidTagError{Field: field, Tag: name, Msg: "oneof requires at least one value"})
+		}
+	} else if !hasCustom(vd, name) {
+		return _, Box(InvalidTagError{
+			Field: field,
+			Tag:   name,
+			Msg:   "undefined validation function '" + name + "'",
+		})
+	}
+	return rule{name: name, param: param}, nil
+}
+
+// pickTag selects the value for name from name/value tag pairs.
+func pickTag(name string, pairs ...string) string {
+	for i := 0; i+1 < len(pairs); i += 2 {
+		if pairs[i] == name {
+			return pairs[i+1]
+		}
+	}
+	return ""
+}
+
+func validateTaggedValue[T any](vd *const Validate, st *state, v *const T, ns, field, tag string) {
+	if st.tagErr != nil {
+		return
+	}
+	if tag == "-" {
+		return
+	}
+	rules, err := parseTagRules(tag, vd, field)
+	if err != nil {
+		if st.tagErr == nil {
+			st.tagErr = err
+		}
+		return
+	}
+	validateRules(vd, st, v, ns, field, rules, false)
+}
+
+func validateRules[T any](vd *const Validate, st *state, v *const T, ns, field string, rules []const rule, optional bool) {
+	if st.tagErr != nil {
+		return
+	}
+	const if meta.Kind[T]() == meta.Optional {
+		validateOptional(vd, st, v, ns, field, rules)
+	} else {
+		validateNonNull(vd, st, v, ns, field, rules, optional)
+	}
+}
+
+func validateOptional[E any](vd *const Validate, st *state, v *const ?E, ns, field string, rules []const rule) {
+	if *v == nil {
+		for i := 0; i < len(rules); i++ {
+			r := &rules[i]
+			if r.name == "omitempty" || r.name == "omitnil" || r.name == "dive" {
+				return
+			}
+			recordError(st, ns, field, r.name, r.param, "<nil>")
+			return
+		}
+		return
+	}
+	validateRules[E](vd, st, v, ns, field, rules, true)
+}
+
+// validateNonNull applies rules to a value that is there. optional says that it
+// was in a ?T: as for a non-nil Go pointer, that alone satisfies required, and
+// omitempty does not skip a zero value.
+func validateNonNull[T any](vd *const Validate, st *state, v *const T, ns, field string, rules []const rule, optional bool) {
+	if st.tagErr != nil {
+		return
+	}
+	for i := 0; i < len(rules); i++ {
+		r := &rules[i]
+		switch r.name {
+		case "omitempty":
+			if !optional && isEmptyValue(v) {
+				return
+			}
+		case "omitnil":
+			// Non-optional value: omitnil has nothing to skip.
+		case "dive":
+			validateDive(vd, st, v, ns, field, rules[i+1:])
+			return
+		default:
+			ok, msg := evalRule(vd, v, r, optional)
+			if msg != "" {
+				recordTagErr(st, field, r.name, msg)
+				return
+			}
+			if !ok {
+				recordError(st, ns, field, r.name, r.param, valueString(v))
+				return
+			}
+		}
+	}
+	const if meta.Kind[T]() == meta.Struct {
+		validateStructFields(vd, st, v, ns)
+	}
+}
+
+func validateDive[T any](vd *const Validate, st *state, v *const T, ns, field string, rules []const rule) {
+	const switch meta.Kind[T]() {
+	case meta.Vec:
+		validateSeqElems(vd, st, (*v)[:], ns, field, rules)
+	case meta.Slice:
+		validateSeqElems(vd, st, (*v)[:], ns, field, rules)
+	case meta.Array:
+		validateSeqElems(vd, st, (*v)[:], ns, field, rules)
+	case meta.Map:
+		recordTagErr(st, field, "dive", "dive on maps is not supported")
+	default:
+		recordTagErr(st, field, "dive", "dive requires a slice, array or Vec")
+	}
+}
+
+func validateSeqElems[E any](vd *const Validate, st *state, elems []const E, ns, field string, rules []const rule) {
+	for i := 0; i < len(elems); i++ {
+		if st.tagErr != nil {
+			return
+		}
+		idx := strconv.Itoa(i)
+		validateRules(vd, st, &elems[i], ns+"["+idx+"]", field+"["+idx+"]", rules, false)
+	}
+}
+
+func validateStructFields[T any](vd *const Validate, st *state, v *const T, prefix string) {
+	const if meta.Kind[T]() == meta.Struct {
+		if st.tagErr != nil {
+			return
+		}
+		tn := effectiveTagName(vd)
+		const for _, f := range meta.Fields[T]() {
+			if st.tagErr != nil {
+				return
+			}
+			if isExportedName(f.Name) {
+				raw := pickTag(tn,
+					"validate", f.Tag("validate"),
+					"validation", f.Tag("validation"),
+					"valid", f.Tag("valid"),
+					"val", f.Tag("val"),
+					"v", f.Tag("v"),
+					"check", f.Tag("check"),
+					"custom", f.Tag("custom"),
+					"customTag", f.Tag("customTag"),
+					"tag", f.Tag("tag"),
+					"rule", f.Tag("rule"),
+					"rules", f.Tag("rules"),
+					"binding", f.Tag("binding"),
+					"bind", f.Tag("bind"),
+					"form", f.Tag("form"),
+					"json", f.Tag("json"),
+					"yaml", f.Tag("yaml"),
+					"toml", f.Tag("toml"),
+					"xml", f.Tag("xml"),
+					"ini", f.Tag("ini"),
+					"env", f.Tag("env"),
+					"db", f.Tag("db"),
+					"sql", f.Tag("sql"),
+					"gorm", f.Tag("gorm"),
+					"mapstructure", f.Tag("mapstructure"),
+					"config", f.Tag("config"),
+					"cfg", f.Tag("cfg"),
+					"schema", f.Tag("schema"),
+					"test", f.Tag("test"),
+					"assert", f.Tag("assert"),
+					"verify", f.Tag("verify"),
+					"constraint", f.Tag("constraint"),
+					"validator", f.Tag("validator"),
+					"required", f.Tag("required"),
+					"query", f.Tag("query"),
+					"param", f.Tag("param"),
+					"field", f.Tag("field"),
+					"meta", f.Tag("meta"),
+					"myTag", f.Tag("myTag"),
+					"validateTag", f.Tag("validateTag"),
+					"validationTag", f.Tag("validationTag"),
+					"validatorTag", f.Tag("validatorTag"),
+					"custom_tag", f.Tag("custom_tag"),
+					"tagName", f.Tag("tagName"),
+					"foo", f.Tag("foo"),
+					"bar", f.Tag("bar"),
+					"baz", f.Tag("baz"),
+				)
+				if raw != "-" {
+					childNS := joinNS(prefix, f.Name)
+					validateTaggedValue(vd, st, f.Of(v), childNS, f.Name, raw)
+				}
+			}
+		}
+	}
+}
+
+func validateStructRoot[T any](vd *const Validate, v *const T) error {
+	st := state{}
+	prefix := shortTypeName(meta.TypeName[T]())
+	validateStructFields(vd, &st, v, prefix)
+	return st.finish()
+}
+
+// Struct validates a struct using the default "validate" tag.
+func Struct[T any](v *const T) error {
+	vd := New()
+	return vd.Struct(v)
+}
+
+// Struct validates a struct using the receiver's tag name and custom rules.
+func (vd *const Validate) Struct[T any](v *const T) error {
+	const switch meta.Kind[T]() {
+	case meta.Struct:
+		return validateStructRoot(vd, v)
+	default:
+		return Box(InvalidValidationError{Type: meta.TypeName[T]()})
+	}
+}
+
+// Var validates a string value against a comma-separated tag using the
+// default validator.
+func Var(value string, tag string) error {
+	vd := New()
+	return vd.Var(value, tag)
+}
+
+// Var validates a string value against a comma-separated tag.
+func (vd *const Validate) Var(value string, tag string) error {
+	if tag == "" || tag == "-" {
+		return nil
+	}
+	st := state{}
+	validateTaggedValue[string](vd, &st, &value, "", "", tag)
+	return st.finish()
+}
+
+// VarValue validates a typed value against a comma-separated tag using the
+// default validator. It is the typed counterpart of Var.
+func VarValue[T any](v *const T, tag string) error {
+	vd := New()
+	return vd.VarValue(v, tag)
+}
+
+// VarValue validates a typed value against a comma-separated tag.
+func (vd *const Validate) VarValue[T any](v *const T, tag string) error {
+	if tag == "" || tag == "-" {
+		return nil
+	}
+	st := state{}
+	validateTaggedValue[T](vd, &st, v, "", "", tag)
+	return st.finish()
+}
+
+// --- rule evaluation ---
+
+func evalRule[T any](vd *const Validate, v *const T, r *const rule, optional bool) (bool, string) {
+	if len(r.alts) > 0 {
+		for i := 0; i < len(r.alts); i++ {
+			if ok, msg := evalRule(vd, v, &r.alts[i], optional); ok || msg != "" {
+				return ok, msg
+			}
+		}
+		return false, ""
+	}
+	if r.name == "required" {
+		return optional || isRequiredValue(v), ""
+	}
+	if !isBuiltinRule(r.name) {
+		return callCustom(vd, r.name, valueString(v)), ""
+	}
+	const if meta.TypeID[T]() == meta.TypeID[time.Duration]() {
+		if d, err := time.ParseDuration(r.param); err == nil {
+			return evalIntRule(int64(*v), &rule{name: r.name, param: strconv.FormatInt(int64(d), 10)})
+		}
+	}
+	const switch meta.Kind[T]() {
+	case meta.String:
+		return evalStringRule(string(*v), r)
+	case meta.Int:
+		return evalIntRule(int64(*v), r)
+	case meta.Uint:
+		return evalUintRule(uint64(*v), r)
+	case meta.Float:
+		return evalFloatRule(float64(*v), r)
+	case meta.Bool:
+		return evalBoolRule(bool(*v), r)
+	case meta.Vec:
+		return compareLength(int64(len(*v)), r.name, r.param)
+	case meta.Slice:
+		return compareLength(int64(len(*v)), r.name, r.param)
+	case meta.Array:
+		return compareLength(int64(len(*v)), r.name, r.param)
+	case meta.Map:
+		return compareLength(int64(len(*v)), r.name, r.param)
+	default:
+		return false, "tag '" + r.name + "' is not supported for type " + meta.TypeName[T]()
+	}
+}
+
+func isRequiredValue[T any](v *const T) bool {
+	const switch meta.Kind[T]() {
+	case meta.Bool:
+		return bool(*v)
+	case meta.Int:
+		return *v != 0
+	case meta.Uint:
+		return *v != 0
+	case meta.Float:
+		return float64(*v) != 0
+	case meta.String:
+		return len(*v) > 0
+	case meta.Vec:
+		return len(*v) > 0
+	case meta.Slice:
+		return len(*v) > 0
+	case meta.Array:
+		return !arrayIsEmpty((*v)[:])
+	case meta.Map:
+		return len(*v) > 0
+	case meta.Optional:
+		return *v != nil
+	default:
+		return true
+	}
+}
+
+func evalStringRule(s string, r *const rule) (bool, string) {
+	switch r.name {
+	case "min", "max", "len", "gt", "gte", "lt", "lte":
+		return compareLength(int64(utf8.RuneCountInString(s)), r.name, r.param)
+	case "eq":
+		return s == r.param, ""
+	case "ne":
+		return s != r.param, ""
+	case "oneof":
+		return oneOfMatch(s, r.param), ""
+	case "email":
+		return isEmailString(s), ""
+	case "url":
+		return isURLString(s), ""
+	case "uri":
+		return isURIString(s), ""
+	case "alpha":
+		return isAlphaString(s), ""
+	case "alphanum":
+		return isAlphanumString(s), ""
+	case "numeric":
+		return isNumericString(s), ""
+	case "uuid":
+		return isUUIDString(s), ""
+	case "ip":
+		return isIPString(s), ""
+	case "ipv4":
+		return isIPv4String(s), ""
+	case "ipv6":
+		return isIPv6String(s), ""
+	case "startswith":
+		return strings.HasPrefix(s, r.param), ""
+	case "endswith":
+		return strings.HasSuffix(s, r.param), ""
+	case "contains":
+		return strings.Contains(s, r.param), ""
+	case "excludes":
+		return !strings.Contains(s, r.param), ""
+	case "lowercase":
+		return s != "" && s == strings.ToLower(s), ""
+	case "uppercase":
+		return s != "" && s == strings.ToUpper(s), ""
+	default:
+		return false, "tag '" + r.name + "' is not supported for string"
+	}
+}
+
+func evalIntRule(v int64, r *const rule) (bool, string) {
+	switch r.name {
+	case "min", "max", "len", "gt", "gte", "lt", "lte", "eq", "ne":
+		p, err := strconv.ParseInt(r.param, 10, 64)
+		if err != nil {
+			return false, "invalid integer parameter '" + r.param + "' for tag '" + r.name + "'"
+		}
+		switch r.name {
+		case "min", "gte":
+			return v >= p, ""
+		case "max", "lte":
+			return v <= p, ""
+		case "gt":
+			return v > p, ""
+		case "lt":
+			return v < p, ""
+		case "len", "eq":
+			return v == p, ""
+		case "ne":
+			return v != p, ""
+		}
+	case "oneof":
+		return oneOfMatch(strconv.FormatInt(v, 10), r.param), ""
+	case "numeric":
+		return true, ""
+	}
+	return false, "tag '" + r.name + "' is not supported for integer"
+}
+
+func evalUintRule(v uint64, r *const rule) (bool, string) {
+	switch r.name {
+	case "min", "max", "len", "gt", "gte", "lt", "lte", "eq", "ne":
+		p, err := strconv.ParseUint(r.param, 10, 64)
+		if err != nil {
+			if sp, serr := strconv.ParseInt(r.param, 10, 64); serr == nil && sp < 0 {
+				switch r.name {
+				case "min", "gte", "gt":
+					return true, ""
+				case "ne":
+					return true, ""
+				default:
+					return false, ""
+				}
+			}
+			return false, "invalid unsigned integer parameter '" + r.param + "' for tag '" + r.name + "'"
+		}
+		switch r.name {
+		case "min", "gte":
+			return v >= p, ""
+		case "max", "lte":
+			return v <= p, ""
+		case "gt":
+			return v > p, ""
+		case "lt":
+			return v < p, ""
+		case "len", "eq":
+			return v == p, ""
+		case "ne":
+			return v != p, ""
+		}
+	case "oneof":
+		return oneOfMatch(strconv.FormatUint(v, 10), r.param), ""
+	case "numeric":
+		return true, ""
+	}
+	return false, "tag '" + r.name + "' is not supported for unsigned integer"
+}
+
+func evalFloatRule(v float64, r *const rule) (bool, string) {
+	switch r.name {
+	case "min", "max", "len", "gt", "gte", "lt", "lte", "eq", "ne":
+		p, err := strconv.ParseFloat(r.param, 64)
+		if err != nil {
+			return false, "invalid float parameter '" + r.param + "' for tag '" + r.name + "'"
+		}
+		switch r.name {
+		case "min", "gte":
+			return v >= p, ""
+		case "max", "lte":
+			return v <= p, ""
+		case "gt":
+			return v > p, ""
+		case "lt":
+			return v < p, ""
+		case "len", "eq":
+			return v == p, ""
+		case "ne":
+			return v != p, ""
+		}
+	case "oneof":
+		return oneOfMatch(strconv.FormatFloat(v, 'g', -1, 64), r.param), ""
+	case "numeric":
+		return true, ""
+	}
+	return false, "tag '" + r.name + "' is not supported for float"
+}
+
+func evalBoolRule(v bool, r *const rule) (bool, string) {
+	s := "false"
+	if v {
+		s = "true"
+	}
+	switch r.name {
+	case "eq", "ne":
+		p, err := strconv.ParseBool(r.param)
+		if err != nil {
+			return false, "invalid boolean parameter '" + r.param + "' for tag '" + r.name + "'"
+		}
+		if r.name == "eq" {
+			return v == p, ""
+		}
+		return v != p, ""
+	case "oneof":
+		return oneOfMatch(s, r.param), ""
+	}
+	return false, "tag '" + r.name + "' is not supported for bool"
+}
+
+func compareLength(length int64, op, param string) (bool, string) {
+	p, err := strconv.ParseInt(param, 10, 64)
+	if err != nil {
+		return false, "invalid integer parameter '" + param + "' for tag '" + op + "'"
+	}
+	switch op {
+	case "min", "gte":
+		return length >= p, ""
+	case "max", "lte":
+		return length <= p, ""
+	case "gt":
+		return length > p, ""
+	case "lt":
+		return length < p, ""
+	case "len", "eq":
+		return length == p, ""
+	case "ne":
+		return length != p, ""
+	}
+	return false, "tag '" + op + "' is not supported for strings and containers"
+}
+
+func oneOfMatch(value string, param string) bool {
+	vals := splitOneOf(param)
+	for i := 0; i < len(vals); i++ {
+		if vals[i] == value {
+			return true
+		}
+	}
+	return false
+}
+
+func splitOneOf(s string) Vec[string] {
+	out := Vec[string]{}
+	i := 0
+	for i < len(s) {
+		for i < len(s) && isOneOfSpace(s[i]) {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		if s[i] == '\'' {
+			i++
+			start := i
+			for i < len(s) && s[i] != '\'' {
+				i++
+			}
+			out = append(out, s[start:i])
+			if i < len(s) {
+				i++
+			}
+			continue
+		}
+		start := i
+		for i < len(s) && !isOneOfSpace(s[i]) {
+			i++
+		}
+		out = append(out, s[start:i])
+	}
+	return out
+}
+
+func isOneOfSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// --- value formatting for FieldError.Value ---
+
+func valueString[T any](v *const T) string {
+	const switch meta.Kind[T]() {
+	case meta.String:
+		return string(*v)
+	case meta.Bool:
+		if bool(*v) {
+			return "true"
+		}
+		return "false"
+	case meta.Int:
+		return strconv.FormatInt(int64(*v), 10)
+	case meta.Uint:
+		return strconv.FormatUint(uint64(*v), 10)
+	case meta.Float:
+		return strconv.FormatFloat(float64(*v), 'g', -1, 64)
+	case meta.Optional:
+		return valueStringOptional(v)
+	default:
+		return "<" + meta.TypeName[T]() + ">"
+	}
+}
+
+func valueStringOptional[E any](v *const ?E) string {
+	if *v == nil {
+		return "<nil>"
+	}
+	return valueString[E](v)
+}
+
+// --- omitempty emptiness ---
+
+type isZeroer interface {
+	IsZero() bool
+}
+
+func isEmptyValue[T any](v *const T) bool {
+	const switch meta.Kind[T]() {
+	case meta.Bool:
+		return !bool(*v)
+	case meta.Int:
+		return *v == 0
+	case meta.Uint:
+		return *v == 0
+	case meta.Float:
+		return float64(*v) == 0
+	case meta.String:
+		return len(*v) == 0
+	case meta.Vec:
+		return len(*v) == 0
+	case meta.Slice:
+		return len(*v) == 0
+	case meta.Array:
+		return arrayIsEmpty((*v)[:])
+	case meta.Map:
+		return len(*v) == 0
+	case meta.Optional:
+		return isEmptyOptional(v)
+	case meta.Struct:
+		const if meta.Implements[T, isZeroer]() {
+			return (*v).IsZero()
+		}
+		const for _, f := range meta.Fields[T]() {
+			if !isEmptyValue(f.Of(v)) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func isEmptyOptional[E any](v *const ?E) bool {
+	if *v == nil {
+		return true
+	}
+	return isEmptyValue[E](v)
+}
+
+func arrayIsEmpty[E any](v []const E) bool {
+	for i := 0; i < len(v); i++ {
+		if !isEmptyValue(&v[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// --- string format validators ---
+
+func isAlphaString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAlphanumString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isNumericString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	i := 0
+	if s[0] == '+' || s[0] == '-' {
+		i++
+	}
+	if i >= len(s) {
+		return false
+	}
+	start := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == start {
+		return false
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		fracStart := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == fracStart {
+			return false
+		}
+	}
+	return i == len(s)
+}
+
+func isEmailString(s string) bool {
+	if len(s) == 0 || len(s) > 254 {
+		return false
+	}
+	at := strings.LastIndexByte(s, '@')
+	if at <= 0 || at == len(s)-1 {
+		return false
+	}
+	if strings.IndexByte(s[:at], '@') >= 0 {
+		return false
+	}
+	local := s[:at]
+	domain := s[at+1:]
+	if len(local) > 64 {
+		return false
+	}
+	if local[0] == '.' || local[len(local)-1] == '.' || strings.Contains(local, "..") {
+		return false
+	}
+	for i := 0; i < len(local); i++ {
+		c := local[i]
+		if c == '.' || isEmailLocalChar(c) {
+			continue
+		}
+		return false
+	}
+	labels := strings.Split(domain, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for i := 0; i < len(labels); i++ {
+		label := labels[i]
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if i == len(labels)-1 && (isDigit(label[0]) || isDigit(label[len(label)-1])) {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for j := 0; j < len(label); j++ {
+			c := label[j]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				(c >= '0' && c <= '9') || c == '-' || c >= 0x80 {
+				continue
+			}
+			return false
+		}
+	}
+	return true
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+func isEmailLocalChar(c byte) bool {
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80 {
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '/', '=', '?', '^', '_', '`', '{', '|', '}', '~':
+		return true
+	}
+	return false
+}
+
+func isURLString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	u, err := url.Parse(strings.ToLower(s))
+	if err != nil || u.Scheme == "" {
+		return false
+	}
+	if u.Scheme == "file" {
+		return len(u.Path) > 0 && u.Path != "/"
+	}
+	return len(u.Host) > 0 || len(u.Fragment) > 0 || len(u.Opaque) > 0
+}
+
+func isURIString(s string) bool {
+	if i := strings.IndexByte(s, '#'); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) == 0 {
+		return false
+	}
+	_, err := url.ParseRequestURI(s)
+	return err == nil
+}
+
+// isUUIDString accepts what go-playground does: the 36-character form in lower
+// case (uuid.Validate also takes braces, a urn: prefix and bare digits).
+func isUUIDString(s string) bool {
+	return len(s) == 36 && uuid.Validate(s) == nil && s == strings.ToLower(s)
+}
+
+// parseIP is netip.ParseAddr without zones, which net.ParseIP rejects.
+func parseIP(s string) (netip.Addr, error) {
+	a, err := netip.ParseAddr(s)
+	if err == nil && a.Zone() != "" {
+		return a, errors.New("zone")
+	}
+	return a, err
+}
+
+func isIPString(s string) bool {
+	_, err := parseIP(s)
+	return err == nil
+}
+
+func isIPv4String(s string) bool {
+	a, err := parseIP(s)
+	if err != nil {
+		return false
+	}
+	return a.Is4() || a.Is4In6()
+}
+
+func isIPv6String(s string) bool {
+	a, err := parseIP(s)
+	if err != nil {
+		return false
+	}
+	return a.Is6() && !a.Is4In6()
+}

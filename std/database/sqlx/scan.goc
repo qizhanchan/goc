@@ -1,0 +1,313 @@
+// Compile-time meta struct scanning and column mapping for sqlx.
+//
+// Adapted from github.com/jmoiron/sqlx/sqlx.go (MIT license; see LICENSE).
+// There is no runtime reflection: meta.Fields and const for expand the
+// destination struct's fields at compile time, and each field is converted
+// with a const switch on its type. Nullable fields use goc's ?T.
+
+package sqlx
+
+import (
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type fieldTag struct {
+	primary   string
+	alternate string
+	skip      bool
+	explicit  bool
+}
+
+func snakeCase(name string) string {
+	b := Vec[byte]{}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 'A' && c <= 'Z' {
+			if i > 0 && name[i-1] != '_' {
+				prev := name[i-1]
+				prevLower := (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
+				nextLower := i+1 < len(name) && name[i+1] >= 'a' && name[i+1] <= 'z'
+				if prevLower || nextLower {
+					b = append(b, '_')
+				}
+			}
+			b = append(b, c+('a'-'A'))
+		} else {
+			b = append(b, c)
+		}
+	}
+	return string(b)
+}
+
+// parseFieldTag parses a `db:"name"` tag. The default name is snake_case
+// with the plain lowercase field name accepted as an alternate match.
+func parseFieldTag(fieldName, tag string) fieldTag {
+	if tag == "-" || strings.HasPrefix(tag, "-,") {
+		return fieldTag{skip: true}
+	}
+	name := tag
+	if i := strings.IndexByte(tag, ','); i >= 0 {
+		name = tag[:i]
+	}
+	if name == "-" {
+		return fieldTag{skip: true}
+	}
+	if name == "" {
+		primary := snakeCase(fieldName)
+		alternate := strings.ToLower(fieldName)
+		if alternate == primary {
+			alternate = ""
+		}
+		return fieldTag{primary: primary, alternate: alternate}
+	}
+	return fieldTag{primary: name, explicit: true}
+}
+
+func joinPath(prefix, name string) string {
+	if prefix == "" {
+		return name
+	}
+	return prefix + "." + name
+}
+
+func matchColumn(cols []const string, name string) int {
+	for i := 0; i < len(cols); i++ {
+		if cols[i] == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func lookupColumn(cols []const string, prefix string, ft fieldTag) int {
+	idx := matchColumn(cols, joinPath(prefix, ft.primary))
+	if idx >= 0 {
+		return idx
+	}
+	if ft.alternate != "" {
+		idx = matchColumn(cols, joinPath(prefix, ft.alternate))
+		if idx >= 0 {
+			return idx
+		}
+	}
+	for i := 0; i < len(cols); i++ {
+		if strings.EqualFold(cols[i], joinPath(prefix, ft.primary)) {
+			return i
+		}
+		if ft.alternate != "" && strings.EqualFold(cols[i], joinPath(prefix, ft.alternate)) {
+			return i
+		}
+	}
+	return -1
+}
+
+// planField decides at compile time whether a field is a nested struct or a
+// leaf scalar, recursing for nested structs and appending a leaf column index.
+func planField[F any](ptr *F, cols []const string, prefix, nextPrefix string, ft fieldTag, used *Vec[bool], plan *Vec[int]) {
+	const if meta.Kind[F]() == meta.Struct &&
+		meta.TypeID[F]() != meta.TypeID[time.Time]() &&
+		!meta.Implements[F, sql.Scanner]() {
+		buildPlan[F](ptr, cols, nextPrefix, used, plan)
+	} else {
+		idx := lookupColumn(cols, prefix, ft)
+		if idx >= 0 {
+			(*used)[idx] = true
+		}
+		*plan = append(*plan, idx)
+	}
+}
+
+// buildPlan appends the column index (or -1) for each leaf field in field
+// declaration order. The same const-for traversal in scanStructWithPlan
+// consumes the plan, so mapping is computed once for all rows.
+func buildPlan[T any](p *T, cols []const string, prefix string, used *Vec[bool], plan *Vec[int]) {
+	const for _, f := range meta.Fields[T]() {
+		ft := parseFieldTag(f.Name, f.Tag("db"))
+		if ft.skip {
+			continue
+		}
+		nextPrefix := prefix
+		if !f.Embedded || ft.explicit {
+			nextPrefix = joinPath(prefix, ft.primary)
+		}
+		planField(f.Of(p), cols, prefix, nextPrefix, ft, used, plan)
+	}
+}
+
+func buildPlanFor[T any](p *T, cols []const string, unsafeMode bool) (Vec[int], error) {
+	used := make(Vec[bool], len(cols))
+	plan := Vec[int]{}
+	buildPlan(p, cols, "", &used, &plan)
+	if !unsafeMode {
+		for i := 0; i < len(cols); i++ {
+			if !used[i] {
+				return Vec[int]{}, errors.New("sqlx: missing destination name " + strconv.Quote(cols[i]) + " in " + meta.TypeName[T]())
+			}
+		}
+	}
+	return plan, nil
+}
+
+func assignOptional[U Zero](dst *?U, src driver.Value) error {
+	if src == driver.Value.NullV {
+		*dst = nil
+		return nil
+	}
+	var x U
+	if err := assignField(&x, src); err != nil {
+		return err
+	}
+	*dst = move x
+	return nil
+}
+
+func nullFieldErr[T any]() error {
+	return errors.New("sqlx: NULL value cannot be scanned into non-optional field of type " + meta.TypeName[T]())
+}
+
+// assignField converts one driver value into a struct field. Nullable fields
+// receive nil for NULL; non-optional fields reject NULL with a clear error.
+func assignField[T any](dst *T, src driver.Value) error {
+	const if meta.Kind[T]() == meta.Optional {
+		return assignOptional(dst, src)
+	} else if meta.Implements[T, sql.Scanner]() {
+		if src == driver.Value.NullV {
+			return nullFieldErr[T]()
+		}
+		return sql.ConvertAssign(driver.ScanContext{}, sql.Dest(dst), src)
+	} else {
+		if src == driver.Value.NullV {
+			return nullFieldErr[T]()
+		}
+		const switch meta.Kind[T]() {
+		case meta.Bool, meta.Int, meta.Uint, meta.Float, meta.String:
+			return sql.ConvertAssign(driver.ScanContext{}, sql.Dest(dst), src)
+		case meta.Vec:
+			const if meta.TypeID[T]() == meta.TypeID[Vec[byte]]() {
+				return sql.ConvertAssign(driver.ScanContext{}, sql.Dest(dst), src)
+			} else {
+				return errors.New("sqlx: unsupported scan destination type " + meta.TypeName[T]())
+			}
+		case meta.Struct:
+			const if meta.TypeID[T]() == meta.TypeID[time.Time]() {
+				return sql.ConvertAssign(driver.ScanContext{}, sql.Dest(dst), src)
+			} else {
+				return errors.New("sqlx: unsupported scan destination type " + meta.TypeName[T]())
+			}
+		default:
+			return errors.New("sqlx: unsupported scan destination type " + meta.TypeName[T]())
+		}
+	}
+}
+
+func scanField[F any](ptr *F, vals []const driver.Value, cols []const string, plan []const int, pos *int) error {
+	const if meta.Kind[F]() == meta.Struct &&
+		meta.TypeID[F]() != meta.TypeID[time.Time]() &&
+		!meta.Implements[F, sql.Scanner]() {
+		return scanStructWithPlan[F](ptr, vals, cols, plan, pos)
+	} else {
+		idx := plan[*pos]
+		*pos = *pos + 1
+		if idx >= 0 {
+			if err := assignField(ptr, vals[idx]); err != nil {
+				return errors.New("sqlx: scanning column " + strconv.Quote(cols[idx]) +
+					" into " + meta.TypeName[F]() + ": " + err.Error())
+			}
+		}
+		return nil
+	}
+}
+
+func scanStructWithPlan[T any](out *T, vals []const driver.Value, cols []const string, plan []const int, pos *int) error {
+	const for _, f := range meta.Fields[T]() {
+		ft := parseFieldTag(f.Name, f.Tag("db"))
+		if ft.skip {
+			continue
+		}
+		if err := scanField(f.Of(out), vals, cols, plan, pos); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func scanCurrentRow[T any, C driver.Conn](rows *const sql.Rows[C], out *T, cols []const string, plan []const int) error {
+	vals, err := rows.Values()
+	if err != nil {
+		return err
+	}
+	pos := 0
+	return scanStructWithPlan(out, vals, cols, plan, &pos)
+}
+
+// StructScan scans the current row of rows into *out using compile-time meta
+// field mapping. Unmapped columns are an error; use DB.Unsafe for a DB whose
+// Select/Get ignore extra columns.
+func StructScan[T any, C driver.Conn](rows *sql.Rows[C], out *T) error {
+	return structScanUnsafe(rows, out, false)
+}
+
+func structScanUnsafe[T any, C driver.Conn](rows *sql.Rows[C], out *T, unsafeMode bool) error {
+	cols, err := rows.Columns()
+	if err != nil {
+		return err
+	}
+	plan, err := buildPlanFor(out, cols, unsafeMode)
+	if err != nil {
+		return err
+	}
+	return scanCurrentRow(rows, out, cols, plan)
+}
+
+// scanAllRows reads every remaining row into a Vec[T].
+async func scanAllRows[T Zero & Owned, C driver.Conn](rows *sql.Rows[C], unsafeMode bool) (Vec[T], error) {
+	cols, err := rows.Columns()
+	if err != nil {
+		return Vec[T]{}, err
+	}
+	var probe T
+	plan, err := buildPlanFor(&probe, cols, unsafeMode)
+	if err != nil {
+		return Vec[T]{}, err
+	}
+	out := Vec[T]{}
+	for await rows.Next() {
+		var row T
+		if err := scanCurrentRow(rows, &row, cols, plan); err != nil {
+			return Vec[T]{}, err
+		}
+		out = append(out, move row)
+	}
+	if err := rows.Err(); err != nil {
+		return Vec[T]{}, err
+	}
+	return out, nil
+}
+
+// ScanAll scans all rows into a Vec[T] using the safe mapping rules.
+async func ScanAll[T Zero & Owned, C driver.Conn](rows *sql.Rows[C]) (Vec[T], error) {
+	return await scanAllRows[T](rows, false)
+}
+
+// MapScan scans the current row into a map keyed by column name. Values are
+// driver.Value (goc has no runtime `any`), with SQL NULL as NullV.
+func MapScan[C driver.Conn](rows *sql.Rows[C]) (map[string]Value, error) {
+	cols, err := rows.Columns()
+	if err != nil {
+		return map[string]Value{}, err
+	}
+	vals, err := rows.Values()
+	if err != nil {
+		return map[string]Value{}, err
+	}
+	out := map[string]Value{}
+	for i := 0; i < len(cols); i++ {
+		out[cols[i]] = vals[i]
+	}
+	return out, nil
+}

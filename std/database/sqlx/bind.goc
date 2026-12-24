@@ -1,0 +1,359 @@
+// Placeholder rebinding and slice expansion for sqlx.
+//
+// Adapted from github.com/jmoiron/sqlx/bind.go (MIT license; see LICENSE).
+// Unlike the original, Rebind also skips quoted strings and SQL comments,
+// and In takes a goc type pack so scalar and slice arguments can be mixed.
+
+package sqlx
+
+import (
+	"database/sql/driver"
+	"errors"
+	"strconv"
+	"strings"
+)
+
+// BindType is the placeholder syntax a database driver expects.
+type BindType enum {
+	default Unknown
+	Question // ?
+	Dollar   // $1, $2, ...
+	Colon    // :arg1, :arg2, ...
+	At       // @p1, @p2, ...
+}
+
+// String returns the name of the bind type.
+func (b BindType) String() string {
+	switch b {
+	case Unknown:
+		return "unknown"
+	case Question:
+		return "question"
+	case Dollar:
+		return "dollar"
+	case Colon:
+		return "colon"
+	case At:
+		return "at"
+	}
+}
+
+// BindTypeOf returns the placeholder bind type conventionally used by a driver.
+func BindTypeOf(driverName string) BindType {
+	switch strings.ToLower(driverName) {
+	case "postgres", "postgresql", "pgx", "pq", "pq-timeouts", "cloudsqlpostgres", "nrpostgres", "cockroach", "cockroachdb":
+		return BindType.Dollar
+	case "oracle", "oci8", "ora", "goracle", "godror":
+		return BindType.Colon
+	case "sqlserver", "mssql", "azuresql":
+		return BindType.At
+	case "mysql", "mariadb", "sqlite", "sqlite3", "nrmysql", "nrsqlite3":
+		return BindType.Question
+	default:
+		return BindType.Unknown
+	}
+}
+
+// skipQuoted returns the index just after the quoted literal that begins at
+// start, or len(query) when the literal is unterminated. Doubled quote
+// characters are SQL escapes and do not end the literal.
+func skipQuoted(query string, start int) int {
+	q := query[start]
+	i := start + 1
+	for i < len(query) {
+		if query[i] == q {
+			if i+1 < len(query) && query[i+1] == q {
+				i += 2
+				continue
+			}
+			return i + 1
+		}
+		i++
+	}
+	return i
+}
+
+// skipLineComment returns the index just after a -- comment's newline (or
+// the end of query). start points at the first '-'.
+func skipLineComment(query string, start int) int {
+	i := start + 2
+	for i < len(query) && query[i] != '\n' {
+		i++
+	}
+	if i < len(query) {
+		i++
+	}
+	return i
+}
+
+// skipBlockComment returns the index just after a /* ... */ comment. start
+// points at '/'. Nested block comments are handled.
+func skipBlockComment(query string, start int) int {
+	i := start + 2
+	depth := 1
+	for i < len(query) {
+		if i+1 < len(query) && query[i] == '/' && query[i+1] == '*' {
+			depth++
+			i += 2
+			continue
+		}
+		if i+1 < len(query) && query[i] == '*' && query[i+1] == '/' {
+			depth--
+			i += 2
+			if depth == 0 {
+				return i
+			}
+			continue
+		}
+		i++
+	}
+	return i
+}
+
+func isQuote(c byte) bool {
+	return c == '\'' || c == '"' || c == '`'
+}
+
+// isIdentByte reports whether c may continue an unquoted SQL identifier.
+func isIdentByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c >= 0x80
+}
+
+// skipEscapeString is skipQuoted for the body of a PostgreSQL E'...' string,
+// where a backslash escapes the next byte. start points at the quote.
+func skipEscapeString(query string, start int) int {
+	i := start + 1
+	for i < len(query) {
+		switch query[i] {
+		case '\\':
+			i += 2
+			continue
+		case '\'':
+			if i+1 < len(query) && query[i+1] == '\'' {
+				i += 2
+				continue
+			}
+			return i + 1
+		}
+		i++
+	}
+	return len(query)
+}
+
+// skipDollarQuoted returns the index just after the PostgreSQL $tag$...$tag$
+// string that begins at start, or start when none does (a $1 parameter, or
+// no closing tag).
+func skipDollarQuoted(query string, start int) int {
+	i := start + 1
+	for i < len(query) && query[i] != '$' {
+		if !isIdentByte(query[i]) || i == start+1 && query[i] >= '0' && query[i] <= '9' {
+			return start
+		}
+		i++
+	}
+	if i >= len(query) {
+		return start
+	}
+	tag := query[start : i+1]
+	end := strings.Index(query[i+1:], tag)
+	if end < 0 {
+		return start
+	}
+	return i + 1 + end + len(tag)
+}
+
+// plainEnd returns the index of the first byte at or after i that may begin a
+// placeholder, quoted text or a comment.
+func plainEnd(query string, i int) int {
+	for i < len(query) {
+		switch query[i] {
+		case '\'', '"', '`', '-', '/', '$', '?', ':':
+			return i
+		}
+		i++
+	}
+	return i
+}
+
+// skipOpaque returns the index just after the quoted text or comment that
+// begins at i, in which nothing is a placeholder, or i when none does.
+func skipOpaque(query string, i int) int {
+	c := query[i]
+	if isQuote(c) {
+		// E'...': the E is a word of its own.
+		if c == '\'' && i > 0 && query[i-1]|0x20 == 'e' && (i == 1 || !isIdentByte(query[i-2])) {
+			return skipEscapeString(query, i)
+		}
+		return skipQuoted(query, i)
+	}
+	if i+1 >= len(query) {
+		return i
+	}
+	next := query[i+1]
+	switch c {
+	case '-':
+		if next == '-' {
+			return skipLineComment(query, i)
+		}
+	case '/':
+		if next == '*' {
+			return skipBlockComment(query, i)
+		}
+	case '$':
+		if i == 0 || !isIdentByte(query[i-1]) {
+			return skipDollarQuoted(query, i)
+		}
+	}
+	return i
+}
+
+// Rebind transforms a query written with '?' placeholders into the
+// placeholder syntax bindType expects. Question and Unknown return query
+// unchanged. Question marks inside quoted strings and SQL comments are not
+// placeholders and are left untouched, nor are those inside PostgreSQL E''
+// and $tag$ strings. A backslash in a plain string is an ordinary character,
+// as in standard SQL: write a MySQL quote as '' rather than \'.
+func Rebind(bindType BindType, query string) string {
+	switch bindType {
+	case Question, Unknown:
+		return query
+	default:
+	}
+	out := make(Vec[byte], 0, len(query)+16)
+	n := 0
+	i := 0
+	for i < len(query) {
+		if j := plainEnd(query, i); j > i {
+			out = append(out, query[i:j]...)
+			i = j
+			continue
+		}
+		c := query[i]
+		if j := skipOpaque(query, i); j > i {
+			out = append(out, query[i:j]...)
+			i = j
+			continue
+		}
+		if c == '?' {
+			n++
+			switch bindType {
+			case Dollar:
+				out = append(out, '$')
+				out = strconv.AppendInt(out, int64(n), 10)
+			case Colon:
+				out = append(out, []const byte(":arg")...)
+				out = strconv.AppendInt(out, int64(n), 10)
+			case At:
+				out = append(out, []const byte("@p")...)
+				out = strconv.AppendInt(out, int64(n), 10)
+			default:
+				out = append(out, '?')
+			}
+			i++
+			continue
+		}
+		out = append(out, c)
+		i++
+	}
+	return string(out)
+}
+
+// inArg converts one In argument to driver values. Scalars produce one value;
+// slices, Vecs and arrays (except byte sequences and Valuers) expand into their elements.
+func inArg[T any](v T) (Vec[driver.Value], error) {
+	const if meta.TypeID[T]() == meta.TypeID[Vec[byte]]() ||
+		meta.TypeID[T]() == meta.TypeID[[]byte]() ||
+		meta.TypeID[T]() == meta.TypeID[[]const byte]() ||
+		meta.Implements[T, driver.Valuer]() {
+		x, err := driver.ValueOf(v)
+		if err != nil {
+			return _, err
+		}
+		return Vec[driver.Value]{x}, nil
+	} else {
+		const switch meta.Kind[T]() {
+		case meta.Slice, meta.Vec, meta.Array:
+			n := len(v)
+			if n == 0 {
+				return _, errors.New("sqlx: empty slice passed to 'in' query")
+			}
+			out := make(Vec[driver.Value], 0, n)
+			for i := 0; i < n; i++ {
+				x, err := driver.ValueOf(v[i])
+				if err != nil {
+					return _, err
+				}
+				out = append(out, x)
+			}
+			return out, nil
+		default:
+			x, err := driver.ValueOf(v)
+			if err != nil {
+				return _, err
+			}
+			return Vec[driver.Value]{x}, nil
+		}
+	}
+}
+
+// In expands slice arguments for IN (?) clauses of a '?' query. It returns a
+// query with one '?' per expanded element and the flattened driver values.
+// For example:
+//
+//	q, args, err := sqlx.In("SELECT * FROM t WHERE id IN (?) AND kind = ?",
+//	    []const int{1, 2, 3}, "x")
+//	// q = "SELECT * FROM t WHERE id IN (?, ?, ?) AND kind = ?"
+func In(query string, args ...any) (string, Vec[driver.Value], error) {
+	counts := Vec[int]{}
+	flat := Vec[driver.Value]{}
+	anySlices := false
+	const for _, a := range args {
+		vals, err := inArg(a)
+		if err != nil {
+			return "", Vec[driver.Value]{}, err
+		}
+		counts = append(counts, len(vals))
+		if len(vals) != 1 {
+			anySlices = true
+		}
+		flat = append(flat, vals[:]...)
+	}
+	if !anySlices {
+		return query, flat, nil
+	}
+	out := make(Vec[byte], 0, len(query)+8)
+	argIndex := 0
+	i := 0
+	for i < len(query) {
+		if j := plainEnd(query, i); j > i {
+			out = append(out, query[i:j]...)
+			i = j
+			continue
+		}
+		c := query[i]
+		if j := skipOpaque(query, i); j > i {
+			out = append(out, query[i:j]...)
+			i = j
+			continue
+		}
+		if c == '?' {
+			if argIndex >= len(counts) {
+				return "", Vec[driver.Value]{}, errors.New("sqlx: number of bindVars exceeds arguments")
+			}
+			count := counts[argIndex]
+			argIndex++
+			out = append(out, '?')
+			for k := 1; k < count; k++ {
+				out = append(out, ',', ' ', '?')
+			}
+			i++
+			continue
+		}
+		out = append(out, c)
+		i++
+	}
+	if argIndex < len(counts) {
+		return "", Vec[driver.Value]{}, errors.New("sqlx: number of bindVars less than number arguments")
+	}
+	return string(out), flat, nil
+}

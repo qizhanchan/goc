@@ -1,0 +1,588 @@
+// Package cron implements a cron spec parser and job scheduler, modeled
+// after github.com/robfig/cron/v3 (MIT license; see LICENSE).
+//
+// A spec is a cron expression with 5 fields (minute, hour, day of month,
+// month, day of week) or, when the parser includes a seconds field, 6
+// fields (second first). Descriptors such as @daily and @every are supported,
+// as are CRON_TZ= and TZ= prefixes. Jobs are run on threads; the language has
+// no goroutines or channels (docs/spec 26).
+//
+// Differences from robfig/cron/v3, forced by goc's ownership and thread
+// rules:
+//   - Parse and ParseStandard return Box[Schedule] (and Parser.Parse does
+//     too), because a dynamic interface is held through Box[I].
+//   - Schedule, Job and Logger embed Sendable. The concrete parser returns
+//     schedules that are Sendable.
+//   - Jobs are stored behind a sync.Mutex handle, so copies can be handed
+//     to the thread that runs them and concurrent runs of one entry are
+//     serialized.
+//   - Options are values (Option) built with WithSeconds, WithLocation,
+//     WithParser and WithLogger, not functions over a Cron pointer. A
+//     logger is supplied as Box[Logger]; its handle is shared by the cron.
+//   - Logger methods take a formatted message (there are no runtime `any`
+//     values in goc, so robfig's keysAndValues ...any cannot be in an
+//     interface method).
+//   - Entries returns Vec[EntrySnapshot] (plain values), never the mutable
+//     internal entries.
+//   - Start runs the scheduler on a new thread; Run blocks the calling
+//     thread. Stop interrupts and joins the scheduler thread and returns a
+//     context that is canceled when the jobs still running have finished.
+//   - chaining/wrappers (Chain, Recover, SkipIfStillRunning, ...) are not
+//     ported; a panicking job is caught and reported to the Logger.
+package cron
+
+import (
+	"context"
+	"mem"
+	"os"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"thread"
+	"time"
+)
+
+// Schedule describes a job's duty cycle.
+type Schedule interface {
+	// Next returns the next activation time, later than the given time.
+	// Next is invoked initially, and then each time the job is run.
+	Next(time.Time) time.Time
+
+	Sendable
+}
+
+// Job is an interface for submitted cron jobs.
+type Job interface {
+	// Run runs the job.
+	*Run()
+
+	Sendable
+}
+
+// EntryID identifies an entry within a Cron instance.
+type EntryID int
+
+// FuncJob is a Job that calls a function.
+type FuncJob struct {
+	f Box[func() & Sendable]
+}
+
+// Run calls the boxed function.
+func (f *const FuncJob) Run() { f.f() }
+
+// Logger is the interface used by a Cron for logging, a subset of robfig's
+// Logger without key/value pairs (interface methods cannot have a ...any
+// pack in goc).
+type Logger interface {
+	// Info logs routine messages about cron's operation.
+	*Info(msg string)
+	// Error logs an error condition.
+	*Error(err error, msg string)
+
+	Sendable
+}
+
+type defaultLogger struct{}
+
+func writeStderr(s string) {
+	e := os.Stderr()
+	e.Write([]const byte(s))
+}
+
+func (l defaultLogger) Info(msg string) {
+	writeStderr("cron: " + msg + "\n")
+}
+
+func (l defaultLogger) Error(err error, msg string) {
+	s := "cron: " + msg
+	if err != nil {
+		s += ": " + err.Error()
+	}
+	writeStderr(s + "\n")
+}
+
+// EntrySnapshot is a copy of an entry's observable state.
+type EntrySnapshot struct {
+	// ID is the cron-assigned ID of this entry, which may be used to look up
+	// a snapshot or remove it.
+	ID EntryID
+
+	// Next is the next time the job will run, or the zero time if Cron has
+	// not been started or this entry's schedule is unsatisfiable.
+	Next time.Time
+
+	// Prev is the last time this job was run, or the zero time if never.
+	Prev time.Time
+}
+
+// Valid reports whether this is not the zero snapshot.
+func (e EntrySnapshot) Valid() bool { return e.ID != 0 }
+
+// Option represents a modification to the default behavior of a Cron.
+type Option struct {
+	hasLocation bool
+	location    time.Location
+	hasParser   bool
+	parser      Parser
+	logger      ?sync.Mutex[Box[Logger]]
+}
+
+// WithLocation overrides the time zone of the cron instance.
+func WithLocation(loc time.Location) Option {
+	return Option{hasLocation: true, location: loc}
+}
+
+// WithSeconds overrides the parser used for interpreting job schedules to
+// include a seconds field as the first one.
+func WithSeconds() Option {
+	return WithParser(NewParser(Second | Minute | Hour | Dom | Month | Dow | Descriptor))
+}
+
+// WithParser overrides the parser used for interpreting job schedules.
+func WithParser(p Parser) Option {
+	return Option{hasParser: true, parser: p}
+}
+
+// WithLogger uses the provided logger. l is moved into a shared handle, so
+// the cron and the threads running its jobs all log through it.
+func WithLogger(move l Box[Logger]) Option {
+	return Option{logger: sync.NewMutex[Box[Logger]](move l)}
+}
+
+// ---- waiting helpers ---------------------------------------------------------
+
+@runtime("goc_futex_wait")
+unsafe func futexWait(addr unsafe.Ptr[atomic.Int32], expected int32, timeoutNs int64) bool
+
+@runtime("goc_futex_wake")
+unsafe func futexWake(addr unsafe.Ptr[atomic.Int32])
+
+type counterState struct {
+	n   int
+	seq atomic.Int32
+}
+
+// A counter is a copyable, shareable handle to a counter that threads can
+// wait on until it reaches zero.
+//
+// unsafe @assume: besides the Mutex, a counter holds a raw pointer to the
+// wait word inside the Mutex's value. That value lives as long as any
+// handle and does not move, and the word is atomic, so waiting on it
+// without the lock is sound.
+unsafe @assume(Sendable, Shareable)
+type counter struct {
+	m   sync.Mutex[counterState]
+	seq unsafe.Ptr[atomic.Int32]
+}
+
+func newCounter() counter {
+	m := sync.NewMutex[counterState](counterState{})
+	var p unsafe.Ptr[atomic.Int32]
+	m.With(func(s *counterState) { p = unsafe.Of(&s.seq) })
+	return counter{m: m, seq: p}
+}
+
+func (c *const counter) add(delta int) {
+	c.m.With(func(s *counterState) {
+		s.n += delta
+		s.seq.Add(1)
+	})
+	unsafe(futexWake(c.seq))
+}
+
+func (c *const counter) done() { c.add(-1) }
+
+func (c *const counter) isZero() bool {
+	zero := false
+	c.m.With(func(s *counterState) { zero = s.n == 0 })
+	return zero
+}
+
+@blocking
+func (c *const counter) waitZero() {
+	for {
+		seq := unsafe(c.seq.Raw()).Load()
+		zero := false
+		c.m.With(func(s *counterState) { zero = s.n == 0 })
+		if zero {
+			return
+		}
+		unsafe(futexWait(c.seq, seq, -1))
+	}
+}
+
+// ---- Cron --------------------------------------------------------------------
+
+type cronEntry struct {
+	id    EntryID
+	sched Box[Schedule]
+	next  time.Time
+	prev  time.Time
+	job   sync.Mutex[Box[Job]]
+}
+
+type cronState struct {
+	entries  Vec[cronEntry]
+	nextID   EntryID
+	running  bool
+	run      int      // counts Start and Run; a loop ends when it changes
+	done     ?counter // zero once the last run's loop has ended
+	timer    ?time.Timer
+	thread   thread.Handle
+	location time.Location
+	parser   Parser
+	logger   sync.Mutex[Box[Logger]]
+}
+
+// A Cron keeps track of any number of entries, invoking the associated job
+// as specified by the schedule. It may be started, stopped, and the entries
+// may be inspected while running. A Cron is a handle: copies share the same
+// scheduler and entries.
+type Cron struct {
+	m    sync.Mutex[cronState]
+	jobs counter
+}
+
+func newLoggerHandle(opt ?sync.Mutex[Box[Logger]]) sync.Mutex[Box[Logger]] {
+	if lh := opt; lh != nil {
+		return lh
+	}
+	return sync.NewMutex[Box[Logger]](Box(defaultLogger{}))
+}
+
+// New returns a new Cron job runner, modified by the given options.
+func New(opts ...Option) Cron {
+	loc := time.Local
+	parser := NewParser(Minute | Hour | Dom | Month | Dow | Descriptor)
+	var logHandle ?sync.Mutex[Box[Logger]]
+	for i := 0; i < len(opts); i++ {
+		opt := opts[i]
+		if opt.hasLocation {
+			loc = opt.location
+		}
+		if opt.hasParser {
+			parser = opt.parser
+		}
+		if lh := opt.logger; lh != nil {
+			logHandle = lh
+		}
+	}
+	logger := newLoggerHandle(logHandle)
+	st := cronState{
+		location: loc,
+		parser:   parser,
+		logger:   logger,
+	}
+	return Cron{
+		m:    sync.NewMutex[cronState](move st),
+		jobs: newCounter(),
+	}
+}
+
+func logInfo(l sync.Mutex[Box[Logger]], msg string) {
+	l.With(func(b *Box[Logger]) { (*b).Info(msg) })
+}
+
+func logError(l sync.Mutex[Box[Logger]], err error, msg string) {
+	l.With(func(b *Box[Logger]) { (*b).Error(err, msg) })
+}
+
+func (c *const Cron) logInfo(msg string) {
+	var lh ?sync.Mutex[Box[Logger]]
+	c.m.With(func(s *cronState) { lh = s.logger })
+	if l := lh; l != nil {
+		logInfo(l, msg)
+	}
+}
+
+func (c *const Cron) logError(err error, msg string) {
+	var lh ?sync.Mutex[Box[Logger]]
+	c.m.With(func(s *cronState) { lh = s.logger })
+	if l := lh; l != nil {
+		logError(l, err, msg)
+	}
+}
+
+// AddFunc adds a func to the Cron to be run on the given schedule.
+// The spec is parsed using the time zone of this Cron instance as the
+// default. An opaque ID is returned that can be used to later remove it.
+func (c *const Cron) AddFunc(spec string, move cmd func() & Owned & Sendable) (EntryID, error) {
+	return c.AddJob(spec, Box(FuncJob{f: Box(move cmd)}))
+}
+
+// AddJob adds a Job to the Cron to be run on the given schedule.
+// The spec is parsed using the time zone of this Cron instance as the
+// default. An opaque ID is returned that can be used to later remove it.
+func (c *const Cron) AddJob(spec string, move cmd Box[Job]) (EntryID, error) {
+	var p Parser
+	c.m.With(func(s *cronState) { p = s.parser })
+	schedule, err := p.Parse(spec)
+	if err != nil {
+		return 0, err
+	}
+	return c.Schedule(move schedule, move cmd), nil
+}
+
+// Schedule adds a Job to the Cron to be run on the given schedule.
+func (c *const Cron) Schedule(move sched Box[Schedule], move cmd Box[Job]) EntryID {
+	job := sync.NewMutex[Box[Job]](move cmd)
+	var slot ?Box[Schedule] = move sched
+	var id EntryID
+	c.m.With(func(s *cronState) {
+		s.nextID++
+		id = s.nextID
+		if x := mem.Take(&slot); x != nil {
+			e := cronEntry{id: id, sched: move x, job: job}
+			if s.running {
+				now := time.Now().In(s.location)
+				e.next = e.sched.Next(now)
+			}
+			s.entries = append(s.entries, move e)
+			if s.running {
+				wakeTimer(s)
+			}
+		}
+	})
+	return id
+}
+
+// Remove removes an entry from being run in the future.
+func (c *const Cron) Remove(id EntryID) {
+	c.m.With(func(s *cronState) {
+		for i := 0; i < len(s.entries); i++ {
+			if s.entries[i].id == id {
+				s.entries.Remove(i)
+				if s.running {
+					wakeTimer(s)
+				}
+				break
+			}
+		}
+	})
+}
+
+// Entries returns a snapshot of the cron entries, sorted by next run time
+// (zero times last once the scheduler has run).
+func (c *const Cron) Entries() Vec[EntrySnapshot] {
+	out := Vec[EntrySnapshot]{}
+	c.m.With(func(s *cronState) {
+		for i := 0; i < len(s.entries); i++ {
+			e := &s.entries[i]
+			out = append(out, EntrySnapshot{ID: e.id, Next: e.next, Prev: e.prev})
+		}
+	})
+	return out
+}
+
+// Entry returns a snapshot of the given entry, or the zero EntrySnapshot
+// if it could not be found.
+func (c *const Cron) Entry(id EntryID) EntrySnapshot {
+	var out EntrySnapshot
+	c.m.With(func(s *cronState) {
+		for i := 0; i < len(s.entries); i++ {
+			if s.entries[i].id == id {
+				out = EntrySnapshot{ID: s.entries[i].id, Next: s.entries[i].next, Prev: s.entries[i].prev}
+				break
+			}
+		}
+	})
+	return out
+}
+
+// Location returns the time zone used to interpret schedules.
+func (c *const Cron) Location() time.Location {
+	var loc time.Location
+	c.m.With(func(s *cronState) { loc = s.location })
+	return loc
+}
+
+func entryNextLess(a, b time.Time) bool {
+	// Two zero times compare false. Zero is "greater" than any other time,
+	// sorting it at the end.
+	if a.IsZero() {
+		return false
+	}
+	if b.IsZero() {
+		return true
+	}
+	return a.Before(b)
+}
+
+func sortEntries(entries *Vec[cronEntry]) {
+	n := len(entries)
+	for i := 1; i < n; i++ {
+		j := i
+		for j > 0 {
+			cur := entries[j].next
+			prev := entries[j-1].next
+			if !entryNextLess(cur, prev) {
+				break
+			}
+			entries[j], entries[j-1] = entries[j-1], entries[j]
+			j--
+		}
+	}
+}
+
+func wakeTimer(s *cronState) {
+	if t := s.timer; t != nil {
+		t.Stop()
+	}
+	s.timer = nil
+}
+
+// Start the cron scheduler in its own thread, or no-op if already started.
+func (c *const Cron) Start() {
+	cr := *c
+	started := false
+	c.m.With(func(s *cronState) {
+		if s.running {
+			return
+		}
+		run, done := s.begin()
+		s.thread = thread.Spawn(Box(move func() { cr.runLoop(run, done) }))
+		started = true
+	})
+	if started {
+		c.logInfo("start")
+	}
+}
+
+// Run the cron scheduler on the calling thread, or no-op if already
+// running. It returns when Stop is called.
+func (c *const Cron) Run() {
+	run := 0
+	var done ?counter
+	c.m.With(func(s *cronState) {
+		if !s.running {
+			// Not `run, done = s.begin()`: the compiler stores the counter
+			// into the ?counter without wrapping it.
+			n, d := s.begin()
+			run = n
+			done = d
+		}
+	})
+	if d := done; d != nil {
+		c.logInfo("start")
+		c.runLoop(run, d)
+	}
+}
+
+// begin marks the scheduler running and returns what its loop needs.
+func (s *cronState) begin() (int, counter) {
+	s.running = true
+	s.run++
+	now := time.Now().In(s.location)
+	for i := 0; i < len(s.entries); i++ {
+		s.entries[i].next = s.entries[i].sched.Next(now)
+	}
+	done := newCounter()
+	done.add(1)
+	s.done = done
+	return s.run, done
+}
+
+func (c *const Cron) runLoop(run int, done counter) {
+	defer func() { done.done() }()
+	for {
+		var timer ?time.Timer
+		var stop bool
+		c.m.With(func(s *cronState) {
+			if !s.running || s.run != run {
+				stop = true
+				return
+			}
+			now := time.Now().In(s.location)
+			sortEntries(&s.entries)
+			i := 0
+			for i < len(s.entries) {
+				e := &s.entries[i]
+				if e.next.IsZero() || e.next.After(now) {
+					break
+				}
+				job := e.job
+				logger := s.logger
+				c.startJob(job, logger)
+				e.prev = e.next
+				e.next = e.sched.Next(now)
+				i++
+			}
+			sortEntries(&s.entries)
+			wait := 100000 * time.Hour
+			if len(s.entries) > 0 {
+				first := &s.entries[0]
+				if !first.next.IsZero() {
+					wait = first.next.Sub(now)
+					if wait < 0 {
+						wait = 0
+					}
+				}
+			}
+			t := time.NewTimer(wait)
+			s.timer = t
+			timer = t
+		})
+		if stop {
+			return
+		}
+		if t := timer; t != nil {
+			t.Wait()
+		}
+		c.m.With(func(s *cronState) {
+			if s.run == run {
+				s.timer = nil
+			}
+		})
+	}
+}
+
+func (c *const Cron) startJob(job sync.Mutex[Box[Job]], logger sync.Mutex[Box[Logger]]) {
+	c.jobs.add(1)
+	cr := *c
+	thread.Go(Box(move func() {
+		defer func() { cr.jobs.done() }()
+		err := runtime.Catch(func() {
+			job.With(func(b *Box[Job]) { (*b).Run() })
+		})
+		if err != nil {
+			_ = runtime.Catch(func() { logError(logger, err, "job panicked") })
+		}
+	}))
+}
+
+// Stop stops the cron scheduler if it is running and waits for the scheduler
+// thread to end. A context is returned so the caller can wait for running
+// jobs to complete.
+func (c *const Cron) Stop() context.Context {
+	var h thread.Handle
+	wasRunning := false
+	var done ?counter
+	c.m.With(func(s *cronState) {
+		done = s.done
+		if s.running {
+			s.running = false
+			wakeTimer(s)
+			h = mem.Take(&s.thread)
+			wasRunning = true
+		}
+	})
+	if d := done; d != nil {
+		d.waitZero()
+	}
+	h.Join()
+	if wasRunning {
+		c.logInfo("stop")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	if c.jobs.isZero() {
+		cancel()
+		return ctx
+	}
+	cr := *c
+	cc := move cancel
+	thread.Go(Box(move func() {
+		cr.jobs.waitZero()
+		cc()
+	}))
+	return ctx
+}

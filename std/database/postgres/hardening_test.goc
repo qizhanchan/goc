@@ -1,0 +1,287 @@
+package postgres
+
+import (
+	"database/sql/driver"
+	"errors"
+	"eventloop"
+	"exec"
+	"future"
+	"io"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+)
+
+// pgScript runs fn against a server that answers the startup packet with
+// replies[0] and then each Query, Sync or password message with the next one.
+func pgScript(t *testing.T, move replies Vec[Vec[byte]], fn async func(*testing.T, *const exec.Rt, *const Config)) {
+	ex, err := exec.New()
+	if err != nil {
+		t.Fatalf("exec.New: %v", err)
+		return
+	}
+	defer ex.Close()
+	g, err := eventloop.NewGroup(netip.MustParseAddrPort("127.0.0.1:0"), 1)
+	if err != nil {
+		t.Fatalf("eventloop.NewGroup: %v", err)
+		return
+	}
+	ln, err := ex.Listen(&g, 0)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+		return
+	}
+	cfg := Config{Addr: g.Addr(), Host: "127.0.0.1", User: "u", Password: "pw", SSLMode: "disable"}
+	r := 0
+	err = ex.Block(async func() {
+		r = await future.Race3(async func() int {
+			c, err := await ln.Accept()
+			if err != nil {
+				return 0
+			}
+			await servePG(replies[:], &c)
+			await ex.Sleep(time.Minute)
+			return 0
+		}, async func() int {
+			await fn(t, &ex, &cfg)
+			return 1
+		}, async func() int {
+			await ex.Sleep(20 * time.Second)
+			return 2
+		})
+	})
+	if err != nil || r != 1 {
+		t.Errorf("test did not finish (%d): %v", r, err)
+	}
+}
+
+async func servePG(replies []const Vec[byte], c *exec.Conn) {
+	buf := Vec[byte]{}
+	tmp := make(Vec[byte], 4096)
+	next := 0
+	for {
+		for {
+			head := 1
+			if next == 0 {
+				head = 0
+			}
+			if len(buf) < head+4 {
+				break
+			}
+			ln := head + int(be32(buf[head:head+4]))
+			if len(buf) < ln {
+				break
+			}
+			typ := buf[0]
+			rest := Vec[byte]{}
+			rest = append(rest, buf[ln:]...)
+			buf = move rest
+			if next > 0 && typ != 'Q' && typ != 'S' && typ != 'p' {
+				continue
+			}
+			if next < len(replies) {
+				if err := await c.WriteAll(replies[next][:]); err != nil {
+					return
+				}
+			}
+			next++
+		}
+		n, err := await c.Read(tmp[:])
+		if err != nil || n == 0 {
+			return
+		}
+		buf = append(buf, tmp[:n]...)
+	}
+}
+
+func authReply() Vec[byte] {
+	out := Vec[byte]{}
+	sAuthComplete(&out, 'I')
+	return out
+}
+
+func prepareReply(cols []const Column) Vec[byte] {
+	out := Vec[byte]{}
+	sMsg(&out, '1', []const byte{})
+	sParamDesc(&out, []const uint32{})
+	if len(cols) > 0 {
+		sRowDescription(&out, cols, 0)
+	} else {
+		sMsg(&out, 'n', []const byte{})
+	}
+	sReady(&out, 'I')
+	return out
+}
+
+func TestCommitOfAbortedTx(t *testing.T) {
+	replies := Vec[Vec[byte]]{authReply()}
+	out := Vec[byte]{}
+	sCmd(&out, "ROLLBACK")
+	sReady(&out, 'I')
+	replies.push(move out)
+	pgScript(t, move replies, async func(t *testing.T, ex *const exec.Rt, cfg *const Config) {
+		c, err := await Connect(ex, cfg)
+		if err != nil {
+			t.Errorf("Connect: %v", err)
+			return
+		}
+		if err := await c.Commit(); !errors.Is(err, ErrTxCommitRollback) {
+			t.Errorf("Commit answered with ROLLBACK = %v", err)
+		}
+		if c.broken {
+			t.Errorf("the connection is still in step but was dropped")
+		}
+	})
+}
+
+// The implicit transaction commits at Sync: a deferred constraint fails after
+// CommandComplete.
+func TestErrorAfterCommandComplete(t *testing.T) {
+	cols := simpleCols()
+	replies := Vec[Vec[byte]]{authReply(), prepareReply([]const Column{})}
+	out := Vec[byte]{}
+	sMsg(&out, '2', []const byte{})
+	sMsg(&out, 'n', []const byte{})
+	sCmd(&out, "INSERT 0 1")
+	sSimpleErr(&out, "23503", "deferred")
+	sReady(&out, 'I')
+	replies.push(move out)
+	replies.push(prepareReply(cols[:]))
+	out2 := Vec[byte]{}
+	sMsg(&out2, '2', []const byte{})
+	sRowDescription(&out2, cols[:], 0)
+	sDataRow(&out2, []const cell{{text: "1"}, {text: "a"}})
+	sCmd(&out2, "INSERT 0 1")
+	sSimpleErr(&out2, "23503", "deferred")
+	sReady(&out2, 'I')
+	replies.push(move out2)
+	pgScript(t, move replies, async func(t *testing.T, ex *const exec.Rt, cfg *const Config) {
+		c, err := await Connect(ex, cfg)
+		if err != nil {
+			t.Errorf("Connect: %v", err)
+			return
+		}
+		st, err := await c.Prepare("INSERT")
+		if err != nil {
+			t.Errorf("Prepare: %v", err)
+			return
+		}
+		if _, err := await c.Query(st, []const driver.Value{}); errors.As[PgError](err) == nil {
+			t.Errorf("Query = %v, want the server's error", err)
+		}
+		st, err = await c.Prepare("INSERT RETURNING")
+		if err != nil {
+			t.Errorf("Prepare: %v", err)
+			return
+		}
+		if _, err := await c.Query(st, []const driver.Value{}); err != nil {
+			t.Errorf("Query: %v", err)
+			return
+		}
+		dest := make(Vec[driver.Value], len(simpleCols()))
+		if err := await c.Next(dest[:]); err != nil {
+			t.Errorf("Next: %v", err)
+		}
+		if err := await c.Next(dest[:]); errors.As[PgError](err) == nil {
+			t.Errorf("last Next = %v, want the server's error", err)
+		}
+		if err := await c.Next(dest[:]); err != io.EOF {
+			t.Errorf("Next after the error = %v", err)
+		}
+	})
+}
+
+func TestReadyWithoutAuthOK(t *testing.T) {
+	out := Vec[byte]{}
+	sReady(&out, 'I')
+	pgScript(t, Vec[Vec[byte]]{move out}, async func(t *testing.T, ex *const exec.Rt, cfg *const Config) {
+		if _, err := await Connect(ex, cfg); err == nil {
+			t.Errorf("Connect succeeded without AuthenticationOk")
+		}
+	})
+}
+
+func TestConnectTimeout(t *testing.T) {
+	pgScript(t, Vec[Vec[byte]]{}, async func(t *testing.T, ex *const exec.Rt, cfg *const Config) {
+		c2 := *cfg
+		c2.ConnectTimeout = 100 * time.Millisecond
+		start := time.Now()
+		r := await future.Race(async func() string {
+			if _, err := await Connect(ex, &c2); err != nil {
+				return err.Error()
+			}
+			return "connected"
+		}, async func() string {
+			await ex.Sleep(3 * time.Second)
+			return "still waiting"
+		})
+		if !strings.Contains(r, "timeout") || time.Since(start) > 2*time.Second {
+			t.Errorf("Connect to a silent server: %s after %v", r, time.Since(start))
+		}
+	})
+}
+
+func TestDSNErrorHidesPassword(t *testing.T) {
+	for _, dsn := range []const string{
+		"postgres://u:hunter2@[::1/db", "postgres://u:hunter2@h:x/db", "postgres://u:hunter2%zz@h/db", "postgres://u:hunter2@h/\x01",
+	} {
+		if _, err := ParseDSN(dsn); err == nil || strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("ParseDSN(%q): %v", dsn, err)
+		}
+	}
+}
+
+func TestManyRowsAfterLargeOne(t *testing.T) {
+	// A large row grows the read buffer; the small rows after it must not
+	// each cost a move of the whole buffer.
+	const n = 200000
+	big := strings.Repeat("x", 4<<20)
+	cols := simpleCols()
+	replies := Vec[Vec[byte]]{authReply(), prepareReply(cols[:])}
+	out := Vec[byte]{}
+	sMsg(&out, '2', []const byte{})
+	sRowDescription(&out, cols[:], 0)
+	sDataRow(&out, []const cell{{text: "0"}, {text: big}})
+	for i := 1; i < n; i++ {
+		sDataRow(&out, []const cell{{text: "1"}, {text: "ab"}})
+	}
+	sCmd(&out, "SELECT 200000")
+	sReady(&out, 'I')
+	replies.push(move out)
+	pgScript(t, move replies, async func(t *testing.T, ex *const exec.Rt, cfg *const Config) {
+		c, err := await Connect(ex, cfg)
+		if err != nil {
+			t.Errorf("Connect: %v", err)
+			return
+		}
+		st, err := await c.Prepare("SELECT")
+		if err != nil {
+			t.Errorf("Prepare: %v", err)
+			return
+		}
+		start := time.Now()
+		if _, err := await c.Query(st, []const driver.Value{}); err != nil {
+			t.Errorf("Query: %v", err)
+			return
+		}
+		dest := make(Vec[driver.Value], 2)
+		got := 0
+		for {
+			err := await c.Next(dest[:])
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Errorf("Next: %v", err)
+				return
+			}
+			got++
+		}
+		d := time.Since(start)
+		t.Logf("%d rows in %v", got, d)
+		if got != n || d > 3*time.Second {
+			t.Errorf("%d rows in %v", got, d)
+		}
+	})
+}

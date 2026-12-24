@@ -1,0 +1,1043 @@
+// RFC 8878 Zstandard frame and block decoding.
+
+package zstd
+
+// DOption is a decoder option.
+type DOption enum {
+	optDecConcurrency int
+	optMaxMemory      uint64
+	optMaxWindow      uint64
+}
+
+// WithDecoderConcurrency is accepted for source compatibility; decoding is
+// always single-threaded. n must not be negative.
+func WithDecoderConcurrency(n int) DOption { return DOption.optDecConcurrency(n) }
+
+// WithDecoderMaxMemory limits how many bytes DecodeAll may produce for one
+// call (default 64 GiB), and a Reader for one stream (default unlimited).
+// More is ErrDecoderSizeExceeded.
+func WithDecoderMaxMemory(n uint64) DOption { return DOption.optMaxMemory(n) }
+
+// WithDecoderMaxWindow limits the window size a frame may ask for. The value
+// must be a power of two between 1 KiB and 2 GiB (default 128 MiB).
+func WithDecoderMaxWindow(size uint64) DOption { return DOption.optMaxWindow(size) }
+
+type decoderOptions struct {
+	maxMemory uint64
+	maxWindow uint64
+}
+
+func decoderOptionsFrom(opts []const DOption) (decoderOptions, error) {
+	o := decoderOptions{maxMemory: maxMemoryDefault, maxWindow: maxWindowSizeDefault}
+	for i := 0; i < len(opts); i++ {
+		opt := opts[i]
+		switch v := opt.(type) {
+		case optDecConcurrency:
+			if v < 0 {
+				return _, ErrInvalidCompressionLevel
+			}
+		case optMaxMemory:
+			if v == 0 {
+				return _, ErrCorrupt
+			}
+			o.maxMemory = v
+		case optMaxWindow:
+			log := 0
+			for log < 32 && uint64(1)<<uint(log) < v {
+				log++
+			}
+			if v == 0 || uint64(1)<<uint(log) != v || log < 10 || log > 31 {
+				return _, ErrWindowSizeExceeded
+			}
+			o.maxWindow = v
+		}
+	}
+	return o, nil
+}
+
+// seqAsmParams carries the scalar inputs/outputs of the arm64 sequence
+// decoder. All fields are C-layout ints.
+type seqAsmParams struct {
+	nSeqs         int
+	frameProduced int
+	win           int
+	logLL         int
+	logOF         int
+	logML         int
+	maxBits       int
+	rep0          int
+	rep1          int
+	rep2          int
+	maxOut        int
+	litLen        int
+}
+
+// Decoder decompresses whole buffers (DecodeAll). It keeps reusable tables
+// and scratch buffers, so repeated calls allocate nothing on the steady
+// state. It is not safe for concurrent use; give each thread its own.
+type Decoder struct {
+	o      decoderOptions
+	noAsm  bool // tests: use the portable sequence decoder
+	base   [3][64]baseOffset
+	predef [3]fseDecTable
+
+	// Per-frame / per-block decoder state.
+	tables [3]fseDecTable
+	have   [3]bool
+	huff   huffTable
+
+	// Last custom FSE table headers and decoded tables (per type), reused
+	// when the same normalized-count header bytes appear again.
+	cacheValid [3]bool
+	cacheLen   [3]int
+	cacheHdr   [3][128]byte
+	cacheTbl   [3]fseDecTable
+	rep    [3]int
+	litBuf Vec[byte]
+	blockBuf Vec[byte]
+}
+
+// NewDecoder returns a Decoder with the given options.
+func NewDecoder(opts ...DOption) (Decoder, error) {
+	o, err := decoderOptionsFrom(opts)
+	if err != nil {
+		return _, err
+	}
+	var d Decoder
+	d.o = o
+	buildBaseTables(&d.base)
+	for i := 0; i < 3; i++ {
+		var norm [256]int16
+		var tableLog int
+		var symbolLen int
+		setPredefinedNorm(i, &norm, &tableLog, &symbolLen)
+		if err := buildFseTable(&norm, symbolLen, tableLog, d.base[i][:], &d.predef[i]); err != nil {
+			return _, err
+		}
+	}
+	d.rep = [3]int{1, 4, 8}
+	return d, nil
+}
+
+func (d *Decoder) resetFrameState() {
+	d.huff.reset()
+	d.have[0] = false
+	d.have[1] = false
+	d.have[2] = false
+	d.rep = [3]int{1, 4, 8}
+}
+
+// DecodeAll appends the decompression of src to dst and returns it. src may
+// hold zero or more frames; skippable frames are skipped. On error dst is
+// returned with its original contents.
+func (d *Decoder) DecodeAll(src []const byte, move dst Vec[byte]) (Vec[byte], error) {
+	if err := d.decodeAllInto(src, &dst); err != nil {
+		return move dst, err
+	}
+	return move dst, nil
+}
+
+func (d *Decoder) decodeAllInto(src []const byte, dst *Vec[byte]) error {
+	start := len(*dst)
+	if len(src) == 0 {
+		return nil
+	}
+	pos := 0
+	for pos < len(src) {
+		if len(src)-pos < 4 {
+			dst.Truncate(start)
+			return ErrUnexpectedEOF
+		}
+		magic := loadLe32(src, pos)
+		if magic == frameMagic {
+			next, err := d.decodeFrame(src, pos+4, dst, start)
+			if err != nil {
+				dst.Truncate(start)
+				return err
+			}
+			pos = next
+			continue
+		}
+		if magic >= skippableMagicLo && magic <= skippableMagicHi {
+			if len(src)-pos < 8 {
+				dst.Truncate(start)
+				return ErrUnexpectedEOF
+			}
+			skip := uint64(loadLe32(src, pos+4))
+			if skip > uint64(len(src)-pos-8) {
+				dst.Truncate(start)
+				return ErrUnexpectedEOF
+			}
+			pos += 8 + int(skip)
+			continue
+		}
+		dst.Truncate(start)
+		return ErrMagicMismatch
+	}
+	return nil
+}
+
+type frameHeaderInfo struct {
+	windowSize   uint64
+	frameContent uint64
+	hasFCS       bool
+	blockMax     int // largest block, set by startFrame
+	checksum     bool
+	single       bool
+	err          error
+}
+
+// parseFrameHeader parses a Zstandard frame header starting after the magic
+// number. It returns the header and the next position.
+func parseFrameHeader(src []const byte, pos int) (frameHeaderInfo, int) {
+	var h frameHeaderInfo
+	if pos >= len(src) {
+		h.err = ErrUnexpectedEOF
+		return h, pos
+	}
+	fhd := src[pos]
+	pos++
+	h.single = fhd&(1<<5) != 0
+	h.checksum = fhd&(1<<2) != 0
+	dictFlag := int(fhd & 3)
+	fcsFlag := int(fhd >> 6)
+	if fhd&(1<<3) != 0 {
+		h.err = ErrCorrupt
+		return h, pos
+	}
+	if h.single {
+		h.windowSize = 0
+	} else {
+		if pos >= len(src) {
+			h.err = ErrUnexpectedEOF
+			return h, pos
+		}
+		wd := src[pos]
+		pos++
+		windowLog := 10 + int(wd>>3)
+		windowBase := uint64(1) << uint(windowLog)
+		windowAdd := (windowBase >> 3) * uint64(wd&7)
+		h.windowSize = windowBase + windowAdd
+	}
+	dictSize := 0
+	switch dictFlag {
+	case 1:
+		dictSize = 1
+	case 2:
+		dictSize = 2
+	case 3:
+		dictSize = 4
+	}
+	if dictSize > 0 {
+		if pos+dictSize > len(src) {
+			h.err = ErrUnexpectedEOF
+			return h, pos
+		}
+		dictID := uint32(0)
+		switch dictSize {
+		case 1:
+			dictID = uint32(src[pos])
+		case 2:
+			dictID = uint32(loadLe16(src, pos))
+		case 4:
+			dictID = loadLe32(src, pos)
+		}
+		pos += dictSize
+		if dictID != 0 {
+			h.err = ErrDictionaryMissing
+			return h, pos
+		}
+	}
+	fcsSize := 0
+	switch fcsFlag {
+	case 0:
+		if h.single {
+			fcsSize = 1
+		}
+	case 1:
+		fcsSize = 2
+	case 2:
+		fcsSize = 4
+	case 3:
+		fcsSize = 8
+	}
+	if fcsSize > 0 {
+		if pos+fcsSize > len(src) {
+			h.err = ErrUnexpectedEOF
+			return h, pos
+		}
+		h.hasFCS = true
+		switch fcsSize {
+		case 1:
+			h.frameContent = uint64(src[pos])
+		case 2:
+			h.frameContent = uint64(loadLe16(src, pos)) + 256
+		case 4:
+			h.frameContent = uint64(loadLe32(src, pos))
+		case 8:
+			h.frameContent = loadLe64(src, pos)
+		}
+		pos += fcsSize
+	}
+	if h.single {
+		if !h.hasFCS {
+			h.err = ErrCorrupt
+			return h, pos
+		}
+		h.windowSize = h.frameContent
+	}
+	return h, pos
+}
+
+// startFrame checks h against the limits and resets the per-frame state.
+func (d *Decoder) startFrame(h *frameHeaderInfo, maxOut uint64) error {
+	if h.hasFCS && h.frameContent > maxOut {
+		return ErrDecoderSizeExceeded
+	}
+	if h.windowSize > d.o.maxWindow {
+		return ErrWindowSizeExceeded
+	}
+	h.blockMax = int(min(h.windowSize, maxCompressedBlockSize))
+	if h.windowSize > h.frameContent && h.hasFCS {
+		// A decoder may reduce the window to the known content size.
+		h.windowSize = h.frameContent
+	}
+	d.resetFrameState()
+	return nil
+}
+
+// blockInfo is a parsed 3-byte block header.
+type blockInfo struct {
+	last    bool
+	typ     int
+	size    int // decoded size of raw and RLE blocks, else compressed size
+	payload int // bytes that follow the header
+}
+
+func parseBlockHeader(b []const byte, blockMax int) (blockInfo, error) {
+	bh := uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16
+	bi := blockInfo{last: bh&1 != 0, typ: int(bh>>1) & 3, size: int(bh >> 3)}
+	if bi.typ == 3 {
+		return bi, ErrReservedBlockType
+	}
+	if bi.size > blockMax {
+		return bi, ErrWindowSizeExceeded
+	}
+	bi.payload = bi.size
+	if bi.typ == 1 {
+		bi.payload = 1
+	}
+	return bi, nil
+}
+
+// decodeBlock appends one block to out, at most room bytes. out[frameStart:]
+// holds the frame's output so far, or at least its last windowSize bytes.
+func (d *Decoder) decodeBlock(bi blockInfo, payload []const byte, out *Vec[byte], frameStart int, windowSize uint64, room uint64) error {
+	if bi.typ == 2 {
+		return d.decodeCompressedBlock(payload, out, frameStart, windowSize, room)
+	}
+	if uint64(bi.size) > room {
+		return ErrDecoderSizeExceeded
+	}
+	if bi.typ == 0 {
+		*out = append(*out, payload...)
+		return nil
+	}
+	v := payload[0]
+	old := len(*out)
+	growTo(out, old+bi.size)
+	s := (*out)[old:]
+	for i := 0; i < len(s); i++ {
+		s[i] = v
+	}
+	return nil
+}
+
+// decodeFrame decodes the frame at src[pos:] (after its magic number) into
+// out. callStart is where the output of the whole DecodeAll call begins.
+func (d *Decoder) decodeFrame(src []const byte, pos int, out *Vec[byte], callStart int) (int, error) {
+	h, pos := parseFrameHeader(src, pos)
+	if h.err != nil {
+		return pos, h.err
+	}
+	contentStart := len(*out)
+	if err := d.startFrame(&h, d.o.maxMemory-uint64(contentStart-callStart)); err != nil {
+		return pos, err
+	}
+	last := false
+	for !last {
+		if len(src)-pos < 3 {
+			return pos, ErrUnexpectedEOF
+		}
+		bi, err := parseBlockHeader(src[pos:pos+3], h.blockMax)
+		if err != nil {
+			return pos, err
+		}
+		pos += 3
+		last = bi.last
+		if len(src)-pos < bi.payload {
+			return pos, ErrUnexpectedEOF
+		}
+		room := d.o.maxMemory - uint64(len(*out)-callStart)
+		if err := d.decodeBlock(bi, src[pos:pos+bi.payload], out, contentStart, h.windowSize, room); err != nil {
+			return pos, err
+		}
+		pos += bi.payload
+	}
+	if h.hasFCS && uint64(len(*out)-contentStart) != h.frameContent {
+		return pos, ErrCorrupt
+	}
+	if h.checksum {
+		if len(src)-pos < 4 {
+			return pos, ErrUnexpectedEOF
+		}
+		want := loadLe32(src, pos)
+		pos += 4
+		all := (*out)[:]
+		got := uint32(xxh64Sum64(all[contentStart:]) & 0xffffffff)
+		if got != want {
+			return pos, ErrChecksumMismatch
+		}
+	}
+	return pos, nil
+}
+
+// readBitsFill reads n bits from a reverse bitstream, checking for overread.
+func readBitsFill(br *zbitReader, n uint8) (uint32, bool) {
+	if n == 0 {
+		return 0, true
+	}
+	br.fill()
+	if br.remaining() < int(n) {
+		return 0, false
+	}
+	return br.getBits(n), true
+}
+
+func (d *Decoder) ensureLitBuf(n int) {
+	growTo(&d.litBuf, n)
+}
+
+func (d *Decoder) decodeCompressedBlock(block []const byte, out *Vec[byte], frameStart int, windowSize uint64, room uint64) error {
+	if len(block) < 2 {
+		return ErrCorrupt
+	}
+	maxBlockOut := maxBlockSize
+	if windowSize < uint64(maxBlockOut) {
+		maxBlockOut = int(windowSize)
+	}
+	if haveSeqAsm {
+		growTo(&d.blockBuf, maxBlockOut+16)
+	}
+	b0 := block[0]
+	litType := b0 & 3
+	sizeFormat := (b0 >> 2) & 3
+	litRegen := 0
+	litComp := 0
+	fourStreams := false
+	pos := 0
+	switch litType {
+	case 0, 1:
+		switch sizeFormat {
+		case 0, 2:
+			litRegen = int(b0 >> 3)
+			pos = 1
+		case 1:
+			if len(block) < 2 {
+				return ErrCorrupt
+			}
+			litRegen = int(b0>>4) + int(block[1])<<4
+			pos = 2
+		case 3:
+			if len(block) < 3 {
+				return ErrCorrupt
+			}
+			litRegen = int(b0>>4) + int(block[1])<<4 + int(block[2])<<12
+			pos = 3
+		}
+	default:
+		switch sizeFormat {
+		case 0, 1:
+			if len(block) < 3 {
+				return ErrCorrupt
+			}
+			n := uint64(b0>>4) + uint64(block[1])<<4 + uint64(block[2])<<12
+			litRegen = int(n & 1023)
+			litComp = int(n >> 10)
+			fourStreams = sizeFormat == 1
+			pos = 3
+		case 2:
+			if len(block) < 4 {
+				return ErrCorrupt
+			}
+			n := uint64(b0>>4) + uint64(block[1])<<4 + uint64(block[2])<<12 + uint64(block[3])<<20
+			litRegen = int(n & 16383)
+			litComp = int(n >> 14)
+			fourStreams = true
+			pos = 4
+		case 3:
+			if len(block) < 5 {
+				return ErrCorrupt
+			}
+			n := uint64(b0>>4) + uint64(block[1])<<4 + uint64(block[2])<<12 + uint64(block[3])<<20 + uint64(block[4])<<28
+			litRegen = int(n & 262143)
+			litComp = int(n >> 18)
+			fourStreams = true
+			pos = 5
+		}
+	}
+	if litRegen > maxCompressedBlockSize || uint64(litRegen) > windowSize {
+		return ErrWindowSizeExceeded
+	}
+	var lits []const byte = block[0:0]
+	switch litType {
+	case 0: // raw
+		if len(block)-pos < litRegen {
+			return ErrCorrupt
+		}
+		lits = block[pos : pos+litRegen]
+		pos += litRegen
+		if haveSeqAsm {
+			d.ensureLitBuf(litRegen + 16)
+			copy(d.litBuf[:litRegen], lits)
+			lits = d.litBuf[:litRegen]
+		}
+	case 1: // RLE
+		if len(block)-pos < 1 {
+			return ErrCorrupt
+		}
+		v := block[pos]
+		pos++
+		d.ensureLitBuf(litRegen + 16)
+		tmp := d.litBuf[:litRegen]
+		for i := 0; i < litRegen; i++ {
+			tmp[i] = v
+		}
+		lits = tmp
+	case 2, 3: // compressed or treeless
+		if len(block)-pos < litComp {
+			return ErrCorrupt
+		}
+		d.ensureLitBuf(litRegen + 16)
+		tmp := d.litBuf[:litRegen]
+		if litType == 2 {
+			consumed, err := readHuffTable(block[pos:pos+litComp], &d.huff)
+			if err != nil {
+				return err
+			}
+			if consumed > litComp {
+				return ErrCorrupt
+			}
+			streams := block[pos+consumed : pos+litComp]
+			var derr error
+			if fourStreams {
+				derr = huffDecompress4X(&d.huff, streams, tmp, litRegen)
+			} else {
+				derr = huffDecompress1X(&d.huff, streams, tmp, litRegen)
+			}
+			if derr != nil {
+				return derr
+			}
+			pos += litComp
+		} else {
+			if !d.huff.valid {
+				return ErrCorrupt
+			}
+			streams := block[pos : pos+litComp]
+			var derr error
+			if fourStreams {
+				derr = huffDecompress4X(&d.huff, streams, tmp, litRegen)
+			} else {
+				derr = huffDecompress1X(&d.huff, streams, tmp, litRegen)
+			}
+			if derr != nil {
+				return derr
+			}
+			pos += litComp
+		}
+		lits = tmp
+	}
+	// Sequences section.
+	if pos >= len(block) {
+		return ErrCorrupt
+	}
+	seqHdr := block[pos]
+	pos++
+	nSeqs := 0
+	if seqHdr < 128 {
+		nSeqs = int(seqHdr)
+	} else if seqHdr < 255 {
+		if pos >= len(block) {
+			return ErrCorrupt
+		}
+		nSeqs = int(seqHdr-128)<<8 | int(block[pos])
+		pos++
+	} else {
+		if len(block)-pos < 2 {
+			return ErrCorrupt
+		}
+		nSeqs = 0x7f00 + int(block[pos]) + (int(block[pos+1]) << 8)
+		pos += 2
+	}
+	if nSeqs == 0 {
+		if pos != len(block) {
+			return ErrCorrupt
+		}
+		if litRegen > maxBlockOut {
+			return ErrWindowSizeExceeded
+		}
+		if uint64(litRegen) > room {
+			return ErrDecoderSizeExceeded
+		}
+		*out = append(*out, lits...)
+		return nil
+	}
+	if pos >= len(block) {
+		return ErrCorrupt
+	}
+	compMode := block[pos]
+	pos++
+	if compMode&3 != 0 {
+		return ErrCorrupt
+	}
+	var maxLogs [3]int = [3]int{9, 8, 9}
+	var maxSyms [3]int = [3]int{35, 30, 52}
+	for i := 0; i < 3; i++ {
+		mode := (compMode >> uint(6-2*i)) & 3
+		base := d.base[i][:]
+		switch mode {
+		case 0: // predefined
+			d.tables[i] = d.predef[i]
+			d.have[i] = true
+		case 1: // RLE
+			if pos >= len(block) {
+				return ErrCorrupt
+			}
+			code := block[pos]
+			pos++
+			if err := setRLEFseTable(code, maxSyms[i], base, &d.tables[i]); err != nil {
+				return err
+			}
+			d.have[i] = true
+		case 2: // FSE compressed
+			if pos >= len(block) {
+				return ErrCorrupt
+			}
+			hit := d.cacheValid[i] && d.cacheLen[i] > 0 && len(block)-pos >= d.cacheLen[i]
+			if hit {
+				cl := d.cacheLen[i]
+				for j := 0; j < cl; j++ {
+					if block[pos+j] != d.cacheHdr[i][j] {
+						hit = false
+						break
+					}
+				}
+			}
+			if hit {
+				d.tables[i] = d.cacheTbl[i]
+				pos += d.cacheLen[i]
+				d.have[i] = true
+				continue
+			}
+			startPos := pos
+			var norm [256]int16
+			var tlog uint8
+			var symLen int
+			consumed, err := readNCount(block[pos:], maxSyms[i], maxLogs[i], &norm, &tlog, &symLen)
+			if err != nil {
+				return err
+			}
+			pos += consumed
+			if pos > len(block) {
+				return ErrCorrupt
+			}
+			if err := buildFseTable(&norm, symLen, int(tlog), base, &d.tables[i]); err != nil {
+				return err
+			}
+			d.have[i] = true
+			if consumed > 0 && consumed <= len(d.cacheHdr[i]) {
+				copy(d.cacheHdr[i][:consumed], block[startPos:pos])
+				d.cacheLen[i] = consumed
+				d.cacheTbl[i] = d.tables[i]
+				d.cacheValid[i] = true
+			}
+		case 3: // repeat
+			if !d.have[i] {
+				return ErrCorrupt
+			}
+		}
+	}
+	if pos >= len(block) {
+		return ErrCorrupt
+	}
+	tLL := &d.tables[0]
+	tOF := &d.tables[1]
+	tML := &d.tables[2]
+	llDT := tLL.dt[:]
+	ofDT := tOF.dt[:]
+	mlDT := tML.dt[:]
+	asmMaxBits := int(tLL.maxBits) + int(tOF.maxBits) + int(tML.maxBits)
+	if haveSeqAsm && !d.noAsm && frameStart == len(*out) && len(block)-pos >= 8 &&
+		asmMaxBits+int(tLL.tableLog)+int(tOF.tableLog)+int(tML.tableLog) <= 32 {
+		var p seqAsmParams
+		p.nSeqs = nSeqs
+		p.frameProduced = 0
+		p.win = int(windowSize)
+		p.logLL = int(tLL.tableLog)
+		p.logOF = int(tOF.tableLog)
+		p.logML = int(tML.tableLog)
+		p.maxBits = asmMaxBits
+		p.rep0 = d.rep[0]
+		p.rep1 = d.rep[1]
+		p.rep2 = d.rep[2]
+		p.maxOut = maxBlockOut
+		p.litLen = len(lits)
+		// Literals and destination are padded by 16 bytes for over-copy
+		// fast paths.
+		litsPadded := d.litBuf[:len(lits)+16]
+		buf := d.blockBuf[:maxBlockOut+16]
+		res := decodeSeqArm64(buf, litsPadded, block[pos:], llDT, ofDT, mlDT, &p)
+		if res >= 0 {
+			if uint64(res) > room {
+				return ErrDecoderSizeExceeded
+			}
+			d.rep[0] = p.rep0
+			d.rep[1] = p.rep1
+			d.rep[2] = p.rep2
+			*out = append(*out, buf[:res]...)
+			return nil
+		}
+		if res == -1 {
+			return ErrCorrupt
+		}
+		return ErrWindowSizeExceeded
+	}
+	var br zbitReader
+	if err := br.init(block[pos:]); err != nil {
+		return err
+	}
+	in := block[pos:]
+	val := br.value
+	cursor := br.cursor
+	bits := br.bitsRead
+	// Initialize states in order LL, OF, ML.
+	var v uint32
+	if tLL.tableLog != 0 {
+		v = uint32((val << (bits & 63)) >> ((64 - tLL.tableLog) & 63))
+		bits += tLL.tableLog
+	}
+	idxLL := int(v)
+	if idxLL >= (1 << uint(tLL.tableLog)) {
+		return ErrCorrupt
+	}
+	stateLL := llDT[idxLL]
+	v = 0
+	if tOF.tableLog != 0 {
+		v = uint32((val << (bits & 63)) >> ((64 - tOF.tableLog) & 63))
+		bits += tOF.tableLog
+	}
+	idxOF := int(v)
+	if idxOF >= (1 << uint(tOF.tableLog)) {
+		return ErrCorrupt
+	}
+	stateOF := ofDT[idxOF]
+	v = 0
+	if tML.tableLog != 0 {
+		v = uint32((val << (bits & 63)) >> ((64 - tML.tableLog) & 63))
+		bits += tML.tableLog
+	}
+	idxML := int(v)
+	if idxML >= (1 << uint(tML.tableLog)) {
+		return ErrCorrupt
+	}
+	stateML := mlDT[idxML]
+
+	growTo(&d.blockBuf, maxBlockOut)
+	buf := d.blockBuf[:maxBlockOut]
+	base := len(*out)
+	frameProducedBefore := base - frameStart
+	litRemain := len(lits)
+	litPos := 0
+	dpos := 0
+	maskLL := (1 << uint(tLL.tableLog)) - 1
+	maskOF := (1 << uint(tOF.tableLog)) - 1
+	maskML := (1 << uint(tML.tableLog)) - 1
+	win := int(windowSize) // at most 2 GiB
+	var masks [16]uint16
+	for mi := 0; mi < 16; mi++ {
+		masks[mi] = uint16((1 << uint(mi)) - 1)
+	}
+	maxBits := int(tLL.maxBits) + int(tOF.maxBits) + int(tML.maxBits)
+	rep0 := d.rep[0]
+	rep1 := d.rep[1]
+	rep2 := d.rep[2]
+	for i := 0; i < nSeqs; i++ {
+		eLL := stateLL
+		eOF := stateOF
+		eML := stateML
+		ll := symBaseline(eLL)
+		llB := symAddBits(eLL)
+		ml := symBaseline(eML)
+		mlB := symAddBits(eML)
+		mo := symBaseline(eOF)
+		moB := symAddBits(eOF)
+		// Inline fill: ensure at least 32 bits are loaded.
+		if bits >= 32 {
+			if cursor >= 4 {
+				cursor -= 4
+				val = (val << 32) | uint64(uint32(in[cursor])|uint32(in[cursor+1])<<8|uint32(in[cursor+2])<<16|uint32(in[cursor+3])<<24)
+				bits -= 32
+			} else {
+				bits -= uint8(8 * cursor)
+				for cursor > 0 {
+					cursor--
+					val = (val << 8) | uint64(in[cursor])
+				}
+			}
+		}
+		if moB != 0 {
+			x := uint32((val << (bits & 63)) >> ((64 - moB) & 63))
+			bits += moB
+			mo += int(x)
+		}
+		if maxBits > 32 {
+			if bits >= 32 {
+				if cursor >= 4 {
+					cursor -= 4
+					val = (val << 32) | uint64(uint32(in[cursor])|uint32(in[cursor+1])<<8|uint32(in[cursor+2])<<16|uint32(in[cursor+3])<<24)
+					bits -= 32
+				} else {
+					bits -= uint8(8 * cursor)
+					for cursor > 0 {
+						cursor--
+						val = (val << 8) | uint64(in[cursor])
+					}
+				}
+			}
+		}
+		if mlB != 0 {
+			x := uint32((val << (bits & 63)) >> ((64 - mlB) & 63))
+			bits += mlB
+			ml += int(x)
+		}
+		if llB != 0 {
+			x := uint32((val << (bits & 63)) >> ((64 - llB) & 63))
+			bits += llB
+			ll += int(x)
+		}
+		// Repeat offset adjustment.
+		if moB > 1 {
+			rep2 = rep1
+			rep1 = rep0
+			rep0 = mo
+		} else {
+			if ll == 0 {
+				mo++
+			}
+			if mo == 0 {
+				mo = rep0
+			} else {
+				temp := 0
+				if mo == 3 {
+					temp = rep0 - 1
+				} else if mo == 1 {
+					temp = rep1
+				} else if mo == 2 {
+					temp = rep2
+				} else {
+					return ErrCorrupt
+				}
+				if temp <= 0 {
+					return ErrCorrupt
+				}
+				if mo != 1 {
+					rep2 = rep1
+				}
+				rep1 = rep0
+				rep0 = temp
+				mo = temp
+			}
+		}
+		if uint(ml-3) > uint(maxMatchLen-3) {
+			return ErrCorrupt
+		}
+		if ll > litRemain {
+			return ErrCorrupt
+		}
+		if dpos+ll+ml > maxBlockOut {
+			return ErrWindowSizeExceeded
+		}
+		// Copy literals.
+		if ll > 0 {
+			if ll == 1 {
+				buf[dpos] = lits[litPos]
+			} else if ll <= 16 && litPos+16 <= len(lits) && dpos <= maxBlockOut-16 {
+				copy(buf[dpos:dpos+16], lits[litPos:litPos+16])
+			} else if ll <= 16 {
+				for j := 0; j < ll; j++ {
+					buf[dpos+j] = lits[litPos+j]
+				}
+			} else {
+				copy(buf[dpos:dpos+ll], lits[litPos:litPos+ll])
+			}
+			dpos += ll
+			litPos += ll
+			litRemain -= ll
+		}
+		// Validate and copy match.
+		offLimit := frameProducedBefore + dpos
+		if offLimit > win {
+			offLimit = win
+		}
+		if uint(mo-1) >= uint(offLimit) {
+			return ErrCorrupt
+		}
+		if mo <= dpos {
+			src := dpos - mo
+			end := dpos + ml
+			if ml <= 16 && mo >= 8 && dpos <= maxBlockOut-16 {
+				if ml <= 8 || mo >= 16 {
+					copy(buf[dpos:dpos+16], buf[src:src+16])
+				} else {
+					copy(buf[dpos:dpos+8], buf[src:src+8])
+					copy(buf[dpos+8:dpos+16], buf[src+8:src+16])
+				}
+				dpos = end
+			} else if mo >= ml {
+				if ml > 32 {
+					copy(buf[dpos:end], buf[src:end-mo])
+					dpos = end
+				} else {
+					for j := 0; j < ml; j++ {
+						buf[dpos+j] = buf[src+j]
+					}
+					dpos = end
+				}
+			} else if ml <= maxBlockOut-dpos-16 {
+				cur := dpos
+				rem := ml
+				off := mo
+				if off < 8 {
+					copy(buf[cur:cur+8], buf[cur-off:cur-off+8])
+					cur += off
+					rem -= off
+					off += off
+				}
+				if off < 8 && rem > 0 {
+					copy(buf[cur:cur+8], buf[cur-off:cur-off+8])
+					cur += off
+					rem -= off
+					off += off
+				}
+				if off < 8 && rem > 0 {
+					copy(buf[cur:cur+8], buf[cur-off:cur-off+8])
+					cur += off
+					rem -= off
+					off += off
+				}
+				for rem > 0 {
+					copy(buf[cur:cur+8], buf[cur-off:cur-off+8])
+					cur += 8
+					rem -= 8
+				}
+				dpos = end
+			} else {
+				for j := 0; j < ml; j++ {
+					buf[dpos+j] = buf[src+j]
+				}
+				dpos = end
+			}
+		} else {
+			histAvail := mo - dpos
+			srcHist := base - histAvail
+			if histAvail >= ml {
+				if ml <= 32 {
+					for j := 0; j < ml; j++ {
+						buf[dpos+j] = (*out)[srcHist+j]
+					}
+				} else {
+					copy(buf[dpos:dpos+ml], (*out)[srcHist:srcHist+ml])
+				}
+				dpos += ml
+			} else {
+				if histAvail > 0 {
+					if histAvail <= 32 {
+						for j := 0; j < histAvail; j++ {
+							buf[dpos+j] = (*out)[srcHist+j]
+						}
+					} else {
+						copy(buf[dpos:dpos+histAvail], (*out)[srcHist:srcHist+histAvail])
+					}
+					dpos += histAvail
+				}
+				rem := ml - histAvail
+				for j := 0; j < rem; j++ {
+					buf[dpos+j] = buf[j]
+				}
+				dpos += rem
+			}
+		}
+		if i == nSeqs-1 {
+			break
+		}
+		if bits >= 32 {
+			if cursor >= 4 {
+				cursor -= 4
+				val = (val << 32) | uint64(uint32(in[cursor])|uint32(in[cursor+1])<<8|uint32(in[cursor+2])<<16|uint32(in[cursor+3])<<24)
+				bits -= 32
+			} else {
+				bits -= uint8(8 * cursor)
+				for cursor > 0 {
+					cursor--
+					val = (val << 8) | uint64(in[cursor])
+				}
+			}
+		}
+		nbLL := symNbBits(eLL)
+		nbML := symNbBits(eML)
+		nbOF := symNbBits(eOF)
+		nBits := nbLL + nbML + nbOF
+		if nBits == 0 {
+			stateLL = llDT[int(symNewState(eLL))&maskLL]
+			stateML = mlDT[int(symNewState(eML))&maskML]
+			stateOF = ofDT[int(symNewState(eOF))&maskOF]
+		} else {
+			tb := uint32((val << (bits & 63)) >> ((64 - nBits) & 63))
+			bits += nBits
+			lowLL := uint16(tb >> uint(nbOF+nbML))
+			stateLL = llDT[(int(symNewState(eLL))+int(lowLL))&maskLL]
+			lowML := uint16(tb>>uint(nbOF)) & masks[int(nbML)&15]
+			stateML = mlDT[(int(symNewState(eML))+int(lowML))&maskML]
+			lowOF := uint16(tb) & masks[int(nbOF)&15]
+			stateOF = ofDT[(int(symNewState(eOF))+int(lowOF))&maskOF]
+		}
+		if bits > 64 {
+			// Past the start of the stream; bits must not wrap around.
+			return ErrCorrupt
+		}
+	}
+	if !(cursor == 0 && bits >= 64) || bits > 64 {
+		return ErrCorrupt
+	}
+	d.rep[0] = rep0
+	d.rep[1] = rep1
+	d.rep[2] = rep2
+	if dpos+litRemain > maxBlockOut {
+		return ErrWindowSizeExceeded
+	}
+	if uint64(dpos+litRemain) > room {
+		return ErrDecoderSizeExceeded
+	}
+	if litRemain > 0 {
+		if litRemain <= 16 {
+			for j := 0; j < litRemain; j++ {
+				buf[dpos+j] = lits[litPos+j]
+			}
+		} else {
+			copy(buf[dpos:dpos+litRemain], lits[litPos:litPos+litRemain])
+		}
+		dpos += litRemain
+	}
+	*out = append(*out, buf[:dpos]...)
+	return nil
+}

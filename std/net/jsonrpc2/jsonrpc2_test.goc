@@ -1,0 +1,1140 @@
+//goc:build !wasm
+
+package jsonrpc2_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/jsonrpc2"
+	"queue"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"thread"
+	"time"
+)
+
+// ---- test helpers -----------------------------------------------------------
+
+type memReader struct {
+	data Vec[byte]
+	off  int
+	max  int
+}
+
+func (r *memReader) Read(p []byte) (int, error) {
+	if r.off >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.off:])
+	if r.max > 0 && n > r.max {
+		n = r.max
+	}
+	r.off += n
+	return n, nil
+}
+
+type captureWriter struct {
+	m sync.Mutex[Vec[byte]]
+}
+
+func newCaptureWriter() captureWriter {
+	return captureWriter{m: sync.NewMutex[Vec[byte]](Vec[byte]{})}
+}
+
+func (w *captureWriter) Write(p []const byte) (int, error) {
+	w.m.With(func(buf *Vec[byte]) {
+		*buf = append(*buf, p...)
+	})
+	return len(p), nil
+}
+
+func (w *captureWriter) String() string {
+	out := ""
+	w.m.With(func(buf *Vec[byte]) {
+		out = string((*buf)[:])
+	})
+	return out
+}
+
+type mockTransport struct {
+	in     queue.Queue[Vec[byte]]
+	out    queue.Queue[Vec[byte]]
+	closed sync.Mutex[bool]
+}
+
+func newMockTransport() mockTransport {
+	return mockTransport{
+		in:     queue.New[Vec[byte]](16),
+		out:    queue.New[Vec[byte]](64),
+		closed: sync.NewMutex[bool](false),
+	}
+}
+
+func (m *const mockTransport) ReadMessage() (Vec[byte], error) {
+	got := m.in.Recv()
+	if got != nil {
+		return got, nil
+	}
+	return _, jsonrpc2.ErrClosed
+}
+
+func (m *const mockTransport) WriteMessage(msg []const byte) error {
+	closed := false
+	m.closed.With(func(c *bool) { closed = *c })
+	if closed {
+		return jsonrpc2.ErrClosed
+	}
+	d := Vec[byte]{}
+	d = append(d, msg...)
+	m.out.Send(move d)
+	return nil
+}
+
+func (m *const mockTransport) Close() error {
+	m.closed.With(func(c *bool) { *c = true })
+	m.in.Close()
+	return nil
+}
+
+func (m *const mockTransport) feed(s string) {
+	d := Vec[byte]{}
+	d = append(d, s...)
+	m.in.Send(move d)
+}
+
+func (m *const mockTransport) expectOut(t *testing.T) Vec[byte] {
+	t.Helper()
+	got, ok := m.out.RecvTimeout(3 * time.Second)
+	if !ok {
+		t.Fatalf("timed out waiting for transport write")
+		return Vec[byte]{}
+	}
+	if got == nil {
+		t.Fatalf("transport closed while waiting for write")
+		return Vec[byte]{}
+	}
+	return got
+}
+
+func (m *const mockTransport) expectNoOut(t *testing.T) {
+	t.Helper()
+	got, ok := m.out.RecvTimeout(100 * time.Millisecond)
+	if ok && got != nil {
+		t.Fatalf("unexpected transport write: %s", string(got[:]))
+	}
+}
+
+func peerPair() (jsonrpc2.Conn, jsonrpc2.Conn) {
+	ta, tb := jsonrpc2.PipeTransportPair()
+	ca := jsonrpc2.NewConn(move ta)
+	cb := jsonrpc2.NewConn(move tb)
+	ca.Start()
+	cb.Start()
+	return ca, cb
+}
+
+func decodeResp(t *testing.T, data []const byte) jsonrpc2.Response {
+	t.Helper()
+	msg, err := jsonrpc2.DecodeMessage(data)
+	if err != nil {
+		t.Fatalf("DecodeMessage: %v", err)
+		return jsonrpc2.Response{}
+	}
+	switch v := msg.(type) {
+	case Response:
+		return v
+	default:
+		t.Fatalf("message is not a response")
+		return jsonrpc2.Response{}
+	}
+}
+
+func expectErrorCode(t *testing.T, resp jsonrpc2.Response, code int64) {
+	t.Helper()
+	if resp.Error == nil {
+		t.Fatalf("expected error response code %d, got result", code)
+		return
+	}
+	if resp.Error.Code != code {
+		t.Fatalf("error code = %d, want %d (message %q)", resp.Error.Code, code, resp.Error.Message)
+	}
+}
+
+func rawString(p ?json.Raw) string {
+	if p == nil {
+		return ""
+	}
+	return string(p)
+}
+
+func expectRPCError(t *testing.T, err error) jsonrpc2.Error {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected an error, got nil")
+		return jsonrpc2.Error{}
+	}
+	e := errors.As[jsonrpc2.Error](err)
+	if e == nil {
+		t.Fatalf("error %v is not a jsonrpc2.Error", err)
+		return jsonrpc2.Error{}
+	}
+	return *e
+}
+
+// ---- protocol types ---------------------------------------------------------
+
+func TestIDJSONRoundTrip(t *testing.T) {
+	cases := []jsonrpc2.ID{
+		jsonrpc2.ID.Int(0),
+		jsonrpc2.ID.Int(42),
+		jsonrpc2.ID.Int(-9007199254740991),
+		jsonrpc2.ID.Str("abc-123"),
+		jsonrpc2.ID.Null,
+	}
+	wantJSON := []string{"0", "42", "-9007199254740991", `"abc-123"`, "null"}
+	for i := 0; i < len(cases); i++ {
+		id := cases[i]
+		b, err := json.Marshal(&id)
+		if err != nil {
+			t.Fatalf("Marshal ID %d: %v", i, err)
+		}
+		if got := string(b[:]); got != wantJSON[i] {
+			t.Fatalf("ID JSON = %q, want %q", got, wantJSON[i])
+		}
+		var back jsonrpc2.ID
+		if err := json.Unmarshal(b[:], &back); err != nil {
+			t.Fatalf("Unmarshal ID %q: %v", wantJSON[i], err)
+		}
+		if !back.Equal(id) {
+			t.Fatalf("ID round trip %q: got %v want %v", wantJSON[i], back, id)
+		}
+	}
+	if !jsonrpc2.ID.Null.IsNull() || jsonrpc2.ID.Int(0).IsNull() || jsonrpc2.ID.Str("").IsNull() {
+		t.Fatal("IsNull wrong")
+	}
+	if jsonrpc2.ID.Int(1).String() != "1" || jsonrpc2.ID.Str("x").String() != "x" || jsonrpc2.ID.Null.String() != "null" {
+		t.Fatal("String wrong")
+	}
+	if jsonrpc2.ID.Int(1).Key() == jsonrpc2.ID.Str("1").Key() {
+		t.Fatal("int and string IDs share a Key")
+	}
+	if jsonrpc2.ID.Int(1).Key() == jsonrpc2.ID.Str("1").Key() || jsonrpc2.ID.Null.Key() == jsonrpc2.ID.Str("").Key() {
+		t.Fatal("Key collision")
+	}
+	for _, bad := range []string{`1.5`, `true`, `{}`, `[]`, `"unterminated`} {
+		var id jsonrpc2.ID
+		if err := json.Unmarshal([]const byte(bad), &id); err == nil {
+			t.Fatalf("Unmarshal(%s) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestRequestIDPresenceAndRoundTrip(t *testing.T) {
+	// Notification: id omitted.
+	nreq := jsonrpc2.Request{Method: "notify"}
+	nb, err := jsonrpc2.EncodeRequest(&nreq)
+	if err != nil {
+		t.Fatalf("EncodeRequest notification: %v", err)
+	}
+	ns := string(nb[:])
+	if !strings.Contains(ns, `"jsonrpc":"2.0"`) || !strings.Contains(ns, `"method":"notify"`) {
+		t.Fatalf("notification JSON = %s", ns)
+	}
+	if strings.Contains(ns, `"id"`) {
+		t.Fatalf("notification JSON contains id: %s", ns)
+	}
+	msg, err := jsonrpc2.DecodeMessage(nb[:])
+	if err != nil {
+		t.Fatalf("DecodeMessage notification: %v", err)
+	}
+	switch v := msg.(type) {
+	case Request:
+		if !v.IsNotification() {
+			t.Fatal("decoded notification is not a notification")
+		}
+		if v.ID != nil {
+			t.Fatal("decoded notification has non-nil ID")
+		}
+	case Response:
+		t.Fatal("notification decoded as response")
+	default:
+		t.Fatal("notification decoded as invalid")
+	}
+
+	// Present id null is a request with ID.Null, not a notification.
+	nullReqJSON := `{"jsonrpc":"2.0","method":"ping","id":null}`
+	msg2, err := jsonrpc2.DecodeMessage([]const byte(nullReqJSON))
+	if err != nil {
+		t.Fatalf("DecodeMessage id null: %v", err)
+	}
+	switch v := msg2.(type) {
+	case Request:
+		if v.IsNotification() {
+			t.Fatal("id:null request decoded as notification")
+		}
+		if v.ID == nil || !v.ID.IsNull() {
+			t.Fatal("id:null request did not keep ID.Null")
+		}
+		enc, err := jsonrpc2.EncodeRequest(&v)
+		if err != nil {
+			t.Fatalf("EncodeRequest id null: %v", err)
+		}
+		if !strings.Contains(string(enc[:]), `"id":null`) {
+			t.Fatalf("id:null request encoded without null id: %s", string(enc[:]))
+		}
+	case Response:
+		t.Fatal("id:null request decoded as response")
+	default:
+		t.Fatal("id:null request decoded as invalid")
+	}
+
+	// Int and string IDs with params, plus response round trip.
+	for _, id := range []jsonrpc2.ID{jsonrpc2.ID.Int(7), jsonrpc2.ID.Str("req-9")} {
+		var raw json.Raw = `{"x":1}`
+		var params ?json.Raw = raw
+		var idOpt ?jsonrpc2.ID = id
+		req := jsonrpc2.Request{ID: idOpt, Method: "m", Params: params}
+		b, err := jsonrpc2.EncodeRequest(&req)
+		if err != nil {
+			t.Fatalf("EncodeRequest: %v", err)
+		}
+		m, err := jsonrpc2.DecodeMessage(b[:])
+		if err != nil {
+			t.Fatalf("DecodeMessage: %v", err)
+		}
+		switch v := m.(type) {
+		case Request:
+			if v.ID == nil || !v.ID.Equal(id) {
+				t.Fatalf("request ID round trip failed for %v", id)
+			}
+			if v.IsNotification() || v.Method != "m" || v.Params == nil || string(v.Params) != `{"x":1}` {
+				t.Fatalf("request round trip wrong: %+v", v)
+			}
+		default:
+			t.Fatal("request decoded as something else")
+		}
+	}
+
+	// Response round trip including result null.
+	resp := jsonrpc2.Response{ID: jsonrpc2.ID.Int(3)}
+	rb, err := jsonrpc2.EncodeResponse(&resp)
+	if err != nil {
+		t.Fatalf("EncodeResponse: %v", err)
+	}
+	if string(rb[:]) != `{"jsonrpc":"2.0","id":3,"result":null}` {
+		t.Fatalf("empty response JSON = %s", string(rb[:]))
+	}
+	msg3, err := jsonrpc2.DecodeMessage(rb[:])
+	if err != nil {
+		t.Fatalf("DecodeMessage response: %v", err)
+	}
+	switch v := msg3.(type) {
+	case Response:
+		if !v.ID.Equal(jsonrpc2.ID.Int(3)) || v.Result == nil || string(v.Result) != "null" || v.Error != nil {
+			t.Fatalf("response round trip wrong: %+v", v)
+		}
+	default:
+		t.Fatal("response decoded as something else")
+	}
+}
+
+func TestErrorConstructorsAndJSON(t *testing.T) {
+	e := jsonrpc2.NewError(jsonrpc2.CodeInvalidParams, "bad param", nil)
+	if e.Code != jsonrpc2.CodeInvalidParams || e.Message != "bad param" || e.Data != nil {
+		t.Fatalf("NewError fields wrong: %+v", e)
+	}
+	b, err := json.Marshal(&e)
+	if err != nil {
+		t.Fatalf("Marshal error: %v", err)
+	}
+	if strings.Contains(string(b[:]), `"data"`) {
+		t.Fatalf("error without data marshaled data: %s", string(b[:]))
+	}
+	var back jsonrpc2.Error
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatalf("Unmarshal error: %v", err)
+	}
+	if back.Code != e.Code || back.Message != e.Message || back.Data != nil {
+		t.Fatalf("error round trip wrong: %+v", back)
+	}
+
+	var data json.Raw = `{"detail":true}`
+	e2 := jsonrpc2.NewError(jsonrpc2.CodeInternalError, "", data)
+	if e2.Message != "Internal error" {
+		t.Fatalf("default message = %q", e2.Message)
+	}
+	b2, err := json.Marshal(&e2)
+	if err != nil {
+		t.Fatalf("Marshal error with data: %v", err)
+	}
+	if !strings.Contains(string(b2[:]), `"data":{"detail":true}`) {
+		t.Fatalf("error with data JSON = %s", string(b2[:]))
+	}
+	var back2 jsonrpc2.Error
+	if err := json.Unmarshal(b2, &back2); err != nil {
+		t.Fatalf("Unmarshal error with data: %v", err)
+	}
+	if back2.Data == nil || string(back2.Data) != `{"detail":true}` {
+		t.Fatalf("error data round trip wrong: %+v", back2)
+	}
+
+	if jsonrpc2.ParseError("").Code != jsonrpc2.CodeParseError {
+		t.Fatal("ParseError code wrong")
+	}
+	if jsonrpc2.InvalidRequestError("").Code != jsonrpc2.CodeInvalidRequest {
+		t.Fatal("InvalidRequestError code wrong")
+	}
+	if jsonrpc2.MethodNotFoundError("x").Code != jsonrpc2.CodeMethodNotFound {
+		t.Fatal("MethodNotFoundError code wrong")
+	}
+	if jsonrpc2.InvalidParamsError("").Code != jsonrpc2.CodeInvalidParams {
+		t.Fatal("InvalidParamsError code wrong")
+	}
+	if jsonrpc2.InternalError("").Code != jsonrpc2.CodeInternalError {
+		t.Fatal("InternalError code wrong")
+	}
+
+	var errVal error = Box(e)
+	if errVal.Error() == "" || !strings.Contains(errVal.Error(), "bad param") {
+		t.Fatalf("Error() = %q", errVal.Error())
+	}
+	got := errors.As[jsonrpc2.Error](errVal)
+	if got == nil || got.Code != jsonrpc2.CodeInvalidParams {
+		t.Fatal("errors.As failed for boxed Error")
+	}
+}
+
+// ---- framing transports -----------------------------------------------------
+
+func TestLineStreamNDJSON(t *testing.T) {
+	big := strings.Repeat("x", 150000)
+	input := "\n\r\n   \n{\"a\":1}\r\n{\"big\":\"" + big + "\"}\n\n{\"b\":2}"
+	reader := memReader{data: Vec[byte](input), max: 17}
+	var r Box[io.Reader] = Box(move reader)
+	cw := newCaptureWriter()
+	var w Box[io.Writer] = Box(cw)
+	ls := jsonrpc2.NewLineStream(move r, move w)
+
+	msgs := []string{`{"a":1}`, `{"big":"` + big + `"}`, `{"b":2}`}
+	for i := 0; i < len(msgs); i++ {
+		got, err := ls.ReadMessage()
+		if err != nil {
+			t.Fatalf("ReadMessage %d: %v", i, err)
+		}
+		if string(got[:]) != msgs[i] {
+			t.Fatalf("message %d mismatch (len %d vs %d)", i, len(got), len(msgs[i]))
+		}
+	}
+	if _, err := ls.ReadMessage(); err != io.EOF {
+		t.Fatalf("final ReadMessage error = %v, want io.EOF", err)
+	}
+	if cw.String() != "" {
+		t.Fatalf("unexpected writes: %q", cw.String())
+	}
+
+	if err := ls.WriteMessage([]const byte(`{"x":1}`)); err != nil {
+		t.Fatalf("WriteMessage: %v", err)
+	}
+	if err := ls.WriteMessage([]const byte("second")); err != nil {
+		t.Fatalf("WriteMessage second: %v", err)
+	}
+	if got := cw.String(); got != "{\"x\":1}\nsecond\n" {
+		t.Fatalf("LineStream output = %q", got)
+	}
+	if err := ls.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestHeaderStreamFraming(t *testing.T) {
+	body1 := `{"a":1}`
+	body2 := `{"big":"` + strings.Repeat("y", 120000) + `"}`
+	input := "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n" +
+		"content-length: " + strconv.Itoa(len(body1)) + "\r\n" +
+		"X-Extra: ignored\r\n\r\n" + body1 +
+		"CONTENT-LENGTH: " + strconv.Itoa(len(body2)) + "\r\n\r\n" + body2
+	reader := memReader{data: Vec[byte](input), max: 23}
+	var r Box[io.Reader] = Box(move reader)
+	cw := newCaptureWriter()
+	var w Box[io.Writer] = Box(cw)
+	hs := jsonrpc2.NewHeaderStream(move r, move w)
+
+	got1, err := hs.ReadMessage()
+	if err != nil {
+		t.Fatalf("ReadMessage 1: %v", err)
+	}
+	if string(got1[:]) != body1 {
+		t.Fatalf("first body = %q", string(got1[:]))
+	}
+	got2, err := hs.ReadMessage()
+	if err != nil {
+		t.Fatalf("ReadMessage 2: %v", err)
+	}
+	if string(got2[:]) != body2 {
+		t.Fatalf("second body mismatch (len %d vs %d)", len(got2), len(body2))
+	}
+	if _, err := hs.ReadMessage(); err != io.EOF {
+		t.Fatalf("final ReadMessage error = %v, want io.EOF", err)
+	}
+	if err := hs.WriteMessage([]const byte("abc")); err != nil {
+		t.Fatalf("WriteMessage: %v", err)
+	}
+	if err := hs.WriteMessage([]const byte(body1)); err != nil {
+		t.Fatalf("WriteMessage body1: %v", err)
+	}
+	wantOut := "Content-Length: 3\r\n\r\nabc" +
+		"Content-Length: " + strconv.Itoa(len(body1)) + "\r\n\r\n" + body1
+	if got := cw.String(); got != wantOut {
+		t.Fatalf("HeaderStream output = %q, want %q", got, wantOut)
+	}
+
+	// Round trip what the HeaderStream wrote.
+	reader2 := memReader{data: Vec[byte](cw.String())}
+	var r2 Box[io.Reader] = Box(move reader2)
+	cw2 := newCaptureWriter()
+	var w2 Box[io.Writer] = Box(cw2)
+	hs2 := jsonrpc2.NewHeaderStream(move r2, move w2)
+	m1, err := hs2.ReadMessage()
+	if err != nil || string(m1[:]) != "abc" {
+		t.Fatalf("round-trip 1: %q %v", string(m1[:]), err)
+	}
+	m2, err := hs2.ReadMessage()
+	if err != nil || string(m2[:]) != body1 {
+		t.Fatalf("round-trip 2: %q %v", string(m2[:]), err)
+	}
+
+	// Missing Content-Length is an error.
+	bad := memReader{data: Vec[byte]("Content-Type: text/plain\r\n\r\n{}")}
+	var rb Box[io.Reader] = Box(move bad)
+	cwb := newCaptureWriter()
+	var wb Box[io.Writer] = Box(cwb)
+	hsb := jsonrpc2.NewHeaderStream(move rb, move wb)
+	if _, err := hsb.ReadMessage(); err == nil || err == io.EOF {
+		t.Fatalf("missing Content-Length: err = %v", err)
+	}
+}
+
+func TestStreamsImplementTransport(t *testing.T) {
+	// Compile-time/interface check: both stream types can be boxed as Transport.
+	r1 := memReader{data: Vec[byte]("{" + "\"a\":1}" + "\n")}
+	var rr1 Box[io.Reader] = Box(move r1)
+	cw1 := newCaptureWriter()
+	var ww1 Box[io.Writer] = Box(cw1)
+	var tr1 Box[jsonrpc2.Transport] = Box(jsonrpc2.NewLineStream(move rr1, move ww1))
+	if err := tr1.WriteMessage([]const byte("hi")); err != nil {
+		t.Fatalf("LineStream as Transport WriteMessage: %v", err)
+	}
+	got, err := tr1.ReadMessage()
+	if err != nil || string(got[:]) != `{"a":1}` {
+		t.Fatalf("LineStream as Transport ReadMessage: %s %v", string(got[:]), err)
+	}
+	if cw1.String() != "hi\n" {
+		t.Fatalf("LineStream as Transport wrote %q", cw1.String())
+	}
+	if err := tr1.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	r2 := memReader{data: Vec[byte]("Content-Length: 2\r\n\r\n{}")}
+	var rr2 Box[io.Reader] = Box(move r2)
+	cw2 := newCaptureWriter()
+	var ww2 Box[io.Writer] = Box(cw2)
+	var tr2 Box[jsonrpc2.Transport] = Box(jsonrpc2.NewHeaderStream(move rr2, move ww2))
+	if err := tr2.WriteMessage([]const byte("ok")); err != nil {
+		t.Fatalf("HeaderStream as Transport WriteMessage: %v", err)
+	}
+	got2, err := tr2.ReadMessage()
+	if err != nil || string(got2[:]) != "{}" {
+		t.Fatalf("HeaderStream as Transport ReadMessage: %s %v", string(got2[:]), err)
+	}
+	if cw2.String() != "Content-Length: 2\r\n\r\nok" {
+		t.Fatalf("HeaderStream as Transport wrote %q", cw2.String())
+	}
+	if err := tr2.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// ---- Conn tests -------------------------------------------------------------
+
+type addParams struct {
+	A int `json:"a"`
+	B int `json:"b"`
+}
+
+type addResult struct {
+	Sum    int    `json:"sum"`
+	Source string `json:"source,omitempty"`
+}
+
+type sampleParams struct {
+	Prompt string `json:"prompt"`
+}
+
+type sampleResult struct {
+	Text string `json:"text"`
+}
+
+type noteParams struct {
+	Text string `json:"text"`
+}
+
+type noteResult struct {
+	OK bool `json:"ok"`
+}
+
+type intParams struct {
+	N int `json:"n"`
+}
+
+type intResult struct {
+	Value int `json:"value"`
+}
+
+type cancelParams struct {
+	X int `json:"x"`
+}
+
+type cancelResult struct {
+	OK bool `json:"ok"`
+}
+
+type rawResult struct {
+	res json.Raw
+	err error
+}
+
+func newMockConn() (jsonrpc2.Conn, mockTransport) {
+	mt := newMockTransport()
+	var tb Box[jsonrpc2.Transport] = Box(mt)
+	conn := jsonrpc2.NewConn(move tb)
+	return conn, mt
+}
+
+func TestBidirectionalCallback(t *testing.T) {
+	ca, cb := peerPair()
+	defer ca.Close()
+	defer cb.Close()
+
+	callbackCalls := sync.NewMutex[int](0)
+	// "Client" side also serves a method; the "server" handler calls it.
+	ca.Handle("client/sampling", move func(ctx context.Context, req *const jsonrpc2.Request) (json.Raw, error) {
+		callbackCalls.With(func(n *int) { *n = *n + 1 })
+		return json.Raw(`{"text":"hello from client"}`), nil
+	})
+
+	var serverConn jsonrpc2.Conn = cb
+	cb.HandleTyped[addParams, addResult]("server/add", move func(ctx context.Context, p *const addParams) (addResult, error) {
+		sp := sampleParams{Prompt: "sum " + strconv.Itoa(p.A+p.B)}
+		sample, err := serverConn.Call[sampleParams, sampleResult](ctx, "client/sampling", &sp)
+		if err != nil {
+			return _, err
+		}
+		return addResult{Sum: p.A + p.B, Source: sample.Text}, nil
+	})
+
+	var p addParams = addParams{A: 3, B: 4}
+	res, err := ca.Call[addParams, addResult](context.Background(), "server/add", &p)
+	if err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if res.Sum != 7 || res.Source != "hello from client" {
+		t.Fatalf("callback result = %+v", res)
+	}
+	if got := callbackCalls.Get(); got != 1 {
+		t.Fatalf("callback called %d times, want 1", got)
+	}
+
+	// Raw callback from a raw handler in the opposite direction as well.
+	var rawConn jsonrpc2.Conn = cb
+	cb.Handle("server/raw", move func(ctx context.Context, req *const jsonrpc2.Request) (json.Raw, error) {
+		r, err := rawConn.CallRaw(ctx, "client/sampling", nil)
+		if err != nil {
+			return json.Raw(""), err
+		}
+		return r, nil
+	})
+	rawRes, err := ca.CallRaw(context.Background(), "server/raw", nil)
+	if err != nil {
+		t.Fatalf("CallRaw callback: %v", err)
+	}
+	if string(rawRes) != `{"text":"hello from client"}` {
+		t.Fatalf("raw callback result = %s", string(rawRes))
+	}
+	if got := callbackCalls.Get(); got != 2 {
+		t.Fatalf("callback called %d times, want 2", got)
+	}
+}
+
+func TestConcurrentCallsMatchedOutOfOrder(t *testing.T) {
+	ca, cb := peerPair()
+	defer ca.Close()
+	defer cb.Close()
+
+	started := queue.New[bool](1)
+	release := queue.New[bool](1)
+	cb.Handle("slow", move func(ctx context.Context, req *const jsonrpc2.Request) (json.Raw, error) {
+		started.Send(true)
+		_ = release.Recv()
+		return json.Raw(`"slow-result"`), nil
+	})
+	cb.Handle("fast", move func(ctx context.Context, req *const jsonrpc2.Request) (json.Raw, error) {
+		return json.Raw(`"fast-result"`), nil
+	})
+
+	out := queue.New[rawResult](1)
+	caller := ca
+	thread.Go(Box(move func() {
+		r, e := caller.CallRaw(context.Background(), "slow", nil)
+		out.Send(rawResult{res: r, err: e})
+	}))
+
+	st, ok := started.RecvTimeout(3 * time.Second)
+	if !ok || st == nil {
+		t.Fatalf("slow handler did not start")
+	}
+
+	fast, err := ca.CallRaw(context.Background(), "fast", nil)
+	if err != nil {
+		t.Fatalf("fast call: %v", err)
+	}
+	if string(fast) != `"fast-result"` {
+		t.Fatalf("fast result = %s", string(fast))
+	}
+	if early := out.TryRecv(); early != nil {
+		t.Fatal("slow call completed before release; handler slots ran out of order")
+	}
+	release.Send(true)
+	slow, ok := out.RecvTimeout(3 * time.Second)
+	if !ok {
+		t.Fatal("timed out waiting for slow call")
+	}
+	if slow == nil {
+		t.Fatal("slow call queue closed")
+	}
+	if slow.err != nil {
+		t.Fatalf("slow call error: %v", slow.err)
+	}
+	if string(slow.res) != `"slow-result"` {
+		t.Fatalf("slow result = %s", string(slow.res))
+	}
+}
+
+func TestNotificationsNoResponse(t *testing.T) {
+	srv, mt := newMockConn()
+	defer srv.Close()
+	seen := queue.New[string](4)
+	srv.HandleNotification("note", move func(ctx context.Context, params ?json.Raw) {
+		text := ""
+		if params != nil {
+			text = string(params)
+		}
+		seen.Send(text)
+	})
+	srv.Handle("echo", move func(ctx context.Context, req *const jsonrpc2.Request) (json.Raw, error) {
+		seen.Send("echo-request")
+		return json.Raw(`{"ok":true}`), nil
+	})
+	srv.Start()
+
+	mt.feed(`{"jsonrpc":"2.0","method":"note","params":{"v":7}}`)
+	got, ok := seen.RecvTimeout(3 * time.Second)
+	if !ok || got == nil {
+		t.Fatal("notification handler did not run")
+	}
+	if got != `{"v":7}` {
+		t.Fatalf("notification params = %s", got)
+	}
+	mt.expectNoOut(t)
+
+	// Unknown notification is ignored silently.
+	mt.feed(`{"jsonrpc":"2.0","method":"no/such/notification"}`)
+	mt.expectNoOut(t)
+
+	// A regular handler is called for a notification too, and produces no reply.
+	mt.feed(`{"jsonrpc":"2.0","method":"echo","params":{}}`)
+	got2, ok := seen.RecvTimeout(3 * time.Second)
+	if !ok || got2 == nil || got2 != "echo-request" {
+		t.Fatal("regular handler fallback for notification did not run")
+	}
+	mt.expectNoOut(t)
+
+	// A real request still gets exactly one response.
+	mt.feed(`{"jsonrpc":"2.0","method":"echo","id":5,"params":{}}`)
+	respData := mt.expectOut(t)
+	resp := decodeResp(t, respData[:])
+	if !resp.ID.Equal(jsonrpc2.ID.Int(5)) || resp.Result == nil || string(resp.Result) != `{"ok":true}` || resp.Error != nil {
+		t.Fatalf("request response wrong: %+v", resp)
+	}
+	mt.expectNoOut(t)
+}
+
+func TestBatchRequests(t *testing.T) {
+	srv, mt := newMockConn()
+	defer srv.Close()
+	srv.HandleTyped[addParams, addResult]("add", move func(ctx context.Context, p *const addParams) (addResult, error) {
+		return addResult{Sum: p.A + p.B, Source: "batch"}, nil
+	})
+	notes := queue.New[bool](8)
+	srv.HandleNotification("note", move func(ctx context.Context, params ?json.Raw) {
+		notes.Send(true)
+	})
+	srv.Start()
+
+	batch := `[
+		{"jsonrpc":"2.0","method":"add","params":{"a":2,"b":3},"id":1},
+		{"jsonrpc":"2.0","method":"note","params":{"v":1}},
+		{"jsonrpc":"2.0","method":"missing","id":"m"},
+		{"jsonrpc":"2.0","method":"add","params":{"a":4,"b":5},"id":2},
+		42,
+		{"jsonrpc":"2.0","method":"add","params":{"a":"bad"},"id":3}
+	]`
+	mt.feed(batch)
+	data := mt.expectOut(t)
+	if len(data) == 0 || data[0] != '[' {
+		t.Fatalf("batch response is not an array: %s", string(data[:]))
+	}
+	msgs, err := jsonrpc2.DecodeBatch(data[:])
+	if err != nil {
+		t.Fatalf("DecodeBatch response: %v", err)
+	}
+	if len(msgs) != 5 {
+		t.Fatalf("batch response count = %d, want 5", len(msgs))
+	}
+	// Expected order: id 1 ok, missing (-32601), id 2 ok, malformed item
+	// (-32600 id null), id 3 invalid params (-32602).
+	resps := Vec[jsonrpc2.Response]{}
+	for i := 0; i < len(msgs); i++ {
+		msg := msgs[i]
+		switch v := msg.(type) {
+		case Response:
+			resps = append(resps, v)
+		default:
+			t.Fatalf("batch response item %d is not a response", i)
+		}
+	}
+	if !resps[0].ID.Equal(jsonrpc2.ID.Int(1)) || resps[0].Error != nil || resps[0].Result == nil || !strings.Contains(rawString(resps[0].Result), `"sum":5`) {
+		t.Fatalf("batch response 0 wrong: %+v", resps[0])
+	}
+	if !resps[1].ID.Equal(jsonrpc2.ID.Str("m")) {
+		t.Fatalf("batch response 1 id wrong: %+v", resps[1])
+	}
+	expectErrorCode(t, resps[1], jsonrpc2.CodeMethodNotFound)
+	if !resps[2].ID.Equal(jsonrpc2.ID.Int(2)) || resps[2].Error != nil || resps[2].Result == nil || !strings.Contains(rawString(resps[2].Result), `"sum":9`) {
+		t.Fatalf("batch response 2 wrong: %+v", resps[2])
+	}
+	if !resps[3].ID.IsNull() {
+		t.Fatalf("malformed batch item id = %v, want null", resps[3].ID)
+	}
+	expectErrorCode(t, resps[3], jsonrpc2.CodeInvalidRequest)
+	if !resps[4].ID.Equal(jsonrpc2.ID.Int(3)) {
+		t.Fatalf("batch response 4 id wrong: %+v", resps[4])
+	}
+	expectErrorCode(t, resps[4], jsonrpc2.CodeInvalidParams)
+
+	n, ok := notes.RecvTimeout(3 * time.Second)
+	if !ok || n == nil {
+		t.Fatal("batch notification handler did not run")
+	}
+
+	// A batch of only notifications produces no response at all.
+	mt.feed(`[{"jsonrpc":"2.0","method":"note"},{"jsonrpc":"2.0","method":"note"}]`)
+	for i := 0; i < 2; i++ {
+		got, ok := notes.RecvTimeout(3 * time.Second)
+		if !ok || got == nil {
+			t.Fatalf("batch notification %d did not run", i)
+		}
+	}
+	mt.expectNoOut(t)
+
+	// An empty batch gets one Invalid Request error (not an array).
+	mt.feed(`[]`)
+	emptyRespData := mt.expectOut(t)
+	if len(emptyRespData) == 0 || emptyRespData[0] != '{' {
+		t.Fatalf("empty batch response is not a single object: %s", string(emptyRespData[:]))
+	}
+	emptyResp := decodeResp(t, emptyRespData[:])
+	if !emptyResp.ID.IsNull() {
+		t.Fatalf("empty batch response id = %v, want null", emptyResp.ID)
+	}
+	expectErrorCode(t, emptyResp, jsonrpc2.CodeInvalidRequest)
+}
+
+func TestStandardErrorCodes(t *testing.T) {
+	srv, mt := newMockConn()
+	defer srv.Close()
+	srv.HandleTyped[intParams, intResult]("needint", move func(ctx context.Context, p *const intParams) (intResult, error) {
+		return intResult{Value: p.N}, nil
+	})
+	srv.Handle("fail", move func(ctx context.Context, req *const jsonrpc2.Request) (json.Raw, error) {
+		return json.Raw(""), errors.New("boom")
+	})
+	srv.Handle("panic", move func(ctx context.Context, req *const jsonrpc2.Request) (json.Raw, error) {
+		panic("handler exploded")
+	})
+	srv.Handle("custom", move func(ctx context.Context, req *const jsonrpc2.Request) (json.Raw, error) {
+		return json.Raw(""), Box(jsonrpc2.NewError(-32001, "application error", nil))
+	})
+	srv.Start()
+
+	// -32700 Parse error (malformed JSON).
+	mt.feed(`{"jsonrpc":"2.0","method":"x"`)
+	resp := decodeResp(t, mt.expectOut(t)[:])
+	if !resp.ID.IsNull() {
+		t.Fatalf("parse error id = %v, want null", resp.ID)
+	}
+	expectErrorCode(t, resp, jsonrpc2.CodeParseError)
+
+	// -32600 Invalid Request (valid JSON, not JSON-RPC 2.0).
+	mt.feed(`{}`)
+	resp = decodeResp(t, mt.expectOut(t)[:])
+	if !resp.ID.IsNull() {
+		t.Fatalf("invalid request id = %v, want null", resp.ID)
+	}
+	expectErrorCode(t, resp, jsonrpc2.CodeInvalidRequest)
+
+	mt.feed(`{"jsonrpc":"2.0","method":7,"id":1}`)
+	resp = decodeResp(t, mt.expectOut(t)[:])
+	if !resp.ID.IsNull() {
+		t.Fatalf("bad method id = %v, want null", resp.ID)
+	}
+	expectErrorCode(t, resp, jsonrpc2.CodeInvalidRequest)
+
+	// -32601 Method not found.
+	mt.feed(`{"jsonrpc":"2.0","method":"missing","id":9}`)
+	resp = decodeResp(t, mt.expectOut(t)[:])
+	if !resp.ID.Equal(jsonrpc2.ID.Int(9)) {
+		t.Fatalf("method not found id = %v, want 9", resp.ID)
+	}
+	expectErrorCode(t, resp, jsonrpc2.CodeMethodNotFound)
+
+	// -32602 Invalid params from typed handler decoding.
+	mt.feed(`{"jsonrpc":"2.0","method":"needint","params":{"n":"no"},"id":8}`)
+	resp = decodeResp(t, mt.expectOut(t)[:])
+	if !resp.ID.Equal(jsonrpc2.ID.Int(8)) {
+		t.Fatalf("invalid params id = %v, want 8", resp.ID)
+	}
+	expectErrorCode(t, resp, jsonrpc2.CodeInvalidParams)
+
+	// -32603 Internal error from a plain error.
+	mt.feed(`{"jsonrpc":"2.0","method":"fail","id":7}`)
+	resp = decodeResp(t, mt.expectOut(t)[:])
+	if !resp.ID.Equal(jsonrpc2.ID.Int(7)) {
+		t.Fatalf("internal error id = %v, want 7", resp.ID)
+	}
+	expectErrorCode(t, resp, jsonrpc2.CodeInternalError)
+
+	// -32603 Internal error from a panic.
+	mt.feed(`{"jsonrpc":"2.0","method":"panic","id":6}`)
+	resp = decodeResp(t, mt.expectOut(t)[:])
+	if !resp.ID.Equal(jsonrpc2.ID.Int(6)) {
+		t.Fatalf("panic error id = %v, want 6", resp.ID)
+	}
+	expectErrorCode(t, resp, jsonrpc2.CodeInternalError)
+
+	// An explicit jsonrpc2.Error keeps its code and message.
+	mt.feed(`{"jsonrpc":"2.0","method":"custom","id":5}`)
+	resp = decodeResp(t, mt.expectOut(t)[:])
+	if !resp.ID.Equal(jsonrpc2.ID.Int(5)) {
+		t.Fatalf("custom error id = %v, want 5", resp.ID)
+	}
+	expectErrorCode(t, resp, -32001)
+	if resp.Error == nil || resp.Error.Message != "application error" {
+		t.Fatalf("custom error message wrong: %+v", resp.Error)
+	}
+}
+
+func TestTypedCallAndNotify(t *testing.T) {
+	ca, cb := peerPair()
+	defer ca.Close()
+	defer cb.Close()
+
+	cb.HandleTyped[addParams, addResult]("add", move func(ctx context.Context, p *const addParams) (addResult, error) {
+		return addResult{Sum: p.A + p.B, Source: "typed"}, nil
+	})
+	cb.HandleTyped[addParams, addResult]("addfail", move func(ctx context.Context, p *const addParams) (addResult, error) {
+		return _, Box(jsonrpc2.InvalidParamsError("negative inputs not allowed"))
+	})
+	notified := queue.New[noteParams](1)
+	cb.HandleNotificationTyped[noteParams]("note", move func(ctx context.Context, p *const noteParams) {
+		notified.Send(noteParams{Text: p.Text})
+	})
+
+	var p addParams = addParams{A: 10, B: 20}
+	res, err := ca.Call[addParams, addResult](context.Background(), "add", &p)
+	if err != nil {
+		t.Fatalf("typed Call: %v", err)
+	}
+	if res.Sum != 30 || res.Source != "typed" {
+		t.Fatalf("typed Call result = %+v", res)
+	}
+
+	_, err = ca.Call[addParams, addResult](context.Background(), "addfail", &p)
+	rpcErr := expectRPCError(t, err)
+	if rpcErr.Code != jsonrpc2.CodeInvalidParams {
+		t.Fatalf("typed handler error code = %d, want %d", rpcErr.Code, jsonrpc2.CodeInvalidParams)
+	}
+
+	var np noteParams = noteParams{Text: "hello"}
+	if err := ca.Notify[noteParams]("note", &np); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	got, ok := notified.RecvTimeout(3 * time.Second)
+	if !ok || got == nil {
+		t.Fatal("typed notification handler did not run")
+	}
+	if got.Text != "hello" {
+		t.Fatalf("notification payload = %+v", got)
+	}
+
+	// Typed Call that reaches the server but returns an error preserves code.
+	_, err = ca.Call[addParams, addResult](context.Background(), "no/such", &p)
+	rpcErr = expectRPCError(t, err)
+	if rpcErr.Code != jsonrpc2.CodeMethodNotFound {
+		t.Fatalf("unknown method error code = %d", rpcErr.Code)
+	}
+}
+
+func TestContextCancelAndTimeout(t *testing.T) {
+	client, mt := newMockConn()
+	defer client.Close()
+	client.Start()
+
+	// Already-canceled context: fails before writing.
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	if _, err := client.CallRaw(preCtx, "never", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled CallRaw error = %v, want context.Canceled", err)
+	}
+	if got := mt.out.TryRecv(); got != nil {
+		t.Fatal("pre-canceled call wrote a request")
+	}
+
+	// Timeout on CallRaw.
+	tctx, tcancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer tcancel()
+	_, err := client.CallRaw(tctx, "hang", nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timed-out CallRaw error = %v, want context.DeadlineExceeded", err)
+	}
+	// The request was sent; a late response for it must be ignored.
+	reqData := mt.expectOut(t)
+	reqMsg, derr := jsonrpc2.DecodeMessage(reqData[:])
+	if derr != nil {
+		t.Fatalf("decode sent request: %v", derr)
+	}
+	reqID := jsonrpc2.ID.Null
+	switch v := reqMsg.(type) {
+	case Request:
+		if v.Method != "hang" || v.ID == nil {
+			t.Fatalf("sent request wrong: %+v", v)
+		}
+		reqID = v.ID
+	default:
+		t.Fatal("sent message is not a request")
+	}
+	var lateRaw json.Raw = `"late"`
+	lateResp := jsonrpc2.Response{ID: reqID}
+	var optLate ?json.Raw = lateRaw
+	lateResp.Result = optLate
+	lateData, lerr := jsonrpc2.EncodeResponse(&lateResp)
+	if lerr != nil {
+		t.Fatalf("encode late response: %v", lerr)
+	}
+	mt.feed(string(lateData[:]))
+
+	// A subsequent call still works and matches its own response.
+	afterOut := queue.New[rawResult](1)
+	caller := client
+	thread.Go(Box(move func() {
+		r, e := caller.CallRaw(context.Background(), "after", nil)
+		afterOut.Send(rawResult{res: r, err: e})
+	}))
+	afterReqData := mt.expectOut(t)
+	afterMsg, aerr := jsonrpc2.DecodeMessage(afterReqData[:])
+	if aerr != nil {
+		t.Fatalf("decode after request: %v", aerr)
+	}
+	afterID := jsonrpc2.ID.Null
+	switch v := afterMsg.(type) {
+	case Request:
+		if v.Method != "after" || v.ID == nil {
+			t.Fatalf("after request wrong: %+v", v)
+		}
+		afterID = v.ID
+	default:
+		t.Fatal("after message is not a request")
+	}
+	var okRaw json.Raw = `"ok"`
+	var okOpt ?json.Raw = okRaw
+	afterResp := jsonrpc2.Response{ID: afterID, Result: okOpt}
+	afterData, oerr := jsonrpc2.EncodeResponse(&afterResp)
+	if oerr != nil {
+		t.Fatalf("encode after response: %v", oerr)
+	}
+	mt.feed(string(afterData[:]))
+	after, ok := afterOut.RecvTimeout(3 * time.Second)
+	if !ok {
+		t.Fatal("timed out waiting for after call")
+	}
+	if after == nil {
+		t.Fatal("after call queue closed")
+	}
+	if after.err != nil || string(after.res) != `"ok"` {
+		t.Fatalf("after call = %s, %v", string(after.res), after.err)
+	}
+
+	// Cancellation of a typed Call.
+	cctx, ccancel := context.WithCancel(context.Background())
+	thread.Go(Box(move func() {
+		time.Sleep(40 * time.Millisecond)
+		ccancel()
+	}))
+	var cp cancelParams = cancelParams{X: 1}
+	_, err = client.Call[cancelParams, cancelResult](cctx, "hang/typed", &cp)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled typed Call error = %v, want context.Canceled", err)
+	}
+	// Drain the request that the canceled typed call wrote.
+	_ = mt.expectOut(t)
+}
+
+func TestCloseWakesPendingCalls(t *testing.T) {
+	client, mt := newMockConn()
+	client.Start()
+
+	out := queue.New[rawResult](1)
+	caller := client
+	thread.Go(Box(move func() {
+		r, e := caller.CallRaw(context.Background(), "wait", nil)
+		out.Send(rawResult{res: r, err: e})
+	}))
+	_ = mt.expectOut(t) // request is queued, so the call is pending
+
+	if err := client.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	got, ok := out.RecvTimeout(3 * time.Second)
+	if !ok {
+		t.Fatal("timed out waiting for pending call to wake")
+	}
+	if got == nil {
+		t.Fatal("pending call result queue closed")
+	}
+	if !errors.Is(got.err, jsonrpc2.ErrClosed) {
+		t.Fatalf("pending call error = %v, want ErrClosed", got.err)
+	}
+	if _, err := client.CallRaw(context.Background(), "after-close", nil); !errors.Is(err, jsonrpc2.ErrClosed) {
+		t.Fatalf("CallRaw after Close error = %v, want ErrClosed", err)
+	}
+	if err := client.NotifyRaw("after-close", nil); !errors.Is(err, jsonrpc2.ErrClosed) {
+		t.Fatalf("NotifyRaw after Close error = %v, want ErrClosed", err)
+	}
+}

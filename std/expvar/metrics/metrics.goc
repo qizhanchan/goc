@@ -1,0 +1,1363 @@
+// Package metrics implements Prometheus instruments and the Prometheus
+// text exposition format, modeled after github.com/prometheus/client_golang
+// (Apache License 2.0; see LICENSE and NOTICE).
+//
+// Differences from client_golang, following goc conventions:
+//   - There is no mutable package-level default registry. All metrics are
+//     registered on an explicit Registry created with NewRegistry.
+//   - Metric values (Counter, Gauge, Histogram) and vectors are copyable
+//     handles over sync.Mutex state, so copies share the metric and methods
+//     take value receivers. No pointers are exposed.
+//   - Registry.Register* creates and registers a metric from Opts and
+//     returns (metric, error), rejecting invalid names, invalid labels and
+//     duplicate registrations. New* constructors build unregistered metrics.
+//   - WithLabelValues and With panic on inconsistent label cardinality or
+//     unknown/missing labels, as in client_golang's With* methods.
+//   - Handler returns Box[http.HandlerFunc] because in goc an interface with
+//     an async method (http.Handler) is a constraint, not a dynamic type;
+//     the result mounts directly on http.ServeMux and middleware.
+//   - There is no runtime reflection and no native histogram/exemplar support.
+package metrics
+
+import (
+	"cmp"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"unicode/utf8"
+)
+
+// ContentType is the Content-Type of the Prometheus text exposition format
+// version 0.0.4.
+const ContentType = "text/plain; version=0.0.4; charset=utf-8"
+
+// Opts bundles the settings shared by all metric types. Namespace,
+// Subsystem and Name are joined with "_" (empty components are skipped) to
+// form the fully-qualified metric name. Only Name is mandatory, although a
+// Namespace/Subsystem without Name is still valid if the joined name is a
+// valid metric name. ConstLabels are attached to every sample of the metric.
+// Buckets configures Histogram and HistogramVec upper bounds; empty means
+// DefaultBuckets.
+type Opts struct {
+	Namespace   string
+	Subsystem   string
+	Name        string
+	Help        string
+	ConstLabels map[string]string
+	Buckets     Vec[float64]
+}
+
+// MetricType is the Prometheus type of a MetricFamily.
+type MetricType string
+
+// Metric types.
+const (
+	CounterType   MetricType = "counter"
+	GaugeType     MetricType = "gauge"
+	HistogramType MetricType = "histogram"
+)
+
+// String returns the type name as written in the TYPE line.
+func (t MetricType) String() string { return string(t) }
+
+// LabelPair is one label name/value pair. Labels in snapshots are sorted by
+// name.
+type LabelPair struct {
+	Name  string
+	Value string
+}
+
+// Bucket is one cumulative histogram bucket.
+type Bucket struct {
+	UpperBound      float64
+	CumulativeCount uint64
+}
+
+// HistogramValue is a snapshot of a histogram. Buckets includes the implicit
+// +Inf bucket as the last entry.
+type HistogramValue struct {
+	Count   uint64
+	Sum     float64
+	Buckets Vec[Bucket]
+}
+
+// Metric is a snapshot of one sample (one label set) of a metric family.
+// Value is used by Counter and Gauge; Histogram is used by Histogram and has
+// its zero value for the other types.
+type Metric struct {
+	Labels    Vec[LabelPair]
+	Value     float64
+	Histogram HistogramValue
+}
+
+// MetricFamily is a snapshot of one registered metric family.
+type MetricFamily struct {
+	Name    string
+	Help    string
+	Type    MetricType
+	Metrics Vec[Metric]
+}
+
+// ---- descriptors and validation ---------------------------------------------
+
+type metricDesc struct {
+	fqName      string
+	help        string
+	constLabels Vec[LabelPair] // sorted by Name
+}
+
+func cloneDesc(d *const metricDesc) metricDesc {
+	return metricDesc{
+		fqName:      d.fqName,
+		help:        d.help,
+		constLabels: slices.Clone(d.constLabels[:]),
+	}
+}
+
+func cloneLabelPairs(src []const LabelPair) Vec[LabelPair] {
+	return slices.Clone(src)
+}
+
+func buildFQName(namespace, subsystem, name string) string {
+	fq := name
+	if subsystem != "" {
+		if fq == "" {
+			fq = subsystem
+		} else {
+			fq = subsystem + "_" + fq
+		}
+	}
+	if namespace != "" {
+		if fq == "" {
+			fq = namespace
+		} else {
+			fq = namespace + "_" + fq
+		}
+	}
+	return fq
+}
+
+// validUTF8 replaces what is not UTF-8 in s by U+FFFD: a scraper rejects all
+// of a page that holds any. (client_golang panics on such a label value.)
+func validUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.ToValidUTF8(s, "\ufffd")
+}
+
+func allValidUTF8(vals []const string) bool {
+	for i := 0; i < len(vals); i++ {
+		if !utf8.ValidString(vals[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func validVals(vals []const string) Vec[string] {
+	out := make(Vec[string], 0, len(vals))
+	for i := 0; i < len(vals); i++ {
+		out = append(out, validUTF8(vals[i]))
+	}
+	return out
+}
+
+func constLabelsFromMap(m map[string]string) Vec[LabelPair] {
+	out := Vec[LabelPair]{}
+	for k, v := range m {
+		out = append(out, LabelPair{Name: k, Value: validUTF8(v)})
+	}
+	slices.SortFunc(out[:], func(a, b LabelPair) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
+func descFromOpts(opts *const Opts) metricDesc {
+	return metricDesc{
+		fqName:      buildFQName(opts.Namespace, opts.Subsystem, opts.Name),
+		help:        validUTF8(opts.Help),
+		constLabels: constLabelsFromMap(opts.ConstLabels),
+	}
+}
+
+func isAlpha(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+}
+
+func isDigit(c byte) bool {
+	return c >= '0' && c <= '9'
+}
+
+// validMetricName reports whether s matches [a-zA-Z_:][a-zA-Z0-9_:]*.
+func validMetricName(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i == 0 {
+			if !isAlpha(c) && c != ':' {
+				return false
+			}
+		} else if !isAlpha(c) && !isDigit(c) && c != ':' {
+			return false
+		}
+	}
+	return true
+}
+
+// validLabelName reports whether s matches [a-zA-Z_][a-zA-Z0-9_]* and does
+// not start with "__", which Prometheus reserves.
+func validLabelName(s string) bool {
+	if len(s) == 0 || strings.HasPrefix(s, "__") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i == 0 {
+			if !isAlpha(c) {
+				return false
+			}
+		} else if !isAlpha(c) && !isDigit(c) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateDesc(d *const metricDesc) error {
+	if !validMetricName(d.fqName) {
+		return fmt.Errorf("metrics: invalid metric name %q", d.fqName)
+	}
+	for i := 0; i < len(d.constLabels); i++ {
+		name := d.constLabels[i].Name
+		if !validLabelName(name) {
+			return fmt.Errorf("metrics: invalid label name %q", name)
+		}
+	}
+	return nil
+}
+
+func validateLabelSet(d *const metricDesc, labelNames []const string, isHistogram bool) error {
+	if err := validateDesc(d); err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for i := 0; i < len(d.constLabels); i++ {
+		name := d.constLabels[i].Name
+		if isHistogram && name == "le" {
+			return fmt.Errorf("metrics: %q is not allowed as a label name in histograms", name)
+		}
+		seen[name] = true
+	}
+	for i := 0; i < len(labelNames); i++ {
+		name := labelNames[i]
+		if !validLabelName(name) {
+			return fmt.Errorf("metrics: invalid label name %q", name)
+		}
+		if _, dup := seen[name]; dup {
+			return fmt.Errorf("metrics: duplicate label name %q", name)
+		}
+		if isHistogram && name == "le" {
+			return fmt.Errorf("metrics: %q is not allowed as a label name in histograms", name)
+		}
+		seen[name] = true
+	}
+	return nil
+}
+
+func zeroCounter() Counter {
+	return newCounter(metricDesc{})
+}
+
+func zeroGauge() Gauge {
+	return newGauge(metricDesc{})
+}
+
+func zeroHistogram() Histogram {
+	return newHistogramWithBuckets(metricDesc{}, Vec[float64]{})
+}
+
+func zeroCounterVec() CounterVec {
+	return newCounterVecWithDesc(metricDesc{}, []const string{})
+}
+
+func zeroGaugeVec() GaugeVec {
+	return newGaugeVecWithDesc(metricDesc{}, []const string{})
+}
+
+func zeroHistogramVec() HistogramVec {
+	return newHistogramVecWithDesc(metricDesc{}, []const string{}, Vec[float64]{})
+}
+
+// ---- Counter ----------------------------------------------------------------
+
+type valueState struct {
+	desc  metricDesc
+	value float64
+}
+
+// Counter is a monotonically increasing counter. Copies share the same
+// underlying value, as with the other metric handles.
+type Counter struct {
+	st sync.Mutex[valueState]
+}
+
+func newCounter(move desc metricDesc) Counter {
+	return Counter{st: sync.NewMutex[valueState](valueState{desc: move desc})}
+}
+
+// NewCounter creates an unregistered Counter from opts.
+func NewCounter(opts Opts) Counter {
+	desc := descFromOpts(&opts)
+	return newCounter(move desc)
+}
+
+// Inc adds 1 to the counter.
+func (c Counter) Inc() { c.Add(1) }
+
+// Add adds delta to the counter. It panics if delta is negative.
+func (c Counter) Add(delta float64) {
+	if delta < 0 {
+		panic("metrics: counter cannot decrease in value")
+	}
+	c.st.With(func(s *valueState) { s.value += delta })
+}
+
+// Value returns the current value of the counter.
+func (c Counter) Value() float64 {
+	var v float64
+	c.st.With(func(s *valueState) { v = s.value })
+	return v
+}
+
+func (c Counter) snapshotFamily(typ MetricType) MetricFamily {
+	var name, help string
+	var labels Vec[LabelPair]
+	var val float64
+	c.st.With(func(s *valueState) {
+		name = s.desc.fqName
+		help = s.desc.help
+		labels = cloneLabelPairs(s.desc.constLabels[:])
+		val = s.value
+	})
+	return MetricFamily{
+		Name: name,
+		Help: help,
+		Type: typ,
+		Metrics: Vec[Metric]{Metric{
+			Labels: move labels,
+			Value:  val,
+		}},
+	}
+}
+
+// ---- Gauge ------------------------------------------------------------------
+
+// Gauge is a value that may go up and down.
+type Gauge struct {
+	st sync.Mutex[valueState]
+}
+
+func newGauge(move desc metricDesc) Gauge {
+	return Gauge{st: sync.NewMutex[valueState](valueState{desc: move desc})}
+}
+
+// NewGauge creates an unregistered Gauge from opts.
+func NewGauge(opts Opts) Gauge {
+	desc := descFromOpts(&opts)
+	return newGauge(move desc)
+}
+
+// Set sets the gauge to v.
+func (g Gauge) Set(v float64) {
+	g.st.With(func(s *valueState) { s.value = v })
+}
+
+// Inc adds 1 to the gauge.
+func (g Gauge) Inc() { g.Add(1) }
+
+// Dec subtracts 1 from the gauge.
+func (g Gauge) Dec() { g.Add(-1) }
+
+// Add adds delta to the gauge.
+func (g Gauge) Add(delta float64) {
+	g.st.With(func(s *valueState) { s.value += delta })
+}
+
+// Sub subtracts delta from the gauge.
+func (g Gauge) Sub(delta float64) {
+	g.st.With(func(s *valueState) { s.value -= delta })
+}
+
+// Value returns the current value of the gauge.
+func (g Gauge) Value() float64 {
+	var v float64
+	g.st.With(func(s *valueState) { v = s.value })
+	return v
+}
+
+func (g Gauge) snapshotFamily() MetricFamily {
+	var name, help string
+	var labels Vec[LabelPair]
+	var val float64
+	g.st.With(func(s *valueState) {
+		name = s.desc.fqName
+		help = s.desc.help
+		labels = cloneLabelPairs(s.desc.constLabels[:])
+		val = s.value
+	})
+	return MetricFamily{
+		Name: name,
+		Help: help,
+		Type: GaugeType,
+		Metrics: Vec[Metric]{Metric{
+			Labels: move labels,
+			Value:  val,
+		}},
+	}
+}
+
+// ---- Histogram --------------------------------------------------------------
+
+// DefaultBuckets returns the default histogram buckets used by
+// client_golang: .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10.
+func DefaultBuckets() Vec[float64] {
+	return Vec[float64]{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
+}
+
+// LinearBuckets creates count buckets, each width wide, with the first
+// upper bound equal to start. The implicit +Inf bucket is not included.
+// It panics if count < 1.
+func LinearBuckets(start, width float64, count int) Vec[float64] {
+	if count < 1 {
+		panic("metrics: LinearBuckets needs a positive count")
+	}
+	out := make(Vec[float64], 0, count)
+	for i := 0; i < count; i++ {
+		out = append(out, start)
+		start += width
+	}
+	return out
+}
+
+// ExponentialBuckets creates count buckets where the first upper bound is
+// start and each subsequent bound is factor times the previous one. The
+// implicit +Inf bucket is not included. It panics if count < 1, start <= 0,
+// or factor <= 1.
+func ExponentialBuckets(start, factor float64, count int) Vec[float64] {
+	if count < 1 {
+		panic("metrics: ExponentialBuckets needs a positive count")
+	}
+	if start <= 0 || math.IsNaN(start) {
+		panic("metrics: ExponentialBuckets needs a positive start value")
+	}
+	if factor <= 1 || math.IsNaN(factor) {
+		panic("metrics: ExponentialBuckets needs a factor greater than 1")
+	}
+	out := make(Vec[float64], 0, count)
+	for i := 0; i < count; i++ {
+		out = append(out, start)
+		start *= factor
+	}
+	return out
+}
+
+func checkBuckets(in []const float64) error {
+	if len(in) == 0 {
+		return nil
+	}
+	end := len(in)
+	if math.IsInf(in[end-1], 1) {
+		// The +Inf bucket is implicit.
+		end--
+	}
+	prev := 0.0
+	for i := 0; i < end; i++ {
+		b := in[i]
+		if math.IsNaN(b) || math.IsInf(b, 0) {
+			return fmt.Errorf("metrics: invalid histogram bucket bound %v", b)
+		}
+		if i > 0 && b <= prev {
+			return fmt.Errorf("metrics: histogram buckets must be in strictly increasing order")
+		}
+		prev = b
+	}
+	return nil
+}
+
+func normalizeBuckets(in []const float64) Vec[float64] {
+	if len(in) == 0 {
+		return DefaultBuckets()
+	}
+	end := len(in)
+	if math.IsInf(in[end-1], 1) {
+		end--
+	}
+	out := make(Vec[float64], 0, end)
+	for i := 0; i < end; i++ {
+		out = append(out, in[i])
+	}
+	return out
+}
+
+type histogramState struct {
+	desc    metricDesc
+	buckets Vec[float64] // finite upper bounds, strictly increasing
+	counts  Vec[uint64]  // per-bucket counts, len(buckets)+1 (last is +Inf)
+	count   uint64
+	sum     float64
+}
+
+// Histogram samples observations into configurable buckets.
+type Histogram struct {
+	st sync.Mutex[histogramState]
+}
+
+func newHistogramWithBuckets(move desc metricDesc, move buckets Vec[float64]) Histogram {
+	counts := make(Vec[uint64], len(buckets)+1)
+	st := histogramState{
+		desc:    move desc,
+		buckets: move buckets,
+		counts:  move counts,
+	}
+	return Histogram{st: sync.NewMutex[histogramState](move st)}
+}
+
+// NewHistogram creates an unregistered Histogram from opts. An empty
+// opts.Buckets selects DefaultBuckets. It panics if the bucket bounds are
+// not strictly increasing or contain NaN/Inf (except an optional trailing
+// +Inf, which is ignored).
+func NewHistogram(opts Opts) Histogram {
+	desc := descFromOpts(&opts)
+	if err := checkBuckets(opts.Buckets[:]); err != nil {
+		panic("metrics: " + err.Error())
+	}
+	buckets := normalizeBuckets(opts.Buckets[:])
+	return newHistogramWithBuckets(move desc, move buckets)
+}
+
+// Buckets returns the configured finite bucket upper bounds.
+func (h Histogram) Buckets() Vec[float64] {
+	var out Vec[float64]
+	h.st.With(func(s *histogramState) {
+		out = slices.Clone(s.buckets[:])
+	})
+	return out
+}
+
+// Observe adds v to the histogram.
+func (h Histogram) Observe(v float64) {
+	h.st.With(func(s *histogramState) {
+		lo := 0
+		hi := len(s.buckets)
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if v <= s.buckets[mid] {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		s.counts[lo]++
+		s.count++
+		s.sum += v
+	})
+}
+
+// Count returns the number of observations.
+func (h Histogram) Count() uint64 {
+	var n uint64
+	h.st.With(func(s *histogramState) { n = s.count })
+	return n
+}
+
+// Sum returns the sum of all observations.
+func (h Histogram) Sum() float64 {
+	var sum float64
+	h.st.With(func(s *histogramState) { sum = s.sum })
+	return sum
+}
+
+// BucketCounts returns cumulative counts for each configured bucket,
+// followed by the implicit +Inf bucket. Its length is len(Buckets())+1.
+func (h Histogram) BucketCounts() Vec[uint64] {
+	var out Vec[uint64]
+	h.st.With(func(s *histogramState) {
+		out = make(Vec[uint64], 0, len(s.buckets)+1)
+		cum := uint64(0)
+		for i := 0; i < len(s.buckets); i++ {
+			cum += s.counts[i]
+			out = append(out, cum)
+		}
+		cum += s.counts[len(s.buckets)]
+		out = append(out, cum)
+	})
+	return out
+}
+
+func histogramValueLocked(s *histogramState) HistogramValue {
+	buckets := make(Vec[Bucket], 0, len(s.buckets)+1)
+	cum := uint64(0)
+	for i := 0; i < len(s.buckets); i++ {
+		cum += s.counts[i]
+		buckets = append(buckets, Bucket{
+			UpperBound:      s.buckets[i],
+			CumulativeCount: cum,
+		})
+	}
+	cum += s.counts[len(s.buckets)]
+	buckets = append(buckets, Bucket{
+		UpperBound:      math.Inf(1),
+		CumulativeCount: cum,
+	})
+	return HistogramValue{
+		Count:   s.count,
+		Sum:     s.sum,
+		Buckets: move buckets,
+	}
+}
+
+func (h Histogram) snapshotValue() HistogramValue {
+	var out HistogramValue
+	h.st.With(func(s *histogramState) {
+		out = histogramValueLocked(s)
+	})
+	return out
+}
+
+func (h Histogram) snapshotFamily() MetricFamily {
+	var name, help string
+	var labels Vec[LabelPair]
+	var hv HistogramValue
+	h.st.With(func(s *histogramState) {
+		name = s.desc.fqName
+		help = s.desc.help
+		labels = cloneLabelPairs(s.desc.constLabels[:])
+		hv = histogramValueLocked(s)
+	})
+	return MetricFamily{
+		Name: name,
+		Help: help,
+		Type: HistogramType,
+		Metrics: Vec[Metric]{Metric{
+			Labels:    move labels,
+			Histogram: move hv,
+		}},
+	}
+}
+
+// ---- labeled vectors --------------------------------------------------------
+
+func cloneStrings(s []const string) Vec[string] {
+	return slices.Clone(s)
+}
+
+func makeLabelKey(vals []const string) string {
+	if len(vals) == 1 {
+		return vals[0]
+	}
+	n := 0
+	for i := 0; i < len(vals); i++ {
+		n += len(vals[i]) + 4
+	}
+	key := make(Vec[byte], 0, n)
+	for i := 0; i < len(vals); i++ {
+		key = strconv.AppendInt(key, int64(len(vals[i])), 10)
+		key = append(key, ':')
+		key = append(key, []const byte(vals[i])...)
+	}
+	return string(key[:])
+}
+
+func combineLabels(constLabels []const LabelPair, names []const string, vals []const string) Vec[LabelPair] {
+	out := make(Vec[LabelPair], 0, len(constLabels)+len(names))
+	out = append(out, constLabels...)
+	for i := 0; i < len(names); i++ {
+		out = append(out, LabelPair{Name: names[i], Value: vals[i]})
+	}
+	slices.SortFunc(out[:], func(a, b LabelPair) int {
+		if c := cmp.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Value, b.Value)
+	})
+	return out
+}
+
+func compareLabels(a, b []const LabelPair) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		if c := cmp.Compare(a[i].Name, b[i].Name); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a[i].Value, b[i].Value); c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(len(a), len(b))
+}
+
+func cardinalityError(fqName string, want, got int) string {
+	return "metrics: inconsistent label cardinality for " + fqName +
+		": expected " + strconv.Itoa(want) + " labels, got " + strconv.Itoa(got)
+}
+
+// CounterVec is a collection of Counters partitioned by labels.
+type CounterVec struct {
+	st sync.Mutex[counterVecState]
+}
+
+type counterVecChild struct {
+	metric Counter
+	labels Vec[LabelPair]
+}
+
+type counterVecState struct {
+	desc       metricDesc
+	labelNames Vec[string] // constructor order, used by WithLabelValues
+	children   Vec[counterVecChild]
+	index      map[string]int
+}
+
+func newCounterVecWithDesc(move desc metricDesc, labelNames []const string) CounterVec {
+	st := counterVecState{
+		desc:       move desc,
+		labelNames: cloneStrings(labelNames),
+		index:      map[string]int{},
+	}
+	return CounterVec{st: sync.NewMutex[counterVecState](move st)}
+}
+
+// NewCounterVec creates an unregistered CounterVec partitioned by
+// labelNames.
+func NewCounterVec(opts Opts, labelNames []const string) CounterVec {
+	desc := descFromOpts(&opts)
+	return newCounterVecWithDesc(move desc, labelNames)
+}
+
+func (st *counterVecState) childFor(vals []const string) Counter {
+	key := makeLabelKey(vals)
+	if idx, ok := st.index[key]; ok {
+		return st.children[idx].metric
+	}
+	if !allValidUTF8(vals) {
+		return st.childFor(validVals(vals))
+	}
+	labels := combineLabels(st.desc.constLabels[:], st.labelNames[:], vals)
+	child := newCounter(cloneDesc(&st.desc))
+	st.children = append(st.children, counterVecChild{metric: child, labels: move labels})
+	st.index[key] = len(st.children) - 1
+	return child
+}
+
+// WithLabelValues returns the Counter for the given label values, in the
+// order the label names were passed to NewCounterVec, creating it if needed.
+// It panics if the number of values does not match the label names.
+func (v CounterVec) WithLabelValues(lvs ...string) Counter {
+	var out ?Counter
+	var errMsg string
+	v.st.With(func(st *counterVecState) {
+		if len(lvs) != len(st.labelNames) {
+			errMsg = cardinalityError(st.desc.fqName, len(st.labelNames), len(lvs))
+			return
+		}
+		out = st.childFor(lvs)
+	})
+	return out ?? panic(errMsg)
+}
+
+// With returns the Counter for the given label map, creating it if needed.
+// It panics if the map does not contain exactly the vector's label names.
+func (v CounterVec) With(labels map[string]string) Counter {
+	var out ?Counter
+	var errMsg string
+	v.st.With(func(st *counterVecState) {
+		if len(labels) != len(st.labelNames) {
+			errMsg = cardinalityError(st.desc.fqName, len(st.labelNames), len(labels))
+			return
+		}
+		vals := make(Vec[string], len(st.labelNames))
+		for i := 0; i < len(st.labelNames); i++ {
+			name := st.labelNames[i]
+			val, ok := labels[name]
+			if !ok {
+				errMsg = "metrics: missing label " + strconv.Quote(name) + " for " + st.desc.fqName
+				return
+			}
+			vals[i] = val
+		}
+		out = st.childFor(vals[:])
+	})
+	return out ?? panic(errMsg)
+}
+
+func (v CounterVec) snapshotFamily() MetricFamily {
+	var name, help string
+	var metrics Vec[Metric]
+	v.st.With(func(st *counterVecState) {
+		name = st.desc.fqName
+		help = st.desc.help
+		for i := 0; i < len(st.children); i++ {
+			labels := cloneLabelPairs(st.children[i].labels[:])
+			val := st.children[i].metric.Value()
+			metrics = append(metrics, Metric{Labels: move labels, Value: val})
+		}
+	})
+	slices.SortFunc(metrics[:], func(a, b Metric) int {
+		return compareLabels(a.Labels[:], b.Labels[:])
+	})
+	return MetricFamily{Name: name, Help: help, Type: CounterType, Metrics: move metrics}
+}
+
+// GaugeVec is a collection of Gauges partitioned by labels.
+type GaugeVec struct {
+	st sync.Mutex[gaugeVecState]
+}
+
+type gaugeVecChild struct {
+	metric Gauge
+	labels Vec[LabelPair]
+}
+
+type gaugeVecState struct {
+	desc       metricDesc
+	labelNames Vec[string]
+	children   Vec[gaugeVecChild]
+	index      map[string]int
+}
+
+func newGaugeVecWithDesc(move desc metricDesc, labelNames []const string) GaugeVec {
+	st := gaugeVecState{
+		desc:       move desc,
+		labelNames: cloneStrings(labelNames),
+		index:      map[string]int{},
+	}
+	return GaugeVec{st: sync.NewMutex[gaugeVecState](move st)}
+}
+
+// NewGaugeVec creates an unregistered GaugeVec partitioned by labelNames.
+func NewGaugeVec(opts Opts, labelNames []const string) GaugeVec {
+	desc := descFromOpts(&opts)
+	return newGaugeVecWithDesc(move desc, labelNames)
+}
+
+func (st *gaugeVecState) childFor(vals []const string) Gauge {
+	key := makeLabelKey(vals)
+	if idx, ok := st.index[key]; ok {
+		return st.children[idx].metric
+	}
+	if !allValidUTF8(vals) {
+		return st.childFor(validVals(vals))
+	}
+	labels := combineLabels(st.desc.constLabels[:], st.labelNames[:], vals)
+	child := newGauge(cloneDesc(&st.desc))
+	st.children = append(st.children, gaugeVecChild{metric: child, labels: move labels})
+	st.index[key] = len(st.children) - 1
+	return child
+}
+
+// WithLabelValues returns the Gauge for the given label values, in the
+// order the label names were passed to NewGaugeVec, creating it if needed.
+// It panics if the number of values does not match the label names.
+func (v GaugeVec) WithLabelValues(lvs ...string) Gauge {
+	var out ?Gauge
+	var errMsg string
+	v.st.With(func(st *gaugeVecState) {
+		if len(lvs) != len(st.labelNames) {
+			errMsg = cardinalityError(st.desc.fqName, len(st.labelNames), len(lvs))
+			return
+		}
+		out = st.childFor(lvs)
+	})
+	return out ?? panic(errMsg)
+}
+
+// With returns the Gauge for the given label map, creating it if needed.
+// It panics if the map does not contain exactly the vector's label names.
+func (v GaugeVec) With(labels map[string]string) Gauge {
+	var out ?Gauge
+	var errMsg string
+	v.st.With(func(st *gaugeVecState) {
+		if len(labels) != len(st.labelNames) {
+			errMsg = cardinalityError(st.desc.fqName, len(st.labelNames), len(labels))
+			return
+		}
+		vals := make(Vec[string], len(st.labelNames))
+		for i := 0; i < len(st.labelNames); i++ {
+			name := st.labelNames[i]
+			val, ok := labels[name]
+			if !ok {
+				errMsg = "metrics: missing label " + strconv.Quote(name) + " for " + st.desc.fqName
+				return
+			}
+			vals[i] = val
+		}
+		out = st.childFor(vals[:])
+	})
+	return out ?? panic(errMsg)
+}
+
+func (v GaugeVec) snapshotFamily() MetricFamily {
+	var name, help string
+	var metrics Vec[Metric]
+	v.st.With(func(st *gaugeVecState) {
+		name = st.desc.fqName
+		help = st.desc.help
+		for i := 0; i < len(st.children); i++ {
+			labels := cloneLabelPairs(st.children[i].labels[:])
+			val := st.children[i].metric.Value()
+			metrics = append(metrics, Metric{Labels: move labels, Value: val})
+		}
+	})
+	slices.SortFunc(metrics[:], func(a, b Metric) int {
+		return compareLabels(a.Labels[:], b.Labels[:])
+	})
+	return MetricFamily{Name: name, Help: help, Type: GaugeType, Metrics: move metrics}
+}
+
+// HistogramVec is a collection of Histograms partitioned by labels.
+type HistogramVec struct {
+	st sync.Mutex[histogramVecState]
+}
+
+type histogramVecChild struct {
+	metric Histogram
+	labels Vec[LabelPair]
+}
+
+type histogramVecState struct {
+	desc       metricDesc
+	labelNames Vec[string]
+	buckets    Vec[float64]
+	children   Vec[histogramVecChild]
+	index      map[string]int
+}
+
+func newHistogramVecWithDesc(move desc metricDesc, labelNames []const string, move buckets Vec[float64]) HistogramVec {
+	st := histogramVecState{
+		desc:       move desc,
+		labelNames: cloneStrings(labelNames),
+		buckets:    move buckets,
+		index:      map[string]int{},
+	}
+	return HistogramVec{st: sync.NewMutex[histogramVecState](move st)}
+}
+
+// NewHistogramVec creates an unregistered HistogramVec partitioned by
+// labelNames. Bucket configuration comes from opts.Buckets; empty selects
+// DefaultBuckets.
+func NewHistogramVec(opts Opts, labelNames []const string) HistogramVec {
+	desc := descFromOpts(&opts)
+	if err := checkBuckets(opts.Buckets[:]); err != nil {
+		panic("metrics: " + err.Error())
+	}
+	buckets := normalizeBuckets(opts.Buckets[:])
+	return newHistogramVecWithDesc(move desc, labelNames, move buckets)
+}
+
+func (st *histogramVecState) childFor(vals []const string) Histogram {
+	key := makeLabelKey(vals)
+	if idx, ok := st.index[key]; ok {
+		return st.children[idx].metric
+	}
+	if !allValidUTF8(vals) {
+		return st.childFor(validVals(vals))
+	}
+	labels := combineLabels(st.desc.constLabels[:], st.labelNames[:], vals)
+	child := newHistogramWithBuckets(cloneDesc(&st.desc), slices.Clone(st.buckets[:]))
+	st.children = append(st.children, histogramVecChild{metric: child, labels: move labels})
+	st.index[key] = len(st.children) - 1
+	return child
+}
+
+// WithLabelValues returns the Histogram for the given label values, in the
+// order the label names were passed to NewHistogramVec, creating it if
+// needed. It panics if the number of values does not match the label names.
+func (v HistogramVec) WithLabelValues(lvs ...string) Histogram {
+	var out ?Histogram
+	var errMsg string
+	v.st.With(func(st *histogramVecState) {
+		if len(lvs) != len(st.labelNames) {
+			errMsg = cardinalityError(st.desc.fqName, len(st.labelNames), len(lvs))
+			return
+		}
+		out = st.childFor(lvs)
+	})
+	return out ?? panic(errMsg)
+}
+
+// With returns the Histogram for the given label map, creating it if needed.
+// It panics if the map does not contain exactly the vector's label names.
+func (v HistogramVec) With(labels map[string]string) Histogram {
+	var out ?Histogram
+	var errMsg string
+	v.st.With(func(st *histogramVecState) {
+		if len(labels) != len(st.labelNames) {
+			errMsg = cardinalityError(st.desc.fqName, len(st.labelNames), len(labels))
+			return
+		}
+		vals := make(Vec[string], len(st.labelNames))
+		for i := 0; i < len(st.labelNames); i++ {
+			name := st.labelNames[i]
+			val, ok := labels[name]
+			if !ok {
+				errMsg = "metrics: missing label " + strconv.Quote(name) + " for " + st.desc.fqName
+				return
+			}
+			vals[i] = val
+		}
+		out = st.childFor(vals[:])
+	})
+	return out ?? panic(errMsg)
+}
+
+func (v HistogramVec) snapshotFamily() MetricFamily {
+	var name, help string
+	var metrics Vec[Metric]
+	v.st.With(func(st *histogramVecState) {
+		name = st.desc.fqName
+		help = st.desc.help
+		for i := 0; i < len(st.children); i++ {
+			labels := cloneLabelPairs(st.children[i].labels[:])
+			hv := st.children[i].metric.snapshotValue()
+			metrics = append(metrics, Metric{Labels: move labels, Histogram: move hv})
+		}
+	})
+	slices.SortFunc(metrics[:], func(a, b Metric) int {
+		return compareLabels(a.Labels[:], b.Labels[:])
+	})
+	return MetricFamily{Name: name, Help: help, Type: HistogramType, Metrics: move metrics}
+}
+
+// ---- Registry ---------------------------------------------------------------
+
+type registryEntry struct {
+	fqName       string
+	help         string
+	typ          MetricType
+	counter      ?Counter
+	gauge        ?Gauge
+	histogram    ?Histogram
+	counterVec   ?CounterVec
+	gaugeVec     ?GaugeVec
+	histogramVec ?HistogramVec
+}
+
+type registryState struct {
+	entries map[string]registryEntry
+}
+
+// Registry holds a set of metric families. There is no package-level default
+// registry; create one with NewRegistry. Copies of a Registry share its
+// state.
+type Registry struct {
+	st sync.Mutex[registryState]
+}
+
+// NewRegistry returns an empty Registry.
+func NewRegistry() Registry {
+	return Registry{st: sync.NewMutex[registryState](registryState{
+		entries: map[string]registryEntry{},
+	})}
+}
+
+func (r Registry) add(name string, entry registryEntry) error {
+	var err error
+	r.st.With(func(st *registryState) {
+		if len(st.entries) == 0 {
+			st.entries = map[string]registryEntry{}
+		}
+		if _, dup := st.entries[name]; dup {
+			err = fmt.Errorf("metrics: duplicate metric name %q", name)
+			return
+		}
+		st.entries[name] = entry
+	})
+	return err
+}
+
+// RegisterCounter creates, validates and registers a Counter.
+func (r Registry) RegisterCounter(opts Opts) (Counter, error) {
+	desc := descFromOpts(&opts)
+	if err := validateLabelSet(&desc, []const string{}, false); err != nil {
+		return zeroCounter(), err
+	}
+	name := desc.fqName
+	help := desc.help
+	c := newCounter(move desc)
+	if err := r.add(name, registryEntry{fqName: name, help: help, typ: CounterType, counter: c}); err != nil {
+		return zeroCounter(), err
+	}
+	return c, nil
+}
+
+// RegisterGauge creates, validates and registers a Gauge.
+func (r Registry) RegisterGauge(opts Opts) (Gauge, error) {
+	desc := descFromOpts(&opts)
+	if err := validateLabelSet(&desc, []const string{}, false); err != nil {
+		return zeroGauge(), err
+	}
+	name := desc.fqName
+	help := desc.help
+	g := newGauge(move desc)
+	if err := r.add(name, registryEntry{fqName: name, help: help, typ: GaugeType, gauge: g}); err != nil {
+		return zeroGauge(), err
+	}
+	return g, nil
+}
+
+// RegisterHistogram creates, validates and registers a Histogram.
+func (r Registry) RegisterHistogram(opts Opts) (Histogram, error) {
+	desc := descFromOpts(&opts)
+	if err := validateLabelSet(&desc, []const string{}, true); err != nil {
+		return zeroHistogram(), err
+	}
+	if err := checkBuckets(opts.Buckets[:]); err != nil {
+		return zeroHistogram(), err
+	}
+	name := desc.fqName
+	help := desc.help
+	buckets := normalizeBuckets(opts.Buckets[:])
+	h := newHistogramWithBuckets(move desc, move buckets)
+	if err := r.add(name, registryEntry{fqName: name, help: help, typ: HistogramType, histogram: h}); err != nil {
+		return zeroHistogram(), err
+	}
+	return h, nil
+}
+
+// RegisterCounterVec creates, validates and registers a CounterVec.
+func (r Registry) RegisterCounterVec(opts Opts, labelNames []const string) (CounterVec, error) {
+	desc := descFromOpts(&opts)
+	if err := validateLabelSet(&desc, labelNames, false); err != nil {
+		return zeroCounterVec(), err
+	}
+	name := desc.fqName
+	help := desc.help
+	v := newCounterVecWithDesc(move desc, labelNames)
+	if err := r.add(name, registryEntry{fqName: name, help: help, typ: CounterType, counterVec: v}); err != nil {
+		return zeroCounterVec(), err
+	}
+	return v, nil
+}
+
+// RegisterGaugeVec creates, validates and registers a GaugeVec.
+func (r Registry) RegisterGaugeVec(opts Opts, labelNames []const string) (GaugeVec, error) {
+	desc := descFromOpts(&opts)
+	if err := validateLabelSet(&desc, labelNames, false); err != nil {
+		return zeroGaugeVec(), err
+	}
+	name := desc.fqName
+	help := desc.help
+	v := newGaugeVecWithDesc(move desc, labelNames)
+	if err := r.add(name, registryEntry{fqName: name, help: help, typ: GaugeType, gaugeVec: v}); err != nil {
+		return zeroGaugeVec(), err
+	}
+	return v, nil
+}
+
+// RegisterHistogramVec creates, validates and registers a HistogramVec.
+func (r Registry) RegisterHistogramVec(opts Opts, labelNames []const string) (HistogramVec, error) {
+	desc := descFromOpts(&opts)
+	if err := validateLabelSet(&desc, labelNames, true); err != nil {
+		return zeroHistogramVec(), err
+	}
+	if err := checkBuckets(opts.Buckets[:]); err != nil {
+		return zeroHistogramVec(), err
+	}
+	name := desc.fqName
+	help := desc.help
+	buckets := normalizeBuckets(opts.Buckets[:])
+	v := newHistogramVecWithDesc(move desc, labelNames, move buckets)
+	if err := r.add(name, registryEntry{fqName: name, help: help, typ: HistogramType, histogramVec: v}); err != nil {
+		return zeroHistogramVec(), err
+	}
+	return v, nil
+}
+
+// Gather returns a consistent snapshot of all registered metric families,
+// sorted by metric name, with each family's label sets sorted by label
+// values. Empty vectors are omitted, matching client_golang.
+func (r Registry) Gather() Vec[MetricFamily] {
+	entries := Vec[registryEntry]{}
+	r.st.With(func(st *registryState) {
+		for _, e := range st.entries {
+			entries = append(entries, e)
+		}
+	})
+	out := Vec[MetricFamily]{}
+	for i := 0; i < len(entries); i++ {
+		e := entries[i]
+		var fam MetricFamily
+		if c := e.counter; c != nil {
+			fam = c.snapshotFamily(CounterType)
+		} else if g := e.gauge; g != nil {
+			fam = g.snapshotFamily()
+		} else if h := e.histogram; h != nil {
+			fam = h.snapshotFamily()
+		} else if v := e.counterVec; v != nil {
+			fam = v.snapshotFamily()
+		} else if v := e.gaugeVec; v != nil {
+			fam = v.snapshotFamily()
+		} else if v := e.histogramVec; v != nil {
+			fam = v.snapshotFamily()
+		} else {
+			continue
+		}
+		if len(fam.Metrics) == 0 {
+			continue
+		}
+		out = append(out, move fam)
+	}
+	slices.SortFunc(out[:], func(a, b MetricFamily) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
+// ---- text exposition --------------------------------------------------------
+
+func appendByte(buf *Vec[byte], b byte) {
+	*buf = append(*buf, b)
+}
+
+func appendString(buf *Vec[byte], s string) {
+	*buf = append(*buf, []const byte(s)...)
+}
+
+func appendEscaped(buf *Vec[byte], s string, includeQuote bool) {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '\\':
+			appendByte(buf, '\\')
+			appendByte(buf, '\\')
+		case '\n':
+			appendByte(buf, '\\')
+			appendByte(buf, 'n')
+		case '"':
+			if includeQuote {
+				appendByte(buf, '\\')
+			}
+			appendByte(buf, '"')
+		default:
+			appendByte(buf, c)
+		}
+	}
+}
+
+func appendFloat(buf *Vec[byte], f float64) {
+	switch {
+	case f == 1:
+		appendByte(buf, '1')
+	case f == 0:
+		appendByte(buf, '0')
+	case f == -1:
+		appendString(buf, "-1")
+	case math.IsNaN(f):
+		appendString(buf, "NaN")
+	case math.IsInf(f, 1):
+		appendString(buf, "+Inf")
+	case math.IsInf(f, -1):
+		appendString(buf, "-Inf")
+	default:
+		appendString(buf, strconv.FormatFloat(f, 'g', -1, 64))
+	}
+}
+
+func appendSample(buf *Vec[byte], name string, labels []const LabelPair, hasLe bool, le float64, value float64) {
+	appendString(buf, name)
+	if len(labels) > 0 || hasLe {
+		appendByte(buf, '{')
+		for i := 0; i < len(labels); i++ {
+			if i > 0 {
+				appendByte(buf, ',')
+			}
+			appendString(buf, labels[i].Name)
+			appendString(buf, "=\"")
+			appendEscaped(buf, labels[i].Value, true)
+			appendByte(buf, '"')
+		}
+		if hasLe {
+			if len(labels) > 0 {
+				appendByte(buf, ',')
+			}
+			appendString(buf, "le=\"")
+			appendFloat(buf, le)
+			appendByte(buf, '"')
+		}
+		appendByte(buf, '}')
+	}
+	appendByte(buf, ' ')
+	appendFloat(buf, value)
+	appendByte(buf, '\n')
+}
+
+func appendFamilyText(buf *Vec[byte], f *const MetricFamily) {
+	appendString(buf, "# HELP ")
+	appendString(buf, f.Name)
+	appendByte(buf, ' ')
+	appendEscaped(buf, f.Help, false)
+	appendByte(buf, '\n')
+	appendString(buf, "# TYPE ")
+	appendString(buf, f.Name)
+	appendByte(buf, ' ')
+	appendString(buf, string(f.Type))
+	appendByte(buf, '\n')
+
+	for i := 0; i < len(f.Metrics); i++ {
+		labels := f.Metrics[i].Labels[:]
+		switch f.Type {
+		case CounterType, GaugeType:
+			appendSample(buf, f.Name, labels, false, 0, f.Metrics[i].Value)
+		case HistogramType:
+			hv := &f.Metrics[i].Histogram
+			for j := 0; j < len(hv.Buckets); j++ {
+				b := hv.Buckets[j]
+				appendSample(buf, f.Name+"_bucket", labels, true, b.UpperBound, float64(b.CumulativeCount))
+			}
+			appendSample(buf, f.Name+"_sum", labels, false, 0, hv.Sum)
+			appendSample(buf, f.Name+"_count", labels, false, 0, float64(hv.Count))
+		}
+	}
+}
+
+func (r Registry) appendText(buf *Vec[byte]) {
+	fams := r.Gather()
+	for i := 0; i < len(fams); i++ {
+		appendFamilyText(buf, &fams[i])
+	}
+}
+
+// WriteText writes the registry in the Prometheus text exposition format
+// version 0.0.4 to w.
+func (r Registry) WriteText(w *io.Writer) error {
+	buf := Vec[byte]{}
+	r.appendText(&buf)
+	_, err := w.Write(buf)
+	return err
+}
+
+// Handler returns an HTTP handler that serves the registry's metrics in the
+// Prometheus text exposition format with the proper Content-Type. The
+// result is a Box[http.HandlerFunc], ready for http.ServeMux.Handle or
+// middleware.
+func (r Registry) Handler() Box[http.HandlerFunc] {
+	return Box(move async func(w *http.ResponseWriter, req *http.Request) {
+		buf := Vec[byte]{}
+		r.appendText(&buf)
+		w.Header().Set("Content-Type", ContentType)
+		w.WriteHeader(http.StatusOK)
+		w.Write(buf)
+	})
+}

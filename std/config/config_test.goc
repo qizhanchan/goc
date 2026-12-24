@@ -1,0 +1,637 @@
+package config_test
+
+import (
+	"config"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func checkStringSlice(t *testing.T, label string, got Vec[string], want []const string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Errorf("%s: got %d %v, want %d %v", label, len(got), got, len(want), want)
+		return
+	}
+	for i := 0; i < len(got); i++ {
+		if got[i] != want[i] {
+			t.Errorf("%s[%d] = %q, want %q", label, i, got[i], want[i])
+		}
+	}
+}
+
+func TestLayeredMergeOrder(t *testing.T) {
+	defs := map[string]config.Value{
+		"mode": config.Value.String("default"),
+		"app": config.Value.Map(map[string]config.Value{
+			"name": config.Value.String("default-name"),
+			"server": config.Value.Map(map[string]config.Value{
+				"host": config.Value.String("localhost"),
+				"port": config.Value.Int64(8080),
+				"tls":  config.Value.Bool(false),
+			}),
+		}),
+	}
+
+	var ko config.Config = config.New(".")
+	if err := ko.Load(config.MapProvider(defs), nil); err != nil {
+		t.Fatalf("MapProvider load: %v", err)
+	}
+	if ko.String("mode") != "default" || ko.Int("app.server.port") != 8080 {
+		t.Fatalf("defaults not loaded: mode=%q port=%d", ko.String("mode"), ko.Int("app.server.port"))
+	}
+
+	// YAML overrides defaults.
+	if err := ko.LoadYAML([]const byte(`
+mode: yaml
+app:
+  name: yaml-name
+  server:
+    host: yaml-host
+    port: 9000
+`)); err != nil {
+		t.Fatalf("LoadYAML: %v", err)
+	}
+	if ko.String("mode") != "yaml" || ko.String("app.name") != "yaml-name" ||
+		ko.String("app.server.host") != "yaml-host" || ko.Int("app.server.port") != 9000 ||
+		ko.Bool("app.server.tls") {
+		t.Fatalf("YAML layer wrong: %s %s %d %s", ko.String("mode"),
+			ko.String("app.server.host"), ko.Int("app.server.port"), ko.String("app.name"))
+	}
+
+	// TOML overrides YAML while preserving untouched siblings.
+	if err := ko.LoadTOML([]const byte(`
+mode = "toml"
+
+[app.server]
+host = "toml-host"
+tls = true
+`)); err != nil {
+		t.Fatalf("LoadTOML: %v", err)
+	}
+	if ko.String("mode") != "toml" || ko.String("app.server.host") != "toml-host" ||
+		!ko.Bool("app.server.tls") || ko.Int("app.server.port") != 9000 ||
+		ko.String("app.name") != "yaml-name" {
+		t.Fatalf("TOML layer wrong: mode=%q host=%q tls=%v port=%d appname=%q",
+			ko.String("mode"), ko.String("app.server.host"), ko.Bool("app.server.tls"),
+			ko.Int("app.server.port"), ko.String("app.name"))
+	}
+
+	// JSON overrides TOML.
+	if err := ko.LoadJSON([]const byte(`{"mode":"json","app":{"name":"json-name","server":{"port":7777}}}`)); err != nil {
+		t.Fatalf("LoadJSON: %v", err)
+	}
+	if ko.String("mode") != "json" || ko.Int("app.server.port") != 7777 ||
+		ko.String("app.server.host") != "toml-host" || ko.String("app.name") != "json-name" {
+		t.Fatalf("JSON layer wrong: mode=%q port=%d host=%q name=%q",
+			ko.String("mode"), ko.Int("app.server.port"),
+			ko.String("app.server.host"), ko.String("app.name"))
+	}
+
+	// .env overrides JSON at the top level.
+	if err := ko.LoadDotEnv([]const byte("mode=dotenv\nDOTENV_ONLY=yes\n")); err != nil {
+		t.Fatalf("LoadDotEnv: %v", err)
+	}
+	if ko.String("mode") != "dotenv" || ko.String("DOTENV_ONLY") != "yes" {
+		t.Fatalf(".env layer wrong: mode=%q only=%q", ko.String("mode"), ko.String("DOTENV_ONLY"))
+	}
+
+	// Environment variables override everything, including nested paths.
+	t.Setenv("CFG_MODE", "env")
+	t.Setenv("CFG_APP__NAME", "env-name")
+	t.Setenv("CFG_APP__SERVER__PORT", "6555")
+	envP := config.EnvProvider("CFG_", ".", func(k string) string {
+		return strings.ToLower(strings.ReplaceAll(k, "__", "."))
+	})
+	if err := ko.Load(envP, nil); err != nil {
+		t.Fatalf("EnvProvider load: %v", err)
+	}
+	if ko.String("mode") != "env" || ko.String("app.name") != "env-name" ||
+		ko.Int("app.server.port") != 6555 || ko.String("app.server.host") != "toml-host" {
+		t.Fatalf("env layer wrong: mode=%q name=%q port=%d host=%q",
+			ko.String("mode"), ko.String("app.name"), ko.Int("app.server.port"),
+			ko.String("app.server.host"))
+	}
+
+	// Verify final flattened view/keys.
+	keys := ko.Keys()
+	if len(keys) == 0 {
+		t.Fatalf("Keys returned empty")
+	}
+	for i := 1; i < len(keys); i++ {
+		if keys[i-1] > keys[i] {
+			t.Errorf("Keys not sorted: %q before %q", keys[i-1], keys[i])
+		}
+	}
+	all := ko.All()
+	if p := &all["app.server.port"]; p == nil {
+		t.Errorf("All missing app.server.port")
+	} else {
+		s := p.AsString()
+		if s == nil {
+			t.Errorf("All[app.server.port] should be env string, got %s", p.Type())
+		} else if s != "6555" {
+			t.Errorf("All[app.server.port] = %q, want 6555", s)
+		}
+	}
+}
+
+func TestProvidersFilesINIAndMutation(t *testing.T) {
+	// INI parser: default section at root, named sections nested.
+	var ko config.Config = config.New(".")
+	iniParser := config.INIParser()
+	if err := ko.LoadBytes([]const byte(`
+name = demo
+[server]
+host = ini-host
+port = 8080
+`), iniParser); err != nil {
+		t.Fatalf("LoadBytes INI: %v", err)
+	}
+	if ko.String("name") != "demo" || ko.String("server.host") != "ini-host" ||
+		ko.Int("server.port") != 8080 {
+		t.Fatalf("INI parse wrong: %q %q %d", ko.String("name"), ko.String("server.host"), ko.Int("server.port"))
+	}
+
+	// FileProvider with temp files and explicit parser.
+	dir := t.TempDir()
+	jsonPath := filepath.Join(dir, "app.json")
+	if err := os.WriteFile(jsonPath, `{"filekey":"from-json","nested":{"n":3}}`, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	var fileKo config.Config = config.New(".")
+	fp := config.FileProvider(jsonPath)
+	jp := config.JSONParser()
+	if err := fileKo.Load(fp, &jp); err != nil {
+		t.Fatalf("FileProvider load: %v", err)
+	}
+	if fileKo.String("filekey") != "from-json" || fileKo.Int("nested.n") != 3 {
+		t.Fatalf("FileProvider parse wrong")
+	}
+
+	// LoadFile auto-detects by extension.
+	yamlPath := filepath.Join(dir, "app.yml")
+	if err := os.WriteFile(yamlPath, "kind: yaml\nserver:\n  port: 7000\n", 0o644); err != nil {
+		t.Fatalf("WriteFile yaml: %v", err)
+	}
+	if err := fileKo.LoadFile(yamlPath); err != nil {
+		t.Fatalf("LoadFile yaml: %v", err)
+	}
+	if fileKo.String("kind") != "yaml" || fileKo.Int("server.port") != 7000 {
+		t.Fatalf("LoadFile yaml parse wrong")
+	}
+
+	iniPath := filepath.Join(dir, "app.ini")
+	if err := os.WriteFile(iniPath, "[db]\nhost = ini-file\n", 0o644); err != nil {
+		t.Fatalf("WriteFile ini: %v", err)
+	}
+	if err := fileKo.LoadFile(iniPath); err != nil {
+		t.Fatalf("LoadFile ini: %v", err)
+	}
+	if fileKo.String("db.host") != "ini-file" {
+		t.Fatalf("LoadFile ini parse wrong: %q", fileKo.String("db.host"))
+	}
+
+	// Cut returns a subtree; Copy is an independent deep copy.
+	cut := ko.Cut("server")
+	if cut.String("host") != "ini-host" || cut.Int("port") != 8080 {
+		t.Fatalf("Cut wrong: %q %d", cut.String("host"), cut.Int("port"))
+	}
+	if cut.Exists("name") {
+		t.Errorf("Cut leaked top-level key")
+	}
+	if emptyCut := ko.Cut("name"); len(emptyCut.Keys()) != 0 {
+		t.Errorf("Cut of non-map should be empty")
+	}
+
+	cp := ko.Copy()
+	if err := cp.Set("server.host", config.Value.String("changed")); err != nil {
+		t.Fatalf("Set copy: %v", err)
+	}
+	if ko.String("server.host") != "ini-host" {
+		t.Errorf("Copy was not independent: original host=%q", ko.String("server.host"))
+	}
+	if cp.String("server.host") != "changed" || cp.String("name") != "demo" {
+		t.Errorf("Copy mutation wrong")
+	}
+	if full := ko.Copy(); full.String("name") != "demo" {
+		t.Errorf("Copy of full map lost name")
+	}
+
+	// MergeAt.
+	var dst config.Config = config.New(".")
+	var src config.Config = config.New(".")
+	if err := src.Set("x", config.Value.Int64(1)); err != nil {
+		t.Fatalf("src Set: %v", err)
+	}
+	if err := src.Set("y.z", config.Value.String("deep")); err != nil {
+		t.Fatalf("src Set nested: %v", err)
+	}
+	if err := dst.MergeAt(&src, "sub.tree"); err != nil {
+		t.Fatalf("MergeAt: %v", err)
+	}
+	if dst.Int("sub.tree.x") != 1 || dst.String("sub.tree.y.z") != "deep" {
+		t.Fatalf("MergeAt wrong: x=%d y.z=%q", dst.Int("sub.tree.x"), dst.String("sub.tree.y.z"))
+	}
+	// Merge overwrites while keeping siblings.
+	var over config.Config = config.New(".")
+	if err := over.Set("sub.tree.x", config.Value.Int64(9)); err != nil {
+		t.Fatalf("over Set: %v", err)
+	}
+	if err := dst.Merge(&over); err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	if dst.Int("sub.tree.x") != 9 || dst.String("sub.tree.y.z") != "deep" {
+		t.Fatalf("Merge wrong after override: x=%d y.z=%q", dst.Int("sub.tree.x"), dst.String("sub.tree.y.z"))
+	}
+
+	// Delete prunes empty parents and clears on empty path.
+	ko.Delete("server.port")
+	if ko.Exists("server.port") || !ko.Exists("server.host") {
+		t.Errorf("Delete leaf wrong")
+	}
+	ko.Delete("server.host")
+	if ko.Exists("server") {
+		t.Errorf("Delete did not prune empty parent map")
+	}
+	ko.Delete("missing.path")
+	ko.Delete("")
+	if len(ko.Keys()) != 0 || len(ko.All()) != 0 {
+		t.Errorf("Delete(\"\") did not clear config")
+	}
+
+	// Keys on rebuilt config and MapKeys.
+	var mk config.Config = config.New(".")
+	if err := mk.Set("b.two", config.Value.Int64(2)); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if err := mk.Set("a.one", config.Value.Int64(1)); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	checkStringSlice(t, "Keys", mk.Keys(), []const string{"a.one", "b.two"})
+	checkStringSlice(t, "MapKeys", mk.MapKeys("b"), []const string{"two"})
+	checkStringSlice(t, "MapKeys missing", mk.MapKeys("nope"), []const string{})
+}
+
+func TestTypedGetters(t *testing.T) {
+	arr := Vec[config.Value]{
+		config.Value.String("a"),
+		config.Value.String("b"),
+	}
+	smap := map[string]config.Value{
+		"k1": config.Value.String("v1"),
+		"k2": config.Value.String("v2"),
+	}
+	badMap := map[string]config.Value{
+		"k1": config.Value.String("v1"),
+		"k2": config.Value.Int64(2),
+	}
+	src := map[string]config.Value{
+		"str":     config.Value.String("hello"),
+		"int":     config.Value.Int64(42),
+		"float":   config.Value.Float64(3.5),
+		"bool":    config.Value.Bool(true),
+		"numstr":  config.Value.String("8080"),
+		"boolstr": config.Value.String("true"),
+		"dur_num": config.Value.Int64(1500000000),
+		"dur_str": config.Value.String("2m"),
+		"list":    config.Value.Array(move arr),
+		"smap":    config.Value.Map(move smap),
+		"badmap":  config.Value.Map(move badMap),
+	}
+	var ko config.Config = config.New(".")
+	if err := ko.Load(config.MapProvider(src), nil); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if ko.String("str") != "hello" {
+		t.Errorf("String = %q", ko.String("str"))
+	}
+	if ko.String("int") != "42" {
+		t.Errorf("String(int) = %q", ko.String("int"))
+	}
+	if ko.String("missing") != "" {
+		t.Errorf("String(missing) = %q", ko.String("missing"))
+	}
+	if ko.Int("int") != 42 || ko.Int("numstr") != 8080 || ko.Int("missing") != 0 {
+		t.Errorf("Int wrong: %d %d %d", ko.Int("int"), ko.Int("numstr"), ko.Int("missing"))
+	}
+	if ko.Int64("int") != 42 || ko.Int64("float") != 3 {
+		t.Errorf("Int64 wrong: %d %d", ko.Int64("int"), ko.Int64("float"))
+	}
+	if ko.Float64("float") != 3.5 || ko.Float64("int") != 42.0 {
+		t.Errorf("Float64 wrong: %v %v", ko.Float64("float"), ko.Float64("int"))
+	}
+	if !ko.Bool("bool") || !ko.Bool("boolstr") || ko.Bool("missing") {
+		t.Errorf("Bool wrong")
+	}
+	if ko.Duration("dur_num") != 1500*time.Millisecond {
+		t.Errorf("Duration numeric = %v", ko.Duration("dur_num"))
+	}
+	if ko.Duration("dur_str") != 2*time.Minute {
+		t.Errorf("Duration string = %v", ko.Duration("dur_str"))
+	}
+	if ko.Duration("missing") != 0 {
+		t.Errorf("Duration missing != 0")
+	}
+	checkStringSlice(t, "Strings", ko.Strings("list"), []const string{"a", "b"})
+	if len(ko.Strings("missing")) != 0 || len(ko.Strings("str")) != 0 {
+		t.Errorf("Strings edge cases wrong")
+	}
+	sgot := ko.StringMap("smap")
+	if len(sgot) != 2 || sgot["k1"] != "v1" || sgot["k2"] != "v2" {
+		t.Errorf("StringMap wrong: %v", sgot)
+	}
+	if len(ko.StringMap("badmap")) != 0 || len(ko.StringMap("missing")) != 0 {
+		t.Errorf("StringMap bad/missing should be empty")
+	}
+	if ko.Exists("str") == false || ko.Exists("nope") {
+		t.Errorf("Exists wrong")
+	}
+	v := ko.Get("str")
+	if v == nil || (v.AsString() ?? "") != "hello" {
+		t.Errorf("Get/AsString wrong")
+	}
+	if v2 := ko.Get("nope"); v2 != nil {
+		t.Errorf("Get missing should be nil")
+	}
+	if root := ko.Get(""); root == nil || root.AsMap() == nil {
+		t.Errorf("Get(\"\") should return root map")
+	}
+	if n := ko.Ints("list"); len(n) != 0 {
+		// list contains strings, not ints
+		t.Errorf("Ints on string list should be empty")
+	}
+}
+
+func TestUnmarshalTypedStruct(t *testing.T) {
+	src := `
+name: demo
+debug: true
+count: 5
+tags: [a, b]
+db:
+  host: localhost
+  port: 5432
+  timeout: 30s
+  tls: true
+limits:
+  max: 10
+  min: 1
+optional: present
+json_name: from-json-tag
+yaml_name: from-yaml-tag
+toml_name: from-toml-tag
+`
+	var ko config.Config = config.New(".")
+	if err := ko.LoadYAML([]const byte(src)); err != nil {
+		t.Fatalf("LoadYAML: %v", err)
+	}
+
+	type dbConfig struct {
+		Host    string        `config:"host"`
+		Port    int           `config:"port"`
+		Timeout time.Duration `config:"timeout"`
+		TLS     ?bool         `config:"tls"`
+	}
+	type appConfig struct {
+		Name         string         `config:"name"`
+		Debug        bool           `config:"debug"`
+		Count        int            `config:"count"`
+		Tags         Vec[string]    `config:"tags"`
+		DB           dbConfig       `config:"db"`
+		Limits       map[string]int `config:"limits"`
+		Optional     ?string        `config:"optional"`
+		Absent       ?int           `config:"absent"`
+		FallbackJSON string         `json:"json_name"`
+		FallbackYAML string         `yaml:"yaml_name"`
+		FallbackTOML string         `toml:"toml_name"`
+	}
+
+	var cfg appConfig
+	if err := ko.Unmarshal("", &cfg); err != nil {
+		t.Fatalf("Unmarshal root: %v", err)
+	}
+	if cfg.Name != "demo" || !cfg.Debug || cfg.Count != 5 {
+		t.Errorf("scalars wrong: %+v", cfg)
+	}
+	if len(cfg.Tags) != 2 || cfg.Tags[0] != "a" || cfg.Tags[1] != "b" {
+		t.Errorf("tags wrong: %v", cfg.Tags)
+	}
+	if cfg.DB.Host != "localhost" || cfg.DB.Port != 5432 || cfg.DB.Timeout != 30*time.Second {
+		t.Errorf("nested struct wrong: %+v", cfg.DB)
+	}
+	if cfg.DB.TLS != nil {
+		tls := cfg.DB.TLS
+		if !tls {
+			t.Errorf("optional bool wrong: false")
+		}
+	} else {
+		t.Errorf("optional bool wrong: nil")
+	}
+	if len(cfg.Limits) != 2 || cfg.Limits["max"] != 10 || cfg.Limits["min"] != 1 {
+		t.Errorf("map decode wrong: %v", cfg.Limits)
+	}
+	if cfg.Optional != nil {
+		opt := cfg.Optional
+		if opt != "present" {
+			t.Errorf("optional string wrong: %q", opt)
+		}
+	} else {
+		t.Errorf("optional string wrong: nil")
+	}
+	if cfg.Absent != nil {
+		t.Errorf("absent optional should stay nil")
+	}
+	if cfg.FallbackJSON != "from-json-tag" || cfg.FallbackYAML != "from-yaml-tag" || cfg.FallbackTOML != "from-toml-tag" {
+		t.Errorf("tag fallbacks wrong: %q %q %q", cfg.FallbackJSON, cfg.FallbackYAML, cfg.FallbackTOML)
+	}
+
+	// Unmarshal a subtree path.
+	var db dbConfig
+	if err := ko.Unmarshal("db", &db); err != nil {
+		t.Fatalf("Unmarshal db: %v", err)
+	}
+	if db.Host != "localhost" || db.Port != 5432 || db.Timeout != 30*time.Second {
+		t.Errorf("subtree Unmarshal wrong: %+v", db)
+	}
+
+	// Weak conversion from string values (INI/DotEnv/env style).
+	var iniKo config.Config = config.New(".")
+	if err := iniKo.LoadINI([]const byte("port = 9090\nenabled = true\n")); err != nil {
+		t.Fatalf("LoadINI: %v", err)
+	}
+	var weak struct {
+		Port    int  `config:"port"`
+		Enabled bool `config:"enabled"`
+	}
+	if err := iniKo.Unmarshal("", &weak); err != nil {
+		t.Fatalf("weak Unmarshal: %v", err)
+	}
+	if weak.Port != 9090 || !weak.Enabled {
+		t.Errorf("weak decode wrong: %+v", weak)
+	}
+
+	// StructProvider round trip.
+	np := config.StructProvider(&cfg)
+	var fromStruct config.Config = config.New(".")
+	if err := fromStruct.Load(np, nil); err != nil {
+		t.Fatalf("StructProvider load: %v", err)
+	}
+	if fromStruct.String("name") != "demo" || fromStruct.Int("db.port") != 5432 ||
+		fromStruct.Duration("db.timeout") != 30*time.Second {
+		t.Errorf("StructProvider wrong: name=%q port=%d timeout=%v",
+			fromStruct.String("name"), fromStruct.Int("db.port"), fromStruct.Duration("db.timeout"))
+	}
+	if fromStruct.String("json_name") != "from-json-tag" {
+		t.Errorf("StructProvider tag fallback wrong: %q", fromStruct.String("json_name"))
+	}
+}
+
+func TestErrors(t *testing.T) {
+	var ko config.Config = config.New(".")
+
+	// Missing file.
+	if err := ko.LoadFile("/definitely/not/a/config/file.json"); err == nil {
+		t.Errorf("missing file should fail")
+	}
+	p := config.FileProvider("/definitely/not/a/config/file.json")
+	jp := config.JSONParser()
+	if err := ko.Load(p, &jp); err == nil {
+		t.Errorf("FileProvider missing file should fail")
+	}
+	// Unknown extension.
+	if err := ko.LoadFile("/tmp/config.unknown"); err == nil {
+		t.Errorf("unknown extension should fail")
+	}
+
+	// Malformed JSON.
+	if err := ko.LoadJSON([]const byte(`{"unterminated":`)); err == nil {
+		t.Errorf("malformed JSON should fail")
+	}
+	// Malformed YAML.
+	if err := ko.LoadYAML([]const byte("a: 1\n b: 2\n")); err == nil {
+		t.Errorf("malformed YAML should fail")
+	}
+	// Malformed TOML.
+	if err := ko.LoadTOML([]const byte("a = \"unterminated\n")); err == nil {
+		t.Errorf("malformed TOML should fail")
+	}
+	// Non-object roots are rejected by structured parsers.
+	if err := ko.LoadJSON([]const byte(`[1,2,3]`)); err == nil {
+		t.Errorf("JSON array root should fail")
+	}
+
+	// Type mismatch on Unmarshal.
+	var mko config.Config = config.New(".")
+	if err := mko.LoadJSON([]const byte(`{"port":"not-a-number","list":"nope"}`)); err != nil {
+		t.Fatalf("setup load: %v", err)
+	}
+	var out struct {
+		Port int         `config:"port"`
+		List Vec[int]    `config:"list"`
+		Flag bool        `config:"flag"`
+	}
+	if err := mko.Unmarshal("", &out); err == nil {
+		t.Errorf("string into int should fail Unmarshal")
+	}
+	if err := mko.Unmarshal("missing", &out); err == nil {
+		t.Errorf("Unmarshal missing path should fail")
+	}
+
+	// Wrong shape for nested struct/map/array.
+	if err := mko.LoadJSON([]const byte(`{"sub":"scalar","arr":[1]}`)); err != nil {
+		t.Fatalf("setup load 2: %v", err)
+	}
+	var out2 struct {
+		Sub struct {
+			X int `config:"x"`
+		} `config:"sub"`
+	}
+	if err := mko.Unmarshal("", &out2); err == nil {
+		t.Errorf("scalar into struct should fail")
+	}
+	var out3 struct {
+		Arr [2]int `config:"arr"`
+	}
+	if err := mko.Unmarshal("", &out3); err == nil {
+		t.Errorf("wrong array length should fail")
+	}
+
+	// StrictMerge rejects type changes.
+	var sm config.Config = config.NewWithConf(config.Conf{Delim: ".", StrictMerge: true})
+	if err := sm.LoadJSON([]const byte(`{"x":1}`)); err != nil {
+		t.Fatalf("strict setup: %v", err)
+	}
+	if err := sm.LoadJSON([]const byte(`{"x":"text"}`)); err == nil {
+		t.Errorf("StrictMerge should reject type mismatch")
+	}
+	// Provider method errors.
+	envp := config.EnvProvider("X_", ".", func(k string) string { return k })
+	if _, err := envp.ReadBytes(); err == nil {
+		t.Errorf("EnvProvider ReadBytes should fail")
+	}
+	mp := config.MapProvider(map[string]config.Value{"a": config.Value.Int64(1)})
+	if _, err := mp.ReadBytes(); err == nil {
+		t.Errorf("MapProvider ReadBytes should fail")
+	}
+}
+
+func TestMarshalRoundTrip(t *testing.T) {
+	var ko config.Config = config.New(".")
+	if err := ko.LoadJSON([]const byte(`{"name":"demo","n":3,"nested":{"ok":true}}`)); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	bp := config.JSONParser()
+	mp := bp.(?*const config.Marshaler)
+	if mp == nil {
+		t.Fatalf("JSONParser does not implement Marshaler")
+	}
+	data, err := ko.Marshal(mp)
+	if err != nil {
+		t.Fatalf("JSON marshal: %v", err)
+	}
+	var back config.Config = config.New(".")
+	if err := back.LoadJSON(data[:]); err != nil {
+		t.Fatalf("JSON round trip load: %v", err)
+	}
+	if back.String("name") != "demo" || back.Int("n") != 3 || !back.Bool("nested.ok") {
+		t.Errorf("JSON round trip wrong")
+	}
+
+	yp := config.YAMLParser()
+	ymp := yp.(?*const config.Marshaler)
+	if ymp == nil {
+		t.Fatalf("YAMLParser does not implement Marshaler")
+	}
+	ydata, err := ko.Marshal(ymp)
+	if err != nil {
+		t.Fatalf("YAML marshal: %v", err)
+	}
+	var yback config.Config = config.New(".")
+	if err := yback.LoadYAML(ydata[:]); err != nil {
+		t.Fatalf("YAML round trip load: %v", err)
+	}
+	if yback.String("name") != "demo" || yback.Int("n") != 3 || !yback.Bool("nested.ok") {
+		t.Errorf("YAML round trip wrong")
+	}
+
+	tp := config.TOMLParser()
+	tmp := tp.(?*const config.Marshaler)
+	if tmp == nil {
+		t.Fatalf("TOMLParser does not implement Marshaler")
+	}
+	tdata, err := ko.Marshal(tmp)
+	if err != nil {
+		t.Fatalf("TOML marshal: %v", err)
+	}
+	var tback config.Config = config.New(".")
+	if err := tback.LoadTOML(tdata[:]); err != nil {
+		t.Fatalf("TOML round trip load: %v", err)
+	}
+	if tback.String("name") != "demo" || tback.Int("n") != 3 || !tback.Bool("nested.ok") {
+		t.Errorf("TOML round trip wrong")
+	}
+}

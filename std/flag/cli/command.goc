@@ -1,0 +1,898 @@
+// Copyright © 2013 Steve Francia <spf@spf13.com>.
+// Modifications for goc: explicit Command tree, owned flags, and shared flag
+// state for persistent flags.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Modeled after github.com/spf13/cobra v1.2.1 (Apache-2.0) and its flag
+// handling from github.com/spf13/pflag v1.0.10 (BSD-3-Clause; see NOTICE).
+
+package cli
+
+import (
+	"errors"
+	"io"
+	"mem"
+	"os"
+	"strconv"
+	"strings"
+)
+
+// Command represents one command in a command tree.
+//
+// Differences from spf13/cobra forced by goc:
+//   - There is no package-level root or mutable global state; every tree is
+//     rooted at an explicit Command and configured with SetArgs, SetOut and
+//     SetErr (or left at os.Args / os.Stdout / os.Stderr).
+//   - Child commands are owned values (AddCommand(move sub Command)); a
+//     parent is not stored in a child to avoid self-borrowing values.
+//   - Callbacks are owned boxed function values (Box[func...]) because
+//     function values cannot be stored directly in a struct in goc.
+//   - Command flags are not returned as *bool / *string pointers; use
+//     cmd.Flags().GetString("name") and friends.
+type Command struct {
+	// Use is the one-line usage message; the first word is the command name.
+	Use string
+	// Aliases are alternative names accepted by Find and Execute.
+	Aliases Vec[string]
+	// Short is the short description shown in help listings.
+	Short string
+	// Long is the long description shown by help for this command.
+	Long string
+	// Example is optional example text shown in help.
+	Example string
+	// Version, if non-empty, enables the --version / -v flag.
+	Version string
+	// Hidden hides the command from available-command listings.
+	Hidden bool
+	// SilenceErrors suppresses automatic error printing by Execute.
+	SilenceErrors bool
+	// SilenceUsage suppresses automatic usage printing after an error.
+	SilenceUsage bool
+	// ValidArgs is the list of accepted positional arguments for OnlyValidArgs.
+	ValidArgs Vec[string]
+
+	// RunE is the main work function, returning an error.
+	RunE ?Box[func(cmd *Command, args []const string) error & Owned]
+	// Run is the main work function without an error result.
+	Run ?Box[func(cmd *Command, args []const string) & Owned]
+	// PreRunE runs after PersistentPreRunE and before Run/RunE.
+	PreRunE ?Box[func(cmd *Command, args []const string) error & Owned]
+	// PostRunE runs after Run/RunE and before PersistentPostRunE.
+	PostRunE ?Box[func(cmd *Command, args []const string) error & Owned]
+	// PersistentPreRunE runs for this command and is inherited by descendants.
+	PersistentPreRunE ?Box[func(cmd *Command, args []const string) error & Owned]
+	// PersistentPostRunE runs for this command and is inherited by descendants.
+	PersistentPostRunE ?Box[func(cmd *Command, args []const string) error & Owned]
+	// Args validates positional arguments before hooks and Run.
+	Args ?Box[func(cmd *const Command, args []const string) error & Owned]
+
+	flags    FlagSet
+	pflags   FlagSet
+	commands Vec[Command]
+	args     Vec[string]
+	argsSet  bool
+
+	out       ?Box[io.Writer]
+	errOut    ?Box[io.Writer]
+	errShared bool
+
+	path       string
+	parentPath string
+	hasParent  bool
+}
+
+// Name returns the command name: the first word of Use.
+func (c *const Command) Name() string {
+	name := c.Use
+	if i := strings.IndexByte(name, ' '); i >= 0 {
+		return name[:i]
+	}
+	return name
+}
+
+// CommandPath returns the full path from the root command to this command.
+func (c *const Command) CommandPath() string {
+	if c.path != "" {
+		return c.path
+	}
+	return c.Name()
+}
+
+// HasAlias reports whether s is one of the command's aliases.
+func (c *const Command) HasAlias(s string) bool {
+	for i := 0; i < len(c.Aliases); i++ {
+		if c.Aliases[i] == s {
+			return true
+		}
+	}
+	return false
+}
+
+// NameAndAliases returns the command name followed by its aliases.
+func (c *const Command) NameAndAliases() string {
+	if len(c.Aliases) == 0 {
+		return c.Name()
+	}
+	var b strings.Builder
+	b.WriteString(c.Name())
+	for i := 0; i < len(c.Aliases); i++ {
+		b.WriteString(", ")
+		b.WriteString(c.Aliases[i])
+	}
+	return b.String()
+}
+
+// Runnable reports whether the command has Run or RunE.
+func (c *const Command) Runnable() bool { return c.Run != nil || c.RunE != nil }
+
+// HasSubCommands reports whether the command has child commands.
+func (c *const Command) HasSubCommands() bool { return len(c.commands) > 0 }
+
+// HasParent reports whether the command was added under another command.
+func (c *const Command) HasParent() bool { return c.hasParent }
+
+// Hidden or otherwise unavailable commands are omitted from listings.
+func (c *const Command) isAvailable() bool {
+	if c.Hidden {
+		return false
+	}
+	return c.Runnable() || c.hasAvailableSubCommands()
+}
+
+func (c *const Command) hasAvailableSubCommands() bool {
+	for i := 0; i < len(c.commands); i++ {
+		if c.commands[i].isAvailable() {
+			return true
+		}
+	}
+	return false
+}
+
+// Flags returns the complete flag set applying to this command: local flags,
+// its persistent flags, and inherited persistent flags.
+func (c *Command) Flags() *FlagSet {
+	if c.flags.name == "" {
+		c.flags.name = c.Name()
+	}
+	c.mergeOwnPersistent()
+	return &c.flags
+}
+
+// PersistentFlags returns the persistent flag set whose flags are inherited
+// by subcommands.
+func (c *Command) PersistentFlags() *FlagSet {
+	if c.pflags.name == "" {
+		c.pflags.name = c.Name()
+	}
+	return &c.pflags
+}
+
+func (c *Command) mergeOwnPersistent() {
+	if c.flags.name == "" {
+		c.flags.name = c.Name()
+	}
+	if c.pflags.name == "" {
+		c.pflags.name = c.Name()
+	}
+	for i := 0; i < len(c.pflags.flags); i++ {
+		fl := c.pflags.flags[i]
+		c.flags.addFlagCopy(fl)
+	}
+}
+
+func (c *Command) refreshPaths(parentPath string) {
+	if parentPath == "" {
+		c.path = c.Name()
+		c.parentPath = ""
+		c.hasParent = false
+	} else {
+		c.parentPath = parentPath
+		c.path = parentPath + " " + c.Name()
+		c.hasParent = true
+	}
+	p := c.path
+	for i := 0; i < len(c.commands); i++ {
+		(&c.commands[i]).refreshPaths(p)
+	}
+}
+
+// AddCommand adds sub as a child command, taking ownership of it.
+func (c *Command) AddCommand(move sub Command) {
+	if sub.Name() == "" {
+		panic("cli: command has empty Use name")
+	}
+	parent := c.CommandPath()
+	sub.parentPath = parent
+	sub.path = parent + " " + sub.Name()
+	sub.hasParent = true
+	sub.refreshPaths(parent)
+	for i := 0; i < len(c.pflags.flags); i++ {
+		fl := c.pflags.flags[i]
+		sub.flags.addFlagCopy(fl)
+	}
+	c.commands = append(c.commands, move sub)
+}
+
+// Commands returns a read-only view of the child commands.
+func (c *const Command) Commands() []const Command {
+	return c.commands[:]
+}
+
+func (c *const Command) findChildIndex(name string) int {
+	for i := 0; i < len(c.commands); i++ {
+		child := &c.commands[i]
+		if child.Name() == name || child.HasAlias(name) {
+			return i
+		}
+	}
+	return -1
+}
+
+func (c *const Command) hasNoOptDefVal(name string) bool {
+	if fl := c.flags.lookupFlag(name); fl != nil {
+		return fl.isBool()
+	}
+	if fl := c.pflags.lookupFlag(name); fl != nil {
+		return fl.isBool()
+	}
+	return false
+}
+
+func (c *const Command) shortHasNoOptDefVal(ch byte) bool {
+	if fl := c.flags.lookupShorthand(ch); fl != nil {
+		return fl.isBool()
+	}
+	if fl := c.pflags.lookupShorthand(ch); fl != nil {
+		return fl.isBool()
+	}
+	return false
+}
+
+// firstPositional returns the index in args of the first token before "--"
+// that is neither a flag nor a flag's value, or -1.
+func firstPositional(args []const string, c *const Command) int {
+	i := 0
+	for i < len(args) {
+		s := args[i]
+		i++
+		if s == "--" {
+			break
+		}
+		if strings.HasPrefix(s, "--") {
+			if strings.IndexByte(s, '=') < 0 && !c.hasNoOptDefVal(s[2:]) {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(s, "-") && len(s) > 1 {
+			if c.clusterTakesNext(s[1:]) {
+				i++
+			}
+			continue
+		}
+		if s != "" {
+			return i - 1
+		}
+	}
+	return -1
+}
+
+// clusterTakesNext reports whether the value of the last flag in a cluster of
+// shorthands (-abc) is the next argument.
+func (c *const Command) clusterTakesNext(shorts string) bool {
+	for i := 0; i < len(shorts); i++ {
+		if i+1 < len(shorts) && shorts[i+1] == '=' {
+			return false
+		}
+		if !c.shortHasNoOptDefVal(shorts[i]) {
+			return i == len(shorts)-1
+		}
+	}
+	return false
+}
+
+func removeAt(args []const string, x int) Vec[string] {
+	out := cloneStrings(args[:x])
+	for i := x + 1; i < len(args); i++ {
+		out = append(out, args[i])
+	}
+	return out
+}
+
+func (c *Command) prepareFrom(parentPath string, inherited []const Flag) {
+	if parentPath == "" {
+		c.path = c.Name()
+		c.parentPath = ""
+		c.hasParent = false
+	} else {
+		c.parentPath = parentPath
+		c.path = parentPath + " " + c.Name()
+		c.hasParent = true
+	}
+	c.mergeOwnPersistent()
+	for i := 0; i < len(inherited); i++ {
+		fl := inherited[i]
+		c.flags.addFlagCopy(fl)
+	}
+	c.ensureHelpFlag()
+	c.ensureVersionFlag()
+
+	next := Vec[Flag]{}
+	for i := 0; i < len(inherited); i++ {
+		next = append(next, inherited[i])
+	}
+	for i := 0; i < len(c.pflags.flags); i++ {
+		next = append(next, c.pflags.flags[i])
+	}
+	p := c.path
+	for i := 0; i < len(c.commands); i++ {
+		(&c.commands[i]).prepareFrom(p, next[:])
+	}
+}
+
+func (c *Command) ensureHelpFlag() {
+	if c.flags.hasFlag("help") {
+		return
+	}
+	sh := "h"
+	if c.flags.hasShorthandTaken('h') {
+		sh = ""
+	}
+	usage := "help for " + c.Name()
+	c.flags.Bool("help", sh, false, usage)
+}
+
+func (c *Command) ensureVersionFlag() {
+	if c.Version == "" || c.flags.hasFlag("version") {
+		return
+	}
+	sh := "v"
+	if c.flags.hasShorthandTaken('v') {
+		sh = ""
+	}
+	usage := "version for " + c.Name()
+	c.flags.Bool("version", sh, false, usage)
+}
+
+// SetArgs sets the arguments used by Execute (without the program name).
+func (c *Command) SetArgs(args []const string) {
+	c.args = cloneStrings(args)
+	c.argsSet = true
+}
+
+// SetOut sets the destination for help and version output.
+func (c *Command) SetOut(move w Box[io.Writer]) {
+	c.out = move w
+}
+
+// SetErr sets the destination for error and usage-on-error output.
+func (c *Command) SetErr(move w Box[io.Writer]) {
+	c.errOut = move w
+	c.errShared = false
+}
+
+// SetOutput sends both output and error streams to w.
+func (c *Command) SetOutput(move w Box[io.Writer]) {
+	c.out = move w
+	c.errShared = true
+}
+
+// OutOrStdout returns the configured output writer, defaulting to os.Stdout.
+func (c *Command) OutOrStdout() *io.Writer {
+	if c.out == nil {
+		c.out = Box(os.Stdout())
+	}
+	if c.out != nil {
+		return &c.out
+	}
+	panic("unreachable")
+}
+
+// ErrOrStderr returns the configured error writer, defaulting to os.Stderr.
+func (c *Command) ErrOrStderr() *io.Writer {
+	if c.errShared {
+		return c.OutOrStdout()
+	}
+	if c.errOut == nil {
+		c.errOut = Box(os.Stderr())
+	}
+	if c.errOut != nil {
+		return &c.errOut
+	}
+	panic("unreachable")
+}
+
+func (c *Command) writeOut(s string) error {
+	_, err := c.OutOrStdout().Write([]const byte(s))
+	return err
+}
+
+func (c *Command) writeErr(s string) error {
+	_, err := c.ErrOrStderr().Write([]const byte(s))
+	return err
+}
+
+// UseLine returns the usage line for this command, including its parent path
+// and [flags] when flags are defined.
+func (c *const Command) UseLine() string {
+	var line string
+	if c.hasParent {
+		line = c.parentPath + " " + c.Use
+	} else {
+		line = c.Use
+	}
+	if len(c.flags.flags) > 0 && !strings.Contains(line, "[flags]") {
+		line += " [flags]"
+	}
+	return line
+}
+
+func (c *const Command) sortedCommandIndexes() Vec[int] {
+	idx := Vec[int]{}
+	for i := 0; i < len(c.commands); i++ {
+		if c.commands[i].isAvailable() {
+			idx = append(idx, i)
+		}
+	}
+	for i := 1; i < len(idx); i++ {
+		for j := i; j > 0 && c.commands[idx[j]].Name() < c.commands[idx[j-1]].Name(); j-- {
+			idx[j], idx[j-1] = idx[j-1], idx[j]
+		}
+	}
+	return idx
+}
+
+// UsageString returns the generated usage text for this command.
+func (c *Command) UsageString() string {
+	c.mergeOwnPersistent()
+	c.ensureHelpFlag()
+	c.ensureVersionFlag()
+	path := c.CommandPath()
+	var b strings.Builder
+	b.WriteString("Usage:")
+	if c.Runnable() {
+		b.WriteString("\n  ")
+		b.WriteString(c.UseLine())
+	}
+	if c.hasAvailableSubCommands() {
+		b.WriteString("\n  ")
+		b.WriteString(path)
+		b.WriteString(" [command]")
+	}
+	if len(c.Aliases) > 0 {
+		b.WriteString("\n\nAliases:\n  ")
+		b.WriteString(c.NameAndAliases())
+	}
+	if c.Example != "" {
+		b.WriteString("\n\nExamples:\n")
+		b.WriteString(c.Example)
+	}
+	if c.hasAvailableSubCommands() {
+		b.WriteString("\n\nAvailable Commands:")
+		maxName := 0
+		idx := c.sortedCommandIndexes()
+		for _, i := range idx {
+			n := len(c.commands[i].Name())
+			if n > maxName {
+				maxName = n
+			}
+		}
+		if len(idx) > 0 {
+			for _, i := range idx {
+				child := &c.commands[i]
+				b.WriteString("\n  ")
+				b.WriteString(child.Name())
+				for k := len(child.Name()); k < maxName+2; k++ {
+					b.WriteString(" ")
+				}
+				b.WriteString(child.Short)
+			}
+		}
+		if c.findChildIndex("help") < 0 {
+			if len(idx) > 0 && maxName+2 < 6 {
+				maxName = 6
+			}
+			b.WriteString("\n  help")
+			pad := maxName + 2 - 4
+			if pad < 1 {
+				pad = 1
+			}
+			for k := 0; k < pad; k++ {
+				b.WriteString(" ")
+			}
+			b.WriteString("Help about any command")
+		}
+	}
+	if len(c.flags.flags) > 0 {
+		b.WriteString("\n\nFlags:\n")
+		usages := c.flags.FlagUsages()
+		b.WriteString(strings.TrimRight(usages, "\n"))
+	}
+	if c.hasAvailableSubCommands() {
+		b.WriteString("\n\nUse \"")
+		b.WriteString(path)
+		b.WriteString(" [command] --help\" for more information about a command.")
+	}
+	b.WriteString("\n")
+	return b.String()
+}
+
+func (c *Command) helpText() string {
+	c.mergeOwnPersistent()
+	c.ensureHelpFlag()
+	c.ensureVersionFlag()
+	desc := c.Long
+	if desc == "" {
+		desc = c.Short
+	}
+	desc = strings.TrimSpace(desc)
+	if desc == "" {
+		return c.UsageString()
+	}
+	if c.Runnable() || c.HasSubCommands() {
+		return desc + "\n\n" + c.UsageString()
+	}
+	return desc + "\n"
+}
+
+// Help writes the help text for this command to its output writer.
+func (c *Command) Help() error {
+	s := c.helpText()
+	return c.writeOut(s)
+}
+
+// Usage writes the usage text to this command's error writer.
+func (c *Command) Usage() error {
+	s := c.UsageString()
+	return c.writeErr(s)
+}
+
+// Find locates the target command for args starting at this command and
+// returns it with the remaining arguments (flags preserved). It matches both
+// command names and aliases.
+func (c *Command) Find(args []const string) (*Command, Vec[string], error) {
+	c.prepareFrom("", []const Flag{})
+	path, rest, err := c.resolvePath(args)
+	if err != nil {
+		return c, move rest, err
+	}
+	target := c
+	for i := 0; i < len(path); i++ {
+		target = &target.commands[path[i]]
+	}
+	return target, move rest, err
+}
+
+func (c *Command) resolvePath(args []const string) (Vec[int], Vec[string], error) {
+	path := Vec[int]{}
+	rest := cloneStrings(args)
+	cur := c
+	for {
+		at := firstPositional(rest[:], cur)
+		if at < 0 {
+			return path, move rest, nil
+		}
+		next := rest[at]
+		idx := cur.findChildIndex(next)
+		if idx < 0 {
+			if !cur.HasSubCommands() {
+				return path, move rest, nil
+			}
+			if len(path) == 0 && cur.Args == nil {
+				return path, move rest, errors.New("unknown command " + strconv.Quote(next) + " for " + strconv.Quote(cur.CommandPath()))
+			}
+			return path, move rest, nil
+		}
+		rest = removeAt(rest[:], at)
+		path = append(path, idx)
+		cur = &cur.commands[idx]
+	}
+}
+
+func (c *Command) atDepth(path []const int, count int) *Command {
+	p := c
+	for i := 0; i < count; i++ {
+		p = &p.commands[path[i]]
+	}
+	return p
+}
+
+func (c *Command) atPath(path []const int) *Command {
+	return c.atDepth(path, len(path))
+}
+
+func (c *Command) reportFindError(err error) {
+	if c.SilenceErrors {
+		return
+	}
+	c.writeErr("Error: " + err.Error() + "\n")
+	c.writeErr("Run '" + c.CommandPath() + " --help' for usage.\n")
+}
+
+// Execute resolves the command line, parses flags, validates arguments, and
+// runs the hooks and command body in order:
+//
+//	PersistentPreRunE -> PreRunE -> Run/RunE -> PostRunE -> PersistentPostRunE
+//
+// --help/-h prints help and returns nil; help [command] prints help for the
+// named command; --version/-v prints the version when Version is non-empty.
+// Help goes to the output writer, errors and error usage to the error writer.
+func (c *Command) Execute() error {
+	c.prepareFrom("", []const Flag{})
+
+	raw := Vec[string]{}
+	if c.argsSet {
+		raw = cloneStrings(c.args[:])
+	} else {
+		all := os.Args()
+		for i := 1; i < len(all); i++ {
+			raw = append(raw, all[i])
+		}
+	}
+
+	// Built-in "help [command...]" handling (unless the user defined a real
+	// help subcommand).
+	if c.HasSubCommands() && c.findChildIndex("help") < 0 {
+		if at := firstPositional(raw[:], c); at >= 0 && raw[at] == "help" {
+			helpArgs := removeAt(raw[:], at)
+			return c.runHelpCommand(helpArgs)
+		}
+	}
+
+	path, rest, err := c.resolvePath(raw[:])
+	if err != nil {
+		c.reportFindError(err)
+		return err
+	}
+
+	ownPre := false
+	ownPost := false
+	if len(path) > 0 {
+		t := c.atPath(path[:])
+		ownPre = t.PersistentPreRunE != nil
+		ownPost = t.PersistentPostRunE != nil
+	}
+
+	var ancPre ?Box[func(cmd *Command, args []const string) error & Owned] = nil
+	var ancPost ?Box[func(cmd *Command, args []const string) error & Owned] = nil
+	preDepth := -1
+	postDepth := -1
+	if !ownPre && len(path) > 0 {
+		for d := len(path) - 1; d >= 0; d-- {
+			node := c.atDepth(path[:], d)
+			if node.PersistentPreRunE != nil {
+				var h ?Box[func(cmd *Command, args []const string) error & Owned] = mem.Take[?Box[func(cmd *Command, args []const string) error & Owned]](&node.PersistentPreRunE)
+				ancPre = move h
+				preDepth = d
+				break
+			}
+		}
+	}
+	if !ownPost && len(path) > 0 {
+		for d := len(path) - 1; d >= 0; d-- {
+			node := c.atDepth(path[:], d)
+			if node.PersistentPostRunE != nil {
+				var h ?Box[func(cmd *Command, args []const string) error & Owned] = mem.Take[?Box[func(cmd *Command, args []const string) error & Owned]](&node.PersistentPostRunE)
+				ancPost = move h
+				postDepth = d
+				break
+			}
+		}
+	}
+
+	inheritedOut := false
+	inheritedErr := false
+	inheritedShared := false
+	if len(path) > 0 {
+		if c.out != nil && c.atPath(path[:]).out == nil {
+			var w ?Box[io.Writer] = mem.Take[?Box[io.Writer]](&c.out)
+			c.atPath(path[:]).out = move w
+			inheritedOut = true
+		}
+		if c.errShared {
+			node := c.atPath(path[:])
+			if node.errOut == nil && !node.errShared {
+				node.errShared = true
+				inheritedShared = true
+			}
+		} else if c.errOut != nil && c.atPath(path[:]).errOut == nil {
+			var w ?Box[io.Writer] = mem.Take[?Box[io.Writer]](&c.errOut)
+			c.atPath(path[:]).errOut = move w
+			inheritedErr = true
+		}
+	}
+
+	runErr := error(nil)
+	{
+		cmd := c.atPath(path[:])
+		runErr = invokeTarget(cmd, rest[:], &ancPre, &ancPost)
+	}
+
+	if len(path) > 0 {
+		if inheritedOut {
+			node := c.atPath(path[:])
+			var w ?Box[io.Writer] = mem.Take[?Box[io.Writer]](&node.out)
+			c.out = move w
+		}
+		if inheritedErr {
+			node := c.atPath(path[:])
+			var w ?Box[io.Writer] = mem.Take[?Box[io.Writer]](&node.errOut)
+			c.errOut = move w
+		}
+		if inheritedShared {
+			c.atPath(path[:]).errShared = false
+		}
+	}
+	if preDepth >= 0 {
+		node := c.atDepth(path[:], preDepth)
+		node.PersistentPreRunE = move ancPre
+	}
+	if postDepth >= 0 {
+		node := c.atDepth(path[:], postDepth)
+		node.PersistentPostRunE = move ancPost
+	}
+
+	if runErr != nil {
+		silErr := c.SilenceErrors
+		silUsage := c.SilenceUsage
+		var usage string = ""
+		if len(path) > 0 {
+			t := c.atPath(path[:])
+			if t.SilenceErrors {
+				silErr = true
+			}
+			if t.SilenceUsage {
+				silUsage = true
+			}
+			if !silUsage {
+				usage = t.UsageString()
+			}
+		} else if !silUsage {
+			usage = c.UsageString()
+		}
+		if !silErr {
+			c.writeErr("Error: " + runErr.Error() + "\n")
+		}
+		if !silUsage {
+			c.writeErr(usage)
+		}
+	}
+	return runErr
+}
+
+func (c *Command) runHelpCommand(args Vec[string]) error {
+	path, _, err := c.resolvePath(args[:])
+	target := c.atPath(path[:])
+	if err != nil {
+		// Unknown help topic: mimic cobra's diagnostic and root usage.
+		var b strings.Builder
+		b.WriteString("Unknown help topic ")
+		for i := 0; i < len(args); i++ {
+			b.WriteString(strconv.Quote(args[i]))
+			if i+1 < len(args) {
+				b.WriteString(" ")
+			}
+		}
+		b.WriteString("\n")
+		msg := b.String()
+		c.writeErr(msg)
+		usage := c.UsageString()
+		c.writeErr(usage)
+		return nil
+	}
+	text := target.helpText()
+	return c.writeOut(text)
+}
+
+func invokeTarget(cmd *Command, args []const string, ancPre *?Box[func(cmd *Command, args []const string) error & Owned], ancPost *?Box[func(cmd *Command, args []const string) error & Owned]) error {
+	if err := cmd.flags.Parse(args); err != nil {
+		return err
+	}
+	if fl := cmd.flags.lookupFlag("help"); fl != nil && fl.isBool() && cmd.flags.GetBool("help") {
+		return cmd.Help()
+	}
+	if fl := cmd.flags.lookupFlag("version"); cmd.Version != "" && fl != nil && fl.isBool() && cmd.flags.GetBool("version") {
+		line := cmd.Name() + " version " + cmd.Version + "\n"
+		return cmd.writeOut(line)
+	}
+	if !cmd.Runnable() {
+		return cmd.Help()
+	}
+
+	argVec := cmd.flags.Args()
+
+	if cmd.Args != nil {
+		var h ?Box[func(cmd *const Command, args []const string) error & Owned] = mem.Take[?Box[func(cmd *const Command, args []const string) error & Owned]](&cmd.Args)
+		if h != nil {
+			err := h(cmd, argVec[:])
+			cmd.Args = move h
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	// PersistentPreRunE: target's own takes precedence over an ancestor's.
+	if cmd.PersistentPreRunE != nil {
+		var h ?Box[func(cmd *Command, args []const string) error & Owned] = mem.Take[?Box[func(cmd *Command, args []const string) error & Owned]](&cmd.PersistentPreRunE)
+		if h != nil {
+			err := h(cmd, argVec[:])
+			cmd.PersistentPreRunE = move h
+			if err != nil {
+				return err
+			}
+		}
+	} else if *ancPre != nil {
+		var h ?Box[func(cmd *Command, args []const string) error & Owned] = mem.Take[?Box[func(cmd *Command, args []const string) error & Owned]](ancPre)
+		if h != nil {
+			err := h(cmd, argVec[:])
+			*ancPre = move h
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if cmd.PreRunE != nil {
+		var h ?Box[func(cmd *Command, args []const string) error & Owned] = mem.Take[?Box[func(cmd *Command, args []const string) error & Owned]](&cmd.PreRunE)
+		if h != nil {
+			err := h(cmd, argVec[:])
+			cmd.PreRunE = move h
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	if cmd.RunE != nil {
+		var h ?Box[func(cmd *Command, args []const string) error & Owned] = mem.Take[?Box[func(cmd *Command, args []const string) error & Owned]](&cmd.RunE)
+		if h != nil {
+			err := h(cmd, argVec[:])
+			cmd.RunE = move h
+			if err != nil {
+				return err
+			}
+		}
+	} else if cmd.Run != nil {
+		var h ?Box[func(cmd *Command, args []const string) & Owned] = mem.Take[?Box[func(cmd *Command, args []const string) & Owned]](&cmd.Run)
+		if h != nil {
+			h(cmd, argVec[:])
+			cmd.Run = move h
+		}
+	}
+
+	if cmd.PostRunE != nil {
+		var h ?Box[func(cmd *Command, args []const string) error & Owned] = mem.Take[?Box[func(cmd *Command, args []const string) error & Owned]](&cmd.PostRunE)
+		if h != nil {
+			err := h(cmd, argVec[:])
+			cmd.PostRunE = move h
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if cmd.PersistentPostRunE != nil {
+		var h ?Box[func(cmd *Command, args []const string) error & Owned] = mem.Take[?Box[func(cmd *Command, args []const string) error & Owned]](&cmd.PersistentPostRunE)
+		if h != nil {
+			err := h(cmd, argVec[:])
+			cmd.PersistentPostRunE = move h
+			if err != nil {
+				return err
+			}
+		}
+	} else if *ancPost != nil {
+		var h ?Box[func(cmd *Command, args []const string) error & Owned] = mem.Take[?Box[func(cmd *Command, args []const string) error & Owned]](ancPost)
+		if h != nil {
+			err := h(cmd, argVec[:])
+			*ancPost = move h
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

@@ -1,0 +1,130 @@
+//goc:build !wasm
+
+package websocket
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/url"
+	"queue"
+	"strings"
+	"testing"
+	"thread"
+	"time"
+)
+
+// stuckRWC is a peer that stopped reading: Write blocks until Close.
+type stuckRWC struct {
+	closed queue.Queue[bool]
+}
+
+func (s *stuckRWC) Read(p []byte) (int, error) {
+	_ = s.closed.Recv()
+	return 0, io.EOF
+}
+
+func (s *stuckRWC) Write(p []const byte) (int, error) {
+	_ = s.closed.Recv()
+	return 0, io.ErrClosedPipe
+}
+
+func (s *stuckRWC) Close() error {
+	s.closed.Close()
+	return nil
+}
+
+func TestCloseWithStuckWriter(t *testing.T) {
+	conn := NewConn(Box(stuckRWC{closed: queue.New[bool](1)}), false)
+	done := queue.New[bool](1)
+	thread.Go(Box(move func() {
+		_ = conn.Close(StatusNormalClosure, "")
+		done.Send(true)
+	}))
+	if _, ok := done.RecvTimeout(8 * time.Second); !ok {
+		t.Errorf("Close did not return after its write timeout")
+		_ = conn.CloseNow()
+	}
+}
+
+func TestHugeFrameLengthWithoutLimit(t *testing.T) {
+	// 10 header bytes announcing 2^62 bytes, then nothing.
+	st, m := newMemRWC()
+	putIn(st, []const byte{0x82, 0xff, 0x40, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 9, 9})
+	conn := NewConn(Box(move m), false)
+	conn.SetReadLimit(-1)
+	if _, _, err := conn.Read(context.Background()); err == nil {
+		t.Errorf("truncated frame accepted")
+	}
+}
+
+func TestWriteErrorClosesConn(t *testing.T) {
+	// Part of a frame is on the wire: another one would be read as its rest.
+	n := queue.New[int](8)
+	conn := NewConn(Box(shortRWC{calls: n}), true)
+	ctx := context.Background()
+	if err := conn.Write(ctx, MessageBinary, makePayload(9000, 1)[:]); err == nil {
+		t.Fatalf("failed write reported no error")
+	}
+	for n.TryRecv() != nil {
+	}
+	if err := conn.Write(ctx, MessageBinary, []const byte("x")); err == nil {
+		t.Errorf("write after a partial frame succeeded")
+	}
+	if n.TryRecv() != nil {
+		t.Errorf("bytes sent after a partial frame")
+	}
+}
+
+// shortRWC accepts a few bytes, fails once, then accepts everything.
+type shortRWC struct {
+	calls queue.Queue[int]
+	seen  int
+}
+
+func (s *shortRWC) Read(p []byte) (int, error) { return 0, io.EOF }
+func (s *shortRWC) Close() error               { return nil }
+func (s *shortRWC) Write(p []const byte) (int, error) {
+	s.seen++
+	_ = s.calls.TrySend(len(p))
+	if s.seen == 2 {
+		return 1, io.ErrUnexpectedEOF
+	}
+	return len(p), nil
+}
+
+func TestDialHeaderInjection(t *testing.T) {
+	u, err := url.Parse("ws://example.com/chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range []const [2]string{
+		{"X-Name", "a\r\nX-Evil: 1"},
+		{"X-Name\r\nX-Evil", "1"},
+		{"X Name", "1"},
+		{"", "1"},
+	} {
+		h := http.Header{}
+		h[kv[0]] = Vec[string]{kv[1]}
+		if _, err := buildDialRequest(&u, "k", &DialOptions{HTTPHeader: move h}); err == nil {
+			t.Errorf("header %q: %q accepted", kv[0], kv[1])
+		}
+	}
+	if _, err := buildDialRequest(&u, "k", &DialOptions{Subprotocols: Vec[string]{"a\r\nX-Evil: 1"}}); err == nil {
+		t.Errorf("subprotocol with CR LF accepted")
+	}
+	h := http.Header{}
+	h.Set("Authorization", "Bearer t")
+	b, err := buildDialRequest(&u, "k", &DialOptions{HTTPHeader: move h, Subprotocols: Vec[string]{"chat"}})
+	if err != nil || !strings.Contains(string(b[:]), "Authorization: Bearer t\r\n") {
+		t.Errorf("valid header: %q, %v", string(b[:]), err)
+	}
+}
+
+func TestNullOriginWithoutHost(t *testing.T) {
+	r := http.Request{Method: "GET", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{}}
+	r.Header.Set("Origin", "null")
+	if err := authenticateOrigin(&r, []const string{}); err == nil {
+		t.Errorf("Origin null accepted for an empty Host")
+	}
+}

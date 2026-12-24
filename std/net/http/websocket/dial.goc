@@ -1,0 +1,200 @@
+package websocket
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"mem"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+)
+
+func dialTransport(ctx context.Context, useTLS bool, host, addr string) (Box[io.ReadWriteCloser], error) {
+	d := net.Dialer{}
+	nconn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return _, err
+	}
+	if !useTLS {
+		var rwc Box[io.ReadWriteCloser] = Box(move nconn)
+		return rwc, nil
+	}
+	cfg := sync.NewRef(tls.Config{ServerName: host})
+	tlsConn := tls.Client(move nconn, cfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		tlsConn.Close()
+		return _, err
+	}
+	var rwc Box[io.ReadWriteCloser] = Box(move tlsConn)
+	return rwc, nil
+}
+
+// isToken reports whether s is an RFC 7230 token, as a header name or a
+// subprotocol must be.
+func isToken(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= ' ' || c >= 0x7f || strings.IndexByte("()<>@,;:\\\"/[]?={}", c) >= 0 {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// isHeaderValue reports whether s holds no control character but tab, so
+// that it cannot end its header line.
+func isHeaderValue(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < ' ' && s[i] != '\t' || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func buildDialRequest(u *const url.URL, key string, opts ?*const DialOptions) (Vec[byte], error) {
+	hdr := http.Header{}
+	if opts != nil {
+		for k := range opts.HTTPHeader {
+			if !isToken(k) {
+				return _, fmt.Errorf("invalid header name %q", k)
+			}
+			for _, v := range opts.HTTPHeader[k] {
+				if !isHeaderValue(v) {
+					// The value may be a credential: do not print it.
+					return _, fmt.Errorf("invalid value for header %q", k)
+				}
+				hdr.Add(k, v)
+			}
+		}
+		for _, p := range opts.Subprotocols {
+			if !isToken(p) {
+				return _, fmt.Errorf("invalid subprotocol %q", p)
+			}
+		}
+	}
+	hdr.Set("Connection", "Upgrade")
+	hdr.Set("Upgrade", "websocket")
+	hdr.Set("Sec-WebSocket-Version", "13")
+	hdr.Set("Sec-WebSocket-Key", key)
+	hdr.Set("Host", u.Host)
+	if opts != nil && len(opts.Subprotocols) > 0 {
+		hdr.Set("Sec-WebSocket-Protocol", strings.Join(opts.Subprotocols[:], ","))
+	}
+
+	target := u.RequestURI()
+	if target == "" {
+		target = "/"
+	}
+	var b Vec[byte]
+	b = append(b, "GET "...)
+	b = append(b, target...)
+	b = append(b, " HTTP/1.1\r\n"...)
+	for k := range hdr {
+		for _, v := range hdr[k] {
+			b = append(b, k...)
+			b = append(b, ": "...)
+			b = append(b, v...)
+			b = append(b, "\r\n"...)
+		}
+	}
+	b = append(b, "\r\n"...)
+	return b, nil
+}
+
+// Dial performs a WebSocket handshake with the server at urlStr.
+//
+// The returned http.Response is the handshake response. Unlike
+// coder/websocket's *http.Response, it is returned by value (goc has no
+// nilable pointer return for a local value); on a transport error, a zero
+// Response is returned.
+func Dial(ctx context.Context, urlStr string, opts ?*const DialOptions) (Conn, http.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return _, http.Response{}, fmt.Errorf("failed to WebSocket dial: %w", err)
+	}
+	u, err := url.Parse(urlStr)
+	if err != nil {
+		return _, http.Response{}, fmt.Errorf("failed to WebSocket dial: failed to parse url: %w", err)
+	}
+	useTLS := false
+	switch u.Scheme {
+	case "ws", "http":
+		useTLS = false
+	case "wss", "https":
+		useTLS = true
+	default:
+		return _, http.Response{}, fmt.Errorf("failed to WebSocket dial: unexpected url scheme: %q", u.Scheme)
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		if useTLS {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	addr := net.JoinHostPort(host, port)
+
+	key, err := secWebSocketKey()
+	if err != nil {
+		return _, http.Response{}, fmt.Errorf("failed to WebSocket dial: %w", err)
+	}
+	reqBuf, err := buildDialRequest(&u, key, opts)
+	if err != nil {
+		return _, http.Response{}, fmt.Errorf("failed to WebSocket dial: %w", err)
+	}
+
+	rwc, err := dialTransport(ctx, useTLS, host, addr)
+	if err != nil {
+		return _, http.Response{}, fmt.Errorf("failed to WebSocket dial: %w", err)
+	}
+	tr := newTransportHandle(move rwc)
+
+	trCopy := tr
+	stop := context.AfterFunc(ctx, Box(move func() {
+		trCopy.Close()
+	}))
+
+	if err := writeTransport(ctx, &tr, reqBuf[:]); err != nil {
+		stop()
+		return _, http.Response{}, fmt.Errorf("failed to WebSocket dial: %w", err)
+	}
+
+	br := bufio.NewReader(&tr)
+	resp, err := http.ReadResponse(&br, nil)
+	if err != nil {
+		stop()
+		return _, http.Response{}, fmt.Errorf("failed to WebSocket dial: %w", err)
+	}
+
+	var subprotos []const string
+	if opts != nil {
+		subprotos = opts.Subprotocols[:]
+	}
+	subprotocol, verr := verifyServerResponse(key, subprotos, &resp)
+	stop()
+	if verr != nil {
+		tr.Close()
+		resp.Body = nil
+		return _, resp, fmt.Errorf("failed to WebSocket dial: %w", verr)
+	}
+
+	resp.Body = nil
+
+	// Frames that arrived with the response are in br.
+	early := Vec[byte]{}
+	data, _ := br.Peek(br.Buffered())
+	early = append(early, data...)
+	conn := newConnWithTransport(tr, true, subprotocol)
+	conn.rs.With(func(rs *readState) {
+		rs.end = len(early)
+		rs.buf = mem.Take(&early)
+	})
+	return conn, resp, nil
+}

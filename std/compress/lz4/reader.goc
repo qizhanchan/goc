@@ -1,0 +1,295 @@
+// Streaming LZ4 frame reader (an io.Reader).
+
+package lz4
+
+import "io"
+
+// A Reader reads uncompressed data from an LZ4 frame stream. It supports
+// concatenated frames and skippable frames, and blocks with or without
+// block/content checksums. Blocks marked dependent are decoded with the
+// preceding 64 KiB of uncompressed data as dictionary.
+type Reader struct {
+	// Header is the header of the current frame, valid after NewReader,
+	// Reset, and at the start of subsequent concatenated frames.
+	Header FrameHeader
+
+	r          *io.Reader
+	blockBuf   Vec[byte]
+	blockPos   int
+	blockLen   int
+	digest     xxh32
+	contentLen uint64
+	sizeSet    bool
+	history    Vec[byte]
+	frameOpen  bool
+	initSize   int
+	done       bool
+	closed     bool
+	err        error
+}
+
+// NewReader returns a new Reader reading an LZ4 frame stream from r,
+// borrowing r. The first frame header is read and validated immediately.
+func NewReader(r *io.Reader) (Reader, error) {
+	z := Reader{r: r, digest: newXXH32()}
+	if err := z.readFrameHeader(); err != nil {
+		z.err = err
+		return z, err
+	}
+	z.frameOpen = true
+	return z, nil
+}
+
+// readErr maps the end of input inside a frame to ErrCorrupt; other errors
+// of the underlying reader pass through.
+func readErr(err error) error {
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		return ErrCorrupt
+	}
+	return err
+}
+
+// readFrameHeader parses the next frame header (skipping skippable frames)
+// from the underlying reader.
+func (z *Reader) readFrameHeader() error {
+	for {
+		var mb [4]byte
+		if _, err := io.ReadFull(z.r, mb[:]); err != nil {
+			if err == io.EOF {
+				return err // no more frames
+			}
+			return readErr(err)
+		}
+		magic := loadLe32(mb[:], 0)
+		if magic >= frameSkipMagicFirst && magic <= frameSkipMagicLast {
+			var sb [4]byte
+			if _, err := io.ReadFull(z.r, sb[:]); err != nil {
+				return readErr(err)
+			}
+			skip := int64(loadLe32(sb[:], 0))
+			for skip > 0 {
+				var tmp [4096]byte
+				chunk := int64(len(tmp))
+				if skip < chunk {
+					chunk = skip
+				}
+				if _, err := io.ReadFull(z.r, tmp[:int(chunk)]); err != nil {
+					return readErr(err)
+				}
+				skip -= chunk
+			}
+			continue
+		}
+		if magic != frameMagic {
+			return ErrInvalidFrame
+		}
+		var fb [2]byte
+		if _, err := io.ReadFull(z.r, fb[:]); err != nil {
+			return readErr(err)
+		}
+		flg := fb[0]
+		bd := fb[1]
+		if (flg>>6)&3 != 1 {
+			return ErrInvalidFrame
+		}
+		if flg&0x03 != 0 {
+			return ErrInvalidFrame
+		}
+		if bd&0x8F != 0 {
+			return ErrInvalidFrame
+		}
+		idx := int((bd >> 4) & 7)
+		maxSize := blockMaxSizeFromIndex(idx)
+		if maxSize == 0 {
+			return ErrInvalidFrame
+		}
+		independent := flg&(1<<5) != 0
+		hasBlockChecksum := flg&(1<<4) != 0
+		hasContentChecksum := flg&(1<<2) != 0
+		hasSize := flg&(1<<3) != 0
+
+		var desc [10]byte
+		desc[0] = flg
+		desc[1] = bd
+		n := 2
+		contentSize := uint64(0)
+		if hasSize {
+			var szb [8]byte
+			if _, err := io.ReadFull(z.r, szb[:]); err != nil {
+				return readErr(err)
+			}
+			for i := 0; i < 8; i++ {
+				desc[2+i] = szb[i]
+			}
+			contentSize = loadLe64(szb[:], 0)
+			n = 10
+		}
+		var hcb [1]byte
+		if _, err := io.ReadFull(z.r, hcb[:]); err != nil {
+			return readErr(err)
+		}
+		if hcb[0] != byte(xxh32Checksum(desc[:n])>>8) {
+			return ErrChecksumMismatch
+		}
+		z.Header = FrameHeader{
+			BlockMaxSize:      maxSize,
+			BlockIndependence: independent,
+			ContentChecksum:   hasContentChecksum,
+			BlockChecksum:     hasBlockChecksum,
+			ContentSize:       contentSize,
+		}
+		z.sizeSet = hasSize
+		z.digest.reset()
+		z.contentLen = 0
+		z.history.Clear()
+		z.initSize = initialBlockBufSize(maxSize, hasSize, contentSize)
+		return nil
+	}
+}
+
+// nextBlock reads and decodes the next block, or advances past a frame end
+// (returning io.EOF when no more frames follow).
+func (z *Reader) nextBlock() error {
+	for {
+		if !z.frameOpen {
+			if err := z.readFrameHeader(); err != nil {
+				return err
+			}
+			z.frameOpen = true
+		}
+		var b [4]byte
+		if _, err := io.ReadFull(z.r, b[:]); err != nil {
+			return readErr(err)
+		}
+		raw := loadLe32(b[:], 0)
+		if raw == 0 {
+			if z.Header.ContentChecksum {
+				var cb [4]byte
+				if _, err := io.ReadFull(z.r, cb[:]); err != nil {
+					return readErr(err)
+				}
+				if z.digest.Sum32() != loadLe32(cb[:], 0) {
+					return ErrChecksumMismatch
+				}
+			}
+			if z.sizeSet && z.contentLen != z.Header.ContentSize {
+				return ErrCorrupt
+			}
+			z.frameOpen = false
+			z.history.Clear()
+			z.contentLen = 0
+			z.sizeSet = false
+			z.digest.reset()
+			continue
+		}
+		uncompressed := raw&0x80000000 != 0
+		size := int(raw & 0x7FFFFFFF)
+		maxSize := z.Header.BlockMaxSize
+		if size <= 0 || size > maxSize {
+			return ErrCorrupt
+		}
+		data := make(Vec[byte], size)
+		if _, err := io.ReadFull(z.r, data[:]); err != nil {
+			return readErr(err)
+		}
+		if z.Header.BlockChecksum {
+			var cb [4]byte
+			if _, err := io.ReadFull(z.r, cb[:]); err != nil {
+				return readErr(err)
+			}
+			if xxh32Checksum(data[:]) != loadLe32(cb[:], 0) {
+				return ErrChecksumMismatch
+			}
+		}
+		if uncompressed {
+			z.blockBuf = move data
+			z.blockLen = size
+			z.blockPos = 0
+		} else {
+			n, derr := decodeBlockGrowing(&z.blockBuf, data[:], z.history[:], maxSize, z.initSize)
+			if derr != nil {
+				return ErrCorrupt
+			}
+			z.blockLen = n
+			z.blockPos = 0
+		}
+		if z.Header.ContentChecksum {
+			z.digest.Write(z.blockBuf[:z.blockLen])
+		}
+		z.contentLen += uint64(z.blockLen)
+		if !z.Header.BlockIndependence {
+			z.history = appendHistory(move z.history, z.blockBuf[:z.blockLen])
+		}
+		return nil
+	}
+}
+
+// Read reads uncompressed data into p. It returns io.EOF after the end of
+// the last frame and its checksum have been verified, and as soon as it has
+// data does not wait for more input.
+func (z *Reader) Read(p []byte) (int, error) {
+	if z.err != nil {
+		return 0, z.err
+	}
+	if z.closed || z.done {
+		return 0, io.EOF
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for z.blockPos == z.blockLen {
+		if err := z.nextBlock(); err == io.EOF {
+			z.done = true
+			return 0, io.EOF
+		} else if err != nil {
+			z.err = err
+			return 0, err
+		}
+	}
+	n := copy(p, z.blockBuf[z.blockPos:z.blockLen])
+	z.blockPos += n
+	return n, nil
+}
+
+// Close releases the Reader's state. It does not close the underlying
+// reader. The checksums are verified when Read reaches io.EOF.
+func (z *Reader) Close() error {
+	if z.err != nil && z.err != io.EOF {
+		return z.err
+	}
+	z.closed = true
+	return nil
+}
+
+// Reset discards buffered state and starts reading a fresh frame stream
+// from r.
+func (z *Reader) Reset(move r *io.Reader) error {
+	z.r = r
+	z.Header = FrameHeader{}
+	z.blockBuf.Clear()
+	z.blockPos = 0
+	z.blockLen = 0
+	z.digest.reset()
+	z.contentLen = 0
+	z.sizeSet = false
+	z.history.Clear()
+	z.frameOpen = false
+	z.done = false
+	z.closed = false
+	z.err = nil
+	if err := z.readFrameHeader(); err != nil {
+		z.err = err
+		return err
+	}
+	z.frameOpen = true
+	return nil
+}
+
+// Size returns the content size declared in the current frame header, or 0
+// if none was declared.
+func (z *Reader) Size() int {
+	if z.sizeSet {
+		return int(z.Header.ContentSize)
+	}
+	return 0
+}

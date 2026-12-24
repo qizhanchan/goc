@@ -1,0 +1,1564 @@
+// Ported from gopkg.in/yaml.v3 (scannerc.go, parserc.go, decode.go; MIT and Apache-2.0, see LICENSE).
+
+// The parser: a recursive descent over the text, following the scanning
+// rules of gopkg.in/yaml.v3's libyaml port (scannerc.go, parserc.go), so
+// that the tree, positions and errors are the ones yaml.v3 gives for the
+// same input.
+
+package yaml
+
+import (
+	"fmt"
+	"strings"
+	"unicode/utf8"
+)
+
+// An Error is a syntax error: where and what. Its message is yaml.v3's
+// ("yaml: line 3: did not find expected key").
+type Error struct {
+	Line   int
+	Column int
+	Msg    string
+}
+
+func (e *const Error) Error() string {
+	if e.Line > 0 {
+		return fmt.Sprintf("yaml: line %d: %s", e.Line, e.Msg)
+	}
+	return "yaml: " + e.Msg
+}
+
+// maxAliasNodes bounds the nodes aliases may copy into a tree: each alias
+// holds a copy of its anchor's node, so nested aliases grow a tree
+// exponentially (the "billion laughs" document).
+// The copies kept of anchored nodes count too: nested anchors (&a [&b [...)
+// would otherwise cost the square of the input.
+const maxAliasNodes = 1 << 20
+
+// maxDepth bounds how deeply nodes nest, counting what aliases hold: the
+// parser and everything that walks a tree are recursive.
+const maxDepth = 256
+
+type parser struct {
+	s       string
+	i       int // byte offset
+	line    int // 1-based
+	col     int // 0-based, in characters
+	flow    int // flow nesting level
+	tokEnd  int // the line the last token (scalar, flow collection) ended on
+	anchors map[string]Node
+	pending map[string]bool // anchors whose node is being parsed
+	copied  int             // nodes copied for anchors and aliases
+	limit   int             // the most copied may be
+	depth   int             // nesting of the node being parsed
+}
+
+// The context a block node is parsed in.
+const (
+	ctxRoot = iota
+	ctxSeqItem
+	ctxMapValue
+	ctxKey // after '?', or after ':' of an explicit key
+)
+
+// Parse parses the first document of src, as yaml.v3's Unmarshal into a
+// yaml.Node does: the result is a DocumentNode holding the root, or a zero
+// Node (Kind 0) when src holds no document. What follows the first
+// document is not read.
+func Parse(src []const byte) (Node, error) {
+	var p parser
+	if err := p.init(src); err != nil {
+		return _, err
+	}
+	docs, err := p.stream(true)
+	if err != nil {
+		return _, err
+	}
+	if len(docs) == 0 {
+		return Node{}, nil
+	}
+	return docs.Remove(0), nil
+}
+
+// ParseString is Parse of a string.
+func ParseString(s string) (Node, error) {
+	return Parse([]const byte(s))
+}
+
+// ParseAll parses every document of src (DocumentNodes), as repeated
+// yaml.v3 Decoder.Decode calls do.
+func ParseAll(src []const byte) (Vec[Node], error) {
+	var p parser
+	if err := p.init(src); err != nil {
+		return _, err
+	}
+	return p.stream(false)
+}
+
+// checkInput rejects what yaml.v3's reader does: invalid UTF-8, and
+// characters YAML does not allow in a document.
+func checkInput(src []const byte) error {
+	line := 1
+	for i := 0; i < len(src); {
+		c := src[i]
+		if c < utf8.RuneSelf {
+			if c == '\n' {
+				line++
+			} else if c < 0x20 && c != '\t' && c != '\r' || c == 0x7f {
+				return Box(Error{Line: line, Msg: "control characters are not allowed"})
+			}
+			i++
+			continue
+		}
+		r, n := utf8.DecodeRune(src[i:])
+		if r == utf8.RuneError && n == 1 {
+			return Box(Error{Line: line, Msg: "invalid UTF-8"})
+		}
+		if r < 0xa0 && r != 0x85 || r == 0xfffe || r == 0xffff {
+			return Box(Error{Line: line, Msg: "control characters are not allowed"})
+		}
+		i += n
+	}
+	return nil
+}
+
+func (p *parser) init(src []const byte) error {
+	if err := checkInput(src); err != nil {
+		return err
+	}
+	// Line breaks are normalised to \n (yaml.v3 reads \r\n and \r as one
+	// break), and a leading byte order mark is dropped.
+	start := 0
+	if len(src) >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf {
+		start = 3
+	}
+	b := make(Vec[byte], 0, len(src)-start)
+	for i := start; i < len(src); i++ {
+		c := src[i]
+		if c == '\r' {
+			b = append(b, '\n')
+			if i+1 < len(src) && src[i+1] == '\n' {
+				i++
+			}
+			continue
+		}
+		b = append(b, c)
+	}
+	p.s = string(b)
+	p.i = 0
+	p.line = 1
+	p.col = 0
+	p.anchors = map[string]Node{}
+	p.pending = map[string]bool{}
+	p.limit = maxAliasNodes + 4*len(src)
+	return nil
+}
+
+// enter counts a nested node; leave undoes it.
+func (p *parser) enter() error {
+	p.depth++
+	if p.depth > maxDepth {
+		return p.errf(fmt.Sprintf("exceeded max depth of %d", maxDepth))
+	}
+	return nil
+}
+
+func (p *parser) leave() { p.depth-- }
+
+func (p *const parser) at(k int) byte {
+	if p.i+k < len(p.s) {
+		return p.s[p.i+k]
+	}
+	return 0
+}
+
+func (p *const parser) eof() bool { return p.i >= len(p.s) }
+
+func isBlank(c byte) bool { return c == ' ' || c == '\t' }
+
+// blankZ reports a blank, a line break or the end of input at offset k.
+func (p *const parser) blankZ(k int) bool {
+	if p.i+k >= len(p.s) {
+		return true
+	}
+	c := p.s[p.i+k]
+	return c == ' ' || c == '\t' || c == '\n'
+}
+
+func (p *const parser) breakZ(k int) bool {
+	return p.i+k >= len(p.s) || p.s[p.i+k] == '\n'
+}
+
+func isFlowIndicator(c byte) bool {
+	return c == ',' || c == '[' || c == ']' || c == '{' || c == '}'
+}
+
+// skip moves past one character.
+func (p *parser) skip() {
+	c := p.s[p.i]
+	if c == '\n' {
+		p.i++
+		p.line++
+		p.col = 0
+		return
+	}
+	n := 1
+	if c >= 0xf0 {
+		n = 4
+	} else if c >= 0xe0 {
+		n = 3
+	} else if c >= 0xc0 {
+		n = 2
+	}
+	p.i += n
+	if p.i > len(p.s) {
+		p.i = len(p.s)
+	}
+	p.col++
+}
+
+// appendChar appends the character at the current position and moves past it.
+func (p *parser) appendChar(b *Vec[byte]) {
+	start := p.i
+	p.skip()
+	*b = append(*b, []const byte(p.s[start:p.i])...)
+}
+
+func (p *const parser) errf(msg string) error {
+	return Box(Error{Line: p.line, Column: p.col + 1, Msg: msg})
+}
+
+func errAt(line, col int, msg string) error {
+	return Box(Error{Line: line, Column: col + 1, Msg: msg})
+}
+
+// docIndicator reports "---" or "..." at the start of a line.
+func (p *const parser) docIndicator() bool {
+	if p.col != 0 || p.i+3 > len(p.s) {
+		return false
+	}
+	t := p.s[p.i : p.i+3]
+	return (t == "---" || t == "...") && p.blankZ(3)
+}
+
+func (p *const parser) docStart() bool {
+	return p.docIndicator() && p.s[p.i] == '-'
+}
+
+// skipToContent moves to the next token: past blanks, comments and line
+// breaks. It reports whether it crossed a line break. tabStrict is where
+// yaml.v3 allows no tab (block context at the start of a line, and after
+// '-', '?' and a complex key's ':'); in the flow context tabs are blanks.
+func (p *parser) skipToContent(tabStrict bool) (bool, error) {
+	crossed := false
+	strict := tabStrict
+	for {
+		for p.at(0) == ' ' || p.at(0) == '\t' {
+			if p.at(0) == '\t' && strict && p.flow == 0 {
+				return false, p.errf("found character that cannot start any token")
+			}
+			p.skip()
+		}
+		if p.at(0) == '#' {
+			for !p.eof() && p.at(0) != '\n' {
+				p.skip()
+			}
+		}
+		if !p.eof() && p.at(0) == '\n' {
+			p.skip()
+			crossed = true
+			strict = true
+			continue
+		}
+		return crossed, nil
+	}
+}
+
+func (p *parser) stream(firstOnly bool) (Vec[Node], error) {
+	docs := Vec[Node]{}
+	first := true
+	for {
+		if _, err := p.skipToContent(true); err != nil {
+			return _, err
+		}
+		// Directives: %YAML 1.1 is accepted (as yaml.v3 does); others are not.
+		sawDirective := false
+		for p.col == 0 && p.at(0) == '%' {
+			if err := p.directive(); err != nil {
+				return _, err
+			}
+			sawDirective = true
+			if _, err := p.skipToContent(true); err != nil {
+				return _, err
+			}
+		}
+		if p.eof() {
+			if sawDirective {
+				return _, p.errf("did not find expected <document start>")
+			}
+			break
+		}
+		if p.col == 0 && p.at(0) == '.' && p.docIndicator() {
+			// A document end marker with no document before it.
+			p.skip()
+			p.skip()
+			p.skip()
+			continue
+		}
+		explicit := p.docStart()
+		if !explicit && (!first || sawDirective) {
+			return _, p.errf("did not find expected <document start>")
+		}
+		doc := Node{Kind: DocumentNode, Line: p.line, Column: p.col + 1}
+		ctxTab := true
+		if explicit {
+			p.skip()
+			p.skip()
+			p.skip()
+			ctxTab = false
+		}
+		root, err := p.blockNode(-1, ctxRoot, ctxTab, 0, 0, false)
+		if err != nil {
+			return _, err
+		}
+		doc.Content = append(doc.Content, move root)
+		docs = append(docs, move doc)
+		first = false
+		if firstOnly {
+			break
+		}
+		if _, err := p.skipToContent(true); err != nil {
+			return _, err
+		}
+		if p.eof() {
+			break
+		}
+		if p.line == p.tokEnd && !p.docIndicator() {
+			return _, p.errf("did not find expected <document start>")
+		}
+		if p.docIndicator() && p.s[p.i] == '.' {
+			p.skip()
+			p.skip()
+			p.skip()
+			// Only a comment may follow "..." on its line.
+			for isBlank(p.at(0)) {
+				p.skip()
+			}
+			if !p.breakZ(0) && p.at(0) != '#' {
+				return _, p.errf("did not find expected <document start>")
+			}
+			continue
+		}
+		if !p.docStart() {
+			return _, p.errf("did not find expected <document start>")
+		}
+	}
+	return move docs, nil
+}
+
+func (p *parser) directive() error {
+	start := p.i
+	for !p.breakZ(0) && p.at(0) != '#' {
+		p.skip()
+	}
+	text := strings.TrimSpace(p.s[start:p.i])
+	fields := strings.Fields(text)
+	if len(fields) >= 1 && fields[0] == "%YAML" {
+		if len(fields) == 2 && fields[1] == "1.1" {
+			return nil
+		}
+		return p.errf("found incompatible YAML document")
+	}
+	return p.errf("unsupported directive " + fields[0])
+}
+
+// props are a node's anchor and tag.
+type props struct {
+	has    bool
+	anchor string
+	tag    string
+	line   int
+	col    int
+}
+
+func isAnchorChar(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '-'
+}
+
+// anchorName reads the name after '&' or '*'.
+func (p *parser) anchorName() (string, error) {
+	p.skip()
+	start := p.i
+	for isAnchorChar(p.at(0)) {
+		p.skip()
+	}
+	name := p.s[start:p.i]
+	c := p.at(0)
+	if name == "" || !(p.blankZ(0) || c == '?' || c == ':' || c == ',' || c == ']' || c == '}' || c == '%' || c == '@' || c == '`') {
+		return "", p.errf("did not find expected alphabetic or numeric character")
+	}
+	return name, nil
+}
+
+func isURIChar(c byte) bool {
+	return isAnchorChar(c) || strings.IndexByte(";/?:@&=+$,.!~*'()[]%", c) >= 0
+}
+
+// tagText reads a tag after '!' and returns it in its long form.
+func (p *parser) tagText() (string, error) {
+	p.skip() // '!'
+	if p.at(0) == '<' {
+		p.skip()
+		start := p.i
+		for !p.eof() && p.at(0) != '>' && !p.blankZ(0) {
+			p.skip()
+		}
+		if p.at(0) != '>' {
+			return "", p.errf("did not find the expected '>'")
+		}
+		t := p.s[start:p.i]
+		p.skip()
+		return t, nil
+	}
+	start := p.i
+	handle := "!"
+	// A named handle !name! or the secondary handle !!.
+	j := p.i
+	for j < len(p.s) && isAnchorChar(p.s[j]) {
+		j++
+	}
+	if j < len(p.s) && p.s[j] == '!' {
+		handle = "!" + p.s[start:j] + "!"
+		for p.i <= j {
+			p.skip()
+		}
+	}
+	sufStart := p.i
+	for !p.eof() && isURIChar(p.at(0)) {
+		if p.flow > 0 && isFlowIndicator(p.at(0)) {
+			break
+		}
+		p.skip()
+	}
+	suffix, err := unescapeURI(p.s[sufStart:p.i])
+	if err != nil {
+		return "", p.errf("did not find URI escaped octet")
+	}
+	if !p.blankZ(0) && !(p.flow > 0 && p.at(0) == ',') {
+		return "", p.errf("did not find expected whitespace or line break")
+	}
+	switch handle {
+	case "!!":
+		return longTagPrefix + suffix, nil
+	case "!":
+		return "!" + suffix, nil
+	}
+	return "", p.errf("found undefined tag handle")
+}
+
+// unescapeURI decodes a tag's %XX escapes.
+func unescapeURI(s string) (string, error) {
+	if strings.IndexByte(s, '%') < 0 {
+		return s, nil
+	}
+	var b Vec[byte]
+	for i := 0; i < len(s); i++ {
+		if s[i] != '%' {
+			b = append(b, s[i])
+			continue
+		}
+		if i+2 >= len(s) || hexVal(s[i+1]) < 0 || hexVal(s[i+2]) < 0 {
+			return "", Box(Error{Msg: "bad escape"})
+		}
+		b = append(b, byte(hexVal(s[i+1])<<4|hexVal(s[i+2])))
+		i += 2
+	}
+	return string(b), nil
+}
+
+// properties reads anchors and tags (in either order).
+func (p *parser) properties() (props, error) {
+	var pr props
+	for p.at(0) == '&' || p.at(0) == '!' {
+		if !pr.has {
+			pr.has = true
+			pr.line = p.line
+			pr.col = p.col
+		}
+		if p.at(0) == '&' {
+			if pr.anchor != "" {
+				return _, p.errf("did not find expected node content")
+			}
+			name, err := p.anchorName()
+			if err != nil {
+				return _, err
+			}
+			pr.anchor = name
+			p.pending[name] = true
+		} else {
+			if pr.tag != "" {
+				return _, p.errf("did not find expected node content")
+			}
+			t, err := p.tagText()
+			if err != nil {
+				return _, err
+			}
+			pr.tag = t
+		}
+		for isBlank(p.at(0)) {
+			p.skip()
+		}
+	}
+	return pr, nil
+}
+
+// apply gives n its properties: a tag other than the non-specific "!"
+// replaces the default one and marks the node tagged, as yaml.v3 does.
+func (p *parser) apply(pr *const props, n *Node) {
+	if pr.tag != "" && pr.tag != "!" {
+		n.Tag = shortTag(pr.tag)
+		n.Style |= TaggedStyle
+	}
+	if pr.anchor != "" {
+		n.Anchor = pr.anchor
+	}
+}
+
+// measure is the number of nodes in n and how deeply they nest.
+func measure(n *const Node) (count int, depth int) {
+	count = 1
+	for i := 0; i < len(n.Content); i++ {
+		c, d := measure(&n.Content[i])
+		count += c
+		depth = max(depth, d)
+	}
+	if n.Alias != nil {
+		c, d := measure(&n.Alias)
+		count += c
+		depth = max(depth, d)
+	}
+	return count, depth + 1
+}
+
+func (p *parser) countCopy(nodes int) error {
+	p.copied += nodes
+	if p.copied > p.limit {
+		return Box(Error{Msg: "document contains excessive aliasing"})
+	}
+	return nil
+}
+
+// rememberNode records an anchored node for the aliases after it. Aliases
+// inside it to itself (&a [*a]) get a copy of the node without its content,
+// as much of it as a copy can hold.
+func (p *parser) rememberNode(n *Node) error {
+	if n.Anchor == "" {
+		return nil
+	}
+	nodes, _ := measure(n)
+	if err := p.countCopy(nodes); err != nil {
+		return err
+	}
+	if p.pending[n.Anchor] {
+		head := Node{Kind: n.Kind, Style: n.Style, Tag: n.Tag, Value: n.Value, Anchor: n.Anchor, Line: n.Line, Column: n.Column}
+		patchSelf(n, n.Anchor, &head)
+	}
+	p.anchors[n.Anchor] = n.Clone()
+	delete(p.pending, n.Anchor)
+	return nil
+}
+
+func patchSelf(n *Node, name string, head *const Node) {
+	if n.Kind == AliasNode && n.Value == name && n.Alias == nil {
+		n.Alias = Box(head.Clone())
+		return
+	}
+	for i := 0; i < len(n.Content); i++ {
+		patchSelf(&n.Content[i], name, head)
+	}
+}
+
+func (p *parser) alias() (Node, error) {
+	line, col := p.line, p.col
+	name, err := p.anchorName()
+	if err != nil {
+		return _, err
+	}
+	p.tokEnd = p.line
+	if p.pending[name] {
+		// An alias inside the node it names (&a [*a]): yaml.v3 links it to
+		// the node; a copy cannot hold itself, so Alias stays nil.
+		return Node{Kind: AliasNode, Value: name, Line: line, Column: col + 1}, nil
+	}
+	nodes, depth := 0, 0
+	if target := &p.anchors[name]; target != nil {
+		nodes, depth = measure(target)
+	}
+	if p.depth+depth > maxDepth {
+		return _, p.errf(fmt.Sprintf("exceeded max depth of %d", maxDepth))
+	}
+	if err := p.countCopy(nodes); err != nil {
+		return _, err
+	}
+	target := &p.anchors[name]
+	if target == nil {
+		return _, Box(Error{Msg: fmt.Sprintf("unknown anchor '%s' referenced", name)})
+	}
+	return Node{Kind: AliasNode, Value: name, Alias: Box(target.Clone()), Line: line, Column: col + 1}, nil
+}
+
+// emptyScalar is the null a missing node stands for.
+func emptyScalar(line, col int) Node {
+	return Node{Kind: ScalarNode, Tag: NullTag, Line: line, Column: col}
+}
+
+// blockNode parses a node in the block context. indent is the column of
+// the collection it belongs to (-1 at the root). (eLine, eCol) is where
+// an empty node is reported, when hasEmpty; otherwise at the next token.
+func (p *parser) blockNode(indent int, ctx int, tabStrict bool, eLine, eCol int, hasEmpty bool) (Node, error) {
+	if err := p.enter(); err != nil {
+		return _, err
+	}
+	defer p.leave()
+	crossed, err := p.skipToContent(tabStrict)
+	if err != nil {
+		return _, err
+	}
+	var pr props
+	crossedAfter := false
+	if !p.eof() && (p.at(0) == '&' || p.at(0) == '!') {
+		if crossed && p.col <= indent {
+			// Properties of a later, less indented node: this one is empty.
+		} else {
+			pr, err = p.properties()
+			if err != nil {
+				return _, err
+			}
+			crossedAfter, err = p.skipToContent(false)
+			if err != nil {
+				return _, err
+			}
+		}
+	}
+	empty := p.eof() || p.docIndicator()
+	if !empty && (crossed || crossedAfter) && p.col <= indent {
+		indentless := ctx == ctxMapValue && p.col == indent && p.at(0) == '-' && p.blankZ(1)
+		if !indentless {
+			empty = true
+		}
+	}
+	if !empty && p.flow == 0 && (p.at(0) == ']' || p.at(0) == '}' || p.at(0) == ',') {
+		return _, p.errf("did not find expected node content")
+	}
+	if empty {
+		var n Node
+		if pr.has {
+			n = emptyScalar(pr.line, pr.col+1)
+		} else if hasEmpty {
+			n = emptyScalar(eLine, eCol)
+		} else {
+			n = emptyScalar(p.line, p.col+1)
+		}
+		p.apply(&pr, &n)
+		if err := p.rememberNode(&n); err != nil {
+			return _, err
+		}
+		return move n, nil
+	}
+	inline := !crossed && !crossedAfter
+	line, col := p.line, p.col
+	nLine, nCol := line, col
+	if pr.has {
+		nLine, nCol = pr.line, pr.col
+	}
+	c := p.at(0)
+	if c == '-' && p.blankZ(1) {
+		if inline && ctx == ctxMapValue {
+			return _, p.errf("block sequence entries are not allowed in this context")
+		}
+		n, err := p.blockSeq(col, ctx == ctxMapValue && col == indent)
+		if err != nil {
+			return _, err
+		}
+		n.Line, n.Column = nLine, nCol+1
+		p.apply(&pr, &n)
+		if err := p.rememberNode(&n); err != nil {
+			return _, err
+		}
+		return move n, nil
+	}
+	if c == '|' || c == '>' {
+		n, err := p.blockScalar(indent)
+		if err != nil {
+			return _, err
+		}
+		n.Line, n.Column = nLine, nCol+1
+		p.apply(&pr, &n)
+		if err := p.rememberNode(&n); err != nil {
+			return _, err
+		}
+		return move n, nil
+	}
+	if c == '?' && p.blankZ(1) {
+		if inline && ctx == ctxMapValue {
+			return _, p.errf("mapping keys are not allowed in this context")
+		}
+		var n Node
+		n = Node{Kind: MappingNode, Tag: MapTag, Line: nLine, Column: nCol + 1}
+		p.apply(&pr, &n)
+		if err := p.blockMappingEntries(col, &n, nil); err != nil {
+			return _, err
+		}
+		if err := p.rememberNode(&n); err != nil {
+			return _, err
+		}
+		return move n, nil
+	}
+	// A scalar, an alias or a flow collection: a value, or the first key
+	// of a block mapping when a ':' follows on its line.
+	cand, err := p.inlineNode(indent, true)
+	if err != nil {
+		return _, err
+	}
+	for isBlank(p.at(0)) && p.line == p.tokEnd {
+		p.skip()
+	}
+	if p.at(0) == ':' && p.blankZ(1) && p.line == p.tokEnd {
+		if p.tokEnd != line {
+			return _, p.errf("mapping values are not allowed in this context")
+		}
+		if inline && ctx == ctxMapValue {
+			return _, p.errf("mapping values are not allowed in this context")
+		}
+		var m Node
+		mcol := col
+		if pr.has && pr.line == line {
+			// Properties on the key's line are the key's.
+			cand.Line, cand.Column = nLine, nCol+1
+			p.apply(&pr, &cand)
+			m = Node{Kind: MappingNode, Tag: MapTag, Line: nLine, Column: nCol + 1}
+			mcol = nCol
+		} else {
+			m = Node{Kind: MappingNode, Tag: MapTag, Line: nLine, Column: nCol + 1}
+			p.apply(&pr, &m)
+		}
+		if err := p.rememberNode(&cand); err != nil {
+			return _, err
+		}
+		if err := p.blockMappingEntries(mcol, &m, move cand); err != nil {
+			return _, err
+		}
+		if err := p.rememberNode(&m); err != nil {
+			return _, err
+		}
+		return move m, nil
+	}
+	cand.Line, cand.Column = nLine, nCol+1
+	p.apply(&pr, &cand)
+	if err := p.rememberNode(&cand); err != nil {
+		return _, err
+	}
+	return move cand, nil
+}
+
+// inlineNode parses an alias, a quoted or plain scalar or a flow
+// collection at the current position. multiline lets a plain scalar run
+// over the following lines (not for a key).
+func (p *parser) inlineNode(indent int, multiline bool) (Node, error) {
+	c := p.at(0)
+	switch {
+	case c == '*':
+		return p.alias()
+	case c == '"' || c == '\'':
+		return p.quoted(c == '\'')
+	case c == '[':
+		return p.flowSeq()
+	case c == '{':
+		return p.flowMap()
+	}
+	if !p.plainStart() {
+		return _, p.errf("found character that cannot start any token")
+	}
+	return p.plain(indent, multiline)
+}
+
+// plainStart reports whether a plain scalar may start here.
+func (p *const parser) plainStart() bool {
+	c := p.at(0)
+	if p.eof() || c == ' ' || c == '\t' || c == '\n' {
+		return false
+	}
+	if strings.IndexByte("-?:,[]{}#&*!|>'\"%@`", c) < 0 {
+		return true
+	}
+	if c == '-' && !p.blankZ(1) {
+		return true
+	}
+	if p.flow == 0 && (c == '?' || c == ':') && !p.blankZ(1) {
+		return true
+	}
+	return false
+}
+
+// blockMappingEntries parses the entries of a block mapping whose keys are
+// at column m into n. first is the first key, already parsed (its ':' is
+// next); nil when the mapping starts with an explicit '?' key.
+func (p *parser) blockMappingEntries(m int, n *Node, move first ?Node) error {
+	key := move first
+	for {
+		if k := move key; k != nil {
+			// A simple key: its ':' is next.
+			p.skip()
+			vLine, vCol := p.line, p.col+1
+			v, err := p.blockNode(m, ctxMapValue, false, vLine, vCol, true)
+			if err != nil {
+				return err
+			}
+			n.Content = append(n.Content, move k)
+			n.Content = append(n.Content, move v)
+		} else {
+			// An explicit key: '?' is next.
+			p.skip()
+			kLine, kCol := p.line, p.col+1
+			k, err := p.blockNode(m, ctxKey, true, kLine, kCol, true)
+			if err != nil {
+				return err
+			}
+			if _, err := p.skipToContent(true); err != nil {
+				return err
+			}
+			var v Node
+			if !p.eof() && !p.docIndicator() && p.col == m && p.at(0) == ':' && p.blankZ(1) {
+				p.skip()
+				vLine, vCol := p.line, p.col+1
+				v, err = p.blockNode(m, ctxKey, true, vLine, vCol, true)
+				if err != nil {
+					return err
+				}
+			} else {
+				v = emptyScalar(p.line, p.col+1)
+			}
+			n.Content = append(n.Content, move k)
+			n.Content = append(n.Content, move v)
+		}
+		if _, err := p.skipToContent(true); err != nil {
+			return err
+		}
+		if p.eof() || p.docIndicator() {
+			break
+		}
+		if p.line == p.tokEnd {
+			return p.errf("did not find expected key")
+		}
+		if p.col < m {
+			break
+		}
+		if p.col > m {
+			return p.errf("did not find expected key")
+		}
+		if p.at(0) == '?' && p.blankZ(1) {
+			key = nil
+			continue
+		}
+		if p.at(0) == '-' && p.blankZ(1) {
+			return p.errf("did not find expected key")
+		}
+		pr, err := p.properties()
+		if err != nil {
+			return err
+		}
+		kLine, kCol := p.line, p.col
+		if pr.has {
+			kLine, kCol = pr.line, pr.col
+		}
+		if p.breakZ(0) || p.at(0) == '#' {
+			return p.errf("did not find expected key")
+		}
+		k, err := p.inlineNode(m, false)
+		if err != nil {
+			return err
+		}
+		k.Line, k.Column = kLine, kCol+1
+		p.apply(&pr, &k)
+		if err := p.rememberNode(&k); err != nil {
+			return err
+		}
+		for isBlank(p.at(0)) && p.line == p.tokEnd {
+			p.skip()
+		}
+		if !(p.at(0) == ':' && p.blankZ(1)) || p.line != p.tokEnd {
+			return p.errf("could not find expected ':'")
+		}
+		key = move k
+	}
+	return nil
+}
+
+// blockSeq parses a block sequence whose '-' indicators are at column s.
+// indentless is a sequence at its mapping key's column (key:\n- a), which
+// ends at the next key.
+func (p *parser) blockSeq(s int, indentless bool) (Node, error) {
+	n := Node{Kind: SequenceNode, Tag: SeqTag, Line: p.line, Column: p.col + 1}
+	for {
+		p.skip() // '-'
+		eLine, eCol := p.line, p.col+1
+		item, err := p.blockNode(s, ctxSeqItem, true, eLine, eCol, true)
+		if err != nil {
+			return _, err
+		}
+		n.Content = append(n.Content, move item)
+		if _, err := p.skipToContent(true); err != nil {
+			return _, err
+		}
+		if p.eof() || p.docIndicator() {
+			break
+		}
+		if p.line == p.tokEnd {
+			return _, p.errf("did not find expected '-' indicator")
+		}
+		if p.col < s {
+			break
+		}
+		if p.col > s {
+			return _, p.errf("did not find expected '-' indicator")
+		}
+		if !(p.at(0) == '-' && p.blankZ(1)) {
+			if indentless {
+				break
+			}
+			return _, p.errf("did not find expected '-' indicator")
+		}
+	}
+	return move n, nil
+}
+
+// plain scans a plain scalar. indent is the enclosing block collection's
+// column: continuation lines must be indented past it.
+func (p *parser) plain(indent0 int, multiline bool) (Node, error) {
+	line, col := p.line, p.col
+	indent := indent0 + 1
+	var s, leadingBreak, trailingBreaks, whitespaces Vec[byte]
+	leadingBlanks := false
+	endLine := p.line
+	for {
+		if p.docIndicator() {
+			break
+		}
+		if p.at(0) == '#' {
+			break
+		}
+		for !p.blankZ(0) {
+			c := p.at(0)
+			if c == ':' && p.blankZ(1) || p.flow > 0 && (c == ',' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}') {
+				break
+			}
+			if leadingBlanks || len(whitespaces) > 0 {
+				if leadingBlanks {
+					if len(leadingBreak) > 0 && leadingBreak[0] == '\n' {
+						if len(trailingBreaks) == 0 {
+							s = append(s, ' ')
+						} else {
+							s = append(s, trailingBreaks[:]...)
+						}
+					} else {
+						s = append(s, leadingBreak[:]...)
+						s = append(s, trailingBreaks[:]...)
+					}
+					trailingBreaks.Clear()
+					leadingBreak.Clear()
+					leadingBlanks = false
+				} else {
+					s = append(s, whitespaces[:]...)
+					whitespaces.Clear()
+				}
+			}
+			p.appendChar(&s)
+			endLine = p.line
+		}
+		if !(isBlank(p.at(0)) || p.at(0) == '\n') || p.eof() {
+			break
+		}
+		if !multiline {
+			// A key: blanks inside the line go on, a line break ends it.
+			j := p.i
+			for j < len(p.s) && isBlank(p.s[j]) {
+				j++
+			}
+			if j >= len(p.s) || p.s[j] == '\n' {
+				for isBlank(p.at(0)) {
+					p.skip()
+				}
+				break
+			}
+		}
+		for !p.eof() && (isBlank(p.at(0)) || p.at(0) == '\n') {
+			if isBlank(p.at(0)) {
+				if leadingBlanks && p.col < indent && p.at(0) == '\t' {
+					return _, errAt(line, col, "found a tab character that violates indentation")
+				}
+				if !leadingBlanks {
+					whitespaces = append(whitespaces, p.at(0))
+				}
+				p.skip()
+			} else {
+				p.skip()
+				if !leadingBlanks {
+					whitespaces.Clear()
+					leadingBreak = append(leadingBreak, '\n')
+					leadingBlanks = true
+				} else {
+					trailingBreaks = append(trailingBreaks, '\n')
+				}
+			}
+		}
+		if p.flow == 0 && p.col < indent {
+			break
+		}
+	}
+	p.tokEnd = endLine
+	return Node{Kind: ScalarNode, Tag: plainTag(string(s)), Value: string(s), Line: line, Column: col + 1}, nil
+}
+
+func plainTag(v string) string {
+	if v == "<<" {
+		return MergeTag
+	}
+	return Resolve(v).Tag
+}
+
+func hexVal(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return -1
+}
+
+func appendCode(s *Vec[byte], v int) {
+	switch {
+	case v <= 0x7f:
+		*s = append(*s, byte(v))
+	case v <= 0x7ff:
+		*s = append(*s, byte(0xc0+(v>>6)))
+		*s = append(*s, byte(0x80+(v&0x3f)))
+	case v <= 0xffff:
+		*s = append(*s, byte(0xe0+(v>>12)))
+		*s = append(*s, byte(0x80+((v>>6)&0x3f)))
+		*s = append(*s, byte(0x80+(v&0x3f)))
+	default:
+		*s = append(*s, byte(0xf0+(v>>18)))
+		*s = append(*s, byte(0x80+((v>>12)&0x3f)))
+		*s = append(*s, byte(0x80+((v>>6)&0x3f)))
+		*s = append(*s, byte(0x80+(v&0x3f)))
+	}
+}
+
+// quoted scans a single- or double-quoted scalar.
+func (p *parser) quoted(single bool) (Node, error) {
+	line, col := p.line, p.col
+	p.skip()
+	var s, leadingBreak, trailingBreaks, whitespaces Vec[byte]
+	for {
+		if p.docIndicator() {
+			return _, p.errf("found unexpected document indicator")
+		}
+		if p.eof() {
+			return _, p.errf("found unexpected end of stream")
+		}
+		leadingBlanks := false
+		for !p.blankZ(0) {
+			c := p.at(0)
+			if single && c == '\'' && p.at(1) == '\'' {
+				s = append(s, '\'')
+				p.skip()
+				p.skip()
+				continue
+			}
+			if single && c == '\'' || !single && c == '"' {
+				break
+			}
+			if !single && c == '\\' && p.i+1 < len(p.s) && p.at(1) == '\n' {
+				p.skip()
+				p.skip()
+				leadingBlanks = true
+				break
+			}
+			if !single && c == '\\' {
+				p.skip()
+				e := p.at(0)
+				codeLen := 0
+				switch e {
+				case '0':
+					s = append(s, 0)
+				case 'a':
+					s = append(s, 7)
+				case 'b':
+					s = append(s, 8)
+				case 't', '\t':
+					s = append(s, 9)
+				case 'n':
+					s = append(s, 10)
+				case 'v':
+					s = append(s, 11)
+				case 'f':
+					s = append(s, 12)
+				case 'r':
+					s = append(s, 13)
+				case 'e':
+					s = append(s, 0x1b)
+				case ' ':
+					s = append(s, ' ')
+				case '"':
+					s = append(s, '"')
+				case '\'':
+					s = append(s, '\'')
+				case '\\':
+					s = append(s, '\\')
+				case 'N':
+					appendCode(&s, 0x85)
+				case '_':
+					appendCode(&s, 0xa0)
+				case 'L':
+					appendCode(&s, 0x2028)
+				case 'P':
+					appendCode(&s, 0x2029)
+				case 'x':
+					codeLen = 2
+				case 'u':
+					codeLen = 4
+				case 'U':
+					codeLen = 8
+				default:
+					return _, errAt(line, col, "found unknown escape character")
+				}
+				p.skip()
+				if codeLen > 0 {
+					v := 0
+					for k := 0; k < codeLen; k++ {
+						h := hexVal(p.at(k))
+						if h < 0 {
+							return _, errAt(line, col, "did not find expected hexdecimal number")
+						}
+						v = v<<4 | h
+					}
+					if v >= 0xd800 && v <= 0xdfff || v > 0x10ffff {
+						return _, errAt(line, col, "found invalid Unicode character escape code")
+					}
+					appendCode(&s, v)
+					for k := 0; k < codeLen; k++ {
+						p.skip()
+					}
+				}
+				continue
+			}
+			p.appendChar(&s)
+		}
+		if p.eof() {
+			return _, p.errf("found unexpected end of stream")
+		}
+		if single && p.at(0) == '\'' || !single && p.at(0) == '"' {
+			break
+		}
+		for isBlank(p.at(0)) || p.at(0) == '\n' {
+			if p.eof() {
+				break
+			}
+			if isBlank(p.at(0)) {
+				if !leadingBlanks {
+					whitespaces = append(whitespaces, p.at(0))
+				}
+				p.skip()
+			} else {
+				p.skip()
+				if !leadingBlanks {
+					whitespaces.Clear()
+					leadingBreak = append(leadingBreak, '\n')
+					leadingBlanks = true
+				} else {
+					trailingBreaks = append(trailingBreaks, '\n')
+				}
+			}
+		}
+		if leadingBlanks {
+			if len(leadingBreak) > 0 && leadingBreak[0] == '\n' {
+				if len(trailingBreaks) == 0 {
+					s = append(s, ' ')
+				} else {
+					s = append(s, trailingBreaks[:]...)
+				}
+			} else {
+				s = append(s, leadingBreak[:]...)
+				s = append(s, trailingBreaks[:]...)
+			}
+			trailingBreaks.Clear()
+			leadingBreak.Clear()
+		} else {
+			s = append(s, whitespaces[:]...)
+			whitespaces.Clear()
+		}
+	}
+	p.skip() // the closing quote
+	p.tokEnd = p.line
+	st := DoubleQuotedStyle
+	if single {
+		st = SingleQuotedStyle
+	}
+	return Node{Kind: ScalarNode, Tag: StrTag, Style: st, Value: string(s), Line: line, Column: col + 1}, nil
+}
+
+// blockScalar scans a literal (|) or folded (>) scalar. indent is the
+// enclosing block collection's column.
+func (p *parser) blockScalar(parentIndent int) (Node, error) {
+	line, col := p.line, p.col
+	literal := p.at(0) == '|'
+	p.skip()
+	chomping := 0
+	increment := 0
+	if p.at(0) == '+' || p.at(0) == '-' {
+		chomping = 1
+		if p.at(0) == '-' {
+			chomping = -1
+		}
+		p.skip()
+		if p.at(0) >= '0' && p.at(0) <= '9' {
+			if p.at(0) == '0' {
+				return _, errAt(line, col, "found an indentation indicator equal to 0")
+			}
+			increment = int(p.at(0) - '0')
+			p.skip()
+		}
+	} else if p.at(0) >= '0' && p.at(0) <= '9' {
+		if p.at(0) == '0' {
+			return _, errAt(line, col, "found an indentation indicator equal to 0")
+		}
+		increment = int(p.at(0) - '0')
+		p.skip()
+		if p.at(0) == '+' || p.at(0) == '-' {
+			chomping = 1
+			if p.at(0) == '-' {
+				chomping = -1
+			}
+			p.skip()
+		}
+	}
+	for isBlank(p.at(0)) {
+		p.skip()
+	}
+	if p.at(0) == '#' {
+		for !p.breakZ(0) {
+			p.skip()
+		}
+	}
+	if !p.breakZ(0) {
+		return _, errAt(line, col, "did not find expected comment or line break")
+	}
+	if !p.eof() {
+		p.skip()
+	}
+	indent := 0
+	if increment > 0 {
+		if parentIndent >= 0 {
+			indent = parentIndent + increment
+		} else {
+			indent = increment
+		}
+	}
+	var s, leadingBreak, trailingBreaks Vec[byte]
+	if err := p.blockBreaks(&indent, parentIndent, &trailingBreaks, line, col); err != nil {
+		return _, err
+	}
+	leadingBlank := false
+	for p.col == indent && !p.eof() {
+		trailingBlank := isBlank(p.at(0))
+		if !literal && !leadingBlank && !trailingBlank && len(leadingBreak) > 0 && leadingBreak[0] == '\n' {
+			if len(trailingBreaks) == 0 {
+				s = append(s, ' ')
+			}
+		} else {
+			s = append(s, leadingBreak[:]...)
+		}
+		leadingBreak.Clear()
+		s = append(s, trailingBreaks[:]...)
+		trailingBreaks.Clear()
+		leadingBlank = isBlank(p.at(0))
+		for !p.breakZ(0) {
+			p.appendChar(&s)
+		}
+		if p.eof() {
+			break
+		}
+		p.skip()
+		leadingBreak = append(leadingBreak, '\n')
+		if err := p.blockBreaks(&indent, parentIndent, &trailingBreaks, line, col); err != nil {
+			return _, err
+		}
+	}
+	if chomping != -1 {
+		s = append(s, leadingBreak[:]...)
+	}
+	if chomping == 1 {
+		s = append(s, trailingBreaks[:]...)
+	}
+	p.tokEnd = 0
+	st := FoldedStyle
+	if literal {
+		st = LiteralStyle
+	}
+	return Node{Kind: ScalarNode, Tag: StrTag, Style: st, Value: string(s), Line: line, Column: col + 1}, nil
+}
+
+// blockBreaks skips the indentation and empty lines before a block
+// scalar's next line, and works out the indentation when it is not known.
+func (p *parser) blockBreaks(indent *int, parentIndent int, breaks *Vec[byte], line, col int) error {
+	maxIndent := 0
+	for {
+		for (*indent == 0 || p.col < *indent) && p.at(0) == ' ' {
+			p.skip()
+		}
+		if p.col > maxIndent {
+			maxIndent = p.col
+		}
+		if (*indent == 0 || p.col < *indent) && p.at(0) == '\t' {
+			return errAt(line, col, "found a tab character where an indentation space is expected")
+		}
+		if p.eof() || p.at(0) != '\n' {
+			break
+		}
+		p.skip()
+		*breaks = append(*breaks, '\n')
+	}
+	if *indent == 0 {
+		*indent = maxIndent
+		if *indent < parentIndent+1 {
+			*indent = parentIndent + 1
+		}
+		if *indent < 1 {
+			*indent = 1
+		}
+	}
+	return nil
+}
+
+// skipFlow moves to the next token inside a flow collection.
+func (p *parser) skipFlow() error {
+	_, err := p.skipToContent(false)
+	return err
+}
+
+// flowNode parses a node inside a flow collection.
+func (p *parser) flowNode() (Node, error) {
+	if err := p.enter(); err != nil {
+		return _, err
+	}
+	defer p.leave()
+	var pr props
+	if p.at(0) == '&' || p.at(0) == '!' {
+		var err error
+		pr, err = p.properties()
+		if err != nil {
+			return _, err
+		}
+		if err := p.skipFlow(); err != nil {
+			return _, err
+		}
+	}
+	line, col := p.line, p.col
+	if pr.has {
+		line, col = pr.line, pr.col
+	}
+	c := p.at(0)
+	if p.eof() || c == ',' || c == ']' || c == '}' || c == ':' && (p.blankZ(1) || isFlowIndicator(p.at(1))) {
+		if !pr.has {
+			return _, p.errf("did not find expected node content")
+		}
+		n := emptyScalar(line, col+1)
+		p.apply(&pr, &n)
+		if err := p.rememberNode(&n); err != nil {
+			return _, err
+		}
+		return move n, nil
+	}
+	n, err := p.inlineNode(-1, true)
+	if err != nil {
+		return _, err
+	}
+	n.Line, n.Column = line, col+1
+	p.apply(&pr, &n)
+	if err := p.rememberNode(&n); err != nil {
+		return _, err
+	}
+	return move n, nil
+}
+
+// flowValue reads the ':' and value of a flow mapping entry whose key has
+// been read, or gives the empty value. adjacent allows a ':' with no
+// blank after it, which JSON-like keys (quoted, or a flow collection) may
+// have.
+func (p *parser) flowValue(adjacent bool) (?Node, error) {
+	if p.at(0) == ':' && (adjacent || p.blankZ(1) || isFlowIndicator(p.at(1))) {
+		p.skip()
+		if err := p.skipFlow(); err != nil {
+			return _, err
+		}
+		if p.at(0) == ',' || p.at(0) == ']' || p.at(0) == '}' {
+			// yaml.v3 places an empty flow value at the next token.
+			return emptyScalar(p.line, p.col+1), nil
+		}
+		v, err := p.flowNode()
+		if err != nil {
+			return _, err
+		}
+		return move v, nil
+	}
+	return nil, nil
+}
+
+func jsonLike(n *const Node) bool {
+	return n.Style&(DoubleQuotedStyle|SingleQuotedStyle|FlowStyle) != 0
+}
+
+func (p *parser) flowSeq() (Node, error) {
+	n := Node{Kind: SequenceNode, Tag: SeqTag, Style: FlowStyle, Line: p.line, Column: p.col + 1}
+	p.skip()
+	p.flow++
+	for {
+		if err := p.skipFlow(); err != nil {
+			return _, err
+		}
+		if p.eof() {
+			return _, p.errf("did not find expected ',' or ']'")
+		}
+		if p.at(0) == ']' {
+			break
+		}
+		if p.at(0) == '?' && p.blankZ(1) {
+			// An explicit single-pair mapping.
+			m := Node{Kind: MappingNode, Tag: MapTag, Style: FlowStyle, Line: p.line, Column: p.col + 1}
+			p.skip()
+			if err := p.skipFlow(); err != nil {
+				return _, err
+			}
+			var k Node
+			if p.at(0) == ':' || p.at(0) == ',' || p.at(0) == ']' {
+				k = emptyScalar(p.line, p.col+1)
+			} else {
+				var err error
+				k, err = p.flowNode()
+				if err != nil {
+					return _, err
+				}
+			}
+			if err := p.skipFlow(); err != nil {
+				return _, err
+			}
+			v, err := p.flowValue(true)
+			if err != nil {
+				return _, err
+			}
+			m.Content = append(m.Content, move k)
+			m.Content = append(m.Content, (move v) ?? emptyScalar(p.line, p.col+1))
+			n.Content = append(n.Content, move m)
+		} else {
+			k, err := p.flowNode()
+			if err != nil {
+				return _, err
+			}
+			adjacent := jsonLike(&k)
+			for isBlank(p.at(0)) {
+				p.skip()
+			}
+			kLine, kCol := k.Line, k.Column
+			v, err := p.flowValue(adjacent)
+			if err != nil {
+				return _, err
+			}
+			if x := move v; x != nil {
+				m := Node{Kind: MappingNode, Tag: MapTag, Style: FlowStyle, Line: kLine, Column: kCol}
+				m.Content = append(m.Content, move k)
+				m.Content = append(m.Content, move x)
+				n.Content = append(n.Content, move m)
+			} else {
+				n.Content = append(n.Content, move k)
+			}
+		}
+		if err := p.skipFlow(); err != nil {
+			return _, err
+		}
+		if p.at(0) == ',' {
+			p.skip()
+			continue
+		}
+		if p.at(0) == ']' {
+			break
+		}
+		return _, p.errf("did not find expected ',' or ']'")
+	}
+	p.skip() // ']'
+	p.flow--
+	p.tokEnd = p.line
+	return move n, nil
+}
+
+func (p *parser) flowMap() (Node, error) {
+	n := Node{Kind: MappingNode, Tag: MapTag, Style: FlowStyle, Line: p.line, Column: p.col + 1}
+	p.skip()
+	p.flow++
+	for {
+		if err := p.skipFlow(); err != nil {
+			return _, err
+		}
+		if p.eof() {
+			return _, p.errf("did not find expected ',' or '}'")
+		}
+		if p.at(0) == '}' {
+			break
+		}
+		explicit := false
+		if p.at(0) == '?' && p.blankZ(1) {
+			explicit = true
+			p.skip()
+			if err := p.skipFlow(); err != nil {
+				return _, err
+			}
+		}
+		var k Node
+		if p.at(0) == ':' || explicit && (p.at(0) == ',' || p.at(0) == '}') {
+			k = emptyScalar(p.line, p.col+1)
+		} else {
+			var err error
+			k, err = p.flowNode()
+			if err != nil {
+				return _, err
+			}
+		}
+		adjacent := jsonLike(&k)
+		if err := p.skipFlow(); err != nil {
+			return _, err
+		}
+		v, err := p.flowValue(adjacent || explicit)
+		if err != nil {
+			return _, err
+		}
+		n.Content = append(n.Content, move k)
+		n.Content = append(n.Content, (move v) ?? emptyScalar(p.line, p.col+1))
+		if err := p.skipFlow(); err != nil {
+			return _, err
+		}
+		if p.at(0) == ',' {
+			p.skip()
+			continue
+		}
+		if p.at(0) == '}' {
+			break
+		}
+		return _, p.errf("did not find expected ',' or '}'")
+	}
+	p.skip() // '}'
+	p.flow--
+	p.tokEnd = p.line
+	return move n, nil
+}

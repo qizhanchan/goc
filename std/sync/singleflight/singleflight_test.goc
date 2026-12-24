@@ -1,0 +1,423 @@
+//goc:build !wasm
+
+package singleflight_test
+
+import (
+	"errors"
+	"queue"
+	"runtime"
+	"sync"
+	"sync/singleflight"
+	"testing"
+	"thread"
+	"time"
+)
+
+type sfResult struct {
+	v      int
+	err    error
+	shared bool
+}
+
+type sfKey struct {
+	id   int
+	name string
+}
+
+func TestBasic(t *testing.T) {
+	g := singleflight.New[string, int]()
+	calls := sync.NewMutex[int](0)
+	v, err, shared := g.Do("k", move func() (int, error) {
+		calls.With(func(n *int) { *n++ })
+		return 42, nil
+	})
+	if err != nil || v != 42 || shared {
+		t.Fatalf("first Do = (%d, %v, %v), want (42, nil, false)", v, err, shared)
+	}
+	v, err, shared = g.Do("k", move func() (int, error) {
+		calls.With(func(n *int) { *n++ })
+		return 43, nil
+	})
+	if err != nil || v != 43 || shared {
+		t.Fatalf("second Do = (%d, %v, %v), want (43, nil, false)", v, err, shared)
+	}
+	if got := calls.Get(); got != 2 {
+		t.Fatalf("calls = %d, want 2", got)
+	}
+}
+
+func TestGenericStructKey(t *testing.T) {
+	g := singleflight.New[sfKey, string]()
+	k1 := sfKey{id: 1, name: "a"}
+	k2 := sfKey{id: 2, name: "b"}
+	v1, err1, shared1 := g.Do(k1, move func() (string, error) { return "one", nil })
+	v2, err2, shared2 := g.Do(k2, move func() (string, error) { return "two", nil })
+	if err1 != nil || shared1 || v1 != "one" {
+		t.Fatalf("k1 = (%q, %v, %v)", v1, err1, shared1)
+	}
+	if err2 != nil || shared2 || v2 != "two" {
+		t.Fatalf("k2 = (%q, %v, %v)", v2, err2, shared2)
+	}
+}
+
+func TestDuplicateSuppression(t *testing.T) {
+	g := singleflight.New[string, int]()
+	calls := sync.NewMutex[int](0)
+	started := queue.New[int](1)
+	release := queue.New[int](1)
+	before := queue.New[int](4)
+	results := queue.New[sfResult](16)
+
+	leader := thread.Spawn(Box(move func() {
+		v, err, shared := g.Do("key", move func() (int, error) {
+			calls.With(func(n *int) { *n++ })
+			started.Send(1)
+			release.Recv()
+			return 7, nil
+		})
+		results.Send(sfResult{v: v, err: err, shared: shared})
+	}))
+	if _, ok := started.RecvTimeout(time.Second); !ok {
+		t.Fatalf("leader did not start")
+	}
+
+	hs := Vec[thread.Handle]{}
+	for i := 0; i < 3; i++ {
+		hs = append(hs, thread.Spawn(Box(move func() {
+			before.Send(1)
+			v, err, shared := g.Do("key", move func() (int, error) {
+				calls.With(func(n *int) { *n++ })
+				return 99, nil
+			})
+			results.Send(sfResult{v: v, err: err, shared: shared})
+		})))
+	}
+	allBefore := true
+	for i := 0; i < 3; i++ {
+		if _, ok := before.RecvTimeout(time.Second); !ok {
+			allBefore = false
+		}
+	}
+	time.Sleep(60 * time.Millisecond)
+	release.Send(1)
+
+	good := 0
+	badShared := 0
+	badValue := 0
+	for i := 0; i < 4; i++ {
+		r, ok := results.RecvTimeout(time.Second)
+		if !ok {
+			t.Fatalf("missing result %d", i)
+		}
+		rr := r ?? sfResult{}
+		if rr.err == nil && rr.v == 7 {
+			good++
+		} else {
+			badValue++
+		}
+		if !rr.shared {
+			badShared++
+		}
+	}
+	leader.Join()
+	for i := 0; i < len(hs); i++ {
+		hs[i].Join()
+	}
+	if !allBefore {
+		t.Fatalf("duplicate threads did not start")
+	}
+	if got := calls.Get(); got != 1 {
+		t.Fatalf("function called %d times, want 1", got)
+	}
+	if good != 4 || badValue != 0 {
+		t.Fatalf("good = %d, badValue = %d", good, badValue)
+	}
+	if badShared != 0 {
+		t.Fatalf("%d results reported shared=false", badShared)
+	}
+}
+
+func TestDuplicateErrorPropagation(t *testing.T) {
+	g := singleflight.New[string, int]()
+	boom := errors.New("boom")
+	calls := sync.NewMutex[int](0)
+	started := queue.New[int](1)
+	release := queue.New[int](1)
+	before := queue.New[int](1)
+	results := queue.New[sfResult](4)
+
+	leader := thread.Spawn(Box(move func() {
+		v, err, shared := g.Do("errkey", move func() (int, error) {
+			calls.With(func(n *int) { *n++ })
+			started.Send(1)
+			release.Recv()
+			return 0, boom
+		})
+		results.Send(sfResult{v: v, err: err, shared: shared})
+	}))
+	if _, ok := started.RecvTimeout(time.Second); !ok {
+		t.Fatalf("leader did not start")
+	}
+	dup := thread.Spawn(Box(move func() {
+		before.Send(1)
+		v, err, shared := g.Do("errkey", move func() (int, error) {
+			calls.With(func(n *int) { *n++ })
+			return 5, nil
+		})
+		results.Send(sfResult{v: v, err: err, shared: shared})
+	}))
+	if _, ok := before.RecvTimeout(time.Second); !ok {
+		t.Fatalf("duplicate did not start")
+	}
+	time.Sleep(60 * time.Millisecond)
+	release.Send(1)
+
+	errCount := 0
+	sharedCount := 0
+	for i := 0; i < 2; i++ {
+		r, ok := results.RecvTimeout(time.Second)
+		if !ok {
+			t.Fatalf("missing result %d", i)
+		}
+		rr := r ?? sfResult{}
+		if errors.Is(rr.err, boom) {
+			errCount++
+		}
+		if rr.shared {
+			sharedCount++
+		}
+	}
+	leader.Join()
+	dup.Join()
+	if got := calls.Get(); got != 1 {
+		t.Fatalf("function called %d times, want 1", got)
+	}
+	if errCount != 2 {
+		t.Fatalf("errCount = %d, want 2", errCount)
+	}
+	if sharedCount != 2 {
+		t.Fatalf("sharedCount = %d, want 2", sharedCount)
+	}
+}
+
+func TestForget(t *testing.T) {
+	g := singleflight.New[string, int]()
+	started := queue.New[int](1)
+	release := queue.New[int](1)
+	first := queue.New[sfResult](1)
+	second := queue.New[sfResult](1)
+
+	h1 := thread.Spawn(Box(move func() {
+		v, err, shared := g.Do("k", move func() (int, error) {
+			started.Send(1)
+			release.Recv()
+			return 1, nil
+		})
+		first.Send(sfResult{v: v, err: err, shared: shared})
+	}))
+	if _, ok := started.RecvTimeout(time.Second); !ok {
+		t.Fatalf("first call did not start")
+	}
+	g.Forget("k")
+	h2 := thread.Spawn(Box(move func() {
+		v, err, shared := g.Do("k", move func() (int, error) { return 2, nil })
+		second.Send(sfResult{v: v, err: err, shared: shared})
+	}))
+	r2, ok2 := second.RecvTimeout(time.Second)
+	if !ok2 {
+		release.Send(1)
+		h1.Join()
+		h2.Join()
+		t.Fatalf("Do after Forget blocked on the old call")
+	}
+	release.Send(1)
+	r1, ok1 := first.RecvTimeout(time.Second)
+	h1.Join()
+	h2.Join()
+	if !ok1 {
+		t.Fatalf("first call did not finish")
+	}
+	x1 := r1 ?? sfResult{}
+	x2 := r2 ?? sfResult{}
+	if x1.v != 1 || x1.err != nil || x1.shared {
+		t.Fatalf("first = %+v", x1)
+	}
+	if x2.v != 2 || x2.err != nil || x2.shared {
+		t.Fatalf("second = %+v", x2)
+	}
+}
+
+func TestForgetDoesNotDeleteReplacement(t *testing.T) {
+	g := singleflight.New[string, int]()
+	started1 := queue.New[int](1)
+	release1 := queue.New[int](1)
+	done1 := queue.New[sfResult](1)
+	started2 := queue.New[int](1)
+	release2 := queue.New[int](1)
+	beforeDup := queue.New[int](1)
+	done2 := queue.New[sfResult](1)
+	dup := queue.New[sfResult](1)
+	calls := sync.NewMutex[int](0)
+
+	h1 := thread.Spawn(Box(move func() {
+		v, err, shared := g.Do("k", move func() (int, error) {
+			calls.With(func(n *int) { *n++ })
+			started1.Send(1)
+			release1.Recv()
+			return 1, nil
+		})
+		done1.Send(sfResult{v: v, err: err, shared: shared})
+	}))
+	if _, ok := started1.RecvTimeout(time.Second); !ok {
+		t.Fatalf("first call did not start")
+	}
+	g.Forget("k")
+	h2 := thread.Spawn(Box(move func() {
+		v, err, shared := g.Do("k", move func() (int, error) {
+			calls.With(func(n *int) { *n++ })
+			started2.Send(1)
+			release2.Recv()
+			return 2, nil
+		})
+		done2.Send(sfResult{v: v, err: err, shared: shared})
+	}))
+	if _, ok := started2.RecvTimeout(time.Second); !ok {
+		release1.Send(1)
+		h1.Join()
+		release2.Send(1)
+		h2.Join()
+		t.Fatalf("replacement call did not start")
+	}
+	// Finish the forgotten call first; its cleanup must not remove the
+	// replacement's map entry.
+	release1.Send(1)
+	r1, ok1 := done1.RecvTimeout(time.Second)
+	if !ok1 {
+		release2.Send(1)
+		h1.Join()
+		h2.Join()
+		t.Fatalf("first call did not finish")
+	}
+	hd := thread.Spawn(Box(move func() {
+		beforeDup.Send(1)
+		v, err, shared := g.Do("k", move func() (int, error) {
+			calls.With(func(n *int) { *n++ })
+			return 99, nil
+		})
+		dup.Send(sfResult{v: v, err: err, shared: shared})
+	}))
+	if _, ok := beforeDup.RecvTimeout(time.Second); !ok {
+		release2.Send(1)
+		hd.Join()
+		h1.Join()
+		h2.Join()
+		t.Fatalf("duplicate did not start")
+	}
+	time.Sleep(60 * time.Millisecond)
+	release2.Send(1)
+	rDup, okDup := dup.RecvTimeout(time.Second)
+	r2, ok2 := done2.RecvTimeout(time.Second)
+	hd.Join()
+	h1.Join()
+	h2.Join()
+	if !ok1 || !ok2 || !okDup {
+		t.Fatalf("missing results: %v %v %v", ok1, ok2, okDup)
+	}
+	x1 := r1 ?? sfResult{}
+	x2 := r2 ?? sfResult{}
+	xd := rDup ?? sfResult{}
+	if x1.v != 1 || x1.shared {
+		t.Fatalf("first = %+v", x1)
+	}
+	if x2.v != 2 || !x2.shared {
+		t.Fatalf("second = %+v, want v=2 shared=true", x2)
+	}
+	if xd.v != 2 || !xd.shared {
+		t.Fatalf("duplicate = %+v, want joined replacement (2, shared=true)", xd)
+	}
+	if got := calls.Get(); got != 2 {
+		t.Fatalf("calls = %d, want 2", got)
+	}
+}
+
+func TestDifferentKeysConcurrent(t *testing.T) {
+	g := singleflight.New[string, int]()
+	startedA := queue.New[int](1)
+	startedB := queue.New[int](1)
+	release := queue.New[int](2)
+	resA := queue.New[int](1)
+	resB := queue.New[int](1)
+	hA := thread.Spawn(Box(move func() {
+		v, _, _ := g.Do("a", move func() (int, error) {
+			startedA.Send(1)
+			release.Recv()
+			return 10, nil
+		})
+		resA.Send(v)
+	}))
+	hB := thread.Spawn(Box(move func() {
+		v, _, _ := g.Do("b", move func() (int, error) {
+			startedB.Send(1)
+			release.Recv()
+			return 20, nil
+		})
+		resB.Send(v)
+	}))
+	okA := false
+	okB := false
+	if _, ok := startedA.RecvTimeout(time.Second); ok {
+		okA = true
+	}
+	if _, ok := startedB.RecvTimeout(time.Second); ok {
+		okB = true
+	}
+	release.Send(1)
+	release.Send(1)
+	if !okA || !okB {
+		hA.Join()
+		hB.Join()
+		t.Fatalf("different keys suppressed each other: A=%v B=%v", okA, okB)
+	}
+	va, okva := resA.RecvTimeout(time.Second)
+	vb, okvb := resB.RecvTimeout(time.Second)
+	hA.Join()
+	hB.Join()
+	if !okva || !okvb || (va ?? 0) != 10 || (vb ?? 0) != 20 {
+		t.Fatalf("results A=%v(%v) B=%v(%v)", va, okva, vb, okvb)
+	}
+}
+
+// A panic of the function that runtime.Catch takes ends the call: waiters
+// return and the key can be used again.
+func TestPanicReleasesWaiters(t *testing.T) {
+	g := singleflight.New[string, int]()
+	started := queue.New[bool](1)
+	results := queue.New[sfResult](1)
+	h := thread.Spawn(Box(move func() {
+		started.Recv()
+		v, err, shared := g.Do("k", move func() (int, error) { return 7, nil })
+		results.Send(sfResult{v: v, err: err, shared: shared})
+	}))
+	perr := runtime.Catch(func() {
+		g.Do("k", move func() (int, error) {
+			started.Send(true)
+			time.Sleep(50 * time.Millisecond)
+			panic("boom")
+		})
+	})
+	if perr == nil {
+		t.Fatalf("the panic was lost")
+	}
+	got, _ := results.RecvTimeout(5 * time.Second)
+	if got == nil {
+		t.Fatalf("a waiter is stuck after the panic")
+	}
+	r := got
+	if !errors.Is(r.err, singleflight.ErrPanicked) || !r.shared {
+		t.Errorf("waiter got (%d, %v, %v)", r.v, r.err, r.shared)
+	}
+	h.Join()
+	if v, err, _ := g.Do("k", move func() (int, error) { return 8, nil }); v != 8 || err != nil {
+		t.Errorf("Do after the panic = (%d, %v)", v, err)
+	}
+}

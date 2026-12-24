@@ -84,6 +84,13 @@ type advancedState struct {
 
 	literalCounter uint16 // consecutive literal count; overflows to reset after 64KB.
 
+	// litBits[f] is the literal bit cost used by the level 7-9 match gain
+	// estimate (max(1, code length of byte f)).
+	litBits [256]uint8
+
+	// litPrefix is scratch for findMatch's cumulative literal bit cost.
+	litPrefix [maxMatchLength + 1]uint16
+
 	// input window: unprocessed data is window[index:windowEnd]
 	index     int32
 	hashMatch Vec[uint32] // [maxMatchLength + minMatchLength]
@@ -223,16 +230,20 @@ func (d *compressor) fillWindow(b []const byte) {
 		}
 
 		bulkHash4(tocheck, d.state.hashMatch[:dstSize])
-		var newH uint32
+		hp := unsafe.SliceData(d.state.hashPrev[:])
+		hdp := unsafe.SliceData(d.state.hashHead[:])
+		hmp := unsafe.SliceData(d.state.hashMatch[:])
+		off := d.state.hashOffset
 		for i := 0; i < dstSize; i++ {
-			val := d.state.hashMatch[i]
+			val := unsafe(hmp.Add(i).Load())
 			di := int32(i) + startindex
-			newH = val & hashMask
+			newH := val & hashMask
 			// Get previous value with the same hash.
 			// Our chain should point to the previous value.
-			d.state.hashPrev[di&windowMask] = d.state.hashHead[newH]
+			prev := unsafe(hdp.Add(int(newH)).Load())
+			unsafe(hp.Add(int(di&windowMask)).Store(prev))
 			// Set the head of the hash chain to us.
-			d.state.hashHead[newH] = di + d.state.hashOffset
+			unsafe(hdp.Add(int(newH)).Store(di + off))
 		}
 	}
 	// Update window information.
@@ -246,17 +257,16 @@ func (d *compressor) fillWindow(b []const byte) {
 func (d *compressor) findMatch(pos int32, prevHead int32, lookahead int32) (length int32, offset int32, ok bool) {
 	minMatchLook := min(lookahead, maxMatchLength)
 
-	var win []const byte = d.window[0 : pos+minMatchLook]
+	winp := unsafe.SliceData(d.window)
 
 	// We quit when we get a match that's at least nice long
-	nice := min(d.nice, int32(len(win))-pos)
+	nice := min(d.nice, minMatchLook)
 
 	// If we've got a match that's good enough, only look in 1/4 the chain.
 	tries := d.chain
 	length = minMatchLength - 1
 
-	wEnd := win[pos+length]
-	wPos := win[pos:]
+	wEnd := unsafe(winp.Add(int(pos + length)).Load())
 	minIndex := max(pos-windowSize, 0)
 	offset = 0
 
@@ -268,13 +278,38 @@ func (d *compressor) findMatch(pos int32, prevHead int32, lookahead int32) (leng
 	// Base is 4 bytes at with an additional cost.
 	// Matches must be better than this.
 
+	hp := unsafe.SliceData(d.state.hashPrev[:])
+	hashOff := d.state.hashOffset
+	lp := unsafe.Of(&d.state.litPrefix[0])
+	unsafe(lp.Store(0))
+	litBuilt := 0
+	litTable := &d.state.litBits
+	lenCodesP := unsafe.SliceData(lengthCodes[:])
+	lenExtraP := unsafe.SliceData(lengthExtraBits[:])
+	offExtraP := unsafe.SliceData(offsetExtraBits[:])
+	offCodesP := unsafe.SliceData(offsetCodes[:])
+	offCodes14P := unsafe.SliceData(offsetCodes14[:])
 	for i := prevHead; tries > 0; tries-- {
-		if wEnd == win[i+length] {
-			n := int32(matchLen(win[i:i+minMatchLook], wPos))
+		if wEnd == unsafe(winp.Add(int(i+length)).Load()) {
+			n := int32(matchLenPtr(winp.Add(int(i)), winp.Add(int(pos)), int(minMatchLook)))
 			if n > length {
 				if d.chain >= 100 {
 					// Calculate gain. Estimates the gains of the new match compared to emitting as literals.
-					newGain := d.h.bitLengthRaw(wPos[:n]) - int(offsetExtraBits[offsetCode(uint32(pos-i))]) - baseCost - int(lengthExtraBits[lengthCodes[(n-3)&255]])
+					for litBuilt < int(n) {
+						f := unsafe(winp.Add(int(pos) + litBuilt).Load())
+						prevBits := unsafe(lp.Add(litBuilt).Load())
+						unsafe(lp.Add(litBuilt + 1).Store(prevBits + uint16(litTable[f])))
+						litBuilt++
+					}
+					off := uint32(pos - i)
+					var oc uint32
+					if off < 256 {
+						oc = uint32(unsafe(offCodesP.At(int(uint8(off)))))
+					} else {
+						oc = uint32(unsafe(offCodes14P.At(int(uint8(off >> 7)))))
+					}
+					lc := unsafe(lenCodesP.At(int(uint8(n - 3))))
+					newGain := int(unsafe(lp.Add(int(n)).Load())) - int(unsafe(offExtraP.At(int(oc)))) - baseCost - int(unsafe(lenExtraP.At(int(lc))))
 					if newGain <= cGain {
 						goto next
 					}
@@ -287,7 +322,7 @@ func (d *compressor) findMatch(pos int32, prevHead int32, lookahead int32) (leng
 					// The match is good enough that we don't try to find a better one.
 					break
 				}
-				wEnd = win[pos+n]
+				wEnd = unsafe(winp.Add(int(pos + n)).Load())
 			}
 		}
 	next:
@@ -295,7 +330,7 @@ func (d *compressor) findMatch(pos int32, prevHead int32, lookahead int32) (leng
 			// hashPrev[i & windowMask] has already been overwritten, so stop now.
 			break
 		}
-		i = d.state.hashPrev[i&windowMask] - d.state.hashOffset
+		i = unsafe(hp.At(int(i&windowMask))) - hashOff
 		if i < minIndex {
 			break
 		}
@@ -426,6 +461,13 @@ func (d *compressor) deflateLazy() {
 			tmp[v]++
 		}
 		d.h.generate(tmp[:], 15)
+		for i := 0; i < 256; i++ {
+			l := d.h.codes[i].len()
+			if l == 0 {
+				l = 1
+			}
+			d.state.litBits[i] = l
+		}
 	}
 
 	d.state.maxInsertIndex = d.windowEnd - (minMatchLength - 1)
@@ -494,13 +536,17 @@ func (d *compressor) deflateLazy() {
 			dstSize := len(tocheck) - minMatchLength + 1
 			if dstSize > 0 {
 				bulkHash4(tocheck, d.state.hashMatch[:dstSize])
-				var newH uint32
+				hp := unsafe.SliceData(d.state.hashPrev[:])
+				hdp := unsafe.SliceData(d.state.hashHead[:])
+				hmp := unsafe.SliceData(d.state.hashMatch[:])
+				off := d.state.hashOffset
 				for i := 0; i < dstSize; i++ {
-					val := d.state.hashMatch[i]
+					val := unsafe(hmp.Add(i).Load())
 					di := int32(i) + startindex
-					newH = val & hashMask
-					d.state.hashPrev[di&windowMask] = d.state.hashHead[newH]
-					d.state.hashHead[newH] = di + d.state.hashOffset
+					newH := val & hashMask
+					prev := unsafe(hdp.Add(int(newH)).Load())
+					unsafe(hp.Add(int(di&windowMask)).Store(prev))
+					unsafe(hdp.Add(int(newH)).Store(di + off))
 				}
 			}
 
@@ -567,13 +613,15 @@ func bulkHash4(b []const byte, dst []uint32) {
 	if len(b) < 4 {
 		return
 	}
-	hb := loadLE32(b, 0)
+	bp := unsafe.SliceData(b)
+	dp := unsafe.SliceData(dst)
+	hb := loadLE32Ptr(bp, 0)
 
-	dst[0] = hash4u(hb, hashBits)
+	unsafe(dp.Store(hash4u(hb, hashBits)))
 	end := len(b) - 4 + 1
 	for i := 1; i < end; i++ {
-		hb = (hb >> 8) | uint32(b[i+3])<<24
-		dst[i] = hash4u(hb, hashBits)
+		hb = (hb >> 8) | uint32(unsafe(bp.Add(i+3).Load()))<<24
+		unsafe(dp.Add(i).Store(hash4u(hb, hashBits)))
 	}
 }
 
@@ -588,7 +636,6 @@ func (d *compressor) initDeflate() {
 	d.state.offset = 0
 	d.state.chainHead = -1
 }
-
 
 // store will store the current window if it has filled or if we are in sync.
 func (d *compressor) store() {
