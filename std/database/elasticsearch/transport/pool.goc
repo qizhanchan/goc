@@ -1,0 +1,280 @@
+package transport
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/url"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Node describes one Elasticsearch node. ID, Name, Roles and Attributes are
+// known once the node has been found by [Client.DiscoverNodes].
+type Node struct {
+	URL        url.URL
+	ID         string
+	Name       string
+	Roles      Vec[string]
+	Attributes map[string]json.Raw
+}
+
+// ConnectionState is the health of a Connection.
+type ConnectionState struct {
+	Dead      bool
+	DeadSince time.Time // zero if the connection has not failed since it last succeeded
+	Failures  int
+
+	retryAt time.Time // when a dead connection may be tried again
+}
+
+// A Connection is a node and its health. It is a handle: copies are the same
+// connection, and may go to other threads.
+type Connection struct {
+	node  sync.Ref[Node]
+	state sync.Mutex[ConnectionState]
+}
+
+// NewConnection returns a live connection to node.
+func NewConnection(move node Node) Connection {
+	return Connection{node: sync.NewRef(move node), state: sync.NewMutex(ConnectionState{})}
+}
+
+// Node returns the node the connection leads to.
+func (c *const Connection) Node() *const Node { return c.node.Get() }
+
+// State returns the health of the connection.
+func (c *const Connection) State() ConnectionState { return c.state.Get() }
+
+// Same reports whether c and o are the same connection.
+func (c *const Connection) Same(o *const Connection) bool { return c.node.Same(&o.node) }
+
+// Cmp reports whether c and o lead to the same host, port and path.
+func (c *const Connection) Cmp(o *const Connection) bool {
+	a, b := &c.Node().URL, &o.Node().URL
+	return a.Hostname() == b.Hostname() && a.Port() == b.Port() && a.Path == b.Path
+}
+
+// String returns a readable representation of the connection.
+func (c *const Connection) String() string {
+	s := c.State()
+	return fmt.Sprintf("<%s> dead=%v failures=%d", c.Node().URL.Redacted(), s.Dead, s.Failures)
+}
+
+// A Selector picks one of the live connections; conns is never empty.
+type Selector interface {
+	Sendable
+	Shareable
+	Select(conns []const Connection) (Connection, error)
+}
+
+// A ConnectionPool holds the connections of a Client. Its methods are called
+// by many threads at once.
+type ConnectionPool interface {
+	Sendable
+	Shareable
+	// Next returns the connection for the next request.
+	Next() (Connection, error)
+	// OnSuccess reports that a request on c got a response.
+	OnSuccess(c Connection) error
+	// OnFailure reports that a request on c got none.
+	OnFailure(c Connection) error
+	// Update replaces the nodes by those discovered in the cluster. Those
+	// that are in the pool already keep their health.
+	Update(conns []const Connection) error
+	// Connections returns the live connections, then the dead ones.
+	Connections() Vec[Connection]
+}
+
+// RoundRobinSelector takes the connections in turn.
+type RoundRobinSelector struct {
+	next atomic.Uint64
+}
+
+// Select returns the next connection.
+func (s *const RoundRobinSelector) Select(conns []const Connection) (Connection, error) {
+	n := s.next.Add(1) - 1
+	return conns[int(n%uint64(len(conns)))], nil
+}
+
+const (
+	resurrectTimeoutInitial      = 60 * time.Second
+	resurrectTimeoutFactorCutoff = 5
+)
+
+type poolState struct {
+	live Vec[Connection]
+	dead Vec[Connection] // the most failures first
+}
+
+// statusPool takes connections that fail out of use for a time that doubles
+// with each failure in a row. (goc: Go's version has a goroutine with a timer
+// for each dead connection; here Next looks at the clock.)
+//
+// A pool of one connection never takes it out of use.
+type statusPool struct {
+	selector Box[Selector]
+	st       sync.Mutex[poolState]
+}
+
+// NewConnectionPool returns the default pool. A nil selector is a
+// [RoundRobinSelector].
+func NewConnectionPool(conns []const Connection, move selector ?Box[Selector]) Box[ConnectionPool] {
+	st := poolState{}
+	for _, c := range conns {
+		st.live = append(st.live, c)
+	}
+	return Box(statusPool{selector: (move selector) ?? Box(RoundRobinSelector{}), st: sync.NewMutex(move st)})
+}
+
+func (p *const statusPool) Next() (Connection, error) {
+	var picked ?Connection = nil
+	var err error = errors.New("no connection available")
+	now := time.Now()
+	p.st.With(func(s *poolState) {
+		for i := 0; i < len(s.dead); {
+			c := s.dead[i]
+			if c.State().retryAt.After(now) {
+				i++
+				continue
+			}
+			revive(s, i)
+		}
+		if len(s.live) > 0 {
+			c, serr := p.selector.Select(s.live[:])
+			err = serr
+			if serr == nil {
+				picked = c
+			}
+			return
+		}
+		if n := len(s.dead); n > 0 {
+			// None is live: try the one that failed least.
+			picked = s.dead[n-1]
+			revive(s, n-1)
+			err = nil
+		}
+	})
+	if picked == nil {
+		return _, err
+	}
+	return picked, nil
+}
+
+// revive moves the dead connection i to the live ones. Its failures are kept
+// until a request succeeds.
+func revive(s *poolState, i int) {
+	c := s.dead[i]
+	s.dead.Remove(i)
+	c.state.With(func(h *ConnectionState) { h.Dead = false })
+	s.live = append(s.live, c)
+}
+
+func (p *const statusPool) OnSuccess(c Connection) error {
+	if h := c.State(); !h.Dead && h.Failures == 0 {
+		return nil
+	}
+	p.st.With(func(s *poolState) {
+		c.state.With(func(h *ConnectionState) { *h = ConnectionState{} })
+		for i := range s.dead {
+			if s.dead[i].Same(&c) {
+				revive(s, i)
+				break
+			}
+		}
+	})
+	return nil
+}
+
+func (p *const statusPool) OnFailure(c Connection) error {
+	var err error = nil
+	p.st.With(func(s *poolState) {
+		if len(s.live)+len(s.dead) < 2 || c.State().Dead {
+			return
+		}
+		at := -1
+		for i := range s.live {
+			if s.live[i].Same(&c) {
+				at = i
+			}
+		}
+		if at < 0 {
+			err = errors.New("connection not in live list")
+			return
+		}
+		now := time.Now()
+		failures := 0
+		c.state.With(func(h *ConnectionState) {
+			h.Dead = true
+			if h.DeadSince.IsZero() {
+				h.DeadSince = now.UTC()
+			}
+			h.Failures++
+			failures = h.Failures
+			h.retryAt = now.Add(resurrectTimeout(h.Failures))
+		})
+		s.live.Remove(at)
+		to := 0
+		for to < len(s.dead) && s.dead[to].State().Failures > failures {
+			to++
+		}
+		s.dead.Insert(to, c)
+	})
+	return err
+}
+
+func resurrectTimeout(failures int) time.Duration {
+	factor := math.Min(float64(failures-1), resurrectTimeoutFactorCutoff)
+	return time.Duration(float64(resurrectTimeoutInitial) * math.Exp2(factor))
+}
+
+func (p *const statusPool) Update(conns []const Connection) error {
+	if len(conns) == 0 {
+		return errors.New("no connections provided, connection pool left untouched")
+	}
+	p.st.With(func(s *poolState) {
+		keep(&s.live, conns)
+		keep(&s.dead, conns)
+		for i := range conns {
+			if !holds(s.live[:], &conns[i]) && !holds(s.dead[:], &conns[i]) {
+				s.live = append(s.live, conns[i])
+			}
+		}
+	})
+	return nil
+}
+
+func holds(list []const Connection, c *const Connection) bool {
+	for i := range list {
+		if list[i].Cmp(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// keep removes from list what is not in conns.
+func keep(list *Vec[Connection], conns []const Connection) {
+	for i := 0; i < len(*list); {
+		if holds(conns, &(*list)[i]) {
+			i++
+		} else {
+			list.Remove(i)
+		}
+	}
+}
+
+func (p *const statusPool) Connections() Vec[Connection] {
+	out := Vec[Connection]{}
+	p.st.With(func(s *poolState) {
+		for _, c := range s.live {
+			out = append(out, c)
+		}
+		for _, c := range s.dead {
+			out = append(out, c)
+		}
+	})
+	return out
+}

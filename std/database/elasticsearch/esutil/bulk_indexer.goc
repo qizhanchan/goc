@@ -1,0 +1,928 @@
+// Package esutil has helpers on top of the Elasticsearch APIs: the
+// [BulkIndexer], which indexes documents from many threads with _bulk
+// requests, and [JSONReader].
+package esutil
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"encoding/json/jsontext"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"mem"
+	"net/http"
+	"net/url"
+	"queue"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"thread"
+	"time"
+
+	"database/elasticsearch/transport"
+)
+
+// ErrIndexerClosed is returned by Add and Flush after Close.
+var ErrIndexerClosed = errors.New("bulk indexer is closed")
+
+// ErrCalledFromCallback is returned by Flush and Close when a callback of the
+// indexer calls them: they would wait for the thread they are on. Close has
+// started closing the indexer nevertheless.
+var ErrCalledFromCallback = errors.New("bulk indexer: cannot wait for the indexer in one of its callbacks")
+
+// BulkSuccessFunc is called for an item that Elasticsearch accepted. item and
+// res are lent for the call.
+type BulkSuccessFunc func(ctx context.Context, item *const BulkIndexerItem, res *const BulkIndexerResponseItem) & Owned & Sendable
+
+// BulkFailureFunc is called for an item that failed: either res says why, or
+// err is set because the request as a whole failed.
+type BulkFailureFunc func(ctx context.Context, item *const BulkIndexerItem, res *const BulkIndexerResponseItem, err error) & Owned & Sendable
+
+// The callbacks of the indexer itself. All workers call them, at the same time.
+type (
+	BulkErrorFunc      func(ctx context.Context, err error) & Owned & Sendable & Shareable
+	BulkFlushStartFunc func(ctx context.Context) context.Context & Owned & Sendable & Shareable
+	BulkFlushEndFunc   func(ctx context.Context) & Owned & Sendable & Shareable
+	BulkDebugFunc      func(msg string) & Owned & Sendable & Shareable
+)
+
+// BulkIndexerConfig configures a BulkIndexer.
+type BulkIndexerConfig struct {
+	NumWorkers    int           // the number of worker threads; the number of CPUs if 0
+	FlushBytes    int           // a worker sends its batch at this size; 5 MB if 0
+	FlushInterval time.Duration // ... and at this age; 30 s if 0
+	FlushJitter   time.Duration // random extra time, up to this, for each interval
+	// The capacity of each worker's queue; 1 if 0.
+	QueueSizeMultiplier int
+
+	// Client sends the requests; it is required. (goc: Go makes a default
+	// client if there is none.)
+	Client  ?Box[transport.Interface]
+	Decoder ?Box[BulkResponseJSONDecoder]
+	// DebugLogger is told what the workers do. (goc: a function, and it is
+	// not given the documents.)
+	DebugLogger ?Box[BulkDebugFunc]
+
+	OnError      ?Box[BulkErrorFunc]      // called for errors of the indexer
+	OnFlushStart ?Box[BulkFlushStartFunc] // its context is that of the flush
+	OnFlushEnd   ?Box[BulkFlushEndFunc]
+
+	// Parameters of the Bulk API. FilterPath must keep one entry in "items"
+	// for each item, or the missing ones are reported as failed.
+	Index               string
+	ErrorTrace          bool
+	FilterPath          Vec[string]
+	Header              http.Header
+	Human               bool
+	Pipeline            string
+	Pretty              bool
+	Refresh             string
+	Routing             string
+	RequireAlias        bool
+	Source              Vec[string]
+	SourceExcludes      Vec[string]
+	SourceIncludes      Vec[string]
+	Timeout             time.Duration
+	WaitForActiveShards string
+}
+
+// BulkIndexerStats are the statistics of an indexer.
+type BulkIndexerStats struct {
+	NumAdded     uint64
+	NumFlushed   uint64
+	NumFailed    uint64
+	NumIndexed   uint64
+	NumCreated   uint64
+	NumUpdated   uint64
+	NumDeleted   uint64
+	NumRequests  uint64
+	FlushedBytes uint64
+	FlushedMs    uint64
+}
+
+// A BulkIndexerItem is one operation of a bulk request.
+//
+// (goc: Body is the document's bytes, not an io.ReadSeeker: the indexer owns
+// it, and nothing can fail while it is read.)
+type BulkIndexerItem struct {
+	Index        string
+	Action       string // "index", "create", "update" or "delete"
+	DocumentID   string
+	Routing      string
+	RequireAlias bool
+	Version      ?int64
+	VersionType  string
+	// Body is the document, one JSON value; nil for none, as for "delete".
+	// A body of several lines is compacted to one by Add.
+	Body            ?Vec[byte]
+	RetryOnConflict ?int
+	IfSeqNo         ?int64
+	IfPrimaryTerm   ?int64
+
+	OnSuccess ?Box[BulkSuccessFunc]
+	OnFailure ?Box[BulkFailureFunc]
+
+	ctx context.Context // that of Add, for the callbacks
+}
+
+// pending is an item on its way to a worker.
+type pending struct {
+	item BulkIndexerItem
+	meta Vec[byte] // the action line
+	size int       // of what the item adds to a request
+}
+
+type message enum {
+	Item  pending
+	Flush queue.Queue[bool] // to be told when the batch has been sent
+}
+
+// An inbox is a worker's queue. Many threads send to it.
+//
+// unsafe @assume: a Queue does all it does under its own lock and only moves
+// its values from the sender to the receiver, so they need not be Shareable.
+unsafe @assume(Sendable, Shareable)
+type inbox struct {
+	queue.Queue[message]
+}
+
+// link is what other threads see of a worker.
+type link struct {
+	q inbox
+	// Items added by callbacks on this worker while all queues were full.
+	// Waiting for room there could wait for this very thread.
+	own sync.Mutex[Vec[?pending]]
+	// An address near the base of the worker's stack, 0 when it is not
+	// running: how a call from a callback is recognized.
+	stack atomic.Uintptr
+}
+
+type counters struct {
+	added        atomic.Uint64
+	flushed      atomic.Uint64
+	failed       atomic.Uint64
+	indexed      atomic.Uint64
+	created      atomic.Uint64
+	updated      atomic.Uint64
+	deleted      atomic.Uint64
+	requests     atomic.Uint64
+	flushedBytes atomic.Uint64
+	flushedMs    atomic.Uint64
+}
+
+// indexerCore is what the handles and the workers share.
+type indexerCore struct {
+	cfg     BulkIndexerConfig
+	target  string // the URL of the requests, without the query
+	query   string
+	workers Vec[link]
+	space   queue.Queue[bool] // a token for each item a worker takes off its queue
+	done    queue.Queue[bool] // closed when the last worker has ended
+	running atomic.Int64
+	next    atomic.Uint64
+	closed  atomic.Bool
+	stats   counters
+}
+
+// indexerHandle is shared by the copies of a BulkIndexer, not by the workers,
+// so that it is dropped with the last copy.
+type indexerHandle struct {
+	core sync.Ref[indexerCore]
+}
+
+drop (h *indexerHandle) { h.core.Get().shutdown() }
+
+// A BulkIndexer indexes documents with _bulk requests, sent by worker threads
+// when a batch has FlushBytes or is FlushInterval old. It is a handle: copies
+// are the same indexer, and any thread may use it.
+//
+// Call Close when done. If the last copy is dropped without it, the workers
+// send what they have and end, but nobody waits for them: a program that
+// returns from main then loses items. A copy captured by a callback of the
+// indexer itself (rather than of an item) keeps it open for ever.
+//
+// Callbacks run on the worker threads, which do nothing else meanwhile. They
+// may call Stats and Add; an Add in a callback never blocks. They must not
+// wait for another thread that is in Add.
+type BulkIndexer struct {
+	h sync.Ref[indexerHandle]
+}
+
+const (
+	workerStack = 8 << 20
+	// How long a blocked call sleeps before it looks at its context again.
+	pollStep = 10 * time.Millisecond
+)
+
+// NewBulkIndexer starts a bulk indexer.
+func NewBulkIndexer(move cfg BulkIndexerConfig) (BulkIndexer, error) {
+	if cfg.Client == nil {
+		return _, errors.New("bulk indexer: BulkIndexerConfig.Client is required")
+	}
+	if cfg.NumWorkers <= 0 {
+		cfg.NumWorkers = thread.NumCPU()
+	}
+	if cfg.FlushBytes <= 0 {
+		cfg.FlushBytes = 5_000_000
+	}
+	if cfg.FlushInterval <= 0 {
+		cfg.FlushInterval = 30 * time.Second
+	}
+	if cfg.QueueSizeMultiplier <= 0 {
+		cfg.QueueSizeMultiplier = 1
+	}
+	target := "http:///_bulk"
+	if cfg.Index != "" {
+		target = "http:///" + url.PathEscape(cfg.Index) + "/_bulk"
+	}
+	query := bulkQuery(&cfg)
+	n := cfg.NumWorkers
+	workers := Vec[link]{}
+	for i := 0; i < n; i++ {
+		workers = append(workers, link{
+			q:   inbox{queue.New[message](cfg.QueueSizeMultiplier)},
+			own: sync.NewMutex(Vec[?pending]{}),
+		})
+	}
+	space := queue.New[bool](n * cfg.QueueSizeMultiplier)
+	core := sync.NewRef(indexerCore{
+		cfg:     move cfg,
+		target:  target,
+		query:   query,
+		workers: move workers,
+		space:   space,
+		done:    queue.New[bool](1),
+	})
+	core.Get().running.Store(int64(n))
+	for i := 0; i < n; i++ {
+		shared := core
+		id := i
+		h := thread.SpawnStack(workerStack, Box(move func() { runWorker(shared, id) }))
+		h.Detach()
+	}
+	return BulkIndexer{h: sync.NewRef(indexerHandle{core: core})}, nil
+}
+
+// bulkQuery encodes the parameters as esapi.BulkRequest does.
+func bulkQuery(cfg *const BulkIndexerConfig) string {
+	q := url.Values{}
+	set := func(k, v string) {
+		if v != "" {
+			q.Set(k, v)
+		}
+	}
+	set("pipeline", cfg.Pipeline)
+	set("refresh", cfg.Refresh)
+	set("routing", cfg.Routing)
+	set("_source", strings.Join(cfg.Source[:], ","))
+	set("_source_excludes", strings.Join(cfg.SourceExcludes[:], ","))
+	set("_source_includes", strings.Join(cfg.SourceIncludes[:], ","))
+	set("wait_for_active_shards", cfg.WaitForActiveShards)
+	set("filter_path", strings.Join(cfg.FilterPath[:], ","))
+	if cfg.RequireAlias {
+		q.Set("require_alias", "true")
+	}
+	if cfg.Timeout != 0 {
+		if cfg.Timeout < time.Millisecond {
+			q.Set("timeout", strconv.FormatInt(int64(cfg.Timeout), 10)+"nanos")
+		} else {
+			q.Set("timeout", strconv.FormatInt(int64(cfg.Timeout/time.Millisecond), 10)+"ms")
+		}
+	}
+	if cfg.Pretty {
+		q.Set("pretty", "true")
+	}
+	if cfg.Human {
+		q.Set("human", "true")
+	}
+	if cfg.ErrorTrace {
+		q.Set("error_trace", "true")
+	}
+	return q.Encode()
+}
+
+func (bi *const BulkIndexer) core() *const indexerCore { return bi.h.Get().core.Get() }
+
+// Add queues an item. It blocks while all queues are full, until ctx ends. If
+// it returns nil, the item will be sent, and one of its callbacks called; if
+// it returns an error, the item is dropped and no callback is called.
+//
+// (goc: after Close it returns ErrIndexerClosed; Go panics.)
+@blocking
+func (bi *const BulkIndexer) Add(ctx context.Context, move item BulkIndexerItem) error {
+	c := bi.core()
+	if c.closed.Load() {
+		return ErrIndexerClosed
+	}
+	c.stats.added.Add(1)
+	if err := ctx.Err(); err != nil {
+		c.report(ctx, err)
+		return err
+	}
+	item.ctx = ctx
+	p, err := prepare(move item)
+	if err != nil {
+		c.uncount()
+		return err
+	}
+	var msg ?message = message.Item(move p)
+	n := int((c.next.Add(1) - 1) % uint64(len(c.workers)))
+	for {
+		// The worker whose turn it is, or else any that has room.
+		for i := 0; i < len(c.workers); i++ {
+			m := mem.Take(&msg)
+			if m == nil {
+				return nil
+			}
+			msg = c.workers[(n+i)%len(c.workers)].q.TrySend(move m)
+			if msg == nil {
+				return nil
+			}
+		}
+		if c.closed.Load() {
+			c.uncount()
+			return ErrIndexerClosed
+		}
+		if w := c.current(); w >= 0 {
+			if m := mem.Take(&msg); m != nil {
+				switch x := (move m).(type) {
+				case message.Item:
+					var held ?pending = move x
+					c.workers[w].own.With(func(list *Vec[?pending]) {
+						if h := mem.Take(&held); h != nil {
+							*list = append(move *list, move h)
+						}
+					})
+				default:
+				}
+			}
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			c.report(ctx, err)
+			return err
+		}
+		_, _ = c.space.RecvTimeout(step(ctx))
+	}
+}
+
+func (c *const indexerCore) uncount() { c.stats.added.Add(^uint64(0)) }
+
+// current returns the worker whose thread the caller is on, or -1.
+func (c *const indexerCore) current() int {
+	var probe byte
+	at := unsafe.Of(&probe).Addr()
+	for i := range c.workers {
+		base := c.workers[i].stack.Load()
+		// Half of the stack, so as not to reach into another one below.
+		if base != 0 && at <= base && base-at < workerStack/2 {
+			return i
+		}
+	}
+	return -1
+}
+
+func step(ctx context.Context) time.Duration {
+	d, ok := ctx.Deadline()
+	if !ok {
+		return pollStep
+	}
+	return max(min(time.Until(d), pollStep), 100*time.Microsecond)
+}
+
+func (c *const indexerCore) shutdown() {
+	c.closed.Store(true)
+	for i := range c.workers {
+		c.workers[i].q.Close()
+	}
+}
+
+// Close sends what has been added, ends the workers and waits for them, until
+// ctx ends; the workers go on then, and Close may be called again.
+@blocking
+func (bi *const BulkIndexer) Close(ctx context.Context) error {
+	c := bi.core()
+	c.shutdown()
+	if c.current() >= 0 {
+		return ErrCalledFromCallback
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			c.report(ctx, err)
+			return err
+		}
+		if _, ok := c.done.RecvTimeout(step(ctx)); ok {
+			return nil
+		}
+	}
+}
+
+// Flush has each worker send its batch, and waits for that. Items that are
+// added meanwhile may or may not be among those sent. How they fared is told
+// to their callbacks; Flush fails only if ctx ends or the indexer is closed.
+@blocking
+func (bi *const BulkIndexer) Flush(ctx context.Context) error {
+	c := bi.core()
+	if c.closed.Load() {
+		return ErrIndexerClosed
+	}
+	if c.current() >= 0 {
+		return ErrCalledFromCallback
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sent := queue.New[bool](len(c.workers))
+	for i := range c.workers {
+		var msg ?message = message.Flush(sent)
+		for {
+			m := mem.Take(&msg)
+			if m == nil {
+				break
+			}
+			msg = c.workers[i].q.TrySend(move m)
+			if msg == nil {
+				break
+			}
+			if c.closed.Load() {
+				return ErrIndexerClosed
+			}
+			if err := ctx.Err(); err != nil {
+				c.report(ctx, err)
+				return err
+			}
+			_, _ = c.space.RecvTimeout(step(ctx))
+		}
+	}
+	for left := len(c.workers); left > 0; {
+		if err := ctx.Err(); err != nil {
+			c.report(ctx, err)
+			return err
+		}
+		if _, ok := sent.RecvTimeout(step(ctx)); ok {
+			left--
+		}
+	}
+	return nil
+}
+
+// Stats returns the statistics so far.
+func (bi *const BulkIndexer) Stats() BulkIndexerStats {
+	s := &bi.core().stats
+	return BulkIndexerStats{
+		NumAdded:     s.added.Load(),
+		NumFlushed:   s.flushed.Load(),
+		NumFailed:    s.failed.Load(),
+		NumIndexed:   s.indexed.Load(),
+		NumCreated:   s.created.Load(),
+		NumUpdated:   s.updated.Load(),
+		NumDeleted:   s.deleted.Load(),
+		NumRequests:  s.requests.Load(),
+		FlushedBytes: s.flushedBytes.Load(),
+		FlushedMs:    s.flushedMs.Load(),
+	}
+}
+
+// ---- The items --------------------------------------------------------------
+
+// prepare writes the item's action line and makes its body one line.
+func prepare(move item BulkIndexerItem) (pending, error) {
+	meta, err := marshalMeta(&item)
+	if err != nil {
+		return _, err
+	}
+	size := len(meta) + 1
+	if body := mem.Take(&item.Body); body != nil {
+		line, err := oneLine(move body)
+		if err != nil {
+			return _, err
+		}
+		size += len(line)
+		item.Body = move line
+	}
+	return pending{item: move item, meta: move meta, size: size}, nil
+}
+
+// oneLine makes body fit on a line of NDJSON. Only a body that has a newline
+// is parsed: others are sent as they are, and Elasticsearch judges them.
+func oneLine(move body Vec[byte]) (Vec[byte], error) {
+	n := len(body)
+	for n > 0 && (body[n-1] == '\n' || body[n-1] == '\r' || body[n-1] == ' ' || body[n-1] == '\t') {
+		n--
+	}
+	body.Truncate(n)
+	if bytes.IndexByte(body[:], '\n') < 0 {
+		return body, nil
+	}
+	var out bytes.Buffer
+	if err := json.Compact(&out, body[:]); err != nil {
+		return _, fmt.Errorf("bulk indexer: body of several lines is not valid JSON: %w", err)
+	}
+	line := Vec[byte]{}
+	line = append(line, out.Bytes()...)
+	return line, nil
+}
+
+// marshalMeta returns the action line of an item, with its newline. (goc: all
+// strings are quoted as JSON, and one that is not UTF-8 is an error.)
+func marshalMeta(item *const BulkIndexerItem) (Vec[byte], error) {
+	b := make(Vec[byte], 0, 96)
+	var bad error
+	b = append(b, '{')
+	b = quote(move b, item.Action, &bad)
+	b = append(b, ":{"...)
+	first := true
+	hasID := item.DocumentID != ""
+	if hasID {
+		b = name(move b, "_id", &first)
+		b = quote(move b, item.DocumentID, &bad)
+		if v := item.Version; v != nil {
+			b = name(move b, "version", &first)
+			b = strconv.AppendInt(move b, v, 10)
+		}
+		if item.VersionType != "" {
+			b = name(move b, "version_type", &first)
+			b = quote(move b, item.VersionType, &bad)
+		}
+	}
+	if item.Routing != "" {
+		b = name(move b, "routing", &first)
+		b = quote(move b, item.Routing, &bad)
+	}
+	if item.Index != "" {
+		b = name(move b, "_index", &first)
+		b = quote(move b, item.Index, &bad)
+	}
+	if r := item.RetryOnConflict; r != nil && item.Action == "update" {
+		b = name(move b, "retry_on_conflict", &first)
+		b = strconv.AppendInt(move b, int64(r), 10)
+	}
+	if item.RequireAlias {
+		b = name(move b, "require_alias", &first)
+		b = append(b, "true"...)
+	}
+	if hasID {
+		seq := item.IfSeqNo
+		term := item.IfPrimaryTerm
+		if seq != nil && term != nil {
+			b = name(move b, "if_seq_no", &first)
+			b = strconv.AppendInt(move b, seq, 10)
+			b = name(move b, "if_primary_term", &first)
+			b = strconv.AppendInt(move b, term, 10)
+		}
+	}
+	b = append(b, "}}\n"...)
+	if bad != nil {
+		return _, fmt.Errorf("bulk indexer: item metadata: %w", bad)
+	}
+	return b, nil
+}
+
+func name(move b Vec[byte], key string, first *bool) Vec[byte] {
+	if !*first {
+		b = append(b, ',')
+	}
+	*first = false
+	b = append(b, '"')
+	b = append(b, key...)
+	b = append(b, "\":"...)
+	return b
+}
+
+func quote(move b Vec[byte], s string, bad *error) Vec[byte] {
+	out, err := jsontext.AppendQuote(move b, s)
+	if err != nil {
+		*bad = err
+	}
+	return out
+}
+
+// ---- The workers --------------------------------------------------------------
+
+type worker struct {
+	id       int
+	buf      Vec[byte] // the request body being built
+	items    Vec[BulkIndexerItem]
+	deadline time.Time // of the next flush by age
+}
+
+func runWorker(shared sync.Ref[indexerCore], id int) {
+	c := shared.Get()
+	me := &c.workers[id]
+	var probe byte
+	me.stack.Store(unsafe.Of(&probe).Addr())
+	w := worker{id: id}
+	w.rearm(c)
+	c.debug(id, "started")
+	for {
+		w.takeOwn(c)
+		left := time.Until(w.deadline)
+		if left <= 0 {
+			c.debug(id, "flush: interval passed")
+			w.flush(c)
+			continue
+		}
+		busy := false
+		me.own.With(func(list *Vec[?pending]) { busy = len(*list) > 0 })
+		if busy {
+			left = 0
+		}
+		msg, ok := me.q.RecvTimeout(left)
+		if !ok {
+			continue
+		}
+		if msg == nil {
+			break // closed and drained
+		}
+		_ = c.space.TrySend(true)
+		switch m := (move msg).(type) {
+		case message.Item:
+			w.take(c, move m)
+		case message.Flush:
+			w.takeOwn(c)
+			w.flush(c)
+			_ = m.TrySend(true)
+		}
+	}
+	// Add refuses new items now, those of callbacks too.
+	for {
+		w.takeOwn(c)
+		w.flush(c)
+		more := false
+		me.own.With(func(list *Vec[?pending]) { more = len(*list) > 0 })
+		if !more {
+			break
+		}
+	}
+	me.stack.Store(0)
+	c.debug(id, "stopped")
+	if c.running.Add(-1) == 0 {
+		c.done.Close()
+	}
+}
+
+// takeOwn takes the items that callbacks have left for this worker: those
+// that are there now, so that the queue gets its turn.
+func (w *worker) takeOwn(c *const indexerCore) {
+	list := Vec[?pending]{}
+	c.workers[w.id].own.With(func(own *Vec[?pending]) { list = mem.Take(own) })
+	for i := range list {
+		if p := mem.Take(&list[i]); p != nil {
+			w.take(c, move p)
+		}
+	}
+}
+
+// take adds an item to the batch, sending the batch first if the item would
+// make it too large, and after if the item is too large by itself.
+func (w *worker) take(c *const indexerCore, move p pending) {
+	limit := c.cfg.FlushBytes
+	oversize := limit <= p.size
+	if !oversize && len(w.buf) > 0 && len(w.buf)+p.size >= limit {
+		w.flush(c)
+	}
+	w.buf = append(w.buf, p.meta[:]...)
+	if p.item.Body != nil {
+		w.buf = append(w.buf, p.item.Body[:]...)
+		w.buf = append(w.buf, '\n')
+	}
+	w.items = append(w.items, move p.item)
+	if oversize {
+		w.flush(c)
+	}
+}
+
+func (w *worker) rearm(c *const indexerCore) {
+	d := c.cfg.FlushInterval
+	if c.cfg.FlushJitter > 0 {
+		d += time.Duration(rand.Int64N(int64(c.cfg.FlushJitter)))
+	}
+	w.deadline = time.Now().Add(d)
+}
+
+// flush sends the batch and tells the items how they fared.
+func (w *worker) flush(c *const indexerCore) {
+	ctx := context.Background()
+	if c.cfg.OnFlushStart != nil {
+		ctx = c.cfg.OnFlushStart(ctx)
+	}
+	if len(w.buf) > 0 {
+		if c.cfg.DebugLogger != nil {
+			c.debug(w.id, fmt.Sprintf("flush: %d items, %d bytes", len(w.items), len(w.buf)))
+		}
+		w.send(c, ctx)
+		w.items.Clear()
+		// An oversized item must not leave its buffer behind.
+		if cap(w.buf) > 2*c.cfg.FlushBytes {
+			w.buf = Vec[byte]{}
+		} else {
+			w.buf.Clear()
+		}
+	}
+	if c.cfg.OnFlushEnd != nil {
+		c.cfg.OnFlushEnd(ctx)
+	}
+	w.rearm(c)
+}
+
+func (w *worker) send(c *const indexerCore, ctx context.Context) {
+	c.stats.requests.Add(1)
+	start := time.Now()
+	res, err := c.perform(ctx, w.buf[:])
+	if err != nil {
+		w.fail(c, ctx, 0, fmt.Errorf("flush: %w", err))
+		return
+	}
+	data := Vec[byte]{}
+	var readErr error
+	if b := mem.Take(&res.Body); b != nil {
+		data, readErr = io.ReadAll(&b)
+		_ = b.Close()
+	}
+	if res.StatusCode > 299 {
+		w.fail(c, ctx, 0, fmt.Errorf("flush: [%d %s] %s", res.StatusCode, http.StatusText(res.StatusCode),
+			string(data[:min(len(data), 4096)])))
+		return
+	}
+	if readErr != nil {
+		w.fail(c, ctx, 0, fmt.Errorf("flush: error reading response body: %w", readErr))
+		return
+	}
+
+	wanted := c.cfg.Decoder != nil
+	for i := range w.items {
+		if w.items[i].OnSuccess != nil || w.items[i].OnFailure != nil {
+			wanted = true
+		}
+	}
+	got := 0
+	if wanted {
+		var blk BulkIndexerResponse
+		var derr error
+		if c.cfg.Decoder != nil {
+			r := bytes.NewReader(data[:])
+			derr = c.cfg.Decoder.UnmarshalFromReader(&r, &blk)
+		} else {
+			derr = json.Unmarshal(data[:], &blk)
+		}
+		if derr != nil {
+			w.fail(c, ctx, 0, fmt.Errorf("flush: error parsing response body: %w", derr))
+			return
+		}
+		got = min(len(blk.Items), len(w.items))
+		for i := 0; i < got; i++ {
+			op := ""
+			var info BulkIndexerResponseItem
+			for k, v := range blk.Items[i] {
+				op = k
+				info = v
+			}
+			w.settle(c, i, op, &info, info.Status, info.Error.Type != "")
+		}
+	} else {
+		var blk slimResponse
+		if derr := json.Unmarshal(data[:], &blk); derr != nil {
+			w.fail(c, ctx, 0, fmt.Errorf("flush: error parsing response body: %w", derr))
+			return
+		}
+		got = min(len(blk.Items), len(w.items))
+		var none BulkIndexerResponseItem
+		for i := 0; i < got; i++ {
+			it := &blk.Items[i]
+			op := ""
+			status := 0
+			failed := false
+			if r := it.Index; r != nil {
+				op, status, failed = "index", r.Status, r.Error.Type != ""
+			} else if r := it.Create; r != nil {
+				op, status, failed = "create", r.Status, r.Error.Type != ""
+			} else if r := it.Update; r != nil {
+				op, status, failed = "update", r.Status, r.Error.Type != ""
+			} else if r := it.Delete; r != nil {
+				op, status, failed = "delete", r.Status, r.Error.Type != ""
+			}
+			w.settle(c, i, op, &none, status, failed)
+		}
+	}
+	c.stats.flushedBytes.Add(uint64(len(w.buf)))
+	c.stats.flushedMs.Add(uint64(max(time.Since(start).Milliseconds(), 0)))
+	if got < len(w.items) {
+		w.fail(c, ctx, got, fmt.Errorf("flush: the response has %d items, %d were sent", got, len(w.items)))
+	}
+}
+
+// settle counts the answer about item i and calls its callback.
+func (w *worker) settle(c *const indexerCore, i int, op string, info *const BulkIndexerResponseItem, status int, failed bool) {
+	item := &w.items[i]
+	if failed || status > 201 || op == "" {
+		c.stats.failed.Add(1)
+		if item.OnFailure != nil {
+			var err error
+			if op == "" {
+				err = errors.New("flush: empty item in the response")
+			}
+			item.OnFailure(item.ctx, item, info, err)
+		}
+		return
+	}
+	c.stats.flushed.Add(1)
+	switch op {
+	case "index":
+		c.stats.indexed.Add(1)
+	case "create":
+		c.stats.created.Add(1)
+	case "delete":
+		c.stats.deleted.Add(1)
+	case "update":
+		c.stats.updated.Add(1)
+	default:
+	}
+	if item.OnSuccess != nil {
+		item.OnSuccess(item.ctx, item, info)
+	}
+}
+
+// fail reports the items from index from as failed with err.
+func (w *worker) fail(c *const indexerCore, ctx context.Context, from int, err error) {
+	c.stats.failed.Add(uint64(len(w.items) - from))
+	c.report(ctx, err)
+	var none BulkIndexerResponseItem
+	for i := from; i < len(w.items); i++ {
+		item := &w.items[i]
+		if item.OnFailure != nil {
+			item.OnFailure(item.ctx, item, &none, err)
+		}
+	}
+}
+
+func (c *const indexerCore) report(ctx context.Context, err error) {
+	if c.cfg.OnError != nil {
+		c.cfg.OnError(ctx, err)
+	}
+}
+
+func (c *const indexerCore) debug(id int, msg string) {
+	if c.cfg.DebugLogger != nil {
+		c.cfg.DebugLogger(fmt.Sprintf("[worker-%03d] %s", id+1, msg))
+	}
+}
+
+// perform sends a _bulk request, with the calls to the instrumentation that
+// esapi.BulkRequest makes.
+func (c *const indexerCore) perform(ctx context.Context, body []const byte) (http.Response, error) {
+	if c.cfg.Client == nil {
+		return _, errors.New("bulk indexer: no client")
+	}
+	if instr := c.cfg.Client.Instrumentation(); instr != nil {
+		return c.instrumented(ctx, body, instr)
+	}
+	req, err := c.request(ctx, body)
+	if err != nil {
+		return _, err
+	}
+	return c.cfg.Client.Perform(&req)
+}
+
+func (c *const indexerCore) instrumented(ctx context.Context, body []const byte, instr *const transport.Instrumentation) (http.Response, error) {
+	ictx := instr.Start(ctx, "bulk")
+	defer instr.Close(ictx)
+	if c.cfg.Index != "" {
+		instr.RecordPathPart(ictx, "index", c.cfg.Index)
+	}
+	req, err := c.request(ictx, body)
+	if err != nil {
+		instr.RecordError(ictx, err)
+		return _, err
+	}
+	instr.BeforeRequest(&req, "bulk")
+	instr.RecordRequestBody(ictx, "bulk", body)
+	if c.cfg.Client == nil {
+		return _, errors.New("bulk indexer: no client")
+	}
+	res, perr := c.cfg.Client.Perform(&req)
+	instr.AfterRequest(&req, "elasticsearch", "bulk")
+	if perr != nil {
+		instr.RecordError(ictx, perr)
+		return _, perr
+	}
+	return res, nil
+}
+
+func (c *const indexerCore) request(ctx context.Context, body []const byte) (http.Request, error) {
+	r := bytes.NewReader(body)
+	req, err := http.NewRequestWithContext(ctx, "POST", c.target, &r)
+	if err != nil {
+		return _, err
+	}
+	req.URL.RawQuery = c.query
+	req.Header = c.cfg.Header.Clone()
+	if req.Header.Get("Content-Type") == "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("X-Elastic-Client-Meta", "h=bp")
+	return req, nil
+}

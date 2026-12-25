@@ -1,0 +1,369 @@
+package transport
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// A LogHandler is a slog handler that many threads may use, such as
+// slog.NewJSONHandler(os.Stderr(), nil). The client reports the events of the
+// connection pool and of node discovery to it.
+//
+// (goc: a slog.Logger cannot be shared between threads, so it is the handler
+// that is given.)
+type LogHandler interface {
+	slog.Handler
+	Sendable
+	Shareable
+}
+
+// A RoundTrip is what a [Logger] is told about one attempt at a request.
+type RoundTrip struct {
+	Context context.Context
+	Method  string
+	URL     url.URL
+	// Header is the request's header, credentials included: a Logger must not
+	// write Authorization.
+	Header *const http.Header
+	// RequestBody is empty unless the Logger asks for it, or when there is
+	// none. It is as it was before Config.CompressRequestBody.
+	RequestBody []const byte
+	Status      string // "200 OK"; empty without a response
+	StatusCode  int    // 0 without a response
+	// ResponseBody is empty unless the Logger asks for it.
+	ResponseBody []const byte
+	Err          error
+	Start        time.Time
+	Duration     time.Duration
+}
+
+// A Logger writes down the requests and responses of a Client. It is called by
+// many threads at once.
+type Logger interface {
+	Sendable
+	Shareable
+	LogRoundTrip(rt *const RoundTrip)
+	// RequestBodyEnabled and ResponseBodyEnabled make the client keep a copy
+	// of the body for LogRoundTrip.
+	RequestBodyEnabled() bool
+	ResponseBodyEnabled() bool
+}
+
+// Output is where the loggers of this package write: os.Stderr(), a file, or
+// any writer that may move to another thread. Writes are serialized.
+type Output interface {
+	io.Writer
+	Sendable
+}
+
+// sink writes whole records, so those of different threads do not mix.
+type sink struct {
+	out sync.Mutex[Box[Output]]
+}
+
+func newSink(move out Box[Output]) sink { return sink{out: sync.NewMutex[Box[Output]](move out)} }
+
+func (s *const sink) write(data []const byte) {
+	s.out.With(func(w *Box[Output]) { _, _ = w.Write(data) })
+}
+
+// TextLogger writes a line for each request, in plain text.
+type TextLogger struct {
+	EnableRequestBody  bool
+	EnableResponseBody bool
+
+	out sink
+}
+
+// NewTextLogger returns a TextLogger writing to out.
+func NewTextLogger(move out Box[Output]) TextLogger { return TextLogger{out: newSink(move out)} }
+
+func (l *const TextLogger) RequestBodyEnabled() bool  { return l.EnableRequestBody }
+func (l *const TextLogger) ResponseBodyEnabled() bool { return l.EnableResponseBody }
+
+// LogRoundTrip implements [Logger].
+func (l *const TextLogger) LogRoundTrip(rt *const RoundTrip) {
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "%s %s %s [status:%d request:%s]\n",
+		rt.Start.Format(time.RFC3339),
+		rt.Method,
+		rt.URL.Redacted(),
+		rt.StatusCode,
+		rt.Duration.Truncate(time.Millisecond),
+	)
+	if l.EnableRequestBody {
+		bodyLines(&b, rt.RequestBody, ">")
+	}
+	if l.EnableResponseBody {
+		bodyLines(&b, rt.ResponseBody, "<")
+	}
+	if rt.Err != nil {
+		fmt.Fprintf(&b, "! ERROR: %v\n", rt.Err)
+	}
+	l.out.write(b.Bytes())
+}
+
+// bodyLines writes the non-empty lines of body, each after prefix. (goc: Go's
+// version drops everything from a line of 64 KiB on.)
+func bodyLines(b *bytes.Buffer, body []const byte, prefix string) {
+	s := string(body)
+	for line := range strings.SplitSeq(s, "\n") {
+		text := strings.TrimSuffix(line, "\r")
+		if text != "" {
+			fmt.Fprintf(b, "%s %s\n", prefix, text)
+		}
+	}
+}
+
+// ColorLogger writes for a terminal.
+type ColorLogger struct {
+	EnableRequestBody  bool
+	EnableResponseBody bool
+
+	out sink
+}
+
+// NewColorLogger returns a ColorLogger writing to out.
+func NewColorLogger(move out Box[Output]) ColorLogger { return ColorLogger{out: newSink(move out)} }
+
+func (l *const ColorLogger) RequestBodyEnabled() bool  { return l.EnableRequestBody }
+func (l *const ColorLogger) ResponseBodyEnabled() bool { return l.EnableResponseBody }
+
+// LogRoundTrip implements [Logger].
+func (l *const ColorLogger) LogRoundTrip(rt *const RoundTrip) {
+	query := ""
+	if q, err := url.QueryUnescape(rt.URL.RawQuery); err == nil && q != "" {
+		query = "?" + q
+	}
+	status := rt.Status
+	color := ""
+	switch {
+	case rt.StatusCode > 0 && rt.StatusCode < 300:
+		color = "\x1b[32m"
+	case rt.StatusCode > 299 && rt.StatusCode < 500:
+		color = "\x1b[33m"
+	case rt.StatusCode > 499:
+		color = "\x1b[31m"
+	default:
+		status = "ERROR"
+		color = "\x1b[31;4m"
+	}
+
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "%6s \x1b[1;4m%s://%s%s\x1b[0m%s %s%s\x1b[0m \x1b[2m%s\x1b[0m\n",
+		rt.Method,
+		rt.URL.Scheme,
+		rt.URL.Host,
+		rt.URL.Path,
+		query,
+		color,
+		status,
+		rt.Duration.Truncate(time.Millisecond),
+	)
+	if l.EnableRequestBody && len(rt.RequestBody) > 0 {
+		b.WriteString("\x1b[2m")
+		bodyLines(&b, rt.RequestBody, "       »")
+		b.WriteString("\x1b[0m")
+	}
+	if l.EnableResponseBody && len(rt.ResponseBody) > 0 {
+		b.WriteString("\x1b[2m")
+		bodyLines(&b, rt.ResponseBody, "       «")
+		b.WriteString("\x1b[0m")
+	}
+	if rt.Err != nil {
+		fmt.Fprintf(&b, "\x1b[31;1m» ERROR \x1b[31m%v\x1b[0m\n", rt.Err)
+	}
+	if l.EnableRequestBody || l.EnableResponseBody {
+		fmt.Fprintf(&b, "\x1b[2m%s\x1b[0m\n", strings.Repeat("─", 80))
+	}
+	l.out.write(b.Bytes())
+}
+
+// CurlLogger writes each request as a curl command that repeats it, without
+// the credentials.
+type CurlLogger struct {
+	EnableRequestBody  bool
+	EnableResponseBody bool
+
+	out sink
+}
+
+// NewCurlLogger returns a CurlLogger writing to out.
+func NewCurlLogger(move out Box[Output]) CurlLogger { return CurlLogger{out: newSink(move out)} }
+
+func (l *const CurlLogger) RequestBodyEnabled() bool  { return l.EnableRequestBody }
+func (l *const CurlLogger) ResponseBodyEnabled() bool { return l.EnableResponseBody }
+
+// secretHeader reports whether a header carries credentials. (goc: Go's
+// version leaves out Authorization only.)
+func secretHeader(name string) bool {
+	return strings.EqualFold(name, "Authorization") ||
+		strings.EqualFold(name, "Proxy-Authorization") ||
+		strings.EqualFold(name, "Es-Secondary-Authorization") ||
+		strings.EqualFold(name, "Cookie")
+}
+
+// shellQuoted makes s safe between single quotes. (goc: Go's version does not,
+// so a quote in a query or a body ends the string.)
+func shellQuoted(s string) string { return strings.ReplaceAll(s, "'", `'\''`) }
+
+// LogRoundTrip implements [Logger].
+func (l *const CurlLogger) LogRoundTrip(rt *const RoundTrip) {
+	var b bytes.Buffer
+
+	qvalues := rt.URL.Query()
+	qvalues.Del("pretty")
+	query := qvalues.Encode()
+
+	b.WriteString("curl")
+	if rt.Method == "HEAD" {
+		b.WriteString(" --head")
+	} else {
+		fmt.Fprintf(&b, " -X %s", shellWord(rt.Method))
+	}
+
+	names := Vec[string]{}
+	for k := range *rt.Header {
+		names = append(names, k)
+	}
+	slices.Sort(names[:])
+	// Whether the body written is not the one that was sent compressed.
+	body := rt.RequestBody
+	plain := len(body) > 0 && !(len(body) > 1 && body[0] == 0x1f && body[1] == 0x8b)
+	for _, k := range names {
+		// The body is written uncompressed, so the header that says
+		// otherwise would break the command.
+		if secretHeader(k) || strings.EqualFold(k, "User-Agent") || plain && strings.EqualFold(k, "Content-Encoding") {
+			continue
+		}
+		v := ""
+		if values := &(*rt.Header)[k]; values != nil {
+			v = strings.Join((*values)[:], ",")
+		}
+		h := fmt.Sprintf("%s: %s", k, v)
+		fmt.Fprintf(&b, " -H '%s'", shellQuoted(h))
+	}
+
+	// The escaped path, so that %2F in an id survives.
+	target := rt.URL.Scheme + "://" + rt.URL.Host + rt.URL.EscapedPath() + "?pretty"
+	if query != "" {
+		target += "&" + query
+	}
+	fmt.Fprintf(&b, " '%s'", shellQuoted(target))
+
+	if len(rt.RequestBody) > 0 {
+		b.WriteString(" -d \\\n'")
+		var pretty bytes.Buffer
+		text := ""
+		if json.Indent(&pretty, rt.RequestBody, "", " ") == nil {
+			text = string(pretty.Bytes())
+		} else {
+			// A bulk body is not one JSON value.
+			text = string(rt.RequestBody)
+		}
+		b.WriteString(shellQuoted(text))
+		b.WriteString("'")
+	}
+	b.WriteString("\n")
+
+	fmt.Fprintf(&b, "# => %s [%s] %s\n", rt.Start.UTC().Format(time.RFC3339), rt.Status, rt.Duration.Truncate(time.Millisecond))
+	hasResponse := l.EnableResponseBody && len(rt.ResponseBody) > 0
+	if hasResponse {
+		b.WriteString("# ")
+		var pretty bytes.Buffer
+		if json.Indent(&pretty, rt.ResponseBody, "# ", " ") == nil {
+			b.WriteString(string(pretty.Bytes()))
+		} else {
+			// Every line stays a comment.
+			text := string(rt.ResponseBody)
+			b.WriteString(strings.ReplaceAll(text, "\n", "\n# "))
+		}
+	}
+	b.WriteString("\n")
+	if hasResponse {
+		b.WriteString("\n")
+	}
+	l.out.write(b.Bytes())
+}
+
+// shellWord quotes a word only if it needs it.
+func shellWord(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '-' || c == '_') {
+			return "'" + shellQuoted(s) + "'"
+		}
+	}
+	return s
+}
+
+// JSONLogger writes each request as a line of JSON, with the field names of
+// the Elastic Common Schema.
+type JSONLogger struct {
+	EnableRequestBody  bool
+	EnableResponseBody bool
+
+	out sink
+}
+
+// NewJSONLogger returns a JSONLogger writing to out.
+func NewJSONLogger(move out Box[Output]) JSONLogger { return JSONLogger{out: newSink(move out)} }
+
+func (l *const JSONLogger) RequestBodyEnabled() bool  { return l.EnableRequestBody }
+func (l *const JSONLogger) ResponseBodyEnabled() bool { return l.EnableResponseBody }
+
+// LogRoundTrip implements [Logger].
+func (l *const JSONLogger) LogRoundTrip(rt *const RoundTrip) {
+	var b bytes.Buffer
+	port := rt.URL.Port()
+
+	b.WriteString(`{"@timestamp":"`)
+	b.WriteString(rt.Start.UTC().Format(time.RFC3339))
+	b.WriteString(`","event":{"duration":`)
+	b.WriteString(strconv.FormatInt(int64(rt.Duration), 10))
+	b.WriteString(`},"url":{"scheme":`)
+	quoted(&b, rt.URL.Scheme)
+	b.WriteString(`,"domain":`)
+	quoted(&b, rt.URL.Hostname())
+	if port != "" {
+		b.WriteString(`,"port":`)
+		b.WriteString(port)
+	}
+	b.WriteString(`,"path":`)
+	quoted(&b, rt.URL.Path)
+	b.WriteString(`,"query":`)
+	quoted(&b, rt.URL.RawQuery)
+	b.WriteString(`},"http":{"request":{"method":`)
+	quoted(&b, rt.Method)
+	if l.EnableRequestBody && len(rt.RequestBody) > 0 {
+		b.WriteString(`,"body":`)
+		quoted(&b, string(rt.RequestBody))
+	}
+	b.WriteString(`},"response":{"status_code":`)
+	b.WriteString(strconv.Itoa(rt.StatusCode))
+	if l.EnableResponseBody && len(rt.ResponseBody) > 0 {
+		b.WriteString(`,"body":`)
+		quoted(&b, string(rt.ResponseBody))
+	}
+	b.WriteString(`}}`)
+	if rt.Err != nil {
+		b.WriteString(`,"error":{"message":`)
+		quoted(&b, rt.Err.Error())
+		b.WriteString(`}`)
+	}
+	b.WriteString("}\n")
+	l.out.write(b.Bytes())
+}
+
+func quoted(b *bytes.Buffer, s string) { b.WriteString(strconv.Quote(s)) }

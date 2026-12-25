@@ -1,0 +1,235 @@
+//goc:build !wasm
+
+package transport
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"io"
+	"mem"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"queue"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"thread"
+	"time"
+)
+
+// Tests against servers on 127.0.0.1, with the default transport.
+
+type server struct {
+	url  string
+	stop http.Stopper
+	h    thread.Handle
+}
+
+func (s *server) Close() {
+	s.stop.Stop()
+	s.h.Join()
+}
+
+// serve runs an echo server on a thread of its own, over TLS if made is given.
+func serve(j journal, fail int, made ?*const httptest.Server) server {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err.Error())
+	}
+	addr := ln.Addr()
+	stops := queue.New[http.Stopper](1)
+	out := stops
+	lh := sync.NewMutex[?net.Listener](move ln)
+	var cfg ?sync.Ref[tls.Config] = nil
+	scheme := "http://"
+	if made != nil {
+		cfg = made.TLS
+		scheme = "https://"
+	}
+	h := thread.Spawn(Box(move func() {
+		var l ?net.Listener
+		lh.With(func(p *?net.Listener) { l = mem.Take(p) })
+		srv := http.Server{Handler: echo(j, fail)}
+		if cfg != nil {
+			srv.TLSConfig = cfg
+		}
+		out.Send(srv.Stopper())
+		if x := mem.Take(&l); x != nil {
+			if cfg != nil {
+				_ = srv.ServeTLS(move x, "", "")
+			} else {
+				_ = srv.Serve(move x)
+			}
+		}
+	}))
+	stop := stops.Recv()
+	if stop == nil {
+		panic("no server")
+	}
+	return server{url: scheme + addr, stop: move stop, h: move h}
+}
+
+// echo records the request and answers with its body, uncompressed. The first
+// fail requests get 503.
+func echo(j journal, fail int) Box[http.HandlerFunc] {
+	count := sync.NewRef(atomic.Int32{})
+	return Box(move async func(w *http.ResponseWriter, r *http.Request) {
+		text := ""
+		if b := mem.Take(&r.Body); b != nil {
+			if r.Header.Get("Content-Encoding") == "gzip" {
+				if zr, err := gzip.NewReader(&b); err == nil {
+					data, _ := io.ReadAll(&zr)
+					text = string(data[:])
+				}
+			} else {
+				data, _ := io.ReadAll(&b)
+				text = string(data[:])
+			}
+		}
+		j.add(r.Method + " " + r.RequestURI + " " + r.Header.Get("Content-Encoding") + " " + text)
+		if int(count.Get().Add(1)) <= fail {
+			w.WriteHeader(503)
+		}
+		var out bytes.Buffer
+		out.WriteString(text)
+		_, _ = w.Write(out.Bytes())
+	})
+}
+
+func TestEscapedPathsOnTheWire(t *testing.T) {
+	j := newJournal()
+	s := serve(j, 1, nil)
+	defer s.Close()
+	c := client(Config{URLs: urlsOf(s.url + "/pre%2Ffix")})
+	req := get("/i/_doc/a%2Fb%20c?q=%2F")
+	res, err := c.Perform(&req)
+	want(t, "err", err == nil, true)
+	want(t, "status", res.StatusCode, 200)
+	_ = textOf(&res)
+	one := "GET /pre%2Ffix/i/_doc/a%2Fb%20c?q=%2F  "
+	want(t, "wire", j.all(), one+"|"+one)
+}
+
+func TestBodiesOnTheWire(t *testing.T) {
+	for _, compressed := range [2]bool{false, true} {
+		j := newJournal()
+		s := serve(j, 2, nil)
+		c := client(Config{URLs: urlsOf(s.url), CompressRequestBody: compressed})
+		text := strings.Repeat("document ", 20000)
+		req := post("/_bulk", text)
+		res, err := c.Perform(&req)
+		want(t, "err", err == nil, true)
+		want(t, "status", res.StatusCode, 200)
+		want(t, "body", textOf(&res) == text, true)
+		want(t, "attempts", j.count(), 3)
+		encoding := ""
+		if compressed {
+			encoding = "gzip"
+		}
+		want(t, "bodies", strings.Count(j.all(), "POST /_bulk "+encoding+" "+text), 3)
+		s.Close()
+	}
+}
+
+func TestManyThreadsOverHTTP(t *testing.T) {
+	j := newJournal()
+	s := serve(j, 0, nil)
+	defer s.Close()
+	c := client(Config{URLs: urlsOf(s.url)})
+	wrong := sync.NewRef(atomic.Int32{})
+	thread.Parallel(6, func(worker int) {
+		for i := range 20 {
+			text := strings.Repeat("y", worker*100+i+1)
+			req := post("/", text)
+			res, err := c.Perform(&req)
+			if err != nil || textOf(&res) != text {
+				wrong.Get().Add(1)
+			}
+		}
+	})
+	want(t, "wrong", wrong.Get().Load(), int32(0))
+	want(t, "requests", j.count(), 120)
+}
+
+func TestCancelRequestInProgress(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	// Nothing accepts, so no response comes.
+	c := client(Config{URLs: urlsOf("http://" + ln.Addr())})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", "/", nil)
+	start := time.Now()
+	_, rerr := c.Perform(&req)
+	want(t, "deadline", errors.Is(rerr, context.DeadlineExceeded), true)
+	want(t, "soon", time.Since(start) < 5*time.Second, true)
+}
+
+func TestTLSTrust(t *testing.T) {
+	made := httptest.NewTLSServer(nil)
+	defer made.Close()
+	cert := made.Certificate()
+	if cert == nil {
+		t.Fatal("no certificate")
+	}
+	raw := cert.Get().Raw[:]
+	block := pem.Block{Type: "CERTIFICATE", Bytes: Vec[byte](string(raw))}
+	ca := pem.EncodeToMemory(&block)
+	digest := sha256.Sum256(raw)
+	fingerprint := hex.EncodeToString(digest[:])
+
+	j := newJournal()
+	s := serve(j, 0, &made)
+	defer s.Close()
+
+	trusting := client(Config{URLs: urlsOf(s.url), CACert: slices.Clone(ca[:])})
+	want(t, "CA", statusOf(&trusting), 200)
+	pinned := client(Config{URLs: urlsOf(s.url), CertificateFingerprint: strings.ToUpper(fingerprint)})
+	want(t, "fingerprint", statusOf(&pinned), 200)
+
+	other := strings.Repeat("ab", 32)
+	wrong := client(Config{URLs: urlsOf(s.url), CertificateFingerprint: other, DisableRetry: true})
+	req := get("/")
+	_, err := wrong.Perform(&req)
+	want(t, "mismatch", err != nil, true)
+	if err != nil {
+		has(t, "mismatch", err.Error(), "fingerprint mismatch, provided: "+other)
+	}
+	strict := client(Config{URLs: urlsOf(s.url), DisableRetry: true})
+	want(t, "unknown authority", statusOf(&strict), -1)
+}
+
+func statusOf(c *const Client) int {
+	req := get("/")
+	res, err := c.Perform(&req)
+	if err != nil {
+		return -1
+	}
+	_ = textOf(&res)
+	return res.StatusCode
+}
+
+func TestBadTLSConfiguration(t *testing.T) {
+	_, e1 := New(Config{CACert: Vec[byte]("not a certificate")})
+	want(t, "bad PEM", e1 != nil, true)
+	_, e2 := New(Config{CertificateFingerprint: "zz"})
+	want(t, "bad hex", e2 != nil, true)
+	_, e3 := New(Config{CertificateFingerprint: "abcd"})
+	want(t, "short", e3 != nil, true)
+	_, e4 := New(Config{CertificateFingerprint: strings.Repeat("ab", 32), Transport: ok()})
+	want(t, "with Transport", e4 != nil, true)
+	_, e5 := New(Config{CACert: Vec[byte]("x"), Transport: ok()})
+	want(t, "with Transport", e5 != nil, true)
+}

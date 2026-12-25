@@ -1,0 +1,495 @@
+package typed
+
+import (
+	"bytes"
+	"context"
+	"database/elasticsearch/internal/esjson"
+	"database/elasticsearch/transport"
+	"database/elasticsearch/typed/types"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mem"
+	"meta"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+const mediaType = "application/vnd.elasticsearch+json;compatible-with=9"
+const linesMediaType = "application/vnd.elasticsearch+x-ndjson;compatible-with=9"
+
+// Common has the parameters that all endpoints have.
+type Common struct {
+	// FilterPath reduces the response to these members. What it leaves out
+	// has its zero value then.
+	FilterPath Vec[string]
+	// ErrorTrace asks for the stack trace of errors.
+	ErrorTrace bool
+	// Header is added to the request's header.
+	Header http.Header
+}
+
+// An Error is a response that says that the request has failed.
+type Error struct {
+	Endpoint string
+	Status   int
+	// Cause is what Elasticsearch says about it. Its Type is "" if the
+	// response has another form, as those of proxies do.
+	Cause types.ErrorCause
+	// Body is the response as it came.
+	Body string
+}
+
+func (e *const Error) Error() string {
+	reason := e.Cause.Reason ?? ""
+	if e.Cause.Type == "" {
+		reason = e.Body
+		if len(reason) > 200 {
+			reason = reason[:200] + "..."
+		}
+	}
+	return fmt.Sprintf("elasticsearch: %s: status %d: %s: %s", e.Endpoint, e.Status, e.Cause.Type, reason)
+}
+
+// IsNotFound reports whether err is the answer to a request for something
+// that does not exist.
+func IsNotFound(err error) bool { return statusOf(err) == 404 }
+
+// IsConflict reports whether err is a version conflict.
+func IsConflict(err error) bool { return statusOf(err) == 409 }
+
+func asError(err error) ?*const Error from err { return errors.As[Error](err) }
+
+func statusOf(err error) int {
+	if e := asError(err); e != nil {
+		return e.Status
+	}
+	return 0
+}
+
+// JSON returns the JSON encoding of v, for the documents and parameters that
+// are a json.Raw.
+func JSON[T any](v *const T) (json.Raw, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return json.Raw(string(b)), nil
+}
+
+// Decode decodes a document into a T: for example a Hit's Source.
+func Decode[T Zero](raw json.Raw) (T, error) {
+	var v T
+	if err := json.Unmarshal([]const byte(string(raw)), &v); err != nil {
+		return _, err
+	}
+	return v, nil
+}
+
+// A Stream is a response that is read as it arrives. Close it.
+type Stream struct {
+	Response http.Response
+}
+
+// Read reads from the body.
+func (s *Stream) Read(p []byte) (int, error) {
+	b := mem.Take(&s.Response.Body)
+	if b == nil {
+		return 0, io.EOF
+	}
+	n, err := b.Read(p)
+	s.Response.Body = move b
+	return n, err
+}
+
+// Close ends the response.
+func (s *Stream) Close() error {
+	if b := mem.Take(&s.Response.Body); b != nil {
+		return b.Close()
+	}
+	return nil
+}
+
+type held struct{ tp Box[transport.Interface] }
+
+// core is what the endpoints share.
+type core struct{ h sync.Ref[held] }
+
+// A call is one request under way. The first error is kept, and reported by
+// the method that ends it.
+type call struct {
+	c        core
+	ctx      context.Context
+	endpoint string
+	params   *const Common
+	method   string
+	path     strings.Builder // escaped
+	query    url.Values
+	body     Vec[byte]
+	hasBody  bool
+	ndjson   bool
+	accepted int // a status besides 2xx that has the endpoint's response
+	err      error
+}
+
+func (c *const core) call(ctx context.Context, endpoint string, p *const Common) call {
+	q := call{c: *c, ctx: ctx, endpoint: endpoint, params: p}
+	if in := c.h.Get().tp.Instrumentation(); in != nil {
+		q.ctx = in.Start(ctx, endpoint)
+	}
+	return q
+}
+
+func (q *call) fail(err error) {
+	if q.err == nil {
+		q.err = err
+	}
+}
+
+func (q *call) also(status int) { q.accepted = status }
+
+func (q *call) set(name, value string) { q.query.Set(name, value) }
+
+func (q *call) lit(s string) { q.path.WriteString(s) }
+
+// part writes a variable of the path. (goc: it is escaped; Go's client
+// leaves that to its caller.)
+func (q *call) part[T any](name string, v *const T) {
+	s := textOf(v)
+	if s == "" {
+		q.fail(fmt.Errorf("elasticsearch: %s: no value for %q in the path", q.endpoint, name))
+		return
+	}
+	if in := q.c.h.Get().tp.Instrumentation(); in != nil {
+		in.RecordPathPart(q.ctx, name, s)
+	}
+	if s == "." || s == ".." {
+		// Would name another path; %2E is the same to Elasticsearch, but not
+		// to what cleans paths on the way.
+		s = strings.ReplaceAll(s, ".", "%2E")
+	} else {
+		s = strings.ReplaceAll(strings.ReplaceAll(url.PathEscape(s), "%2C", ","), "%2A", "*")
+	}
+	q.path.WriteString(s)
+}
+
+// param sets a parameter of the query string, if it has a value.
+func (q *call) param[T any](name string, v *const T) {
+	if given(v) {
+		q.query.Set(name, textOf(v))
+	}
+}
+
+func given[T any](v *const T) bool {
+	const switch meta.Kind[T]() {
+	case meta.Optional:
+		return *v != nil
+	case meta.Vec, meta.String:
+		return len(*v) > 0
+	default:
+		return true
+	}
+}
+
+func textOf[T any](v *const T) string {
+	const if meta.TypeID[T]() == meta.TypeID[types.FieldValue]() {
+		return v.String()
+	} else {
+		const switch meta.Kind[T]() {
+		case meta.String:
+			return string(*v)
+		case meta.Bool:
+			return strconv.FormatBool(*v)
+		case meta.Int:
+			return strconv.FormatInt(int64(*v), 10)
+		case meta.Uint:
+			return strconv.FormatUint(uint64(*v), 10)
+		case meta.Float:
+			return strconv.FormatFloat(float64(*v), 'g', -1, 64)
+		case meta.Optional:
+			return textOfOptional(v)
+		case meta.Vec:
+			return joined(*v)
+		default:
+			b, err := esjson.MarshalValue(v)
+			if err != nil {
+				return ""
+			}
+			return string(b)
+		}
+	}
+}
+
+func textOfOptional[E any](v *const ?E) string {
+	if *v == nil {
+		return ""
+	}
+	return textOf(v)
+}
+
+func joined[E any](v Vec[E]) string {
+	b := strings.Builder{}
+	for i := range v {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(textOf(&v[i]))
+	}
+	return b.String()
+}
+
+func (q *call) setBody(move b Vec[byte], err error) {
+	if err != nil {
+		q.fail(fmt.Errorf("elasticsearch: %s: %w", q.endpoint, err))
+		return
+	}
+	q.body = move b
+	q.hasBody = true
+}
+
+// object sets the body to the members of r, or to raw.
+func (q *call) object(r *const esjson.Encodable, raw json.Raw, required bool) {
+	if raw != "" {
+		q.value(&raw, "")
+		return
+	}
+	b, err := esjson.Marshal(r)
+	if err == nil && len(b) == 2 && !required {
+		return // {}
+	}
+	q.setBody(move b, err)
+}
+
+// value sets the body to v, or to raw.
+func (q *call) value[T any](v *const T, raw json.Raw) {
+	if raw != "" {
+		b, err := esjson.MarshalValue(&raw)
+		q.setBody(move b, err)
+		return
+	}
+	b, err := esjson.MarshalValue(v)
+	q.setBody(move b, err)
+}
+
+// lines sets the body to v, one line for each, or to raw.
+func (q *call) lines[E any](v *const Vec[E], raw json.Raw) {
+	q.ndjson = true
+	if raw != "" {
+		s := string(raw)
+		if !strings.HasSuffix(s, "\n") {
+			s += "\n"
+		}
+		q.setBody(Vec[byte](s), nil)
+		return
+	}
+	out := Vec[byte]{}
+	for i := range *v {
+		b, err := esjson.MarshalValue(&(*v)[i])
+		if err != nil {
+			q.setBody(Vec[byte]{}, err)
+			return
+		}
+		if bytes.IndexByte(b[:], '\n') >= 0 {
+			// A json.Raw may be written over many lines.
+			buf := bytes.Buffer{}
+			if err := json.Compact(&buf, b[:]); err != nil {
+				q.setBody(Vec[byte]{}, err)
+				return
+			}
+			out = append(out, buf.Bytes()...)
+		} else {
+			out = append(out, b[:]...)
+		}
+		out = append(out, '\n')
+	}
+	q.setBody(move out, nil)
+}
+
+func (q *call) request() (http.Request, error) {
+	if q.err != nil {
+		return http.Request{}, q.err
+	}
+	if len(q.params.FilterPath) > 0 {
+		q.query.Set("filter_path", strings.Join(q.params.FilterPath[:], ","))
+	}
+	if q.params.ErrorTrace {
+		q.query.Set("error_trace", "true")
+	}
+	u := "http://" + q.path.String()
+	if len(q.query) > 0 {
+		u += "?" + q.query.Encode()
+	}
+	var req http.Request
+	var err error
+	if q.hasBody {
+		r := bytes.NewReader(q.body[:])
+		req, err = http.NewRequestWithContext(q.ctx, q.method, u, &r)
+	} else {
+		req, err = http.NewRequestWithContext(q.ctx, q.method, u, nil)
+	}
+	if err != nil {
+		return http.Request{}, err
+	}
+	for k, vs := range q.params.Header {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	if q.hasBody && req.Header.Get("Content-Type") == "" {
+		kind := mediaType
+		if q.ndjson {
+			kind = linesMediaType
+		}
+		req.Header.Set("Content-Type", kind)
+	}
+	if req.Header.Get("Accept") == "" {
+		req.Header.Set("Accept", mediaType)
+	}
+	return req, nil
+}
+
+func (q *call) send() (http.Response, error) {
+	req, err := q.request()
+	if err != nil {
+		return http.Response{}, err
+	}
+	in := q.c.h.Get().tp.Instrumentation()
+	if in != nil {
+		in.BeforeRequest(&req, q.endpoint)
+		if q.hasBody {
+			in.RecordRequestBody(q.ctx, q.endpoint, q.body[:])
+		}
+	}
+	res, err := q.c.h.Get().tp.Perform(&req)
+	if in != nil {
+		in.AfterRequest(&req, "elasticsearch", q.endpoint)
+	}
+	if err != nil {
+		return http.Response{}, fmt.Errorf("elasticsearch: %s: %w", q.endpoint, err)
+	}
+	return res, nil
+}
+
+// end closes the instrumentation's span.
+func (q *call) end(err error) {
+	if in := q.c.h.Get().tp.Instrumentation(); in != nil {
+		if err != nil {
+			in.RecordError(q.ctx, err)
+		}
+		in.Close(q.ctx)
+	}
+}
+
+// read sends the request and returns the status and body of the response. A
+// status that is neither 2xx nor accepted is an error.
+func (q *call) read() (int, string, error) {
+	res, err := q.send()
+	if err != nil {
+		return 0, "", err
+	}
+	text, err := bodyOf(&res)
+	if err != nil {
+		return 0, "", fmt.Errorf("elasticsearch: %s: %w", q.endpoint, err)
+	}
+	status := res.StatusCode
+	if status >= 200 && status < 300 {
+		return status, text, nil
+	}
+	e := errorOf(q.endpoint, status, text)
+	if status == q.accepted && e.Cause.Type == "" && strings.HasPrefix(text, "{") {
+		return status, text, nil
+	}
+	return status, "", Box(move e)
+}
+
+func bodyOf(res *http.Response) (string, error) {
+	b := mem.Take(&res.Body)
+	if b == nil {
+		return "", nil
+	}
+	data, err := io.ReadAll(&b)
+	_ = b.Close()
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func errorOf(endpoint string, status int, text string) Error {
+	e := Error{Endpoint: endpoint, Status: status, Body: text}
+	r := errorBody{}
+	if esjson.UnmarshalValue(text, &r) == nil {
+		e.Cause = mem.Take(&r.cause)
+	}
+	return e
+}
+
+// errorBody is {"error": {...}, "status": 404}; "error" can also be a text.
+type errorBody struct{ cause types.ErrorCause }
+
+func (s *errorBody) DecodeJSON(d *esjson.Decoder) {
+	d.Begin()
+	for d.Next() {
+		switch d.Name() {
+		case "error":
+			if d.Kind() == '"' {
+				s.cause.Type = "error"
+				d.Value(&s.cause.Reason)
+			} else {
+				d.Value(&s.cause)
+			}
+		default:
+			d.Skip()
+		}
+	}
+}
+
+func (q *call) do[T any](out *T) error {
+	_, text, err := q.read()
+	if err == nil {
+		if derr := esjson.UnmarshalValue(text, out); derr != nil {
+			err = fmt.Errorf("elasticsearch: %s: response: %w", q.endpoint, derr)
+		}
+	}
+	q.end(err)
+	return err
+}
+
+func (q *call) text() (string, error) {
+	_, text, err := q.read()
+	q.end(err)
+	return text, err
+}
+
+func (q *call) bytes() (Vec[byte], error) {
+	_, text, err := q.read()
+	q.end(err)
+	return Vec[byte](text), err
+}
+
+// exists is for HEAD requests: 404 is an answer.
+func (q *call) exists() (bool, error) {
+	status, _, err := q.read()
+	if status == 404 {
+		err = nil
+	}
+	q.end(err)
+	return err == nil && status != 404, err
+}
+
+func (q *call) stream() (Stream, error) {
+	res, err := q.send()
+	if err == nil && res.StatusCode >= 300 {
+		text, _ := bodyOf(&res)
+		err = Box(errorOf(q.endpoint, res.StatusCode, text))
+	}
+	q.end(err)
+	if err != nil {
+		return _, err
+	}
+	return Stream{Response: move res}, nil
+}

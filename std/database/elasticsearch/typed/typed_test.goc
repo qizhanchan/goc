@@ -1,0 +1,184 @@
+package typed
+
+import (
+	"context"
+	"database/elasticsearch/transport"
+	"database/elasticsearch/typed/types"
+	"encoding/json"
+	"io"
+	"mem"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// answers is a transport that keeps the last request and gives one answer.
+type answers struct {
+	status int
+	text   string
+	seen   sync.Mutex[seen]
+}
+
+type seen struct {
+	line, body, kind, calls string
+}
+
+type textBody struct{ r strings.Reader }
+
+func (b *textBody) Read(p []byte) (int, error) { return b.r.Read(p) }
+func (b *textBody) Close() error               { return nil }
+
+func (a *const answers) Perform(req *http.Request) (http.Response, error) {
+	text := ""
+	if b := mem.Take(&req.Body); b != nil {
+		data, err := io.ReadAll(&b)
+		if err != nil {
+			return http.Response{}, err
+		}
+		text = string(data)
+	}
+	a.seen.With(func(s *seen) {
+		s.line = req.Method + " " + strings.TrimPrefix(req.URL.String(), "http://")
+		s.body = text
+		s.kind = req.Header.Get("Content-Type")
+	})
+	return http.Response{StatusCode: a.status, Body: Box(textBody{r: strings.NewReader(a.text)})}, nil
+}
+
+func (a *const answers) Instrumentation() ?*const transport.Instrumentation { return nil }
+
+func fake(status int, text string) (API, sync.Mutex[seen]) {
+	s := sync.NewMutex(seen{})
+	return New(Box(answers{status: status, text: text, seen: s})), s
+}
+
+func wantSent(t *testing.T, s sync.Mutex[seen], line, body string) {
+	got := s.Get()
+	if got.line != line {
+		t.Errorf("sent %s\nwant %s", got.line, line)
+	}
+	if body != "" && got.body != body {
+		t.Errorf("body %s\nwant %s", got.body, body)
+	}
+}
+
+func TestPathAndParameters(t *testing.T) {
+	es, s := fake(200, `{"_index":"i","_id":"1","_version":1,"result":"created","_shards":{"total":1,"successful":1,"failed":0}}`)
+	ctx := context.Background()
+	_, err := es.Index(ctx, IndexRequest{Index: "logs", Id: "a/../b?c#d %", Document: `{"x":1}`, Refresh: types.RefreshWaitFor, Routing: Vec[string]{"r&1"}})
+	if err != nil {
+		t.Error(err)
+	}
+	wantSent(t, s, "PUT /logs/_doc/a%2F..%2Fb%3Fc%23d%20%25?refresh=wait_for&routing=r%261", `{"x":1}`)
+	_, err = es.Index(ctx, IndexRequest{Index: "logs", Document: `{"x":1}`})
+	if err != nil {
+		t.Error(err)
+	}
+	wantSent(t, s, "POST /logs/_doc", `{"x":1}`)
+	if _, err = es.Get(ctx, GetRequest{Index: "logs", Id: ".."}); err != nil {
+		t.Error(err)
+	}
+	wantSent(t, s, "GET /logs/_doc/%2E%2E", "")
+	if _, err = es.Get(ctx, GetRequest{Index: "logs"}); err == nil || !strings.Contains(err.Error(), `"id"`) {
+		t.Errorf("no id: %v", err)
+	}
+	if _, err = es.Search(ctx, SearchRequest{Index: Vec[string]{"a", "b-*"}, Common: Common{FilterPath: Vec[string]{"hits.hits._id"}}}); err != nil {
+		t.Error(err)
+	}
+	wantSent(t, s, "POST /a,b-*/_search?filter_path=hits.hits._id&typed_keys=true", "")
+}
+
+func TestLines(t *testing.T) {
+	es, s := fake(200, `{"took":1,"errors":true,"items":[{"index":{"_index":"i","_id":"1","status":201}},{"delete":{"_index":"i","_id":"2","status":404,"error":{"type":"x","reason":"y"}}}]}`)
+	res, err := es.Bulk(context.Background(), BulkRequest{Index: "i", Operations: Vec[types.BulkOperations]{
+		types.BulkOperations.OperationContainer(Box(types.OperationContainer{Index: Box(types.IndexOperation{Id: "1"})})),
+		types.BulkOperations.Other("{\n \"a\": 1\n}"),
+		types.BulkOperations.OperationContainer(Box(types.OperationContainer{Delete: Box(types.DeleteOperation{Id: "2"})})),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSent(t, s, "POST /i/_bulk", "{\"index\":{\"_id\":\"1\"}}\n{\"a\":1}\n{\"delete\":{\"_id\":\"2\"}}\n")
+	if s.Get().kind != linesMediaType || !res.Errors || len(res.Items) != 2 {
+		t.Errorf("%s %v %d", s.Get().kind, res.Errors, len(res.Items))
+	}
+}
+
+func TestErrors(t *testing.T) {
+	ctx := context.Background()
+	es, _ := fake(404, `{"error":{"root_cause":[],"type":"index_not_found_exception","reason":"no such index [x]","index":"x"},"status":404}`)
+	_, err := es.Search(ctx, SearchRequest{Index: Vec[string]{"x"}})
+	e := errors_as(err)
+	if !IsNotFound(err) || e != "index_not_found_exception no such index [x]" {
+		t.Errorf("%v %s", err, e)
+	}
+	if _, err := es.Get(ctx, GetRequest{Index: "x", Id: "1"}); !IsNotFound(err) {
+		t.Errorf("get in a missing index: %v", err)
+	}
+	es, _ = fake(404, `{"_index":"x","_id":"1","found":false}`)
+	got, err := es.Get(ctx, GetRequest{Index: "x", Id: "1"})
+	if err != nil || got.Found {
+		t.Errorf("missing document: %v", err)
+	}
+	es, _ = fake(502, `<html>bad gateway`)
+	if _, err := es.Info(ctx, InfoRequest{}); err == nil || !strings.Contains(err.Error(), "bad gateway") {
+		t.Errorf("proxy: %v", err)
+	}
+	es, _ = fake(200, `{"name":[`)
+	if _, err := es.Info(ctx, InfoRequest{}); err == nil {
+		t.Error("cut off: no error")
+	}
+	es, _ = fake(404, "")
+	if ok, err := es.Exists(ctx, ExistsRequest{Index: "x", Id: "1"}); ok || err != nil {
+		t.Errorf("exists: %v %v", ok, err)
+	}
+	es, _ = fake(200, "")
+	if ok, err := es.Exists(ctx, ExistsRequest{Index: "x", Id: "1"}); !ok || err != nil {
+		t.Errorf("exists: %v %v", ok, err)
+	}
+	es, _ = fake(403, "")
+	if ok, err := es.Exists(ctx, ExistsRequest{Index: "x", Id: "1"}); ok || err == nil {
+		t.Errorf("forbidden: %v %v", ok, err)
+	}
+}
+
+func errors_as(err error) string {
+	if e := asError(err); e != nil {
+		return e.Cause.Type + " " + (e.Cause.Reason ?? "")
+	}
+	return ""
+}
+
+// again decodes in, encodes it and compares.
+func again[T types.Both & Zero](t *testing.T, in string) {
+	var v T
+	if err := json.Unmarshal([]const byte(in), &v); err != nil {
+		t.Errorf("%s: %v", in, err)
+		return
+	}
+	out, err := json.Marshal(&v)
+	if err != nil || string(out) != in {
+		t.Errorf("got  %s %v\nwant %s", string(out), err, in)
+	}
+}
+
+func TestTypes(t *testing.T) {
+	again[types.Query](t, `{"function_score":{"functions":[{"gauss":{"date":{"decay":0.5,"scale":"1d","origin":"now"}}},{"random_score":{"seed":"7"}}],"query":{"match_all":{}}}}`)
+	again[types.Query](t, `{"geo_distance":{"distance":"200km","pin":{"lat":40.5,"lon":-70}}}`)
+	again[types.Query](t, `{"nested":{"path":"a","query":{"terms":{"a.b":[1,"x",true,1.5]}}}}`)
+	again[types.TypeMapping](t, `{"dynamic":"strict","properties":{"a":{"fields":{"raw":{"type":"keyword"}},"type":"text"},"new":{"type":"from_the_future","x":[1]},"o":{"properties":{"n":{"type":"long"}},"type":"object"}}}`)
+	again[types.Aggregations](t, `{"terms":{"field":"a","include":["x","y"],"order":[{"_count":"desc"}]}}`)
+	again[types.Aggregations](t, `{"terms":{"field":"a","include":"x.*"}}`)
+	again[types.SortCombinations](t, `"_score"`)
+	again[types.SortCombinations](t, `{"_geo_distance":{"order":"asc","pin":[{"lat":1,"lon":2}]}}`)
+	// Short forms.
+	var q types.Query
+	if err := json.Unmarshal([]const byte(`{"term":{"a":5},"match":{"b":"c"}}`), &q); err != nil {
+		t.Fatal(err)
+	}
+	out, err := json.Marshal(&q)
+	if err != nil || string(out) != `{"match":{"b":{"query":"c"}},"term":{"a":{"value":5}}}` {
+		t.Errorf("%s %v", string(out), err)
+	}
+}

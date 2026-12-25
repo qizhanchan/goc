@@ -1,0 +1,409 @@
+// Package elasticsearch is a client of Elasticsearch, what go-elasticsearch is
+// for Go.
+//
+//	es, err := elasticsearch.NewClient(elasticsearch.Config{
+//		Addresses: Vec[string]{"https://localhost:9200"},
+//		APIKey:    os.Getenv("ELASTICSEARCH_API_KEY"),
+//	})
+//	if err != nil {
+//		return err
+//	}
+//	defer es.Close(context.Background())
+//
+// A [Client] has the endpoints of package esapi on top of a [BaseClient], which
+// only sends requests. The typed API is a package of its own, so that the
+// programs without it do not pay for compiling it.
+//
+// (goc: Config is the only way to configure; there are no functional options,
+// and no switches for a compressor pool or a debug logger. There is no
+// OpenTelemetry instrumentation, only the interface to write one:
+// [transport.Instrumentation].)
+package elasticsearch
+
+import (
+	"context"
+	"database/elasticsearch/transport"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"mem"
+	"meta"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"thread"
+	"time"
+)
+
+// Version is the version of go-elasticsearch this client was ported from.
+const Version = "9.5.0-SNAPSHOT"
+
+// HeaderClientMeta is the header that tells Elasticsearch about the client.
+const HeaderClientMeta = "x-elastic-client-meta"
+
+const (
+	defaultURL          = "http://localhost:9200"
+	addressesEnv        = "ELASTICSEARCH_URL"
+	compatibilityEnv    = "ELASTIC_CLIENT_APIVERSIONING"
+	compatibilityHeader = "application/vnd.elasticsearch+json;compatible-with=9"
+	unknownProduct      = "the client noticed that the server is not Elasticsearch and we do not support this unknown product"
+	autoDrainMax        = 512 * 1024
+)
+
+var (
+	// ErrClosed is the error of using a client that has been closed.
+	ErrClosed = errors.New("client is closed")
+	// ErrAlreadyClosed is the error of closing a client again.
+	ErrAlreadyClosed = errors.New("client is already closed")
+)
+
+// Config is the configuration of a client. The zero value of each field means
+// its default. See [transport.Config] for what is passed on to the transport.
+type Config struct {
+	// Addresses of the nodes. Without Addresses and CloudID, those of the
+	// environment variable ELASTICSEARCH_URL, separated by commas, and without
+	// that http://localhost:9200.
+	Addresses Vec[string]
+	// CloudID of an Elastic Cloud deployment, in place of Addresses.
+	CloudID string
+
+	Username     string // of HTTP basic authentication; that of the first address wins
+	Password     string
+	APIKey       string // base64 encoded; wins over ServiceToken and the password
+	ServiceToken string
+
+	// CertificateFingerprint is the SHA-256 of a certificate of the server's
+	// chain, in hex, as Elasticsearch prints it on first start.
+	CertificateFingerprint string
+	// CACert holds PEM certificates: only those are trusted.
+	CACert Vec[byte]
+
+	Header http.Header // added to every request
+
+	RetryOnStatus Vec[int] // default 502, 503, 504
+	DisableRetry  bool
+	MaxRetries    int // default 3; negative is none
+	RetryOnError  ?Box[func(req *const http.Request, err error) bool & Owned & Sendable & Shareable]
+	RetryBackoff  ?Box[func(attempt int) time.Duration & Owned & Sendable & Shareable]
+
+	CompressRequestBody      bool
+	CompressRequestBodyLevel int // default gzip.DefaultCompression
+
+	DiscoverNodesOnStart  bool // on a thread, while the client is in use already
+	DiscoverNodesInterval time.Duration
+	DiscoverNodeTimeout   time.Duration
+
+	EnableMetrics bool
+	// EnableCompatibilityMode asks a server of the next major version to
+	// behave as this one. ELASTIC_CLIENT_APIVERSIONING=true does too.
+	EnableCompatibilityMode bool
+	DisableMetaHeader       bool // do not send x-elastic-client-meta
+	// AutoDrainBody makes closing a response's body read the rest of it, up to
+	// 512 KiB, so that the connection can be used again. Without it, closing a
+	// long body that was not read to its end closes the connection.
+	AutoDrainBody bool
+
+	Transport          ?Box[transport.RoundTripper]
+	Logger             ?Box[transport.Logger]
+	Log                ?Box[transport.LogHandler]
+	Selector           ?Box[transport.Selector]
+	ConnectionPoolFunc ?Box[func(conns []const transport.Connection, move selector ?Box[transport.Selector]) Box[transport.ConnectionPool] & Owned]
+	Instrumentation    ?Box[transport.Instrumentation]
+	Interceptors       Vec[Box[transport.Interceptor]] // the leftmost sees the request first
+}
+
+type baseCore struct {
+	tp             transport.Client
+	compatibility  bool
+	autoDrain      bool
+	disableMeta    bool
+	productChecked atomic.Bool
+	closed         atomic.Bool
+}
+
+// A BaseClient sends requests to a cluster, checking that it is Elasticsearch
+// that answers. It implements [transport.Interface]. It is a handle: copies are
+// the same client, and any number of threads may use it at once.
+type BaseClient struct {
+	core sync.Ref[baseCore]
+	meta string // the value of x-elastic-client-meta
+}
+
+// NewBaseClient returns a client without the API.
+func NewBaseClient(move cfg Config) (BaseClient, error) {
+	addrs := Vec[string]{}
+	if len(cfg.Addresses) > 0 && cfg.CloudID != "" {
+		return _, errors.New("cannot create client: both Addresses and CloudID are set")
+	} else if cfg.CloudID != "" {
+		addr, err := addrFromCloudID(cfg.CloudID)
+		if err != nil {
+			return _, fmt.Errorf("cannot create client: cannot parse CloudID: %w", err)
+		}
+		addrs = append(addrs, addr)
+	} else if len(cfg.Addresses) > 0 {
+		addrs = mem.Take(&cfg.Addresses)
+	} else {
+		addrs = addrsFromEnvironment()
+	}
+	urls, err := addrsToURLs(addrs[:])
+	if err != nil {
+		return _, fmt.Errorf("cannot create client: %w", err)
+	}
+	if len(urls) == 0 {
+		u, perr := url.Parse(defaultURL)
+		if perr != nil {
+			return _, perr
+		}
+		urls = append(urls, u)
+	}
+	// Discovered nodes have no user in their URL: give them that of the first.
+	username := cfg.Username
+	password := cfg.Password
+	if user := urls[0].User; user != nil {
+		username = user.Username()
+		password = user.Password() ?? ""
+	}
+
+	tp, terr := transport.New(transport.Config{
+		UserAgent:                userAgent(),
+		URLs:                     move urls,
+		Username:                 username,
+		Password:                 password,
+		APIKey:                   cfg.APIKey,
+		ServiceToken:             cfg.ServiceToken,
+		Header:                   mem.Take(&cfg.Header),
+		CACert:                   mem.Take(&cfg.CACert),
+		CertificateFingerprint:   cfg.CertificateFingerprint,
+		RetryOnStatus:            mem.Take(&cfg.RetryOnStatus),
+		DisableRetry:             cfg.DisableRetry,
+		MaxRetries:               cfg.MaxRetries,
+		RetryOnError:             mem.Take(&cfg.RetryOnError),
+		RetryBackoff:             mem.Take(&cfg.RetryBackoff),
+		CompressRequestBody:      cfg.CompressRequestBody,
+		CompressRequestBodyLevel: cfg.CompressRequestBodyLevel,
+		DiscoverNodesInterval:    cfg.DiscoverNodesInterval,
+		DiscoverNodeTimeout:      cfg.DiscoverNodeTimeout,
+		EnableMetrics:            cfg.EnableMetrics,
+		Transport:                mem.Take(&cfg.Transport),
+		Logger:                   mem.Take(&cfg.Logger),
+		Log:                      mem.Take(&cfg.Log),
+		Selector:                 mem.Take(&cfg.Selector),
+		ConnectionPoolFunc:       mem.Take(&cfg.ConnectionPoolFunc),
+		Instrumentation:          mem.Take(&cfg.Instrumentation),
+		Interceptors:             mem.Take(&cfg.Interceptors),
+	})
+	if terr != nil {
+		return _, fmt.Errorf("error creating transport: %w", terr)
+	}
+
+	compatibility := cfg.EnableCompatibilityMode
+	if on, perr := strconv.ParseBool(os.Getenv(compatibilityEnv)); perr == nil && on {
+		compatibility = true
+	}
+	core := sync.NewRef(baseCore{
+		tp:            tp,
+		compatibility: compatibility,
+		autoDrain:     cfg.AutoDrainBody,
+		disableMeta:   cfg.DisableMetaHeader,
+	})
+	if cfg.DiscoverNodesOnStart {
+		h := thread.Spawn(Box(move func() { _ = tp.DiscoverNodes(context.Background()) }))
+		h.Detach()
+	}
+	return BaseClient{core: core, meta: metaHeader()}, nil
+}
+
+// WithMetaFlag returns a handle on the same client that also sends flag, such
+// as "hl=1" of the typed API, in x-elastic-client-meta.
+func (c *const BaseClient) WithMetaFlag(flag string) BaseClient {
+	out := *c
+	if !strings.Contains(","+c.meta+",", ","+flag+",") {
+		out.meta = c.meta + "," + flag
+	}
+	return out
+}
+
+// Perform sends req, as [transport.Client.Perform] does, with the headers of
+// this client. The first successful response must come from Elasticsearch.
+func (c *const BaseClient) Perform(req *http.Request) (http.Response, error) {
+	core := c.core.Get()
+	if core.closed.Load() {
+		return _, ErrClosed
+	}
+	if core.compatibility {
+		if req.Body != nil {
+			req.Header.Set("Content-Type", compatibilityHeader)
+		}
+		req.Header.Set("Accept", compatibilityHeader)
+	}
+	if core.disableMeta {
+		req.Header.Del(HeaderClientMeta)
+	} else {
+		given := req.Header.Get(HeaderClientMeta)
+		if given == "" {
+			req.Header.Set(HeaderClientMeta, c.meta)
+		} else {
+			req.Header.Set(HeaderClientMeta, c.meta+","+given)
+		}
+	}
+
+	res, err := core.tp.Perform(req)
+	if err != nil {
+		return _, err
+	}
+	if core.autoDrain {
+		if body := mem.Take(&res.Body); body != nil {
+			res.Body = Box(drainingBody{body: move body})
+		}
+	}
+	// Checked until it succeeds once.
+	if res.StatusCode >= 200 && res.StatusCode < 300 && !core.productChecked.Load() {
+		if res.Header.Get("X-Elastic-Product") != "Elasticsearch" {
+			if body := mem.Take(&res.Body); body != nil {
+				_ = body.Close()
+			}
+			return _, errors.New(unknownProduct)
+		}
+		core.productChecked.Store(true)
+	}
+	return move res, nil
+}
+
+// Instrumentation returns Config.Instrumentation, or nil.
+func (c *const BaseClient) Instrumentation() ?*const transport.Instrumentation {
+	return c.core.Get().tp.Instrumentation()
+}
+
+// Metrics returns what the transport has counted. It fails unless
+// Config.EnableMetrics was set.
+func (c *const BaseClient) Metrics() (transport.Metrics, error) {
+	return c.core.Get().tp.Metrics()
+}
+
+// DiscoverNodes replaces the nodes by those the cluster names.
+func (c *const BaseClient) DiscoverNodes(ctx context.Context) error {
+	core := c.core.Get()
+	if core.closed.Load() {
+		return ErrClosed
+	}
+	return core.tp.DiscoverNodes(ctx)
+}
+
+// Close ends the client and its transport: later calls fail with [ErrClosed].
+// It waits for the transport to close until ctx is done. A second call returns
+// [ErrAlreadyClosed].
+func (c *const BaseClient) Close(ctx context.Context) error {
+	core := c.core.Get()
+	if !core.closed.CompareAndSwap(false, true) {
+		return ErrAlreadyClosed
+	}
+	return core.tp.Close(ctx)
+}
+
+// drainingBody reads what is left of a body before closing it.
+type drainingBody struct {
+	body Box[io.ReadCloser]
+}
+
+func (d *drainingBody) Read(p []byte) (int, error) { return d.body.Read(p) }
+
+func (d *drainingBody) Close() error {
+	var buf [8192]byte
+	for total := 0; total < autoDrainMax; {
+		n, err := d.body.Read(buf[:min(len(buf), autoDrainMax-total)])
+		total += n
+		if err != nil {
+			break
+		}
+	}
+	return d.body.Close()
+}
+
+// addrsFromEnvironment returns the addresses of ELASTICSEARCH_URL.
+func addrsFromEnvironment() Vec[string] {
+	out := Vec[string]{}
+	list := os.Getenv(addressesEnv)
+	if list == "" {
+		return move out
+	}
+	for u := range strings.SplitSeq(list, ",") {
+		out = append(out, strings.TrimSpace(u))
+	}
+	return move out
+}
+
+func addrsToURLs(addrs []const string) (Vec[url.URL], error) {
+	out := Vec[url.URL]{}
+	for i, addr := range addrs {
+		u, err := url.Parse(strings.TrimRight(addr, "/"))
+		if err != nil {
+			// (goc: the address is not repeated when it may hold a password.)
+			if strings.Contains(addr, "@") {
+				return _, fmt.Errorf("cannot parse URL: address %d is not a valid URL", i+1)
+			}
+			return _, fmt.Errorf("cannot parse URL: %w", err)
+		}
+		out = append(out, u)
+	}
+	return move out, nil
+}
+
+// addrFromCloudID returns the URL of Elasticsearch that a CloudID names:
+// "name:" and the base64 of "host$es-uuid$kibana-uuid".
+func addrFromCloudID(input string) (string, error) {
+	values := strings.Split(input, ":")
+	if len(values) != 2 {
+		return "", fmt.Errorf("unexpected format: %q", input)
+	}
+	data, err := base64.StdEncoding.DecodeString(values[1])
+	if err != nil {
+		return "", err
+	}
+	parts := strings.Split(string(data), "$")
+	if len(parts) < 2 {
+		return "", fmt.Errorf("invalid encoded value: %v", parts)
+	}
+	return "https://" + parts[1] + "." + parts[0], nil
+}
+
+// userAgent is "goc-elasticsearch/<version> (<os> <arch>; goc)".
+func userAgent() string {
+	return "goc-elasticsearch/" + Version + " (" + meta.OS + " " + meta.Arch + "; goc)"
+}
+
+// metaHeader has the keys of the other clients of Elastic: es, the client's
+// version; the language's version, here under "goc"; t, the transport's; hc,
+// the HTTP client's. A version is its numbers, with "p" for a pre-release, and
+// "0.0p" when it is not known, as that of goc, which a program cannot ask for.
+func metaHeader() string {
+	language := strippedVersion("")
+	return "es=" + strippedVersion(Version) +
+		",goc=" + language +
+		",t=" + strippedVersion(transport.Version) +
+		",hc=" + language
+}
+
+func strippedVersion(version string) string {
+	start := 0
+	for start < len(version) && !numeric(version[start]) {
+		start++
+	}
+	end := start
+	for end < len(version) && numeric(version[end]) {
+		end++
+	}
+	if start == end || strings.Contains(version, "devel") {
+		return "0.0p"
+	}
+	if end < len(version) {
+		return version[start:end] + "p"
+	}
+	return version[start:end]
+}
+
+func numeric(c byte) bool { return c >= '0' && c <= '9' || c == '.' }

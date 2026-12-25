@@ -1,0 +1,251 @@
+package transport
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"mem"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Which logger logOne makes.
+const (
+	textKind = iota
+	colorKind
+	curlKind
+	jsonKind
+)
+
+func makeLogger(kind int, out capture, reqBody, resBody bool) Box[Logger] {
+	switch kind {
+	case textKind:
+		l := NewTextLogger(Box(out))
+		l.EnableRequestBody, l.EnableResponseBody = reqBody, resBody
+		return Box(move l)
+	case colorKind:
+		l := NewColorLogger(Box(out))
+		l.EnableRequestBody, l.EnableResponseBody = reqBody, resBody
+		return Box(move l)
+	case curlKind:
+		l := NewCurlLogger(Box(out))
+		l.EnableRequestBody, l.EnableResponseBody = reqBody, resBody
+		return Box(move l)
+	}
+	l := NewJSONLogger(Box(out))
+	l.EnableRequestBody, l.EnableResponseBody = reqBody, resBody
+	return Box(move l)
+}
+
+// logOne writes one fixed round trip.
+func logOne(kind int, reqBody, resBody string, code int, fail error) string {
+	out := newCapture()
+	logger := makeLogger(kind, out, reqBody != "", resBody != "")
+	u, _ := url.Parse("http://foo:9200/i/_search?q=a+b&pretty=true")
+	h := http.Header{}
+	h.Set("Authorization", "APIKey fake-key")
+	h.Set("User-Agent", "agent")
+	h.Set("X-Note", "it's")
+	req := Vec[byte](reqBody)
+	res := Vec[byte](resBody)
+	line := ""
+	if code == 200 {
+		line = "200 OK"
+	}
+	rt := RoundTrip{
+		Context:      context.Background(),
+		Method:       "GET",
+		URL:          u,
+		Header:       &h,
+		RequestBody:  req[:],
+		Status:       line,
+		StatusCode:   code,
+		ResponseBody: res[:],
+		Err:          fail,
+		Start:        time.Date(2026, time.December, 1, 10, 30, 0, 0, time.UTC),
+		Duration:     1500 * time.Microsecond,
+	}
+	logger.LogRoundTrip(&rt)
+	return out.text()
+}
+
+func TestTextLogger(t *testing.T) {
+	want(t, "plain", logOne(textKind, "", "", 200, nil), "2026-12-01T10:30:00Z GET http://foo:9200/i/_search?q=a+b&pretty=true [status:200 request:1ms]\n")
+	got := logOne(textKind, "{\"a\":1}\n\n{\"b\":2}\n", "OK", 200, nil)
+	has(t, "bodies", got, "> {\"a\":1}\n> {\"b\":2}\n< OK\n")
+	has(t, "error", logOne(textKind, "", "", 0, errors.New("boom")), "[status:0 request:1ms]\n! ERROR: boom\n")
+}
+
+func TestColorLogger(t *testing.T) {
+	got := logOne(colorKind, "", "", 200, nil)
+	want(t, "plain", got, "   GET \x1b[1;4mhttp://foo:9200/i/_search\x1b[0m?q=a b&pretty=true \x1b[32m200 OK\x1b[0m \x1b[2m1ms\x1b[0m\n")
+	with := logOne(colorKind, "Q", "A", 200, nil)
+	has(t, "request", with, "\x1b[2m       » Q\n\x1b[0m")
+	has(t, "response", with, "\x1b[2m       « A\n\x1b[0m")
+	has(t, "rule", with, "\x1b[2m────")
+	failed := logOne(colorKind, "", "", 0, errors.New("boom"))
+	has(t, "status", failed, "\x1b[31;4mERROR\x1b[0m")
+	has(t, "error", failed, "\x1b[31;1m» ERROR \x1b[31mboom\x1b[0m\n")
+}
+
+func TestCurlLogger(t *testing.T) {
+	want(t, "plain", logOne(curlKind, "", "", 200, nil),
+		"curl -X GET -H 'X-Note: it'\\''s' 'http://foo:9200/i/_search?pretty&q=a+b'\n# => 2026-12-01T10:30:00Z [200 OK] 1ms\n\n")
+	got := logOne(curlKind, `{"q":"'; rm x"}`, `{"a":1}`, 200, nil)
+	has(t, "body", got, " -d \\\n'{\n \"q\": \"'\\''; rm x\"\n}'\n")
+	has(t, "response", got, "# {\n#  \"a\": 1\n# }\n\n")
+	lacks(t, "credential", got, "fake-key")
+	// A body of several values stays as it is.
+	has(t, "bulk", logOne(curlKind, "{}\n{}\n", "", 200, nil), " -d \\\n'{}\n{}\n'\n")
+}
+
+func TestJSONLogger(t *testing.T) {
+	want(t, "plain", logOne(jsonKind, "", "", 200, nil),
+		`{"@timestamp":"2026-12-01T10:30:00Z","event":{"duration":1500000},"url":{"scheme":"http","domain":"foo","port":9200,"path":"/i/_search","query":"q=a+b&pretty=true"},"http":{"request":{"method":"GET"},"response":{"status_code":200}}}`+"\n")
+	got := logOne(jsonKind, "in", "out", 200, errors.New("boom"))
+	has(t, "request", got, `"method":"GET","body":"in"}`)
+	has(t, "response", got, `"status_code":200,"body":"out"}}`)
+	has(t, "error", got, `,"error":{"message":"boom"}}`)
+}
+
+func logged(move cfg Config, move rt Box[RoundTripper], out capture, kind int, req *http.Request) (http.Response, error) {
+	cfg.URLs = urlsOf("http://foo")
+	cfg.Transport = move rt
+	cfg.Logger = makeLogger(kind, out, true, true)
+	c := client(move cfg)
+	return c.Perform(req)
+}
+
+func TestLoggingKeepsBodies(t *testing.T) {
+	// The body of the response is still there for the caller, and the request's
+	// is logged as it was before compression, at every attempt.
+	for _, compressed := range [2]bool{false, true} {
+		for _, streaming := range [2]bool{false, true} {
+			out := newCapture()
+			j := newJournal()
+			req := post("/", "question")
+			if streaming {
+				req = streamed("/", "question")
+			}
+			res, err := logged(Config{CompressRequestBody: compressed}, failing(j, 1, 502), out, textKind, &req)
+			want(t, "err", err == nil, true)
+			want(t, "body", textOf(&res), "good")
+			text := out.text()
+			want(t, "logged requests", strings.Count(text, "> question\n"), 2)
+			has(t, "first", text, "< bad\n")
+			has(t, "second", text, "< good\n")
+		}
+	}
+}
+
+func TestLoggingWithoutResponse(t *testing.T) {
+	out := newCapture()
+	req := get("/")
+	_, err := logged(Config{DisableRetry: true}, failing(newJournal(), 9, 0), out, textKind, &req)
+	want(t, "failed", err != nil, true)
+	has(t, "text", out.text(), "[status:0")
+	has(t, "error", out.text(), "! ERROR: mock network error")
+
+	none := newCapture()
+	c := client(Config{Logger: makeLogger(textKind, none, false, false), Transport: ok()})
+	req2 := get("/x")
+	_, _ = c.Perform(&req2)
+	has(t, "no connection", none.text(), "! ERROR: cannot get connection")
+}
+
+type brokenBody struct{ sent bool }
+
+func (b *brokenBody) Read(p []byte) (int, error) {
+	if !b.sent {
+		b.sent = true
+		return copy(p, "half"), nil
+	}
+	return 0, io.ErrUnexpectedEOF
+}
+
+func (b *brokenBody) Close() error { return nil }
+
+func TestLoggedBodyKeepsItsError(t *testing.T) {
+	res := response(200, "")
+	res.Body = Box(brokenBody{})
+	data := bufferBody(&res)
+	want(t, "logged", string(data[:]), "half")
+	b := mem.Take(&res.Body)
+	want(t, "body", b != nil, true)
+	if b != nil {
+		got, err := io.ReadAll(&b)
+		want(t, "read", string(got[:]), "half")
+		want(t, "error", err, io.ErrUnexpectedEOF)
+	}
+}
+
+func jsonHandler(out capture) Box[LogHandler] {
+	return Box(slog.NewJSONHandler(out, nil))
+}
+
+func TestLoggingInterceptor(t *testing.T) {
+	out := newCapture()
+	list := Vec[Box[Interceptor]]{}
+	list = append(list, LoggingInterceptor(jsonHandler(out), true, true))
+	c := client(Config{URLs: urlsOf("http://u:fake-pw@foo"), CompressRequestBody: true, Interceptors: move list, Transport: ok()})
+	req := post("/i", "question")
+	res, err := c.Perform(&req)
+	want(t, "err", err == nil, true)
+	want(t, "body", textOf(&res), "OK")
+	text := out.text()
+	has(t, "message", text, `"msg":"request"`)
+	has(t, "level", text, `"level":"INFO"`)
+	has(t, "status", text, `"status":200`)
+	has(t, "request", text, `"request.body":"question"`)
+	has(t, "response", text, `"response.body":"OK"`)
+	lacks(t, "password", text, "fake-pw")
+
+	failed := newCapture()
+	list2 := Vec[Box[Interceptor]]{}
+	list2 = append(list2, LoggingInterceptor(jsonHandler(failed), false, false))
+	c2 := client(Config{URLs: urlsOf("http://foo"), DisableRetry: true, Interceptors: move list2, Transport: failing(newJournal(), 9, 0)})
+	req2 := get("/")
+	_, _ = c2.Perform(&req2)
+	has(t, "level", failed.text(), `"level":"ERROR"`)
+	has(t, "error", failed.text(), `"error":"mock network error"`)
+}
+
+func TestPoolEvents(t *testing.T) {
+	out := newCapture()
+	c := client(Config{URLs: urlsOf("http://a", "http://b"), Log: jsonHandler(out), Transport: failing(newJournal(), 1, 0)})
+	req := get("/")
+	_, err := c.Perform(&req)
+	want(t, "err", err == nil, true)
+	has(t, "event", out.text(), `"msg":"request to node failed"`)
+	has(t, "dead", out.text(), `"dead":true`)
+}
+
+func TestMetrics(t *testing.T) {
+	c := client(Config{URLs: urlsOf("http://u:fake-pw@a", "http://b"), EnableMetrics: true, Transport: failing(newJournal(), 1, 0)})
+	req := get("/")
+	_, _ = c.Perform(&req)
+	m, err := c.Metrics()
+	want(t, "err", err == nil, true)
+	want(t, "requests", m.Requests, 1)
+	want(t, "failures", m.Failures, 1)
+	want(t, "200", m.Responses[200], 1)
+	want(t, "connections", len(m.Connections), 2)
+	text := m.String()
+	has(t, "string", text, "{Requests:1 Failures:1 Responses: [200:1] Connections: [{http://b}, {http://u:xxxxx@a dead=true failures=1 dead_since=")
+	lacks(t, "password", text, "fake-pw")
+	data, jerr := json.Marshal(&m)
+	want(t, "json", jerr == nil, true)
+	has(t, "json", string(data[:]), `"requests":1,"failures":1,"responses":{"200":1}`)
+	has(t, "json", string(data[:]), `"dead":true,"dead_since":`)
+	has(t, "json", string(data[:]), `{"url":"http://b","meta":{"id":"","name":"","roles":`)
+	want(t, "live URLs", len(c.URLs()), 1)
+
+	plain := client(Config{URLs: urlsOf("http://a"), Transport: ok()})
+	_, merr := plain.Metrics()
+	want(t, "not enabled", merr != nil, true)
+}

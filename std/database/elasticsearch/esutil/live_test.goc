@@ -1,0 +1,114 @@
+package esutil_test
+
+import (
+	"context"
+	"database/elasticsearch"
+	"database/elasticsearch/esapi"
+	"database/elasticsearch/esutil"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"thread"
+	"time"
+)
+
+// See typed/live_test.goc for the environment variables.
+func TestLiveBulkIndexer(t *testing.T) {
+	addr := os.Getenv("GOC_TEST_ELASTICSEARCH")
+	if addr == "" {
+		t.Skip("GOC_TEST_ELASTICSEARCH is not set")
+	}
+	cfg := elasticsearch.Config{Addresses: Vec[string]{addr}, Username: "elastic", Password: os.Getenv("GOC_TEST_ELASTICSEARCH_PASSWORD")}
+	if ca := os.Getenv("GOC_TEST_ELASTICSEARCH_CA"); ca != "" {
+		pem, err := os.ReadFile(ca)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.CACert = move pem
+	}
+	es, err := elasticsearch.NewClient(move cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	index := "goc-test-bulk"
+	_, _ = es.Indices.Delete(ctx, esapi.IndicesDeleteRequest{Index: Vec[string]{index}, IgnoreUnavailable: true})
+	made, err := es.Indices.Create(ctx, esapi.IndicesCreateRequest{Index: index, Body: Box(strings.NewReader(`{"settings":{"number_of_replicas":0},"mappings":{"dynamic":"strict","properties":{"n":{"type":"integer"},"text":{"type":"text"}}}}`))})
+	if err != nil || made.IsError() {
+		t.Fatalf("create: %v", err)
+	}
+
+	bi, err := esutil.NewBulkIndexer(esutil.BulkIndexerConfig{Client: Box(es.BaseClient), Index: index, NumWorkers: 4, FlushBytes: 200_000, FlushInterval: time.Second, Refresh: "false"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const threads = 8
+	const each = 2500
+	addFailed := atomic.Int64{}
+	start := time.Now()
+	thread.Parallel(threads, func(w int) {
+		for i := 0; i < each; i++ {
+			n := w*each + i
+			item := esutil.BulkIndexerItem{Action: "index", DocumentID: strconv.Itoa(n), Body: Vec[byte](`{"n":` + strconv.Itoa(n) + `,"text":"document \"` + strconv.Itoa(n) + `\" ü"}`)}
+			if err := bi.Add(context.Background(), move item); err != nil {
+				addFailed.Add(1)
+			}
+		}
+	})
+	if n := addFailed.Load(); n != 0 {
+		t.Errorf("%d Adds failed", n)
+	}
+	if err := bi.Flush(ctx); err != nil {
+		t.Errorf("flush: %v", err)
+	}
+	t.Logf("%d documents in %v", threads*each, time.Since(start))
+	if s := bi.Stats(); s.NumAdded != threads*each || s.NumIndexed != threads*each || s.NumFailed != 0 {
+		t.Errorf("added %d, indexed %d, failed %d", s.NumAdded, s.NumIndexed, s.NumFailed)
+	}
+
+	// One that the mapping refuses, and is then sent again without the cause;
+	// one of several lines; one update and one delete.
+	again := bi
+	retried := sync.NewMutex(0)
+	seen := retried
+	if err := bi.Add(ctx, esutil.BulkIndexerItem{Action: "create", DocumentID: "bad", Body: Vec[byte](`{"other":1}`),
+		OnFailure: Box(move func(ctx context.Context, item *const esutil.BulkIndexerItem, res *const esutil.BulkIndexerResponseItem, err error) {
+			if res.Error.Type == "strict_dynamic_mapping_exception" && again.Add(ctx, esutil.BulkIndexerItem{Action: "create", DocumentID: item.DocumentID, Body: Vec[byte]("{\n  \"n\": 1\n}")}) == nil {
+				seen.With(func(n *int) { *n++ })
+			}
+		})}); err != nil {
+			t.Error(err)
+		}
+	if err := bi.Add(ctx, esutil.BulkIndexerItem{Action: "update", DocumentID: "1", RetryOnConflict: 3, Body: Vec[byte](`{"doc":{"n":-1}}`)}); err != nil {
+		t.Error(err)
+	}
+	if err := bi.Add(ctx, esutil.BulkIndexerItem{Action: "delete", DocumentID: "2"}); err != nil {
+		t.Error(err)
+	}
+	if err := bi.Flush(ctx); err != nil {
+		t.Error(err)
+	}
+	if err := bi.Close(ctx); err != nil {
+		t.Error(err)
+	}
+	s := bi.Stats()
+	if retried.Get() != 1 || s.NumFailed != 1 || s.NumCreated != 1 || s.NumUpdated != 1 || s.NumDeleted != 1 {
+		t.Errorf("retried %d, failed %d, created %d, updated %d, deleted %d", retried.Get(), s.NumFailed, s.NumCreated, s.NumUpdated, s.NumDeleted)
+	}
+
+	r, err := es.Indices.Refresh(ctx, esapi.IndicesRefreshRequest{Index: Vec[string]{index}})
+	if err != nil || r.IsError() {
+		t.Errorf("refresh: %v", err)
+	}
+	res, err := es.Count(ctx, esapi.CountRequest{Index: Vec[string]{index}, FilterPath: Vec[string]{"count"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := res.String(); got != "[200 OK] {\"count\":20000}" {
+		t.Errorf("count: %s", got)
+	}
+	_, _ = es.Indices.Delete(ctx, esapi.IndicesDeleteRequest{Index: Vec[string]{index}})
+}

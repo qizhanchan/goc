@@ -47,7 +47,9 @@ std/context std/time/cron std/os std/os/fsnotify std/os/user std/prof std/runtim
 NETSKIP="std/net std/net/http std/net/http/httptest std/net/http/httptrace
 std/net/http/cookiejar std/net/rpc std/net/rpc/jsonrpc std/net/smtp std/net/mail
 std/net/textproto std/net/http/client std/net/http/router std/net/http/websocket std/net/jsonrpc2 std/database/mysql
-std/database/postgres std/database/redis std/log/syslog std/expvar"
+std/database/postgres std/database/redis std/database/elasticsearch
+std/database/elasticsearch/transport std/database/elasticsearch/esapi std/database/elasticsearch/esutil
+std/database/elasticsearch/typed std/log/syslog std/expvar"
 [ "$target" = wasm32-wasip1 ] && SKIP="$SKIP $NETSKIP"
 
 if [ -z "$pkgs" ]; then

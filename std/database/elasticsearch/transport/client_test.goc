@@ -1,0 +1,448 @@
+package transport
+
+import (
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"mem"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"thread"
+	"time"
+)
+
+func record(j journal, code int) Box[RoundTripper] {
+	return fake(Box(move func(req *http.Request) (http.Response, error) {
+		j.add(req.URL.String())
+		return response(code, "answer"), nil
+	}))
+}
+
+func TestSetsURLAndPrefix(t *testing.T) {
+	cases := Vec[[3]string]{
+		[3]string{"https://foo.com/bar", "/abc", "https://foo.com/bar/abc"},
+		[3]string{"http://foo.com/bar/", "/abc", "http://foo.com/bar/abc"},
+		[3]string{"http://foo.com", "/abc?x=1", "http://foo.com/abc?x=1"},
+		[3]string{"http://foo.com/p", "/i/_doc/a%2Fb", "http://foo.com/p/i/_doc/a%2Fb"},
+		[3]string{"http://foo.com/a%2Fz", "/_search", "http://foo.com/a%2Fz/_search"},
+	}
+	for _, tc := range cases {
+		j := newJournal()
+		c := client(Config{URLs: urlsOf(tc[0]), Transport: record(j, 200)})
+		req := get(tc[1])
+		_, err := c.Perform(&req)
+		want(t, "err", err == nil, true)
+		want(t, tc[0], j.all(), tc[2])
+	}
+}
+
+func TestPrefixIsNotRepeatedByRetries(t *testing.T) {
+	j := newJournal()
+	c := client(Config{URLs: urlsOf("http://a/p"), Transport: record(j, 502)})
+	req := get("/i/_doc/a%2Fb")
+	res, err := c.Perform(&req)
+	want(t, "err", err == nil, true)
+	want(t, "status", res.StatusCode, 502)
+	one := "http://a/p/i/_doc/a%2Fb"
+	want(t, "urls", j.all(), one+"|"+one+"|"+one+"|"+one)
+}
+
+func authOf(move cfg Config, header string) string {
+	j := newJournal()
+	cfg.Transport = fake(Box(move func(req *http.Request) (http.Response, error) {
+		j.add(req.Header.Get("Authorization"))
+		return response(200, ""), nil
+	}))
+	c := client(move cfg)
+	req := get("/")
+	if header != "" {
+		req.Header.Set("Authorization", header)
+	}
+	_, _ = c.Perform(&req)
+	return j.all()
+}
+
+func basic(s string) string { return "Basic " + base64.StdEncoding.EncodeToString(Vec[byte](s)[:]) }
+
+func TestAuthorizationPrecedence(t *testing.T) {
+	all := func(u string) Config {
+		return Config{URLs: urlsOf(u), Username: "user", Password: "fake-pw", APIKey: "fake-key", ServiceToken: "fake-token"}
+	}
+	want(t, "request header", authOf(all("http://u:p@foo"), "Custom x"), "Custom x")
+	want(t, "URL", authOf(all("http://u:p@foo"), ""), basic("u:p"))
+	want(t, "API key", authOf(all("http://foo"), ""), "APIKey fake-key")
+	want(t, "service token", authOf(Config{URLs: urlsOf("http://foo"), Username: "user", Password: "fake-pw", ServiceToken: "fake-token"}, ""), "Bearer fake-token")
+	want(t, "password", authOf(Config{URLs: urlsOf("http://foo"), Username: "user", Password: "fake-pw"}, ""), basic("user:fake-pw"))
+	want(t, "user alone", authOf(Config{URLs: urlsOf("http://foo"), Username: "user"}, ""), "")
+}
+
+func TestUserAgentAndGlobalHeaders(t *testing.T) {
+	j := newJournal()
+	rt := fake(Box(move func(req *http.Request) (http.Response, error) {
+		j.add(req.Header.Get("User-Agent") + " " + req.Header.Get("X-One") + " " + req.Header.Get("X-Two") + " " + strings.Join(req.Header.Values("X-Many"), ","))
+		return response(200, ""), nil
+	}))
+	h := http.Header{}
+	h.Set("X-One", "global1")
+	h.Set("X-Two", "global2")
+	h.Add("X-Many", "a")
+	h.Add("X-Many", "b")
+	c := client(Config{URLs: urlsOf("http://a"), UserAgent: "agent/1", Header: move h, Transport: move rt})
+	req := get("/")
+	req.Header.Set("X-Two", "mine")
+	req.Header.Set("User-Agent", "overwritten")
+	_, _ = c.Perform(&req)
+	want(t, "headers", j.all(), "agent/1 global1 mine a,b")
+
+	h2 := http.Header{}
+	h2.Set("User-Agent", "from-header")
+	j2 := newJournal()
+	c2 := client(Config{URLs: urlsOf("http://a"), UserAgent: "agent/1", Header: move h2, Transport: fake(Box(move func(req *http.Request) (http.Response, error) {
+		j2.add(req.Header.Get("User-Agent"))
+		return response(200, ""), nil
+	}))})
+	req2 := get("/")
+	_, _ = c2.Perform(&req2)
+	want(t, "agent", j2.all(), "from-header")
+}
+
+func TestNoURL(t *testing.T) {
+	c := client(Config{Transport: ok()})
+	req := get("/")
+	_, err := c.Perform(&req)
+	want(t, "failed", err != nil, true)
+	if err != nil {
+		has(t, "err", err.Error(), "cannot get connection")
+	}
+}
+
+// failing fails the first n requests, then answers 200. It records each body.
+func failing(j journal, n int, status int) Box[RoundTripper] {
+	seen := sync.NewMutex[int](0)
+	return fake(Box(move func(req *http.Request) (http.Response, error) {
+		j.add(req.Method + " " + req.URL.Host + " " + bodyText(req))
+		i := 0
+		seen.With(func(p *int) {
+			*p += 1
+			i = *p
+		})
+		if i <= n {
+			if status == 0 {
+				return _, errors.New("mock network error")
+			}
+			return response(status, "bad"), nil
+		}
+		return response(200, "good"), nil
+	}))
+}
+
+func TestRetries(t *testing.T) {
+	for _, status := range [2]int{0, 502} {
+		j := newJournal()
+		c := client(Config{URLs: urlsOf("http://a", "http://b"), Transport: failing(j, 2, status)})
+		req := get("/")
+		res, err := c.Perform(&req)
+		want(t, "err", err == nil, true)
+		want(t, "status", res.StatusCode, 200)
+		want(t, "body", textOf(&res), "good")
+		want(t, "attempts", j.count(), 3)
+		has(t, "other node", j.all(), "GET b ")
+	}
+}
+
+func TestRetriesExhaustedKeepsLastBody(t *testing.T) {
+	j := newJournal()
+	c := client(Config{URLs: urlsOf("http://a"), Transport: failing(j, 100, 502)})
+	req := get("/")
+	res, err := c.Perform(&req)
+	want(t, "err", err == nil, true)
+	want(t, "status", res.StatusCode, 502)
+	want(t, "body", textOf(&res), "bad")
+	want(t, "attempts", j.count(), 4)
+
+	j2 := newJournal()
+	c2 := client(Config{URLs: urlsOf("http://a"), Transport: failing(j2, 100, 0), MaxRetries: 1})
+	req2 := get("/")
+	_, err2 := c2.Perform(&req2)
+	want(t, "failed", err2 != nil, true)
+	want(t, "attempts", j2.count(), 2)
+}
+
+type closingBody struct {
+	closed sync.Ref[atomic.Int32]
+	left   int
+}
+
+func (b *closingBody) Read(p []byte) (int, error) {
+	if b.left == 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), b.left)
+	b.left -= n
+	return n, nil
+}
+
+func (b *closingBody) Close() error {
+	if b.left == 0 {
+		b.closed.Get().Add(1)
+	}
+	return nil
+}
+
+func TestDiscardedResponsesAreDrainedAndClosed(t *testing.T) {
+	closed := sync.NewRef(atomic.Int32{})
+	counter := closed
+	c := client(Config{URLs: urlsOf("http://a"), Transport: fake(Box(move func(req *http.Request) (http.Response, error) {
+		res := response(502, "")
+		res.Body = Box(closingBody{closed: counter, left: 10000})
+		return move res, nil
+	}))})
+	req := get("/")
+	res, err := c.Perform(&req)
+	want(t, "err", err == nil, true)
+	// The last one belongs to the caller.
+	want(t, "closed", closed.Get().Load(), int32(3))
+	want(t, "status", res.StatusCode, 502)
+}
+
+func TestBodyIsSentAgain(t *testing.T) {
+	for _, kind := range [2]bool{false, true} {
+		j := newJournal()
+		c := client(Config{URLs: urlsOf("http://a"), Transport: failing(j, 2, 502)})
+		req := post("/", "payload")
+		if kind {
+			req = streamed("/", "payload")
+		}
+		res, err := c.Perform(&req)
+		want(t, "err", err == nil, true)
+		want(t, "status", res.StatusCode, 200)
+		one := "POST a payload"
+		want(t, "bodies", j.all(), one+"|"+one+"|"+one)
+	}
+}
+
+func TestDisableRetry(t *testing.T) {
+	for _, status := range [2]int{0, 502} {
+		j := newJournal()
+		c := client(Config{URLs: urlsOf("http://a"), DisableRetry: true, Transport: failing(j, 100, status)})
+		req := streamed("/", "once")
+		_, _ = c.Perform(&req)
+		want(t, "attempts", j.all(), "POST a once")
+	}
+}
+
+func TestRetryOnErrorAndStatus(t *testing.T) {
+	j := newJournal()
+	asked := newJournal()
+	note := asked
+	c := client(Config{URLs: urlsOf("http://a"), Transport: failing(j, 100, 0), RetryOnError: Box(move func(req *const http.Request, err error) bool {
+		note.add(err.Error())
+		return false
+	})})
+	req := get("/")
+	_, err := c.Perform(&req)
+	want(t, "failed", err != nil, true)
+	want(t, "attempts", j.count(), 1)
+	want(t, "asked", asked.all(), "mock network error")
+
+	j2 := newJournal()
+	c2 := client(Config{URLs: urlsOf("http://a"), Transport: failing(j2, 100, 404), RetryOnStatus: Vec[int]{404}, MaxRetries: 5})
+	req2 := get("/")
+	_, _ = c2.Perform(&req2)
+	want(t, "attempts", j2.count(), 6)
+
+	j3 := newJournal()
+	c3 := client(Config{URLs: urlsOf("http://a"), Transport: failing(j3, 100, 404)})
+	req3 := get("/")
+	_, _ = c3.Perform(&req3)
+	want(t, "404 is final", j3.count(), 1)
+}
+
+func TestBackoff(t *testing.T) {
+	calls := newJournal()
+	note := calls
+	j := newJournal()
+	c := client(Config{URLs: urlsOf("http://a"), Transport: failing(j, 100, 502), RetryBackoff: Box(move func(attempt int) time.Duration {
+		note.add(strings.Repeat("i", attempt))
+		return 20 * time.Millisecond
+	})})
+	start := time.Now()
+	req := get("/")
+	_, _ = c.Perform(&req)
+	want(t, "attempts", calls.all(), "i|ii|iii")
+	want(t, "waited", time.Since(start) >= 60*time.Millisecond, true)
+}
+
+func TestContextEndsBackoffAndRetries(t *testing.T) {
+	j := newJournal()
+	c := client(Config{URLs: urlsOf("http://a"), Transport: failing(j, 100, 502), RetryBackoff: Box(move func(attempt int) time.Duration {
+		return time.Minute
+	})})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", "/", nil)
+	start := time.Now()
+	_, err := c.Perform(&req)
+	want(t, "deadline", errors.Is(err, context.DeadlineExceeded), true)
+	want(t, "soon", time.Since(start) < 10*time.Second, true)
+	want(t, "attempts", j.count(), 1)
+
+	// A context that is done already gets one attempt, and its response.
+	j2 := newJournal()
+	c2 := client(Config{URLs: urlsOf("http://a"), Transport: failing(j2, 100, 502)})
+	done, stop := context.WithCancel(context.Background())
+	stop()
+	req2, _ := http.NewRequestWithContext(done, "GET", "/", nil)
+	res, err2 := c2.Perform(&req2)
+	want(t, "no error", err2 == nil, true)
+	want(t, "body", textOf(&res), "bad")
+	want(t, "attempts", j2.count(), 1)
+}
+
+func gunzipped(req *http.Request) string {
+	b := mem.Take(&req.Body)
+	if b == nil {
+		return ""
+	}
+	zr, err := gzip.NewReader(&b)
+	if err != nil {
+		return "not gzip"
+	}
+	data, rerr := io.ReadAll(&zr)
+	if rerr != nil {
+		return "bad gzip"
+	}
+	return string(data[:])
+}
+
+func TestCompression(t *testing.T) {
+	for _, level := range [4]int{0, 1, 9, -2} {
+		j := newJournal()
+		seen := sync.NewMutex[int](0)
+		c := client(Config{URLs: urlsOf("http://a"), CompressRequestBody: true, CompressRequestBodyLevel: level, Transport: fake(Box(move func(req *http.Request) (http.Response, error) {
+			n := int(req.ContentLength)
+			j.add(req.Header.Get("Content-Encoding") + " " + gunzipped(req))
+			i := 0
+			seen.With(func(p *int) {
+				*p += 1
+				i = *p
+			})
+			if n <= 0 || i == 1 {
+				return response(502, ""), nil
+			}
+			return response(200, ""), nil
+		}))})
+		req := post("/", strings.Repeat("abc", 100))
+		res, err := c.Perform(&req)
+		want(t, "err", err == nil, true)
+		want(t, "status", res.StatusCode, 200)
+		one := "gzip " + strings.Repeat("abc", 100)
+		want(t, "bodies", j.all(), one+"|"+one)
+	}
+	// No body is not compressed.
+	j := newJournal()
+	c := client(Config{URLs: urlsOf("http://a"), CompressRequestBody: true, Transport: fake(Box(move func(req *http.Request) (http.Response, error) {
+		j.add("[" + req.Header.Get("Content-Encoding") + bodyText(req) + "]")
+		return response(200, ""), nil
+	}))})
+	a := get("/")
+	_, _ = c.Perform(&a)
+	b := post("/", "")
+	_, _ = c.Perform(&b)
+	want(t, "empty", j.all(), "[]|[]")
+
+	_, err := New(Config{CompressRequestBody: true, CompressRequestBodyLevel: 42})
+	want(t, "bad level", err != nil, true)
+}
+
+type tag struct {
+	name string
+	j    journal
+}
+
+func (i *const tag) Intercept(req *http.Request, next *const Next) (http.Response, error) {
+	i.j.add(i.name + " request")
+	req.Header.Add("X-Seen", i.name)
+	res, err := next.RoundTrip(req)
+	i.j.add(i.name + " response")
+	return move res, err
+}
+
+type answerAlone struct{}
+
+func (a *const answerAlone) Intercept(req *http.Request, next *const Next) (http.Response, error) {
+	return response(200, "cached"), nil
+}
+
+func TestInterceptorsRunLeftToRight(t *testing.T) {
+	j := newJournal()
+	note := j
+	list := Vec[Box[Interceptor]]{}
+	list = append(list, Box(tag{name: "a", j: j}))
+	list = append(list, Box(tag{name: "b", j: j}))
+	c := client(Config{URLs: urlsOf("http://a"), Interceptors: move list, Transport: fake(Box(move func(req *http.Request) (http.Response, error) {
+		note.add(strings.Join(req.Header.Values("X-Seen"), ","))
+		return response(200, ""), nil
+	}))})
+	req := get("/")
+	_, err := c.Perform(&req)
+	want(t, "err", err == nil, true)
+	want(t, "order", j.all(), "a request|b request|a,b|b response|a response")
+
+	short := Vec[Box[Interceptor]]{}
+	short = append(short, Box(answerAlone{}))
+	c2 := client(Config{URLs: urlsOf("http://a"), Interceptors: move short, Transport: ok()})
+	req2 := get("/")
+	res, _ := c2.Perform(&req2)
+	want(t, "short circuit", textOf(&res), "cached")
+}
+
+func TestClose(t *testing.T) {
+	c := client(Config{URLs: urlsOf("http://a"), Transport: ok()})
+	other := c
+	want(t, "close", c.Close(context.Background()) == nil, true)
+	want(t, "twice", errors.Is(other.Close(context.Background()), ErrAlreadyClosed), true)
+	req := get("/")
+	_, err := other.Perform(&req)
+	want(t, "perform", errors.Is(err, ErrClosed), true)
+	want(t, "discover", errors.Is(c.DiscoverNodes(context.Background()), ErrClosed), true)
+}
+
+func TestManyThreads(t *testing.T) {
+	calls := sync.NewRef(atomic.Int32{})
+	counter := calls
+	c := client(Config{URLs: urlsOf("http://a", "http://b", "http://c"), EnableMetrics: true, Transport: fake(Box(move func(req *http.Request) (http.Response, error) {
+		n := counter.Get().Add(1)
+		text := bodyText(req)
+		if n%5 == 0 {
+			return _, errors.New("mock network error")
+		}
+		if n%7 == 0 {
+			return response(502, ""), nil
+		}
+		return response(200, text), nil
+	}))})
+	wrong := sync.NewRef(atomic.Int32{})
+	thread.Parallel(8, func(worker int) {
+		for i := range 100 {
+			text := strings.Repeat("x", worker+1)
+			req := post("/", text)
+			res, err := c.Perform(&req)
+			if err != nil || res.StatusCode == 200 && textOf(&res) != text {
+				wrong.Get().Add(1)
+			}
+		}
+	})
+	m, err := c.Metrics()
+	want(t, "metrics", err == nil, true)
+	want(t, "requests", m.Requests, 800)
+	want(t, "all attempts", m.Failures+m.Responses[200]+m.Responses[502], int(calls.Get().Load()))
+	// Four failures in a row are possible, if rare.
+	want(t, "few wrong", wrong.Get().Load() < 40, true)
+}

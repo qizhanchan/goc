@@ -1,0 +1,145 @@
+package esutil
+
+import (
+	"context"
+	"io"
+	"mem"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"thread"
+
+	"database/elasticsearch/transport"
+)
+
+// wire sends the requests to one server over a shared HTTP client.
+type wire struct {
+	base url.URL
+	http http.SharedClient
+}
+
+func (w *const wire) Perform(req *http.Request) (http.Response, error) {
+	req.URL.Scheme = w.base.Scheme
+	req.URL.Host = w.base.Host
+	req.Host = w.base.Host
+	return w.http.RoundTrip(req)
+}
+
+func (w *const wire) Instrumentation() ?*const transport.Instrumentation { return nil }
+
+// serveBulk is a small HTTP server for one connection: enough to accept the
+// _bulk requests of an index and to count their lines.
+func serveBulk(c *net.Conn, docs tally) {
+	var buf [4096]byte
+	in := ""
+	for {
+		end := strings.Index(in, "\r\n\r\n")
+		for end < 0 {
+			n, err := c.Read(buf[:])
+			if n == 0 || err != nil {
+				return
+			}
+			in += string(buf[:n])
+			end = strings.Index(in, "\r\n\r\n")
+		}
+		head := in[:end]
+		length := 0
+		for _, line := range strings.Split(head, "\r\n") {
+			if v, ok := strings.CutPrefix(line, "Content-Length: "); ok {
+				length, _ = strconv.Atoi(v)
+			}
+		}
+		for len(in) < end+4+length {
+			n, err := c.Read(buf[:])
+			if n == 0 || err != nil {
+				return
+			}
+			in += string(buf[:n])
+		}
+		body := in[end+4 : end+4+length]
+		in = in[end+4+length:]
+		if !strings.HasPrefix(head, "POST /things/_bulk HTTP/1.1\r\n") || !strings.Contains(head, "X-Elastic-Client-Meta: h=bp") {
+			bump(docs, "bad")
+		}
+		lines := strings.Count(body, "\n")
+		docs.With(func(m *map[string]int) { (*m)["lines"] += lines })
+		answer := accept(body)
+		io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "+strconv.Itoa(len(answer))+"\r\n\r\n"+answer)
+	}
+}
+
+func acceptBulk(move ln net.Listener, docs tally) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		var ch ?net.Conn = move c
+		box := sync.NewMutex[?net.Conn](mem.Take(&ch))
+		thread.Go(Box(move func() {
+			var c ?net.Conn
+			box.With(func(p *?net.Conn) { c = mem.Take(p) })
+			if x := move c; x != nil {
+				serveBulk(&x, docs)
+			}
+		}))
+	}
+}
+
+func TestOverHTTP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	stop, err := ln.Stopper()
+	if err != nil {
+		t.Fatalf("Stopper: %v", err)
+	}
+	base, err := url.Parse("http://" + ln.Addr())
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	docs := newTally()
+	var lh ?net.Listener = move ln
+	given := sync.NewMutex[?net.Listener](mem.Take(&lh))
+	server := thread.Spawn(Box(move func() {
+		var l ?net.Listener
+		given.With(func(p *?net.Listener) { l = mem.Take(p) })
+		if x := move l; x != nil {
+			acceptBulk(move x, docs)
+		}
+	}))
+
+	client := http.NewSharedClient(nil)
+	var tr Box[transport.Interface] = Box(wire{base: base, http: client})
+	bi := newIndexer(t, BulkIndexerConfig{NumWorkers: 4, FlushBytes: 4 << 10, Index: "things", Client: move tr})
+	c := newTally()
+	ths := Vec[thread.Handle]{}
+	for i := 0; i < 8; i++ {
+		b := bi
+		ths = append(ths, thread.Spawn(Box(move func() {
+			for j := 0; j < 500; j++ {
+				if b.Add(context.Background(), counted(c, strconv.Itoa(j))) != nil {
+					bump(c, "adderr")
+				}
+			}
+		})))
+	}
+	for i := range ths {
+		ths[i].Join()
+	}
+	closeIt(t, bi)
+	client.Close()
+	stop.Stop()
+	server.Join()
+	s := bi.Stats()
+	if count(c, "ok") != 4000 || count(c, "fail") != 0 || s.NumFlushed != 4000 || s.NumRequests < 4 ||
+		count(docs, "lines") != 8000 || count(docs, "bad") != 0 {
+		t.Errorf("ok=%d fail=%d flushed=%d requests=%d lines=%d bad=%d", count(c, "ok"), count(c, "fail"),
+			s.NumFlushed, s.NumRequests, count(docs, "lines"), count(docs, "bad"))
+	}
+}

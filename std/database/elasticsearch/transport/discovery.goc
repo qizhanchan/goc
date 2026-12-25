@@ -1,0 +1,206 @@
+package transport
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"mem"
+	"net"
+	"net/http"
+	"net/url"
+	"queue"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+type nodesInfo struct {
+	Nodes map[string]nodeInfo `json:"nodes"`
+}
+
+// nodeInfo is one node of GET /_nodes/http.
+type nodeInfo struct {
+	Name       string              `json:"name"`
+	Roles      Vec[string]         `json:"roles"`
+	Attributes map[string]json.Raw `json:"attributes"`
+	HTTP       nodeHTTP            `json:"http"`
+}
+
+type nodeHTTP struct {
+	PublishAddress string `json:"publish_address"`
+}
+
+// DiscoverNodes asks the cluster for its nodes and makes them those of the
+// pool, leaving out the nodes that are only master nodes. The pool is left
+// alone when that leaves none.
+func (c *const Client) DiscoverNodes(ctx context.Context) error {
+	core := c.core.Get()
+	if core.closed.Load() {
+		return ErrClosed
+	}
+	return discover(core, ctx)
+}
+
+func discover(core *const clientCore, ctx context.Context) error {
+	conns, err := fetchNodes(core, ctx)
+	if err != nil {
+		core.event(ctx, slog.LevelError, "failed to get nodes info", []const slog.Attr{slog.String("error", err.Error())})
+		return fmt.Errorf("discovery: get nodes: %w", err)
+	}
+	if core.closed.Load() {
+		return ErrClosed
+	}
+	if len(conns) == 0 {
+		core.event(ctx, slog.LevelDebug, "no eligible nodes discovered, pool unchanged", []const slog.Attr{})
+		return nil
+	}
+	return core.pool.Update(conns[:])
+}
+
+// fetchNodes returns a connection to each node that requests may be sent to.
+func fetchNodes(core *const clientCore, ctx context.Context) (Vec[Connection], error) {
+	if len(core.urls) == 0 {
+		return _, fmt.Errorf("no URLs configured")
+	}
+	if core.discoverTimeout <= 0 {
+		return requestNodes(core, ctx)
+	}
+	limited, cancel := context.WithTimeout(ctx, core.discoverTimeout)
+	defer cancel()
+	return requestNodes(core, limited)
+}
+
+func requestNodes(core *const clientCore, ctx context.Context) (Vec[Connection], error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", "/_nodes/http", nil)
+	if err != nil {
+		return _, err
+	}
+	conn, err := core.pool.Next()
+	if err != nil {
+		return _, err
+	}
+	core.setURL(&conn.Node().URL, &req)
+	core.setAuth(&conn.Node().URL, &req)
+	core.setUserAgent(&req)
+	core.setGlobalHeader(&req)
+
+	res, err := core.roundTrip(&req)
+	if err != nil {
+		return _, err
+	}
+	var data Vec[byte]
+	var rerr error
+	if body := mem.Take(&res.Body); body != nil {
+		data, rerr = io.ReadAll(&body)
+		_ = body.Close()
+	}
+	if res.StatusCode > 200 {
+		return _, fmt.Errorf("server error: %s: %s", res.Status, string(data[:]))
+	}
+	if rerr != nil {
+		return _, rerr
+	}
+	var info nodesInfo
+	if err := json.Unmarshal(data[:], &info); err != nil {
+		return _, err
+	}
+
+	ids := Vec[string]{}
+	for id := range info.Nodes {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids[:]) // (goc: a fixed order; Go's is random)
+
+	out := Vec[Connection]{}
+	scheme := core.urls[0].Scheme
+	for _, id := range ids {
+		n := &info.Nodes[id]
+		if n == nil {
+			continue
+		}
+		u := nodeURL(n.HTTP.PublishAddress, scheme)
+		skip := len(n.Roles) == 1 && n.Roles[0] == "master"
+		core.event(ctx, slog.LevelDebug, "discovered node", []const slog.Attr{
+			slog.String("name", n.Name),
+			slog.String("url", u.Redacted()),
+			slog.String("roles", strings.Join(n.Roles[:], ",")),
+			slog.Bool("skip", skip),
+		})
+		if skip {
+			continue
+		}
+		node := Node{URL: u, ID: id, Name: n.Name, Roles: slices.Clone(n.Roles[:])}
+		for k, v := range n.Attributes {
+			node.Attributes[k] = v
+		}
+		out = append(out, NewConnection(move node))
+	}
+	return move out, nil
+}
+
+// nodeURL makes a URL of a publish_address, which is "ip:port" or
+// "hostname/ip:port".
+func nodeURL(publish string, scheme string) url.URL {
+	addr := publish
+	host := ""
+	if i := strings.IndexByte(addr, '/'); i >= 0 {
+		host = addr[:i]
+		addr = addr[i+1:]
+	}
+	addrHost, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return url.URL{Scheme: scheme, Host: addr}
+	}
+	if host == "" {
+		host = addrHost
+	}
+	return url.URL{Scheme: scheme, Host: net.JoinHostPort(host, port)}
+}
+
+// lifetime ends the scheduled discovery. The handles of a Client share one,
+// and the thread does not hold it, so it goes when the last handle does.
+type lifetime struct {
+	stop   queue.Queue[bool] // closed to end the thread
+	done   queue.Queue[bool] // closed when the thread has ended
+	cancel sync.Mutex[cancelSlot]
+}
+
+type cancelSlot struct {
+	f ?Box[context.CancelFunc]
+}
+
+drop (l *lifetime) { l.end() }
+
+// end stops the thread and cancels the request it may be in. It does not wait.
+func (l *const lifetime) end() {
+	l.stop.Close()
+	l.cancel.With(func(s *cancelSlot) {
+		if s.f != nil {
+			s.f()
+		}
+	})
+}
+
+// runDiscovery discovers the nodes every interval until stop is closed. It
+// keeps the core alive, which is why the lifetime is apart from it.
+func runDiscovery(core sync.Ref[clientCore], ctx context.Context, interval time.Duration, stop queue.Queue[bool], done queue.Queue[bool]) {
+	for {
+		if _, ended := stop.RecvTimeout(interval); ended {
+			break
+		}
+		round(core.Get(), ctx, interval)
+	}
+	done.Close()
+}
+
+// round is one scheduled discovery, which may not outlast the interval.
+func round(core *const clientCore, ctx context.Context, interval time.Duration) {
+	limited, cancel := context.WithTimeout(ctx, interval)
+	defer cancel()
+	if err := discover(core, limited); err != nil {
+		core.event(ctx, slog.LevelError, "scheduled discovery failed", []const slog.Attr{slog.String("error", err.Error())})
+	}
+}

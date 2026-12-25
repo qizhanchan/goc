@@ -1,0 +1,352 @@
+package typed
+
+import (
+	"context"
+	"database/elasticsearch"
+	"database/elasticsearch/esapi"
+	"database/elasticsearch/typed/types"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"testing"
+)
+
+// The tests in this file need a server. They are skipped unless
+// GOC_TEST_ELASTICSEARCH is set, with GOC_TEST_ELASTICSEARCH_PASSWORD for the user
+// elastic and GOC_TEST_ELASTICSEARCH_CA, the file of the server's CA. They only
+// touch what begins with goc-test-.
+
+func liveConfig(t *testing.T) elasticsearch.Config {
+	addr := os.Getenv("GOC_TEST_ELASTICSEARCH")
+	if addr == "" {
+		t.Skip("GOC_TEST_ELASTICSEARCH is not set")
+	}
+	cfg := elasticsearch.Config{Addresses: Vec[string]{addr}, Username: "elastic", Password: os.Getenv("GOC_TEST_ELASTICSEARCH_PASSWORD")}
+	if ca := os.Getenv("GOC_TEST_ELASTICSEARCH_CA"); ca != "" {
+		pem, err := os.ReadFile(ca)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.CACert = move pem
+	}
+	return cfg
+}
+
+func live(t *testing.T) Client {
+	es, err := NewClient(liveConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return es
+}
+
+func remove(es *const Client, index string) {
+	_, _ = es.Indices.Delete(context.Background(), IndicesDeleteRequest{Index: Vec[string]{index}, IgnoreUnavailable: true})
+}
+
+type liveBook struct {
+	Title  string      `json:"title"`
+	Author string      `json:"author"`
+	Year   int         `json:"year"`
+	Tags   Vec[string] `json:"tags"`
+}
+
+func TestLiveSearch(t *testing.T) {
+	es := live(t)
+	ctx := context.Background()
+	index := "goc-test-books"
+	remove(&es, index)
+	defer remove(&es, index)
+
+	created, err := es.Indices.Create(ctx, IndicesCreateRequest{
+		Index:    index,
+		Settings: Box(types.IndexSettings{NumberOfShards: "1", NumberOfReplicas: "0"}),
+		Mappings: Box(types.TypeMapping{Dynamic: types.DynamicMappingStrict, Properties: map[string]types.Property{
+			"title":  types.Property.Text(Box(types.TextProperty{Fields: map[string]types.Property{"raw": types.Property.Keyword(Box(types.KeywordProperty{IgnoreAbove: 256}))}})),
+			"author": types.Property.Keyword(Box(types.KeywordProperty{})),
+			"year":   types.Property.Integer(Box(types.IntegerNumberProperty{})),
+			"tags":   types.Property.Keyword(Box(types.KeywordProperty{})),
+		}}),
+	})
+	if err != nil || !created.Acknowledged {
+		t.Fatalf("create: %v", err)
+	}
+	if ok, err := es.Indices.Exists(ctx, IndicesExistsRequest{Index: Vec[string]{index}}); !ok || err != nil {
+		t.Errorf("exists: %v %v", ok, err)
+	}
+
+	books := Vec[liveBook]{
+		{Title: "Moby Dick", Author: "Melville", Year: 1851, Tags: Vec[string]{"sea", "whale"}},
+		{Title: "Typee", Author: "Melville", Year: 1846, Tags: Vec[string]{"sea"}},
+		{Title: "Walden", Author: "Thoreau", Year: 1854},
+	}
+	ops := Vec[types.BulkOperations]{}
+	for i := range books {
+		doc, err := JSON(&books[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		ops = append(ops, types.BulkOperations.OperationContainer(Box(types.OperationContainer{Index: Box(types.IndexOperation{Id: string(rune('a' + i)) + "/#?"})})))
+		ops = append(ops, types.BulkOperations.Other(doc))
+	}
+	bulk, err := es.Bulk(ctx, BulkRequest{Index: index, Operations: move ops, Refresh: types.RefreshTrue})
+	if err != nil || bulk.Errors || len(bulk.Items) != 3 {
+		t.Fatalf("bulk: %v", err)
+	}
+
+	got, err := es.Get(ctx, GetRequest{Index: index, Id: "a/#?"})
+	if err != nil || !got.Found {
+		t.Fatalf("get: %v", err)
+	}
+	b, err := Decode[liveBook](got.Source)
+	if err != nil || b.Title != "Moby Dick" || len(b.Tags) != 2 {
+		t.Errorf("source: %v", err)
+	}
+	if none, err := es.Get(ctx, GetRequest{Index: index, Id: ".."}); err != nil || none.Found {
+		t.Errorf("id ..: %v", err)
+	}
+
+	res, err := es.Search(ctx, SearchRequest{
+		Index: Vec[string]{index},
+		Query: Box(types.Query{Bool: Box(types.BoolQuery{
+			Should: Vec[types.Query]{
+				{Match: map[string]types.MatchQuery{"title": {Query: "moby typo", Fuzziness: "AUTO"}}},
+				{Term: map[string]types.TermQuery{"author": {Value: types.FieldValue.Str("Melville")}}},
+			},
+			MinimumShouldMatch: "1",
+			Filter:             Vec[types.Query]{{Range: map[string]types.RangeQuery{"year": {Gte: types.FieldValue.Int(1840), Lt: types.FieldValue.Str("1854")}}}},
+		})}),
+		Aggregations: map[string]types.Aggregations{
+			"authors": {
+				Terms:        Box(types.TermsAggregation{Field: "author", Order: Vec[map[string]types.SortOrder]{{"_key": types.SortOrderAsc}}}),
+				Aggregations: map[string]types.Aggregations{"mean": {Avg: Box(types.AverageAggregation{Field: "year"})}},
+			},
+			"tags":  {Terms: Box(types.TermsAggregation{Field: "tags", Include: types.TermsInclude.Regexp("wh.*")})},
+			"range": {Range: Box(types.RangeAggregation{Field: "year", Keyed: true, Ranges: Vec[types.AggregationRange]{{Key: "old", To: 1850.0}}})},
+		},
+		Highlight:      Box(types.Highlight{Fields: Vec[map[string]types.HighlightField]{{"title": {}}}}),
+		Sort:           Vec[types.SortCombinations]{types.SortCombinations.Options(Box(types.SortOptions{Fields: map[string]types.FieldSort{"year": {Order: types.SortOrderDesc}}}))},
+		TrackTotalHits: types.FieldValue.Bool(true),
+	})
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if len(res.Hits.Hits) != 2 || (res.Hits.Hits[0].Id ?? "") != "a/#?" || res.Hits.Hits[0].Sort[0].String() != "1851" {
+		t.Errorf("hits: %d", len(res.Hits.Hits))
+	}
+	if h := &res.Hits.Hits[0].Highlight["title"]; h == nil || !strings.Contains((*h)[0], "<em>Moby</em>") {
+		t.Error("highlight")
+	}
+	seen := 0
+	if a := &res.Aggregations["authors"]; a != nil {
+		switch x := a.(type) {
+		case types.Aggregate.Sterms:
+			for _, k := range x.Buckets.Items() {
+				if m := &k.Aggregations["mean"]; m != nil {
+					switch v := m.(type) {
+					case types.Aggregate.Avg:
+						if k.Key.String() == "Melville" && k.DocCount == 2 && (v.Value ?? 0) == 1848.5 {
+							seen++
+						}
+					default:
+					}
+				}
+			}
+		default:
+		}
+	}
+	if a := &res.Aggregations["tags"]; a != nil {
+		switch x := a.(type) {
+		case types.Aggregate.Sterms:
+			if len(x.Buckets.Items()) == 1 {
+				seen++
+			}
+		default:
+		}
+	}
+	if a := &res.Aggregations["range"]; a != nil {
+		switch x := a.(type) {
+		case types.Aggregate.Range:
+			if o := x.Buckets.Named("old"); o != nil && o.DocCount == 1 {
+				seen++
+			}
+		default:
+		}
+	}
+	if seen != 3 {
+		t.Errorf("aggregations: %d of 3", seen)
+	}
+
+	up, err := es.Update(ctx, UpdateRequest{Index: index, Id: "b/#?", Script: Box(types.Script{Source: types.ScriptSource.ScriptString("ctx._source.year += params.n"), Params: map[string]json.Raw{"n": "2"}}), Refresh: types.RefreshTrue})
+	if err != nil || up.Result != types.ResultUpdated {
+		t.Errorf("update: %v", err)
+	}
+	_, err = es.Create(ctx, CreateRequest{Index: index, Id: "b/#?", Document: `{"year":1}`})
+	if !IsConflict(err) {
+		t.Errorf("create again: %v", err)
+	}
+	_, err = es.Index(ctx, IndexRequest{Index: index, Document: `{"unknown":1}`})
+	if e := asError(err); e == nil || e.Status != 400 || e.Cause.Type != "strict_dynamic_mapping_exception" {
+		t.Errorf("strict mapping: %v", err)
+	}
+
+	many, err := es.Msearch(ctx, MsearchRequest{Index: Vec[string]{index}, Searches: Vec[types.MsearchRequestItem]{
+		types.MsearchRequestItem.Header(Box(types.MultisearchHeader{})),
+		types.MsearchRequestItem.Body(Box(types.SearchRequestBody{Query: Box(types.Query{Match: map[string]types.MatchQuery{"title": {Query: "walden"}}})})),
+		types.MsearchRequestItem.Header(Box(types.MultisearchHeader{Index: Vec[string]{"goc-test-none"}})),
+		types.MsearchRequestItem.Body(Box(types.SearchRequestBody{})),
+	}})
+	if err != nil || len(many.Responses) != 2 {
+		t.Errorf("msearch: %v", err)
+	} else {
+		kinds := ""
+		for i := range many.Responses {
+			switch many.Responses[i] {
+			case Result:
+				kinds += "result "
+			case Failure:
+				kinds += "failure "
+			case Other:
+				kinds += "other "
+			}
+		}
+		if kinds != "result failure " {
+			t.Errorf("msearch: %s", kinds)
+		}
+	}
+
+	m, err := es.Indices.GetMapping(ctx, IndicesGetMappingRequest{Index: Vec[string]{index}})
+	if err != nil {
+		t.Errorf("mapping: %v", err)
+	} else if x := &m[index]; x == nil || len(x.Mappings.Properties) != 4 {
+		t.Error("mapping: properties")
+	}
+	n, err := es.Count(ctx, CountRequest{Index: Vec[string]{index}, Query: Box(types.Query{Exists: Box(types.ExistsQuery{Field: "tags"})})})
+	if err != nil || n.Count != 2 {
+		t.Errorf("count: %v", err)
+	}
+	del, err := es.DeleteByQuery(ctx, DeleteByQueryRequest{Index: Vec[string]{index}, Query: Box(types.Query{MatchAll: Box(types.MatchAllQuery{})}), Refresh: true})
+	if err != nil || (del.Deleted ?? 0) != 3 {
+		t.Errorf("delete by query: %v", err)
+	}
+}
+
+// Every endpoint that only reads, and needs nothing, has to decode.
+func TestLiveRead(t *testing.T) {
+	es := live(t)
+	ctx := context.Background()
+	index := "goc-test-read"
+	remove(&es, index)
+	defer remove(&es, index)
+	if _, err := es.Index(ctx, IndexRequest{Index: index, Id: "1", Document: `{"a":1,"t":"some text"}`, Refresh: types.RefreshTrue}); err != nil {
+		t.Fatal(err)
+	}
+	ok := func(name string, err error) {
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	{ _, err := es.Info(ctx, InfoRequest{}); ok("info", err) }
+	{ _, err := es.Ping(ctx, PingRequest{}); ok("ping", err) }
+	{ _, err := es.Cluster.Health(ctx, ClusterHealthRequest{}); ok("cluster.health", err) }
+	{ _, err := es.Cluster.Stats(ctx, ClusterStatsRequest{}); ok("cluster.stats", err) }
+	{ _, err := es.Cluster.State(ctx, ClusterStateRequest{}); ok("cluster.state", err) }
+	{ _, err := es.Cluster.GetSettings(ctx, ClusterGetSettingsRequest{IncludeDefaults: true}); ok("cluster.get_settings", err) }
+	{ _, err := es.Cluster.PendingTasks(ctx, ClusterPendingTasksRequest{}); ok("cluster.pending_tasks", err) }
+	{ _, err := es.Cluster.GetComponentTemplate(ctx, ClusterGetComponentTemplateRequest{}); ok("cluster.get_component_template", err) }
+	{ _, err := es.Nodes.Info(ctx, NodesInfoRequest{}); ok("nodes.info", err) }
+	{ _, err := es.Nodes.Stats(ctx, NodesStatsRequest{}); ok("nodes.stats", err) }
+	{ _, err := es.Nodes.Usage(ctx, NodesUsageRequest{}); ok("nodes.usage", err) }
+	{ _, err := es.Nodes.HotThreads(ctx, NodesHotThreadsRequest{}); ok("nodes.hot_threads", err) }
+	{ _, err := es.Indices.Get(ctx, IndicesGetRequest{Index: Vec[string]{"*"}, ExpandWildcards: Vec[types.ExpandWildcard]{types.ExpandWildcardAll}}); ok("indices.get", err) }
+	{ _, err := es.Indices.Stats(ctx, IndicesStatsRequest{}); ok("indices.stats", err) }
+	{ _, err := es.Indices.Segments(ctx, IndicesSegmentsRequest{}); ok("indices.segments", err) }
+	{ _, err := es.Indices.Recovery(ctx, IndicesRecoveryRequest{}); ok("indices.recovery", err) }
+	{ _, err := es.Indices.ShardStores(ctx, IndicesShardStoresRequest{Status: Vec[types.ShardStoreStatus]{types.ShardStoreStatusAll}}); ok("indices.shard_stores", err) }
+	{ _, err := es.Indices.GetSettings(ctx, IndicesGetSettingsRequest{IncludeDefaults: true}); ok("indices.get_settings", err) }
+	{ _, err := es.Indices.GetAlias(ctx, IndicesGetAliasRequest{}); ok("indices.get_alias", err) }
+	{ _, err := es.Indices.GetIndexTemplate(ctx, IndicesGetIndexTemplateRequest{}); ok("indices.get_index_template", err) }
+	{ _, err := es.Indices.GetDataStream(ctx, IndicesGetDataStreamRequest{}); ok("indices.get_data_stream", err) }
+	{ _, err := es.Indices.Analyze(ctx, IndicesAnalyzeRequest{Analyzer: "standard", Text: Vec[string]{"Some Text"}, Explain: true}); ok("indices.analyze", err) }
+	{ _, err := es.Indices.ValidateQuery(ctx, IndicesValidateQueryRequest{Index: Vec[string]{index}, Explain: true}); ok("indices.validate_query", err) }
+	{ _, err := es.Ilm.GetLifecycle(ctx, IlmGetLifecycleRequest{}); ok("ilm.get_lifecycle", err) }
+	{ _, err := es.Ilm.GetStatus(ctx, IlmGetStatusRequest{}); ok("ilm.get_status", err) }
+	{ _, err := es.Ingest.GetPipeline(ctx, IngestGetPipelineRequest{}); ok("ingest.get_pipeline", err) }
+	{ _, err := es.Ingest.ProcessorGrok(ctx, IngestProcessorGrokRequest{}); ok("ingest.processor_grok", err) }
+	{ _, err := es.Tasks.List(ctx, TasksListRequest{Detailed: true}); ok("tasks.list", err) }
+	{ _, err := es.Tasks.List(ctx, TasksListRequest{GroupBy: types.GroupByParents}); ok("tasks.list by parents", err) }
+	{ _, err := es.License.Get(ctx, LicenseGetRequest{}); ok("license.get", err) }
+	{ _, err := es.Xpack.Info(ctx, XpackInfoRequest{}); ok("xpack.info", err) }
+	{ _, err := es.Xpack.Usage(ctx, XpackUsageRequest{}); ok("xpack.usage", err) }
+	{ _, err := es.Security.Authenticate(ctx, SecurityAuthenticateRequest{}); ok("security.authenticate", err) }
+	{ _, err := es.Security.GetRole(ctx, SecurityGetRoleRequest{}); ok("security.get_role", err) }
+	{ _, err := es.Security.GetUser(ctx, SecurityGetUserRequest{}); ok("security.get_user", err) }
+	{ _, err := es.Security.GetPrivileges(ctx, SecurityGetPrivilegesRequest{}); ok("security.get_privileges", err) }
+	{ _, err := es.Security.GetBuiltinPrivileges(ctx, SecurityGetBuiltinPrivilegesRequest{}); ok("security.get_builtin_privileges", err) }
+	{ _, err := es.Slm.GetStats(ctx, SlmGetStatsRequest{}); ok("slm.get_stats", err) }
+	{ _, err := es.Snapshot.GetRepository(ctx, SnapshotGetRepositoryRequest{}); ok("snapshot.get_repository", err) }
+	{ _, err := es.Transform.GetTransform(ctx, TransformGetTransformRequest{}); ok("transform.get_transform", err) }
+	{ _, err := es.Watcher.Stats(ctx, WatcherStatsRequest{}); ok("watcher.stats", err) }
+	{ _, err := es.Synonyms.GetSynonymsSets(ctx, SynonymsGetSynonymsSetsRequest{}); ok("synonyms.get_synonyms_sets", err) }
+	{ _, err := es.Migration.Deprecations(ctx, MigrationDeprecationsRequest{}); ok("migration.deprecations", err) }
+	{ _, err := es.HealthReport(ctx, HealthReportRequest{}); ok("health_report", err) }
+	{ _, err := es.FieldCaps(ctx, FieldCapsRequest{Index: Vec[string]{index}, Fields: Vec[string]{"*"}}); ok("field_caps", err) }
+	{ _, err := es.SearchShards(ctx, SearchShardsRequest{Index: Vec[string]{index}}); ok("search_shards", err) }
+	{ _, err := es.GetScriptContext(ctx, GetScriptContextRequest{}); ok("get_script_context", err) }
+	{ _, err := es.Termvectors(ctx, TermvectorsRequest{Index: index, Id: "1", Fields: Vec[string]{"t"}}); ok("termvectors", err) }
+	{ _, err := es.Mget(ctx, MgetRequest{Index: index, Ids: Vec[string]{"1", "2"}}); ok("mget", err) }
+	{ _, err := es.Explain(ctx, ExplainRequest{Index: index, Id: "1", Query: Box(types.Query{MatchAll: Box(types.MatchAllQuery{})})}); ok("explain", err) }
+	{ _, err := es.Search(ctx, SearchRequest{Index: Vec[string]{index}, Profile: true, Explain: true, Query: Box(types.Query{Match: map[string]types.MatchQuery{"t": {Query: "text"}}})}); ok("search with profile", err) }
+	{ _, err := es.Sql.Query(ctx, SqlQueryRequest{Query: "SELECT a, t FROM \"" + index + "\""}); ok("sql.query", err) }
+	{ _, err := es.Esql.Query(ctx, EsqlQueryRequest{Query: "FROM " + index + " | LIMIT 1"}); ok("esql.query", err) }
+	{
+		r, err := es.Cat.Indices(ctx, CatIndicesRequest{Bytes: types.BytesBytes})
+		if err == nil && len(r) == 0 {
+			err = errors.New("none")
+		}
+		ok("cat.indices", err)
+	}
+	{ _, err := es.Cat.Health(ctx, CatHealthRequest{}); ok("cat.health", err) }
+	{ _, err := es.Cat.Nodes(ctx, CatNodesRequest{H: Vec[types.CatNodeColumn]{types.CatNodeColumnCpu, types.CatNodeColumnVersion}}); ok("cat.nodes", err) }
+	{ _, err := es.Cat.Shards(ctx, CatShardsRequest{}); ok("cat.shards", err) }
+	{ _, err := es.Cat.ThreadPool(ctx, CatThreadPoolRequest{}); ok("cat.thread_pool", err) }
+	{ _, err := es.Cat.Help(ctx, CatHelpRequest{}); ok("cat.help", err) }
+}
+
+func TestLiveAPIKeyAndRaw(t *testing.T) {
+	es := live(t)
+	ctx := context.Background()
+	key, err := es.Security.CreateApiKey(ctx, SecurityCreateApiKeyRequest{Name: "goc-test-key", Expiration: "1h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := liveConfig(t)
+	cfg.Username = ""
+	cfg.Password = ""
+	cfg.APIKey = key.Encoded
+	cfg.CompressRequestBody = true
+	raw, err := elasticsearch.NewClient(move cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := raw.Search(ctx, esapi.SearchRequest{Body: Box(strings.NewReader(`{"size":0}`)), Index: Vec[string]{"goc-test-none*"}, FilterPath: Vec[string]{"timed_out"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := io.ReadAll(&res.Body)
+	if err != nil || res.StatusCode != 200 || string(text) != `{"timed_out":false}` {
+		t.Errorf("%d %s %v", res.StatusCode, string(text), err)
+	}
+	who, err := NewClientFrom(raw.BaseClient).Security.Authenticate(ctx, SecurityAuthenticateRequest{})
+	if err != nil || who.AuthenticationType != "api_key" {
+		t.Errorf("authenticate: %v", err)
+	}
+	if _, err := es.Security.InvalidateApiKey(ctx, SecurityInvalidateApiKeyRequest{Name: "goc-test-key"}); err != nil {
+		t.Error(err)
+	}
+	if _, err := NewClientFrom(raw.BaseClient).Security.Authenticate(ctx, SecurityAuthenticateRequest{}); statusOf(err) != 401 {
+		t.Errorf("invalidated key: %v", err)
+	}
+}

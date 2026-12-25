@@ -1,0 +1,440 @@
+package elasticsearch
+
+import (
+	"context"
+	"database/elasticsearch/esapi"
+	"database/elasticsearch/transport"
+	"encoding/base64"
+	"errors"
+	"io"
+	"mem"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"thread"
+	"time"
+)
+
+type replyFunc = func(req *http.Request) (http.Response, error) & Owned & Sendable & Shareable
+
+type fakeTransport struct {
+	f Box[replyFunc]
+}
+
+func (t *const fakeTransport) RoundTrip(req *http.Request) (http.Response, error) { return t.f(req) }
+
+func fake(move f Box[replyFunc]) Box[transport.RoundTripper] { return Box(fakeTransport{f: move f}) }
+
+type journal struct {
+	lines sync.Mutex[Vec[string]]
+}
+
+func newJournal() journal { return journal{lines: sync.NewMutex(Vec[string]{})} }
+
+func (j *const journal) add(line string) {
+	j.lines.With(func(v *Vec[string]) { *v = append(*v, line) })
+}
+
+func (j *const journal) all() string {
+	out := ""
+	j.lines.With(func(v *Vec[string]) { out = strings.Join((*v)[:], "|") })
+	return out
+}
+
+type closeCounter struct {
+	data   Vec[byte]
+	off    int
+	read   sync.Ref[atomic.Int64]
+	closed sync.Ref[atomic.Int32]
+}
+
+func (b *closeCounter) Read(p []byte) (int, error) {
+	if b.off == len(b.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data[b.off:])
+	b.off += n
+	b.read.Get().Add(int64(n))
+	return n, nil
+}
+
+func (b *closeCounter) Close() error {
+	b.closed.Get().Add(1)
+	return nil
+}
+
+type counts struct {
+	read   sync.Ref[atomic.Int64]
+	closed sync.Ref[atomic.Int32]
+}
+
+func newCounts() counts {
+	return counts{read: sync.NewRef(atomic.Int64{}), closed: sync.NewRef(atomic.Int32{})}
+}
+
+func response(code int, product string, move data Vec[byte], n counts) http.Response {
+	h := http.Header{}
+	if product != "" {
+		h.Set("X-Elastic-Product", product)
+	}
+	return http.Response{
+		StatusCode: code,
+		Status:     http.StatusText(code),
+		Header:     move h,
+		Body:       Box(closeCounter{data: move data, read: n.read, closed: n.closed}),
+	}
+}
+
+// answering answers every request and records what line makes of it.
+func answering(j journal, code int, product string, text string) Box[transport.RoundTripper] {
+	n := newCounts()
+	return fake(Box(move func(req *http.Request) (http.Response, error) {
+		j.add(req.Method + " " + req.URL.String())
+		return response(code, product, Vec[byte](text), n), nil
+	}))
+}
+
+func good(j journal) Box[transport.RoundTripper] { return answering(j, 200, "Elasticsearch", "{}") }
+
+// inspect records some headers of every request.
+func inspect(j journal, move names Vec[string]) Box[transport.RoundTripper] {
+	n := newCounts()
+	return fake(Box(move func(req *http.Request) (http.Response, error) {
+		line := ""
+		for i := range names {
+			line += "[" + req.Header.Get(names[i]) + "]"
+		}
+		j.add(line)
+		return response(200, "Elasticsearch", Vec[byte]{}, n), nil
+	}))
+}
+
+func newBase(move cfg Config) BaseClient {
+	c, err := NewBaseClient(move cfg)
+	if err != nil {
+		panic(err.Error())
+	}
+	return c
+}
+
+func get(path string) http.Request {
+	r, err := http.NewRequest("GET", path, nil)
+	if err != nil {
+		panic(err.Error())
+	}
+	return move r
+}
+
+func perform(c *const BaseClient, path string) error {
+	req := get(path)
+	res, err := c.Perform(&req)
+	if err != nil {
+		return err
+	}
+	if b := mem.Take(&res.Body); b != nil {
+		_ = b.Close()
+	}
+	return nil
+}
+
+func want[T comparable & Copy](t *testing.T, what string, got, expected T) {
+	if got != expected {
+		t.Errorf("%s: got %v, want %v", what, got, expected)
+	}
+}
+
+// sentTo tells where a client with cfg sends GET /x.
+func sentTo(move cfg Config) string {
+	j := newJournal()
+	cfg.Transport = good(j)
+	c, err := NewBaseClient(move cfg)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	if err := perform(&c, "/x"); err != nil {
+		return "error: " + err.Error()
+	}
+	return j.all()
+}
+
+func cloudID(value string) string {
+	return "name:" + base64.StdEncoding.EncodeToString(Vec[byte](value)[:])
+}
+
+func TestAddresses(t *testing.T) {
+	t.Setenv(addressesEnv, "")
+	want(t, "default", sentTo(Config{}), "GET http://localhost:9200/x")
+	want(t, "given", sentTo(Config{Addresses: Vec[string]{"http://localhost:8080//"}}), "GET http://localhost:8080/x")
+	want(t, "prefix", sentTo(Config{Addresses: Vec[string]{"http://h/es/"}}), "GET http://h/es/x")
+	t.Setenv(addressesEnv, "http://env1:1 , http://env2:2")
+	want(t, "environment", sentTo(Config{}), "GET http://env1:1/x")
+	want(t, "over environment", sentTo(Config{Addresses: Vec[string]{"http://given"}}), "GET http://given/x")
+	want(t, "CloudID", sentTo(Config{CloudID: cloudID("host$uuid$kibana")}), "GET https://uuid.host/x")
+	want(t, "both", sentTo(Config{Addresses: Vec[string]{"http://a"}, CloudID: cloudID("h$u")}),
+		"error: cannot create client: both Addresses and CloudID are set")
+	bad := sentTo(Config{CloudID: "foo:bar$bar"})
+	want(t, bad, strings.HasPrefix(bad, "error: cannot create client: cannot parse CloudID: "), true)
+	want(t, "invalid", sentTo(Config{Addresses: Vec[string]{":foo"}}),
+		"error: cannot create client: cannot parse URL: parse \":foo\": missing protocol scheme")
+	t.Setenv(addressesEnv, ":foobar")
+	invalid := sentTo(Config{})
+	want(t, invalid, strings.Contains(invalid, "missing protocol scheme"), true)
+	secret := sentTo(Config{Addresses: Vec[string]{"://user:fake-pw@h"}})
+	want(t, secret, strings.Contains(secret, "fake-pw"), false)
+}
+
+func TestCloudID(t *testing.T) {
+	cases := Vec[[2]string]{
+		[2]string{"host$es_uuid$kibana_uuid", "https://es_uuid.host"},
+		[2]string{"host:9243$es_uuid$kibana_uuid", "https://es_uuid.host:9243"},
+		[2]string{"host$es_uuid$", "https://es_uuid.host"},
+		[2]string{"host$es_uuid", "https://es_uuid.host"},
+	}
+	for _, tc := range cases {
+		got, err := addrFromCloudID(cloudID(tc[0]))
+		want(t, "err", err == nil, true)
+		want(t, tc[0], got, tc[1])
+	}
+	for _, input := range [3]string{"foobar", "foobar:xxxxx", cloudID("nothing")} {
+		_, err := addrFromCloudID(input)
+		want(t, input, err != nil, true)
+	}
+}
+
+func TestCredentials(t *testing.T) {
+	t.Setenv(addressesEnv, "")
+	j := newJournal()
+	c := newBase(Config{Addresses: Vec[string]{"http://u:fake-url-pw@h"}, Username: "other", Password: "fake-pw", Transport: inspect(j, Vec[string]{"Authorization"})})
+	_ = perform(&c, "/")
+	want(t, "URL wins", j.all(), "[Basic " + base64.StdEncoding.EncodeToString(Vec[byte]("u:fake-url-pw")[:]) + "]")
+}
+
+func TestProductCheck(t *testing.T) {
+	cases := Vec[[3]string]{
+		[3]string{"200", "Elasticsearch", ""},
+		[3]string{"200", "", unknownProduct},
+		[3]string{"200", "elasticsearch", unknownProduct},
+		[3]string{"299", "Something", unknownProduct},
+		[3]string{"404", "", ""},
+		[3]string{"401", "", ""},
+		[3]string{"500", "", ""},
+	}
+	for _, tc := range cases {
+		code := 0
+		switch tc[0] {
+		case "200":
+			code = 200
+		case "299":
+			code = 299
+		case "401":
+			code = 401
+		case "404":
+			code = 404
+		case "500":
+			code = 500
+		}
+		c := newBase(Config{Transport: answering(newJournal(), code, tc[1], "")})
+		err := perform(&c, "/")
+		got := ""
+		if err != nil {
+			got = err.Error()
+		}
+		want(t, tc[0]+" "+tc[1], got, tc[2])
+	}
+}
+
+func TestProductCheckIsRepeatedUntilItSucceeds(t *testing.T) {
+	calls := sync.NewRef(atomic.Int32{})
+	counter := calls
+	n := newCounts()
+	closed := n.closed
+	c := newBase(Config{Transport: fake(Box(move func(req *http.Request) (http.Response, error) {
+		product := ""
+		if counter.Get().Add(1) == 2 {
+			product = "Elasticsearch"
+		}
+		return response(200, product, Vec[byte]{}, n), nil
+	}))})
+	want(t, "first", perform(&c, "/") != nil, true)
+	want(t, "rejected body closed", closed.Get().Load(), int32(1))
+	want(t, "second", perform(&c, "/") == nil, true)
+	want(t, "not checked again", perform(&c, "/") == nil, true)
+}
+
+func TestCompatibilityHeader(t *testing.T) {
+	cases := Vec[[3]bool]{
+		// Config, environment, expected.
+		[3]bool{false, false, false},
+		[3]bool{true, false, true},
+		[3]bool{false, true, true},
+		[3]bool{true, true, true},
+	}
+	for _, tc := range cases {
+		if tc[1] {
+			t.Setenv(compatibilityEnv, "true")
+		} else {
+			t.Setenv(compatibilityEnv, "false")
+		}
+		j := newJournal()
+		c := newBase(Config{EnableCompatibilityMode: tc[0], Transport: inspect(j, Vec[string]{"Content-Type", "Accept"})})
+		sr := strings.NewReader("{}")
+		req, _ := http.NewRequest("POST", "/", &sr)
+		_, _ = c.Perform(&req)
+		expected := "[][]"
+		if tc[2] {
+			expected = "[" + compatibilityHeader + "][" + compatibilityHeader + "]"
+		}
+		want(t, "headers", j.all(), expected)
+	}
+}
+
+func TestStrippedVersion(t *testing.T) {
+	cases := Vec[[2]string]{
+		[2]string{"go1.16", "1.16"},
+		[2]string{"go1.16rc1", "1.16p"},
+		[2]string{"devel +2ff33f5e44 Thu Dec 17 16:03:19 2020 +0000", "0.0p"},
+		[2]string{"1.16", "1.16"},
+		[2]string{"8.0.0", "8.0.0"},
+		[2]string{"8.0.0-SNAPSHOT", "8.0.0p"},
+		[2]string{"", "0.0p"},
+	}
+	for _, tc := range cases {
+		want(t, tc[0], strippedVersion(tc[0]), tc[1])
+	}
+}
+
+func TestMetaHeader(t *testing.T) {
+	const meta = "es=9.5.0p,goc=0.0p,t=8.11.1p,hc=0.0p"
+	j := newJournal()
+	c := newBase(Config{Transport: inspect(j, Vec[string]{HeaderClientMeta})})
+	_ = perform(&c, "/")
+	typed := c.WithMetaFlag("hl=1")
+	_ = perform(&typed, "/")
+	again := typed.WithMetaFlag("hl=1")
+	_ = perform(&again, "/")
+	// The source is not changed.
+	_ = perform(&c, "/")
+	own := get("/")
+	own.Header.Set(HeaderClientMeta, "h=bp")
+	_, _ = c.Perform(&own)
+	want(t, "meta", j.all(), "[" + meta + "]|[" + meta + ",hl=1]|[" + meta + ",hl=1]|[" + meta + "]|[" + meta + ",h=bp]")
+
+	off := newJournal()
+	d := newBase(Config{DisableMetaHeader: true, Transport: inspect(off, Vec[string]{HeaderClientMeta})})
+	req := get("/")
+	req.Header.Set(HeaderClientMeta, "h=bp")
+	_, _ = d.Perform(&req)
+	want(t, "disabled", off.all(), "[]")
+}
+
+func TestUserAgent(t *testing.T) {
+	j := newJournal()
+	c := newBase(Config{Transport: inspect(j, Vec[string]{"User-Agent"})})
+	_ = perform(&c, "/")
+	ua := j.all()
+	want(t, ua, strings.HasPrefix(ua, "[goc-elasticsearch/"+Version+" ("), true)
+	want(t, ua, strings.HasSuffix(ua, "; goc)]"), true)
+}
+
+func TestCloseTwiceAndPerformAfter(t *testing.T) {
+	c := newBase(Config{Transport: good(newJournal())})
+	typed := c.WithMetaFlag("hl=1")
+	want(t, "close", c.Close(context.Background()) == nil, true)
+	want(t, "twice", errors.Is(typed.Close(context.Background()), ErrAlreadyClosed), true)
+	want(t, "perform", errors.Is(perform(&typed, "/"), ErrClosed), true)
+	want(t, "discover", errors.Is(c.DiscoverNodes(context.Background()), ErrClosed), true)
+}
+
+func TestMetrics(t *testing.T) {
+	c := newBase(Config{EnableMetrics: true, Transport: good(newJournal())})
+	_ = perform(&c, "/")
+	m, err := c.Metrics()
+	want(t, "err", err == nil, true)
+	want(t, "requests", m.Requests, 1)
+	off := newBase(Config{Transport: good(newJournal())})
+	_, err = off.Metrics()
+	want(t, "off", err != nil, true)
+}
+
+func TestDiscoverNodesOnStart(t *testing.T) {
+	j := newJournal()
+	_ = newBase(Config{DiscoverNodesOnStart: true, Transport: answering(j, 200, "Elasticsearch", `{"nodes":{}}`)})
+	for range 1000 {
+		if j.all() != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	want(t, "asked", j.all(), "GET http://localhost:9200/_nodes/http")
+}
+
+func drained(autoDrain bool, size int) (int, int) {
+	n := newCounts()
+	read := n.read
+	closed := n.closed
+	c := newBase(Config{AutoDrainBody: autoDrain, Transport: fake(Box(move func(req *http.Request) (http.Response, error) {
+		return response(200, "Elasticsearch", make(Vec[byte], size), n), nil
+	}))})
+	req := get("/")
+	res, err := c.Perform(&req)
+	if err != nil {
+		panic(err.Error())
+	}
+	var buf [10]byte
+	if b := mem.Take(&res.Body); b != nil {
+		_, _ = b.Read(buf[:])
+		_ = b.Close()
+	}
+	return int(read.Get().Load()), int(closed.Get().Load())
+}
+
+func TestAutoDrainBody(t *testing.T) {
+	read, closed := drained(false, 100000)
+	want(t, "off", read, 10)
+	want(t, "closed", closed, 1)
+	read, closed = drained(true, 100000)
+	want(t, "on", read, 100000)
+	want(t, "closed", closed, 1)
+	read, _ = drained(true, autoDrainMax+1000)
+	want(t, "capped", read, autoDrainMax+10)
+}
+
+func TestClientHasTheAPI(t *testing.T) {
+	j := newJournal()
+	c, err := NewClient(Config{Transport: good(j)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, ierr := c.Info(context.Background(), esapi.InfoRequest{})
+	if ierr != nil {
+		t.Fatal(ierr)
+	}
+	want(t, "status", res.StatusCode, 200)
+	_ = res.Body.Close()
+	res2, serr := c.Search(context.Background(), esapi.SearchRequest{Index: Vec[string]{"a/b"}})
+	if serr != nil {
+		t.Fatal(serr)
+	}
+	_ = res2.Body.Close()
+	want(t, "requests", j.all(), "GET http://localhost:9200/|POST http://localhost:9200/a%2Fb/_search")
+
+	other := c
+	wrong := sync.NewRef(atomic.Int32{})
+	thread.Parallel(4, func(i int) {
+		for range 50 {
+			r, e := other.Info(context.Background(), esapi.InfoRequest{})
+			if e != nil {
+				wrong.Get().Add(1)
+			} else {
+				_ = r.Body.Close()
+			}
+		}
+	})
+	want(t, "threads", wrong.Get().Load(), int32(0))
+	want(t, "close", c.Close(context.Background()) == nil, true)
+	_, cerr := other.Info(context.Background(), esapi.InfoRequest{})
+	want(t, "closed", errors.Is(cerr, ErrClosed), true)
+}

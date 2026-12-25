@@ -30,3 +30,17 @@ Inputs used for the published numbers (Homebrew `sqlite`, `rocksdb`,
 | RocksDB C API | `rocksdb/c.h` | `rocksdb/c.h`, C |
 | RocksDB C++ API | `include/rocksdb/` | `rocksdb/db.h`, `options.h`, `write_batch.h`, `iterator.h`, `comparator.h`, `slice.h`, `status.h`, `table.h`, `cache.h` |
 | ONNX Runtime C++ API | `onnxruntime_cxx` | `onnxruntime_cxx_api.h`, with `-I` its directory |
+
+# esgen
+
+Generates `std/database/elasticsearch/esapi` and `.../typed` from
+go-elasticsearch and elasticsearch-specification (both Apache-2.0):
+
+```bash
+cd tools/esgen
+go run ./esapi -src <checkout of go-elasticsearch> -out ../../std/database/elasticsearch/esapi
+go run ./typed -schema <elasticsearch-specification>/output/schema/schema.json -version 9.5.0 -out ../../std/database/elasticsearch/typed
+```
+
+Use the commit of the specification that the header of go-elasticsearch's
+`typedapi` files names (9fcf6a64c550d2e8090c8134867f200b56fd7fc7 for 9.5.0).

@@ -1,0 +1,155 @@
+package transport
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+const nodesBody = `{
+  "cluster_name": "test",
+  "nodes": {
+    "n1": {"name": "es1", "roles": ["data", "master"], "attributes": {"zone": "a"}, "http": {"publish_address": "127.0.0.1:10001"}},
+    "n2": {"name": "es2", "roles": ["master"], "http": {"publish_address": "127.0.0.1:10002"}},
+    "n3": {"name": "es3", "roles": ["data"], "http": {"publish_address": "es3.local/10.0.0.3:10003"}},
+    "n4": {"name": "es4", "roles": [], "http": {"publish_address": "[fc99:3528::a04:812c]:54468"}},
+    "n5": {"name": "es5", "roles": ["ingest"], "http": {"publish_address": "es5/[::1]:10005"}}
+  }
+}`
+
+// cluster answers node discovery with body and records the requests.
+func cluster(j journal, code int, body string) Box[RoundTripper] {
+	return fake(Box(move func(req *http.Request) (http.Response, error) {
+		j.add(req.Method + " " + req.URL.String() + " " + req.Header.Get("Authorization") + req.Header.Get("User-Agent"))
+		return response(code, body), nil
+	}))
+}
+
+func liveURLs(c *const Client) string {
+	out := Vec[string]{}
+	for _, u := range c.URLs() {
+		out = append(out, u.String())
+	}
+	return strings.Join(out[:], " ")
+}
+
+func TestDiscoverNodes(t *testing.T) {
+	j := newJournal()
+	c := client(Config{URLs: urlsOf("https://seed:9200/p"), APIKey: "fake-key", UserAgent: "agent", EnableMetrics: true, Transport: cluster(j, 200, nodesBody)})
+	want(t, "err", c.DiscoverNodes(context.Background()) == nil, true)
+	want(t, "request", j.all(), "GET https://seed:9200/p/_nodes/http APIKey fake-keyagent")
+	want(t, "nodes", liveURLs(&c), "https://127.0.0.1:10001 https://es3.local:10003 https://[fc99:3528::a04:812c]:54468 https://es5:10005")
+	m, _ := c.Metrics()
+	want(t, "count", len(m.Connections), 4)
+	want(t, "id", m.Connections[0].Meta.ID, "n1")
+	want(t, "name", m.Connections[0].Meta.Name, "es1")
+	want(t, "roles", strings.Join(m.Connections[0].Meta.Roles[:], ","), "data,master")
+	conns := c.core.Get().pool.Connections()
+	want(t, "attribute", string(conns[0].Node().Attributes["zone"]), `"a"`)
+}
+
+func TestDiscoveryLeavesPoolOnNothing(t *testing.T) {
+	bodies := [3]string{
+		`{"nodes":{}}`,
+		`{"nodes":{"m":{"roles":["master"],"http":{"publish_address":"127.0.0.1:1"}}}}`,
+		`{}`,
+	}
+	for _, text := range bodies {
+		c := client(Config{URLs: urlsOf("http://seed"), Transport: cluster(newJournal(), 200, text)})
+		want(t, "err", c.DiscoverNodes(context.Background()) == nil, true)
+		want(t, text, liveURLs(&c), "http://seed")
+	}
+}
+
+func TestDiscoveryErrors(t *testing.T) {
+	c := client(Config{URLs: urlsOf("http://seed"), Transport: cluster(newJournal(), 502, "no good")})
+	err := c.DiscoverNodes(context.Background())
+	want(t, "failed", err != nil, true)
+	if err != nil {
+		has(t, "server", err.Error(), "discovery: get nodes: server error: 502 Bad Gateway: no good")
+	}
+	c2 := client(Config{URLs: urlsOf("http://seed"), Transport: cluster(newJournal(), 200, "not json")})
+	want(t, "bad json", c2.DiscoverNodes(context.Background()) != nil, true)
+	none := client(Config{Transport: ok()})
+	want(t, "no URLs", none.DiscoverNodes(context.Background()) != nil, true)
+}
+
+type deadline struct{}
+
+func (d *const deadline) RoundTrip(req *http.Request) (http.Response, error) {
+	for req.Context().Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	return _, req.Context().Err()
+}
+
+func TestDiscoverNodeTimeout(t *testing.T) {
+	c := client(Config{URLs: urlsOf("http://seed"), DiscoverNodeTimeout: 20 * time.Millisecond, Transport: Box(deadline{})})
+	err := c.DiscoverNodes(context.Background())
+	want(t, "deadline", errors.Is(err, context.DeadlineExceeded), true)
+}
+
+func waitFor(j journal, n int) bool {
+	for range 1000 {
+		if j.count() >= n {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
+}
+
+func TestScheduledDiscovery(t *testing.T) {
+	j := newJournal()
+	c := client(Config{URLs: urlsOf("http://seed"), DiscoverNodesInterval: 10 * time.Millisecond, Transport: cluster(j, 200, `{"nodes":{}}`)})
+	want(t, "runs", waitFor(j, 3), true)
+	want(t, "close", c.Close(context.Background()) == nil, true)
+	n := j.count()
+	time.Sleep(50 * time.Millisecond)
+	want(t, "stopped", j.count(), n)
+}
+
+// start makes a client that discovers, and drops it.
+func start(j journal) bool {
+	c := client(Config{URLs: urlsOf("http://seed"), DiscoverNodesInterval: 10 * time.Millisecond, Transport: cluster(j, 200, `{"nodes":{}}`)})
+	other := c
+	return waitFor(j, 2) && len(other.URLs()) == 1
+}
+
+func TestScheduledDiscoveryEndsWithTheLastHandle(t *testing.T) {
+	j := newJournal()
+	want(t, "ran", start(j), true)
+	// A round may be in progress.
+	time.Sleep(30 * time.Millisecond)
+	n := j.count()
+	time.Sleep(60 * time.Millisecond)
+	want(t, "stopped", j.count(), n)
+}
+
+func TestCloseEndsARunningDiscovery(t *testing.T) {
+	c := client(Config{URLs: urlsOf("http://seed"), DiscoverNodesInterval: 500 * time.Millisecond, Transport: Box(deadline{})})
+	time.Sleep(600 * time.Millisecond)
+	start := time.Now()
+	want(t, "close", c.Close(context.Background()) == nil, true)
+	want(t, "soon", time.Since(start) < 300*time.Millisecond, true)
+}
+
+type stubborn struct{ j journal }
+
+func (s *const stubborn) RoundTrip(req *http.Request) (http.Response, error) {
+	s.j.add("in")
+	time.Sleep(300 * time.Millisecond)
+	return response(200, `{"nodes":{}}`), nil
+}
+
+func TestCloseTimesOut(t *testing.T) {
+	j := newJournal()
+	c := client(Config{URLs: urlsOf("http://seed"), DiscoverNodesInterval: 10 * time.Millisecond, Transport: Box(stubborn{j: j})})
+	want(t, "runs", waitFor(j, 1), true)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	want(t, "deadline", errors.Is(c.Close(ctx), context.DeadlineExceeded), true)
+}

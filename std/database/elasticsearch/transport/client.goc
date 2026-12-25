@@ -1,0 +1,710 @@
+package transport
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"exec"
+	"fmt"
+	"io"
+	"log/slog"
+	"mem"
+	"net/http"
+	"net/url"
+	"queue"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"thread"
+	"time"
+)
+
+// Version is the version of elastic-transport-go this package was ported from.
+const Version = "8.11.1-SNAPSHOT"
+
+const defaultMaxRetries = 3
+
+var (
+	// ErrClosed is the error of using a Client that has been closed.
+	ErrClosed = errors.New("elastictransport is closed")
+	// ErrAlreadyClosed is the error of closing a Client again.
+	ErrAlreadyClosed = errors.New("elastictransport is already closed")
+)
+
+// Config is the configuration of a [Client]. The zero value of each field
+// means its default.
+//
+// (goc: the only way to configure; there are no functional options, and no
+// compressor pool or debug logger switch.)
+type Config struct {
+	UserAgent string
+
+	URLs         Vec[url.URL] // the nodes; user and password of a URL are used for it
+	Username     string
+	Password     string
+	APIKey       string // base64 encoded; wins over ServiceToken and the password
+	ServiceToken string
+
+	// Header is added to every request that does not have the key already.
+	// A User-Agent here replaces UserAgent.
+	Header http.Header
+
+	// CACert holds PEM certificates: only those are trusted. Not with
+	// Transport.
+	CACert Vec[byte]
+	// CertificateFingerprint is the SHA-256 of a certificate of the server's
+	// chain, in hex, as Elasticsearch prints it on first start. It replaces
+	// the usual verification. Not with Transport.
+	CertificateFingerprint string
+
+	RetryOnStatus Vec[int] // default 502, 503, 504
+	DisableRetry  bool     // RetryOnStatus, RetryOnError, MaxRetries and RetryBackoff are ignored
+	MaxRetries    int      // default 3; negative is none
+	// RetryOnError tells whether to retry a request that got no response.
+	// Without it, all are retried.
+	RetryOnError ?Box[func(req *const http.Request, err error) bool & Owned & Sendable & Shareable]
+	// RetryBackoff returns how long to wait before retry number attempt,
+	// counted from 1.
+	RetryBackoff ?Box[func(attempt int) time.Duration & Owned & Sendable & Shareable]
+
+	CompressRequestBody      bool
+	CompressRequestBodyLevel int // default gzip.DefaultCompression
+
+	EnableMetrics bool
+	Logger        ?Box[Logger]     // is told about every request
+	Log           ?Box[LogHandler] // events of the pool and of discovery
+
+	// DiscoverNodesInterval, if positive, discovers the nodes that often, on
+	// a thread of the client that ends on Close or with the last handle.
+	DiscoverNodesInterval time.Duration
+	// DiscoverNodeTimeout limits one discovery. Zero is no limit.
+	DiscoverNodeTimeout time.Duration
+
+	Transport ?Box[RoundTripper] // default: an [http.SharedClient] of its own
+	Selector  ?Box[Selector]     // default: [RoundRobinSelector]
+
+	// ConnectionPoolFunc makes the connection pool in place of
+	// [NewConnectionPool]. It is called once, by New.
+	ConnectionPoolFunc ?Box[func(conns []const Connection, move selector ?Box[Selector]) Box[ConnectionPool] & Owned]
+
+	Instrumentation ?Box[Instrumentation]
+
+	Interceptors Vec[Box[Interceptor]] // the leftmost sees the request first
+}
+
+type clientCore struct {
+	userAgent    string
+	urls         Vec[url.URL]
+	username     string
+	password     string
+	apiKey       string
+	serviceToken string
+	header       http.Header
+
+	retryOnStatus Vec[int]
+	disableRetry  bool
+	maxRetries    int
+	retryOnError  ?Box[func(req *const http.Request, err error) bool & Owned & Sendable & Shareable]
+	retryBackoff  ?Box[func(attempt int) time.Duration & Owned & Sendable & Shareable]
+
+	compress      bool
+	compressLevel int
+
+	discoverTimeout time.Duration
+
+	transport    Box[RoundTripper]
+	interceptors Vec[Box[Interceptor]]
+	pool         Box[ConnectionPool]
+	logger       ?Box[Logger]
+	log          ?Box[LogHandler]
+	instr        ?Box[Instrumentation]
+	metrics      ?counters
+	closed       atomic.Bool
+}
+
+// A Client sends requests to the nodes of a cluster. It is a handle: copies
+// are the same client, and any number of threads may use it at once.
+type Client struct {
+	core sync.Ref[clientCore]
+	life sync.Ref[lifetime]
+}
+
+// New returns a client.
+func New(move cfg Config) (Client, error) {
+	level := cfg.CompressRequestBodyLevel
+	if level == 0 {
+		level = gzip.DefaultCompression
+	}
+	if cfg.CompressRequestBody {
+		if _, err := compress([]const byte{}, level); err != nil {
+			return _, err
+		}
+	}
+
+	var rt Box[RoundTripper]
+	if t := mem.Take(&cfg.Transport); t != nil {
+		if len(cfg.CACert) > 0 || cfg.CertificateFingerprint != "" {
+			return _, errors.New("CACert and CertificateFingerprint cannot be set together with Transport")
+		}
+		rt = move t
+	} else {
+		t, err := defaultTransport(cfg.CACert[:], cfg.CertificateFingerprint)
+		if err != nil {
+			return _, err
+		}
+		rt = move t
+	}
+
+	conns := Vec[Connection]{}
+	for _, u := range cfg.URLs {
+		conns = append(conns, NewConnection(Node{URL: u}))
+	}
+	var pool Box[ConnectionPool]
+	selector := mem.Take(&cfg.Selector)
+	if mk := mem.Take(&cfg.ConnectionPoolFunc); mk != nil {
+		pool = mk(conns[:], move selector)
+	} else {
+		pool = NewConnectionPool(conns[:], move selector)
+	}
+
+	maxRetries := cfg.MaxRetries
+	if maxRetries == 0 {
+		maxRetries = defaultMaxRetries
+	}
+	var retryOn Vec[int] = mem.Take(&cfg.RetryOnStatus)
+	if len(retryOn) == 0 {
+		retryOn = Vec[int]{502, 503, 504}
+	}
+	var metrics ?counters = nil
+	if cfg.EnableMetrics {
+		metrics = counters{responses: sync.NewMutex(map[int]int{})}
+	}
+
+	interval := cfg.DiscoverNodesInterval
+	core := sync.NewRef(clientCore{
+		userAgent:       cfg.UserAgent,
+		urls:            mem.Take(&cfg.URLs),
+		username:        cfg.Username,
+		password:        cfg.Password,
+		apiKey:          cfg.APIKey,
+		serviceToken:    cfg.ServiceToken,
+		header:          mem.Take(&cfg.Header),
+		retryOnStatus:   move retryOn,
+		disableRetry:    cfg.DisableRetry,
+		maxRetries:      max(maxRetries, 0),
+		retryOnError:    mem.Take(&cfg.RetryOnError),
+		retryBackoff:    mem.Take(&cfg.RetryBackoff),
+		compress:        cfg.CompressRequestBody,
+		compressLevel:   level,
+		discoverTimeout: cfg.DiscoverNodeTimeout,
+		transport:       move rt,
+		interceptors:    mem.Take(&cfg.Interceptors),
+		pool:            move pool,
+		logger:          mem.Take(&cfg.Logger),
+		log:             mem.Take(&cfg.Log),
+		instr:           mem.Take(&cfg.Instrumentation),
+		metrics:         move metrics,
+	})
+
+	stop := queue.New[bool](1)
+	done := queue.New[bool](1)
+	ctx, cancel := context.WithCancel(context.Background())
+	life := sync.NewRef(lifetime{stop: stop, done: done, cancel: sync.NewMutex(cancelSlot{f: move cancel})})
+	if interval > 0 {
+		h := thread.Spawn(Box(move func() { runDiscovery(core, ctx, interval, stop, done) }))
+		h.Detach()
+	} else {
+		done.Close()
+	}
+	return Client{core: core, life: life}, nil
+}
+
+// defaultTransport returns a client with the settings of Go's
+// http.DefaultTransport and the trust asked for.
+func defaultTransport(caCert []const byte, fingerprint string) (Box[RoundTripper], error) {
+	if len(caCert) == 0 && fingerprint == "" {
+		return Box(http.NewSharedClient(nil)), nil
+	}
+	var cfg tls.Config
+	if len(caCert) > 0 {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caCert) {
+			return _, errors.New("unable to add CA certificate")
+		}
+		cfg.RootCAs = sync.NewRef(move pool)
+	}
+	if fingerprint != "" {
+		want, err := hex.DecodeString(fingerprint)
+		if err != nil || len(want) != sha256.Size {
+			return _, errors.New("certificate fingerprint is not a SHA-256 in hex")
+		}
+		// The certificate is pinned, so it need not be signed by a known
+		// authority nor name the host.
+		cfg.InsecureSkipVerify = true
+		cfg.VerifyConnection = Box(move func(cs *const tls.ConnectionState) error {
+			for i := range cs.PeerCertificates {
+				digest := sha256.Sum256(cs.PeerCertificates[i].Get().Raw[:])
+				if bytes.Equal(digest[:], want[:]) {
+					return nil
+				}
+			}
+			return fmt.Errorf("fingerprint mismatch, provided: %s", fingerprint)
+		})
+	}
+	trust := sync.NewRef(move cfg)
+	return Box(http.NewSharedClient(Box(move func(rt exec.Rt) http.Client {
+		return http.NewTransportClient(rt, http.Transport{
+			Proxy:                 Box(http.ProxyFromEnvironment),
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			TLSClientConfig:       trust,
+		})
+	}))), nil
+}
+
+// Instrumentation returns Config.Instrumentation, or nil.
+func (c *const Client) Instrumentation() ?*const Instrumentation {
+	core := c.core.Get()
+	if core.instr != nil {
+		return &core.instr
+	}
+	return nil
+}
+
+// URLs returns the URLs of the live connections.
+func (c *const Client) URLs() Vec[url.URL] {
+	out := Vec[url.URL]{}
+	conns := c.core.Get().pool.Connections()
+	for i := range conns {
+		if !conns[i].State().Dead {
+			out = append(out, conns[i].Node().URL)
+		}
+	}
+	return move out
+}
+
+// Close ends the client: later calls fail with [ErrClosed], and scheduled
+// discovery stops. It waits for that until ctx is done. Requests in progress
+// are not ended. A second call returns [ErrAlreadyClosed].
+//
+// (goc: a custom ConnectionPool is not told; it goes with the last handle.)
+func (c *const Client) Close(ctx context.Context) error {
+	if !c.core.Get().closed.CompareAndSwap(false, true) {
+		return ErrAlreadyClosed
+	}
+	life := c.life.Get()
+	life.end()
+	for {
+		if _, ended := life.done.RecvTimeout(5 * time.Millisecond); ended {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+}
+
+// Perform sends req to a node and returns the response. It picks the node,
+// adds the User-Agent, the global headers and the authorization, compresses
+// the body if asked to, and tries again, on the next node, when there is no
+// response or its status is one to retry. After the last attempt the response
+// is returned as it is. A response's body must be closed.
+//
+// req is changed: its URL names the node it was last sent to, and its body is
+// used up.
+//
+// (goc: no more attempts are made once req's context is done, and there is no
+// backoff after the last attempt.)
+func (c *const Client) Perform(req *http.Request) (http.Response, error) {
+	core := c.core.Get()
+	if core.closed.Load() {
+		return _, ErrClosed
+	}
+	if core.metrics != nil {
+		core.metrics.requests.Add(1)
+	}
+	core.setUserAgent(req)
+	core.setGlobalHeader(req)
+
+	wantRequestBody := false
+	wantResponseBody := false
+	if core.logger != nil {
+		wantRequestBody = core.logger.RequestBodyEnabled()
+		wantResponseBody = core.logger.ResponseBodyEnabled()
+	}
+
+	// Keep the body, to send it again and to show it to the logger.
+	hasBody := req.Body != nil
+	logBody := Vec[byte]{}
+	if hasBody && core.compress {
+		data, err := drainRequest(req)
+		if err != nil {
+			return _, err
+		}
+		if len(data) == 0 {
+			replay(req, move data)
+		} else {
+			packed, cerr := compress(data[:], core.compressLevel)
+			if cerr != nil {
+				return _, cerr
+			}
+			if wantRequestBody {
+				logBody = move data
+			}
+			req.ContentLength = int64(len(packed))
+			req.Header.Set("Content-Encoding", "gzip")
+			replay(req, move packed)
+		}
+	} else if hasBody {
+		if req.GetBody == nil && (!core.disableRetry || wantRequestBody) {
+			data, err := drainRequest(req)
+			if err != nil {
+				return _, err
+			}
+			if wantRequestBody {
+				logBody = slices.Clone(data[:])
+			}
+			replay(req, move data)
+		} else if wantRequestBody && req.GetBody != nil {
+			body, err := req.GetBody()
+			if err != nil {
+				return _, fmt.Errorf("cannot get request body: %w", err)
+			}
+			data, rerr := io.ReadAll(&body)
+			if rerr != nil {
+				return _, rerr
+			}
+			logBody = move data
+		}
+	}
+
+	path := req.URL.Path
+	rawPath := req.URL.RawPath
+	var res http.Response
+	var err error
+	for i := 0; ; i++ {
+		conn, perr := core.pool.Next()
+		if perr != nil {
+			err = fmt.Errorf("cannot get connection: %w", perr)
+			core.logAttempt(req, logBody[:], nil, err, time.Time{}, 0, []const byte{})
+			return _, err
+		}
+		// Each attempt starts from the caller's path, without the last node's prefix.
+		req.URL.Path = path
+		req.URL.RawPath = rawPath
+		core.setURL(&conn.Node().URL, req)
+		core.setAuth(&conn.Node().URL, req)
+
+		if i > 0 && hasBody && req.GetBody != nil {
+			body, berr := req.GetBody()
+			if berr != nil {
+				return _, fmt.Errorf("cannot get request body: %w", berr)
+			}
+			req.Body = move body
+		}
+
+		start := time.Now().UTC()
+		res, err = core.roundTrip(req)
+		dur := time.Since(start)
+
+		if core.logger != nil {
+			if err != nil {
+				core.logAttempt(req, logBody[:], nil, err, start, dur, []const byte{})
+			} else {
+				var data Vec[byte]
+				if wantResponseBody {
+					data = bufferBody(&res)
+				}
+				core.logAttempt(req, logBody[:], &res, nil, start, dur, data[:])
+			}
+		}
+
+		retry := false
+		if err != nil {
+			if core.metrics != nil {
+				core.metrics.failures.Add(1)
+			}
+			_ = core.pool.OnFailure(conn)
+			core.event(req.Context(), slog.LevelWarn, "request to node failed", []const slog.Attr{
+				slog.String("node", conn.Node().URL.Redacted()),
+				slog.String("error", err.Error()),
+				slog.Bool("dead", conn.State().Dead),
+			})
+			if !core.disableRetry {
+				retry = true
+				if core.retryOnError != nil {
+					retry = core.retryOnError(req, err)
+				}
+			}
+		} else {
+			if conn.State().Failures > 0 {
+				core.event(req.Context(), slog.LevelInfo, "node is back", []const slog.Attr{
+					slog.String("node", conn.Node().URL.Redacted()),
+				})
+			}
+			_ = core.pool.OnSuccess(conn)
+			if core.metrics != nil {
+				core.metrics.response(res.StatusCode)
+			}
+			if core.instr != nil {
+				core.instr.AfterResponse(req.Context(), &res)
+			}
+			if !core.disableRetry {
+				retry = slices.Contains(core.retryOnStatus[:], res.StatusCode)
+			}
+		}
+
+		if !retry || i >= core.maxRetries || req.Context().Err() != nil {
+			break
+		}
+		// The response is given up for another: read it so that its
+		// connection can be used again.
+		if err == nil {
+			drainResponse(&res)
+		}
+		if core.retryBackoff != nil {
+			if cerr := pause(req.Context(), core.retryBackoff(i + 1)); cerr != nil {
+				err = cerr
+				break
+			}
+		}
+		if cerr := req.Context().Err(); cerr != nil {
+			err = cerr
+			break
+		}
+	}
+	if err != nil {
+		return _, err
+	}
+	return move res, nil
+}
+
+// pause waits for d, or until ctx is done, whose error it then returns.
+func pause(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	if !ctx.CanBeCanceled() {
+		time.Sleep(d)
+		return nil
+	}
+	woken := queue.New[bool](1)
+	stop := context.AfterFunc(ctx, Box(move func() { _ = woken.TrySend(true) }))
+	_, _ = woken.RecvTimeout(d)
+	_ = stop()
+	return ctx.Err()
+}
+
+func (core *const clientCore) roundTrip(req *http.Request) (http.Response, error) {
+	chain := Next{rest: core.interceptors[:], transport: &core.transport}
+	return chain.RoundTrip(req)
+}
+
+// setURL points req at the node u, putting u's path before req's.
+func (core *const clientCore) setURL(u *const url.URL, req *http.Request) {
+	req.URL.Scheme = u.Scheme
+	req.URL.Host = u.Host
+	// (goc: a final slash would make "//_search".)
+	prefix := strings.TrimSuffix(u.Path, "/")
+	if prefix == "" {
+		return
+	}
+	// (goc: RawPath gets the prefix too, or an escaped slash in the path
+	// would be lost.)
+	if req.URL.RawPath != "" || u.RawPath != "" {
+		tail := req.URL.EscapedPath()
+		req.URL.RawPath = strings.TrimSuffix(u.EscapedPath(), "/") + tail
+	}
+	req.URL.Path = prefix + req.URL.Path
+}
+
+// setAuth adds the authorization, unless req has one. The user of the node's
+// URL comes first, then the API key, the service token and the password.
+func (core *const clientCore) setAuth(u *const url.URL, req *http.Request) {
+	if hasHeader(&req.Header, "Authorization") {
+		return
+	}
+	if u.User != nil {
+		req.SetBasicAuth(u.User.Username(), u.User.Password() ?? "")
+	} else if core.apiKey != "" {
+		req.Header.Set("Authorization", "APIKey "+core.apiKey)
+	} else if core.serviceToken != "" {
+		req.Header.Set("Authorization", "Bearer "+core.serviceToken)
+	} else if core.username != "" && core.password != "" {
+		req.SetBasicAuth(core.username, core.password)
+	}
+}
+
+func hasHeader(h *const http.Header, key string) bool {
+	v := &(*h)[key]
+	return v != nil
+}
+
+func (core *const clientCore) setUserAgent(req *http.Request) {
+	ua := core.header.Get("User-Agent")
+	if ua == "" {
+		ua = core.userAgent
+	}
+	req.Header.Set("User-Agent", ua)
+}
+
+// setGlobalHeader adds the headers of the configuration that req lacks.
+func (core *const clientCore) setGlobalHeader(req *http.Request) {
+	for k, values := range core.header {
+		if req.Header.Get(k) != "" {
+			continue
+		}
+		for _, v := range values {
+			req.Header.Add(k, v)
+		}
+	}
+}
+
+// logAttempt tells the logger, if there is one, about one attempt.
+func (core *const clientCore) logAttempt(req *const http.Request, body []const byte, res ?*const http.Response, err error, start time.Time, dur time.Duration, resBody []const byte) {
+	if core.logger == nil {
+		return
+	}
+	status := ""
+	code := 0
+	if res != nil {
+		status = res.Status
+		code = res.StatusCode
+	}
+	rt := RoundTrip{
+		Context:      req.Context(),
+		Method:       req.Method,
+		URL:          req.URL,
+		Header:       &req.Header,
+		RequestBody:  body,
+		Status:       status,
+		StatusCode:   code,
+		ResponseBody: resBody,
+		Err:          err,
+		Start:        start,
+		Duration:     dur,
+	}
+	core.logger.LogRoundTrip(&rt)
+}
+
+// event reports an event of the pool or of discovery to Config.Log.
+func (core *const clientCore) event(ctx context.Context, level slog.Level, msg string, attrs []const slog.Attr) {
+	if core.log != nil {
+		emit(&core.log, ctx, level, msg, attrs)
+	}
+}
+
+// ---- Bodies ---------------------------------------------------------------------
+
+// replayBody reads bytes that are kept for the next attempt.
+type replayBody struct {
+	data sync.Ref[Vec[byte]]
+	off  int
+}
+
+func (b *replayBody) Read(p []byte) (int, error) {
+	d := b.data.Get()[b.off:]
+	if len(d) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, d)
+	b.off += n
+	return n, nil
+}
+
+func (b *replayBody) Close() error { return nil }
+
+// replay makes data the body of req, as often as GetBody is called.
+func replay(req *http.Request, move data Vec[byte]) {
+	ref := sync.NewRef(move data)
+	req.Body = Box(replayBody{data: ref})
+	req.GetBody = Box(move func() (Box[io.ReadCloser], error) { return Box(replayBody{data: ref}), nil })
+}
+
+// drainRequest reads and closes the body of req, which it must have.
+func drainRequest(req *http.Request) (Vec[byte], error) {
+	body := mem.Take(&req.Body)
+	if body == nil {
+		return Vec[byte]{}, nil
+	}
+	data, err := io.ReadAll(&body)
+	_ = body.Close()
+	if err != nil {
+		return _, err
+	}
+	return move data, nil
+}
+
+func compress(data []const byte, level int) (Vec[byte], error) {
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, level)
+	if err != nil {
+		return _, fmt.Errorf("failed setting up compress request body (level %d): %w", level, err)
+	}
+	if _, err := zw.Write(data); err != nil {
+		return _, fmt.Errorf("failed to compress request body: %w", err)
+	}
+	if err := zw.Close(); err != nil {
+		return _, fmt.Errorf("failed to compress request body (during close): %w", err)
+	}
+	return slices.Clone(buf.Bytes()), nil
+}
+
+// bufferedBody is a response body that has been read, with the error that
+// reading it ended in.
+type bufferedBody struct {
+	data sync.Ref[Vec[byte]]
+	off  int
+	err  error
+}
+
+func (b *bufferedBody) Read(p []byte) (int, error) {
+	d := b.data.Get()[b.off:]
+	if len(d) == 0 {
+		if b.err != nil {
+			return 0, b.err
+		}
+		return 0, io.EOF
+	}
+	n := copy(p, d)
+	b.off += n
+	return n, nil
+}
+
+func (b *bufferedBody) Close() error { return nil }
+
+// bufferBody reads the body of res, leaves res one that reads the same, and
+// returns the bytes.
+func bufferBody(res *http.Response) Vec[byte] {
+	body := mem.Take(&res.Body)
+	if body == nil {
+		return Vec[byte]{}
+	}
+	data, err := io.ReadAll(&body)
+	_ = body.Close()
+	out := slices.Clone(data[:])
+	res.Body = Box(bufferedBody{data: sync.NewRef(move data), err: err})
+	return move out
+}
+
+func drainResponse(res *http.Response) {
+	body := mem.Take(&res.Body)
+	if body == nil {
+		return
+	}
+	var buf [4096]byte
+	for {
+		if _, err := body.Read(buf[:]); err != nil {
+			break
+		}
+	}
+	_ = body.Close()
+}

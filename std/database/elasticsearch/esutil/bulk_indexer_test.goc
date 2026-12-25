@@ -1,0 +1,1012 @@
+package esutil
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"queue"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"thread"
+	"time"
+
+	"database/elasticsearch/transport"
+)
+
+// client wraps f for a config. The test keeps looking at f through the
+// handles that it has copied.
+func client(move f fake) ?Box[transport.Interface] {
+	var c Box[transport.Interface] = Box(move f)
+	return move c
+}
+
+func config(move f fake) BulkIndexerConfig {
+	return BulkIndexerConfig{NumWorkers: 1, FlushInterval: time.Hour, Client: client(move f)}
+}
+
+func doc(s string) ?Vec[byte] {
+	b := Vec[byte](s)
+	return move b
+}
+
+func index(id string) BulkIndexerItem {
+	return BulkIndexerItem{Action: "index", DocumentID: id, Body: doc(`{"title":"foo-` + id + `"}`)}
+}
+
+func newIndexer(t *testing.T, move cfg BulkIndexerConfig) BulkIndexer {
+	bi, err := NewBulkIndexer(move cfg)
+	if err != nil {
+		t.Fatalf("NewBulkIndexer: %v", err)
+	}
+	return bi
+}
+
+func add(t *testing.T, bi BulkIndexer, move item BulkIndexerItem) {
+	if err := bi.Add(context.Background(), move item); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+}
+
+func closeIt(t *testing.T, bi BulkIndexer) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := bi.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+type tally = sync.Mutex[map[string]int]
+
+func newTally() tally { return sync.NewMutex(map[string]int{}) }
+
+func bump(c tally, k string) {
+	c.With(func(m *map[string]int) { (*m)[k]++ })
+}
+
+func count(c tally, k string) int {
+	n := 0
+	c.With(func(m *map[string]int) { n = (*m)[k] })
+	return n
+}
+
+// counted is an item whose callbacks are counted.
+func counted(c tally, id string) BulkIndexerItem {
+	it := index(id)
+	it.OnSuccess = Box(move func(ctx context.Context, item *const BulkIndexerItem, res *const BulkIndexerResponseItem) {
+		bump(c, "ok")
+	})
+	it.OnFailure = Box(move func(ctx context.Context, item *const BulkIndexerItem, res *const BulkIndexerResponseItem, err error) {
+		bump(c, "fail")
+	})
+	return it
+}
+
+const resp1a = `{"took":30,"errors":true,"items":[
+{"index":{"_index":"test","_id":"1","_version":1,"result":"created","_shards":{"total":1,"successful":1,"failed":0},"_seq_no":0,"_primary_term":1,"status":201}},
+{"create":{"_index":"test","_id":"2","status":409,"error":{"type":"version_conflict_engine_exception","reason":"[1]: version conflict","index_uuid":"x","shard":"0"}}}]}`
+
+const resp1b = `{"took":30,"errors":true,"items":[
+{"delete":{"_index":"test","_id":"3","_version":1,"result":"not_found","status":404}},
+{"create":{"_index":"test","_id":"4","_version":1,"result":"created","status":201}}]}`
+
+const resp1c = `{"took":30,"errors":false,"items":[
+{"delete":{"_index":"test","_id":"5","_version":2,"result":"deleted","status":200}},
+{"update":{"_index":"test","_id":"6","_version":2,"result":"updated","status":200}}]}`
+
+func TestBasic(t *testing.T) {
+	// Without callbacks the slim response is decoded, with them the full one.
+	for _, callbacks := range []bool{false, true} {
+		f := newFake()
+		f.answer = Box(move func(n int, body string) reply {
+			if n == 1 {
+				return reply{body: resp1a}
+			}
+			if n == 2 {
+				return reply{body: resp1b}
+			}
+			return reply{body: resp1c}
+		})
+		calls := f.calls
+		cfg := config(move f)
+		cfg.FlushBytes = 39 * 2
+		bi := newIndexer(t, move cfg)
+		c := newTally()
+		ths := Vec[thread.Handle]{}
+		for i := 1; i <= 6; i++ {
+			shared := bi
+			n := i
+			ths = append(ths, thread.Spawn(Box(move func() {
+				it := BulkIndexerItem{Action: "foo", DocumentID: strconv.Itoa(n), Body: doc(`{"title":"foo-` + strconv.Itoa(n) + `"}`)}
+				if callbacks {
+					it.OnSuccess = Box(move func(ctx context.Context, item *const BulkIndexerItem, res *const BulkIndexerResponseItem) {
+						bump(c, "ok")
+					})
+					it.OnFailure = Box(move func(ctx context.Context, item *const BulkIndexerItem, res *const BulkIndexerResponseItem, err error) {
+						if err == nil && (res.Status == 409 || res.Result == "not_found") {
+							bump(c, "fail")
+						}
+					})
+				}
+				if err := shared.Add(context.Background(), move it); err != nil {
+					bump(c, "adderr")
+				}
+			})))
+		}
+		for i := range ths {
+			ths[i].Join()
+		}
+		closeIt(t, bi)
+		s := bi.Stats()
+		if s.NumAdded != 6 || s.NumFlushed != 4 || s.NumFailed != 2 || s.NumIndexed != 1 || s.NumCreated != 1 ||
+			s.NumDeleted != 1 || s.NumUpdated != 1 || s.NumRequests != 3 || count(c, "adderr") != 0 {
+			t.Errorf("stats: added=%d flushed=%d failed=%d indexed=%d created=%d deleted=%d updated=%d requests=%d",
+				s.NumAdded, s.NumFlushed, s.NumFailed, s.NumIndexed, s.NumCreated, s.NumDeleted, s.NumUpdated, s.NumRequests)
+		}
+		if callbacks && (count(c, "ok") != 4 || count(c, "fail") != 2) {
+			t.Errorf("callbacks: ok=%d fail=%d", count(c, "ok"), count(c, "fail"))
+		}
+		calls.With(func(l *Vec[seen]) {
+			if len(*l) != 3 {
+				t.Errorf("requests: %d", len(*l))
+			}
+		})
+	}
+}
+
+func TestConfig(t *testing.T) {
+	_, err := NewBulkIndexer(BulkIndexerConfig{})
+	if err == nil || !strings.Contains(err.Error(), "Client is required") {
+		t.Errorf("missing client: %v", err)
+	}
+	for _, c := range [][3]int{{1, 0, 1}, {2, 0, 1}, {1, 2, 2}, {1, 10, 10}} {
+		cfg := config(newFake())
+		cfg.NumWorkers = c[0]
+		cfg.QueueSizeMultiplier = c[1]
+		bi := newIndexer(t, move cfg)
+		core := bi.core()
+		if len(core.workers) != c[0] || core.workers[0].q.Cap() != c[2] || core.space.Cap() != c[0]*c[2] {
+			t.Errorf("%v: workers=%d cap=%d", c, len(core.workers), core.workers[0].q.Cap())
+		}
+		closeIt(t, bi)
+	}
+	cfg := config(newFake())
+	cfg.NumWorkers = 0
+	cfg.FlushInterval = 0
+	bi := newIndexer(t, move cfg)
+	core := bi.core()
+	if len(core.workers) != thread.NumCPU() || core.cfg.FlushBytes != 5_000_000 ||
+		core.cfg.FlushInterval != 30*time.Second || core.cfg.FlushJitter != 0 {
+		t.Errorf("defaults")
+	}
+	closeIt(t, bi)
+}
+
+func TestAddCancelled(t *testing.T) {
+	f := newFake()
+	calls := f.calls
+	c := newTally()
+	cfg := config(move f)
+	cfg.OnError = Box(move func(ctx context.Context, err error) {
+		if errors.Is(err, context.DeadlineExceeded) {
+			bump(c, "error")
+		}
+	})
+	bi := newIndexer(t, move cfg)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	err := bi.Add(ctx, index("1"))
+	if !errors.Is(err, context.DeadlineExceeded) || count(c, "error") != 1 || bi.Stats().NumAdded != 1 {
+		t.Errorf("err=%v errors=%d added=%d", err, count(c, "error"), bi.Stats().NumAdded)
+	}
+	closeIt(t, bi)
+	calls.With(func(l *Vec[seen]) {
+		if len(*l) != 0 {
+			t.Errorf("requests: %d", len(*l))
+		}
+	})
+	if err := bi.Add(context.Background(), index("2")); !errors.Is(err, ErrIndexerClosed) {
+		t.Errorf("Add after Close: %v", err)
+	}
+	if err := bi.Flush(context.Background()); !errors.Is(err, ErrIndexerClosed) {
+		t.Errorf("Flush after Close: %v", err)
+	}
+	closeIt(t, bi) // again
+}
+
+// A producer blocked by back-pressure gives up with its context.
+func TestAddBackPressure(t *testing.T) {
+	f := newFake()
+	hold := queue.New[bool](1)
+	held := f.held
+	f.hold = hold
+	cfg := config(move f)
+	cfg.FlushBytes = 1
+	bi := newIndexer(t, move cfg)
+	add(t, bi, index("1"))
+	_ = held.Recv()
+	add(t, bi, index("2")) // fills the queue
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := bi.Add(ctx, index("3"))
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) < 40*time.Millisecond {
+		t.Errorf("Add: %v after %v", err, time.Since(start))
+	}
+	cancelled, stop := context.WithCancel(context.Background())
+	th := thread.Spawn(Box(move func() {
+		time.Sleep(30 * time.Millisecond)
+		stop()
+	}))
+	err = bi.Add(cancelled, index("4"))
+	th.Join()
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Add: %v", err)
+	}
+	hold.Close()
+	closeIt(t, bi)
+	if s := bi.Stats(); s.NumFlushed != 2 {
+		t.Errorf("flushed %d", s.NumFlushed)
+	}
+}
+
+func TestRequest(t *testing.T) {
+	for _, routing := range []string{"", "abc"} {
+		f := newFake()
+		calls := f.calls
+		cfg := config(move f)
+		cfg.Routing = routing
+		bi := newIndexer(t, move cfg)
+		add(t, bi, index("1"))
+		closeIt(t, bi)
+		calls.With(func(l *Vec[seen]) {
+			s := (*l)[0]
+			want := ""
+			if routing != "" {
+				want = "routing=abc"
+			}
+			if s.method != "POST" || s.path != "/_bulk" || s.query != want || s.meta != "h=bp" || s.contentType != "application/json" {
+				t.Errorf("request: %s %s?%s %q %q", s.method, s.path, s.query, s.meta, s.contentType)
+			}
+			if s.body != "{\"index\":{\"_id\":\"1\"}}\n{\"title\":\"foo-1\"}\n" {
+				t.Errorf("body: %q", s.body)
+			}
+		})
+	}
+	f := newFake()
+	calls := f.calls
+	cfg := config(move f)
+	cfg.Index = "a/b c"
+	cfg.Pipeline = "p"
+	cfg.Refresh = "wait_for"
+	cfg.RequireAlias = true
+	cfg.Routing = "x,y"
+	cfg.Source = Vec[string]{"s", "t"}
+	cfg.SourceExcludes = Vec[string]{"e"}
+	cfg.SourceIncludes = Vec[string]{"i"}
+	cfg.Timeout = 2 * time.Second
+	cfg.WaitForActiveShards = "all"
+	cfg.Pretty = true
+	cfg.Human = true
+	cfg.ErrorTrace = true
+	cfg.FilterPath = Vec[string]{"errors", "items"}
+	cfg.Header.Set("X-Custom", "yes")
+	cfg.Header.Set("Content-Type", "application/x-ndjson")
+	bi := newIndexer(t, move cfg)
+	add(t, bi, index("1"))
+	closeIt(t, bi)
+	calls.With(func(l *Vec[seen]) {
+		s := (*l)[0]
+		if s.path != "/a%2Fb%20c/_bulk" || s.custom != "yes" || s.contentType != "application/x-ndjson" {
+			t.Errorf("request: %s %q %q", s.path, s.custom, s.contentType)
+		}
+		want := "_source=s%2Ct&_source_excludes=e&_source_includes=i&error_trace=true&filter_path=errors%2Citems&human=true&pipeline=p&pretty=true&refresh=wait_for&require_alias=true&routing=x%2Cy&timeout=2000ms&wait_for_active_shards=all"
+		if s.query != want {
+			t.Errorf("query: %s", s.query)
+		}
+	})
+}
+
+func TestCloseCancelled(t *testing.T) {
+	bi := newIndexer(t, config(newFake()))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := bi.Close(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("Close: %v", err)
+	}
+	closeIt(t, bi)
+}
+
+// Close and Flush give up with their context while a worker waits for the
+// server; the worker goes on.
+func TestCloseAndFlushTimeout(t *testing.T) {
+	for _, flush := range []bool{false, true} {
+		f := newFake()
+		hold := queue.New[bool](1)
+		f.hold = hold
+		c := newTally()
+		cfg := config(move f)
+		cfg.OnError = Box(move func(ctx context.Context, err error) {
+			if errors.Is(err, context.DeadlineExceeded) {
+				bump(c, "error")
+			}
+		})
+		bi := newIndexer(t, move cfg)
+		add(t, bi, counted(c, "1"))
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		var err error
+		if flush {
+			err = bi.Flush(ctx)
+		} else {
+			err = bi.Close(ctx)
+		}
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || count(c, "error") != 1 {
+			t.Errorf("flush=%v: %v, %d", flush, err, count(c, "error"))
+		}
+		hold.Close()
+		closeIt(t, bi)
+		if count(c, "ok") != 1 {
+			t.Errorf("item lost")
+		}
+	}
+}
+
+// A Flush that cannot even queue its request gives up too.
+func TestFlushQueueFull(t *testing.T) {
+	f := newFake()
+	hold := queue.New[bool](1)
+	held := f.held
+	f.hold = hold
+	cfg := config(move f)
+	cfg.FlushBytes = 1
+	bi := newIndexer(t, move cfg)
+	add(t, bi, index("1"))
+	_ = held.Recv()
+	add(t, bi, index("2"))
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := bi.Flush(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Flush: %v", err)
+	}
+	hold.Close()
+	closeIt(t, bi)
+}
+
+func TestRequestFailures(t *testing.T) {
+	// status, transport error, unreadable answer: every item hears of it once.
+	cases := []string{"500", "429", "transport", "garbage", "empty"}
+	for _, kind := range cases {
+		for _, callbacks := range []bool{false, true} {
+			f := newFake()
+			if kind == "transport" {
+				f.fail = "no route"
+			} else {
+				k := kind
+				f.answer = Box(move func(n int, body string) reply {
+					if k == "500" {
+						return reply{status: 500, body: `{}`}
+					}
+					if k == "429" {
+						return reply{status: 429, body: `{"took":1}`}
+					}
+					if k == "garbage" {
+						return reply{body: `{"items":[`}
+					}
+					return reply{body: ""}
+				})
+			}
+			c := newTally()
+			cfg := config(move f)
+			cfg.OnError = Box(move func(ctx context.Context, err error) { bump(c, "error") })
+			bi := newIndexer(t, move cfg)
+			for i := 0; i < 3; i++ {
+				if callbacks {
+					add(t, bi, counted(c, strconv.Itoa(i)))
+				} else {
+					add(t, bi, index(strconv.Itoa(i)))
+				}
+			}
+			closeIt(t, bi)
+			s := bi.Stats()
+			want := 0
+			if callbacks {
+				want = 3
+			}
+			if count(c, "error") != 1 || count(c, "fail") != want || count(c, "ok") != 0 || s.NumFailed != 3 ||
+				s.NumFlushed != 0 || s.FlushedBytes != 0 || s.FlushedMs != 0 {
+				t.Errorf("%s: errors=%d fail=%d failed=%d bytes=%d", kind, count(c, "error"), count(c, "fail"), s.NumFailed, s.FlushedBytes)
+			}
+		}
+	}
+}
+
+func TestShortResponse(t *testing.T) {
+	for _, callbacks := range []bool{false, true} {
+		f := newFake()
+		f.answer = Box(move func(n int, body string) reply {
+			return reply{body: `{"items":[{"index":{"status":201}},{}]}`}
+		})
+		c := newTally()
+		cfg := config(move f)
+		cfg.OnError = Box(move func(ctx context.Context, err error) { bump(c, "error") })
+		bi := newIndexer(t, move cfg)
+		for i := 0; i < 4; i++ {
+			if callbacks {
+				add(t, bi, counted(c, strconv.Itoa(i)))
+			} else {
+				add(t, bi, index(strconv.Itoa(i)))
+			}
+		}
+		closeIt(t, bi)
+		s := bi.Stats()
+		if s.NumFlushed != 1 || s.NumFailed != 3 || count(c, "error") != 1 {
+			t.Errorf("flushed=%d failed=%d errors=%d", s.NumFlushed, s.NumFailed, count(c, "error"))
+		}
+		if callbacks && (count(c, "ok") != 1 || count(c, "fail") != 3) {
+			t.Errorf("ok=%d fail=%d", count(c, "ok"), count(c, "fail"))
+		}
+	}
+}
+
+type decoder struct {
+	err  string
+	used tally
+}
+
+func (d *const decoder) UnmarshalFromReader(r *io.Reader, blk *BulkIndexerResponse) error {
+	bump(d.used, "decode")
+	if d.err != "" {
+		return errors.New(d.err)
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data[:], blk)
+}
+
+func TestCustomDecoder(t *testing.T) {
+	for _, msg := range []string{"", "bad"} {
+		c := newTally()
+		cfg := config(newFake())
+		var d Box[BulkResponseJSONDecoder] = Box(decoder{err: msg, used: c})
+		cfg.Decoder = move d
+		bi := newIndexer(t, move cfg)
+		add(t, bi, index("1"))
+		closeIt(t, bi)
+		s := bi.Stats()
+		wantFailed := uint64(0)
+		if msg != "" {
+			wantFailed = 1
+		}
+		if count(c, "decode") != 1 || s.NumFailed != wantFailed || s.NumFlushed != 1-wantFailed {
+			t.Errorf("%q: decodes=%d failed=%d", msg, count(c, "decode"), s.NumFailed)
+		}
+	}
+}
+
+func TestContexts(t *testing.T) {
+	f := newFake()
+	f.answer = Box(move func(n int, body string) reply {
+		return reply{body: `{"items":[{"index":{"status":201,"result":"created","_shards":{"total":2}}},{"index":{"status":400,"error":{"type":"mapping","reason":"r","caused_by":{"type":"c","reason":"d"}}}}]}`}
+	})
+	c := newTally()
+	cfg := config(move f)
+	cfg.OnFlushStart = Box(move func(ctx context.Context) context.Context {
+		bump(c, "start")
+		return context.WithValue(ctx, "flush", "yes")
+	})
+	cfg.OnFlushEnd = Box(move func(ctx context.Context) {
+		if (context.Value[string, string](ctx, "flush") ?? "") == "yes" {
+			bump(c, "end")
+		}
+	})
+	bi := newIndexer(t, move cfg)
+	for i, key := range []string{"a", "b"} {
+		it := index(strconv.Itoa(i))
+		k := key
+		it.OnSuccess = Box(move func(ctx context.Context, item *const BulkIndexerItem, res *const BulkIndexerResponseItem) {
+			if (context.Value[string, string](ctx, "k") ?? "") == k && item.DocumentID == "0" && res.Result == "created" && res.Shards.Total == 2 {
+				bump(c, "ok")
+			}
+		})
+		it.OnFailure = Box(move func(ctx context.Context, item *const BulkIndexerItem, res *const BulkIndexerResponseItem, err error) {
+			if (context.Value[string, string](ctx, "k") ?? "") == k && err == nil && res.Error.Type == "mapping" && res.Error.Cause.Reason == "d" {
+				bump(c, "fail")
+			}
+		})
+		if err := bi.Add(context.WithValue(context.Background(), "k", key), move it); err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+	}
+	closeIt(t, bi)
+	if count(c, "ok") != 1 || count(c, "fail") != 1 || count(c, "start") < 1 || count(c, "end") != count(c, "start") {
+		t.Errorf("ok=%d fail=%d start=%d end=%d", count(c, "ok"), count(c, "fail"), count(c, "start"), count(c, "end"))
+	}
+}
+
+func TestInstrumentation(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		f := newFake()
+		r := sync.NewRef(recorder{log: sync.NewMutex(Vec[string]{})})
+		f.instr = r
+		if fails {
+			f.fail = "down"
+		}
+		cfg := config(move f)
+		cfg.Index = "test"
+		bi := newIndexer(t, move cfg)
+		add(t, bi, index("1"))
+		closeIt(t, bi)
+		want := "start bulk,part index=test,before bulk,body bulk,perform bulk,after elasticsearch bulk,"
+		if fails {
+			want += "error,"
+		}
+		want += "close"
+		if got := r.Get().joined(); got != want {
+			t.Errorf("got %s", got)
+		}
+	}
+}
+
+func TestAutomaticFlush(t *testing.T) {
+	for _, jitter := range []time.Duration{0, 20 * time.Millisecond, -1} {
+		cfg := config(newFake())
+		cfg.FlushInterval = 30 * time.Millisecond
+		cfg.FlushJitter = jitter
+		bi := newIndexer(t, move cfg)
+		add(t, bi, index("1"))
+		for i := 0; i < 500 && bi.Stats().NumFlushed != 1; i++ {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if s := bi.Stats(); s.NumFlushed != 1 || s.NumIndexed != 1 || s.NumFailed != 0 {
+			t.Errorf("jitter %v: flushed=%d", jitter, s.NumFlushed)
+		}
+		closeIt(t, bi)
+	}
+}
+
+// A steady stream of items must not keep the interval from passing.
+func TestIntervalUnderLoad(t *testing.T) {
+	cfg := config(newFake())
+	cfg.FlushInterval = 20 * time.Millisecond
+	bi := newIndexer(t, move cfg)
+	start := time.Now()
+	for bi.Stats().NumRequests == 0 && time.Since(start) < 10*time.Second {
+		add(t, bi, index("1"))
+	}
+	if bi.Stats().NumRequests == 0 {
+		t.Errorf("never flushed")
+	}
+	closeIt(t, bi)
+}
+
+func TestNextDeadline(t *testing.T) {
+	cfg := config(newFake())
+	cfg.FlushInterval = time.Second
+	cfg.FlushJitter = 500 * time.Millisecond
+	bi := newIndexer(t, move cfg)
+	for i := 0; i < 100; i++ {
+		var w worker
+		before := time.Now()
+		w.rearm(bi.core())
+		d := w.deadline.Sub(before)
+		if d < time.Second || d > 1600*time.Millisecond {
+			t.Fatalf("interval %v", d)
+		}
+	}
+	closeIt(t, bi)
+}
+
+func TestOversizedItem(t *testing.T) {
+	f := newFake()
+	calls := f.calls
+	cfg := config(move f)
+	cfg.FlushBytes = 100
+	bi := newIndexer(t, move cfg)
+	add(t, bi, index("1"))
+	big := index("2")
+	big.Body = doc(`{"t":"` + strings.Repeat("x", 500) + `"}`)
+	add(t, bi, move big)
+	add(t, bi, index("3"))
+	closeIt(t, bi)
+	// An item too large on its own goes with what was there before it.
+	calls.With(func(l *Vec[seen]) {
+		if len(*l) != 2 || !strings.Contains((*l)[0].body, `"_id":"2"`) || !strings.Contains((*l)[1].body, `"_id":"3"`) {
+			t.Errorf("requests: %d", len(*l))
+		}
+	})
+	if s := bi.Stats(); s.NumFlushed != 3 || s.FlushedBytes < 500 {
+		t.Errorf("flushed=%d bytes=%d", s.NumFlushed, s.FlushedBytes)
+	}
+}
+
+// A batch that failed must not come back with the next one.
+func TestBufferAfterFailure(t *testing.T) {
+	f := newFake()
+	calls := f.calls
+	f.answer = Box(move func(n int, body string) reply {
+		if n == 1 {
+			return reply{status: 500}
+		}
+		return reply{body: accept(body)}
+	})
+	cfg := config(move f)
+	cfg.FlushBytes = 80
+	bi := newIndexer(t, move cfg)
+	for i := 1; i <= 3; i++ {
+		add(t, bi, index(strconv.Itoa(i)))
+	}
+	closeIt(t, bi)
+	calls.With(func(l *Vec[seen]) {
+		all := ""
+		for i := range *l {
+			all += (*l)[i].body
+		}
+		if strings.Count(all, "\n") != 6 {
+			t.Errorf("bodies: %q", all)
+		}
+	})
+	if s := bi.Stats(); s.NumFlushed+s.NumFailed != 3 || s.NumFailed == 0 {
+		t.Errorf("flushed=%d failed=%d", s.NumFlushed, s.NumFailed)
+	}
+}
+
+func TestMeta(t *testing.T) {
+	v := int64(23)
+	cases := []BulkIndexerItem{
+		{Action: "index"},
+		{Action: "index", DocumentID: "42"},
+		{Action: "index", Index: "test"},
+		{Action: "index", DocumentID: "42", Index: "test"},
+		{Action: "index", Index: "test", Version: v},
+		{Action: "index", DocumentID: "42", Index: "test", Version: v},
+		{Action: "index", DocumentID: "42", Index: "test", Version: v, VersionType: "external"},
+		{Action: "index", DocumentID: "42", Index: "test", RequireAlias: true},
+		{Action: "index", DocumentID: "42", Index: "test", Version: v, VersionType: "external", RequireAlias: true},
+		{Action: "index", DocumentID: "1", RetryOnConflict: 3},
+		{Action: "update", DocumentID: "1", RetryOnConflict: 3},
+		{Action: "index", DocumentID: "1", IfSeqNo: 45, IfPrimaryTerm: 67},
+		{Action: "update", RetryOnConflict: 3},
+		{Action: "index", RequireAlias: true},
+		{Action: "index", Routing: "r", RequireAlias: true},
+		{Action: "index", Version: v, IfSeqNo: 1, IfPrimaryTerm: 2},
+		{Action: "index", DocumentID: "a\"\x01\n\\é", Routing: "\x7f", Index: "i\t"},
+	}
+	want := []string{
+		`{"index":{}}`,
+		`{"index":{"_id":"42"}}`,
+		`{"index":{"_index":"test"}}`,
+		`{"index":{"_id":"42","_index":"test"}}`,
+		`{"index":{"_index":"test"}}`,
+		`{"index":{"_id":"42","version":23,"_index":"test"}}`,
+		`{"index":{"_id":"42","version":23,"version_type":"external","_index":"test"}}`,
+		`{"index":{"_id":"42","_index":"test","require_alias":true}}`,
+		`{"index":{"_id":"42","version":23,"version_type":"external","_index":"test","require_alias":true}}`,
+		`{"index":{"_id":"1"}}`,
+		`{"update":{"_id":"1","retry_on_conflict":3}}`,
+		`{"index":{"_id":"1","if_seq_no":45,"if_primary_term":67}}`,
+		`{"update":{"retry_on_conflict":3}}`,
+		`{"index":{"require_alias":true}}`,
+		`{"index":{"routing":"r","require_alias":true}}`,
+		`{"index":{}}`,
+		"{\"index\":{\"_id\":\"a\\\"\\u0001\\n\\\\é\",\"routing\":\"\x7f\",\"_index\":\"i\\t\"}}",
+	}
+	for i := range cases {
+		b, err := marshalMeta(&cases[i])
+		if err != nil {
+			t.Fatalf("%d: %v", i, err)
+		}
+		if string(b[:]) != want[i]+"\n" {
+			t.Errorf("%d: %q", i, string(b[:]))
+		}
+		if !json.Valid(b[:]) {
+			t.Errorf("%d: not JSON", i)
+		}
+	}
+	bad := BulkIndexerItem{Action: "index", DocumentID: "a\xffb"}
+	if _, err := marshalMeta(&bad); err == nil {
+		t.Errorf("invalid UTF-8 accepted")
+	}
+}
+
+func TestPrepare(t *testing.T) {
+	body := `{"body":"Lorem ipsum dolor sit amet, consectetur adipisicing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat."}`
+	for _, c := range [][2]string{{body, "266"}, {"", "23"}} {
+		p, err := prepare(BulkIndexerItem{Action: "index", DocumentID: "1", Body: doc(c[0])})
+		if err != nil || strconv.Itoa(p.size) != c[1] {
+			t.Errorf("size %d %v", p.size, err)
+		}
+	}
+	for _, c := range [][2]string{
+		{`{"a":1}` + "\n", `{"a":1}`},
+		{"{\n  \"a\": \"x\\ny\",\r\n  \"b\": [1,\n2]\n}\n", `{"a":"x\ny","b":[1,2]}`},
+		{`{"a":  1}`, `{"a":  1}`},
+	} {
+		got, err := oneLine(Vec[byte](c[0]))
+		if err != nil || string(got[:]) != c[1] {
+			t.Errorf("%q: %q %v", c[0], string(got[:]), err)
+		}
+	}
+	bi := newIndexer(t, config(newFake()))
+	it := index("1")
+	it.Body = doc("{\n oops")
+	if err := bi.Add(context.Background(), move it); err == nil {
+		t.Errorf("invalid body accepted")
+	}
+	del := BulkIndexerItem{Action: "delete", DocumentID: "1"}
+	add(t, bi, move del)
+	closeIt(t, bi)
+	if s := bi.Stats(); s.NumAdded != 1 || s.NumDeleted != 1 {
+		t.Errorf("added=%d deleted=%d", s.NumAdded, s.NumDeleted)
+	}
+}
+
+func TestFlush(t *testing.T) {
+	cfg := config(newFake())
+	cfg.NumWorkers = 4
+	bi := newIndexer(t, move cfg)
+	if err := bi.Flush(context.Background()); err != nil || bi.Stats().NumRequests != 0 {
+		t.Errorf("empty flush: %v", err)
+	}
+	c := newTally()
+	for round := 1; round <= 5; round++ {
+		for i := 0; i < 8; i++ {
+			add(t, bi, counted(c, strconv.Itoa(i)))
+		}
+		if err := bi.Flush(context.Background()); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if count(c, "ok") != 8*round {
+			t.Fatalf("round %d: %d", round, count(c, "ok"))
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := bi.Flush(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("Flush: %v", err)
+	}
+	closeIt(t, bi)
+}
+
+func TestFlushConcurrentWithAdd(t *testing.T) {
+	c := newTally()
+	cfg := config(newFake())
+	cfg.NumWorkers = 3
+	bi := newIndexer(t, move cfg)
+	ths := Vec[thread.Handle]{}
+	for i := 0; i < 4; i++ {
+		b := bi
+		ths = append(ths, thread.Spawn(Box(move func() {
+			for j := 0; j < 200; j++ {
+				if b.Add(context.Background(), counted(c, "1")) != nil {
+					bump(c, "adderr")
+				}
+			}
+		})))
+		ths = append(ths, thread.Spawn(Box(move func() {
+			for j := 0; j < 20; j++ {
+				if b.Flush(context.Background()) != nil {
+					bump(c, "flusherr")
+				}
+			}
+		})))
+	}
+	for i := range ths {
+		ths[i].Join()
+	}
+	closeIt(t, bi)
+	if count(c, "ok") != 800 || count(c, "adderr") != 0 || count(c, "flusherr") != 0 {
+		t.Errorf("ok=%d adderr=%d flusherr=%d", count(c, "ok"), count(c, "adderr"), count(c, "flusherr"))
+	}
+}
+
+// Every Add that returns nil ends in a callback, however it races with Close.
+func TestAddRacesClose(t *testing.T) {
+	for round := 0; round < 100; round++ {
+		c := newTally()
+		cfg := config(newFake())
+		cfg.NumWorkers = 2
+		cfg.FlushBytes = 100
+		bi := newIndexer(t, move cfg)
+		ths := Vec[thread.Handle]{}
+		for i := 0; i < 4; i++ {
+			b := bi
+			ths = append(ths, thread.Spawn(Box(move func() {
+				for j := 0; j < 100000; j++ {
+					err := b.Add(context.Background(), counted(c, "1"))
+					if err != nil {
+						if !errors.Is(err, ErrIndexerClosed) {
+							bump(c, "bad")
+						}
+						return
+					}
+					bump(c, "added")
+				}
+			})))
+		}
+		b := bi
+		flusher := thread.Spawn(Box(move func() {
+			for j := 0; j < 100000; j++ {
+				if b.Flush(context.Background()) != nil {
+					return
+				}
+			}
+		}))
+		for i := 0; i < round%5; i++ {
+			time.Sleep(200 * time.Microsecond)
+		}
+		closeIt(t, bi)
+		for i := range ths {
+			ths[i].Join()
+		}
+		flusher.Join()
+		s := bi.Stats()
+		n := count(c, "added")
+		if count(c, "ok") != n || count(c, "fail") != 0 || count(c, "bad") != 0 || s.NumAdded != uint64(n) || s.NumFlushed != uint64(n) {
+			t.Fatalf("round %d: added=%d ok=%d fail=%d stats=%d/%d", round, n, count(c, "ok"), count(c, "fail"), s.NumAdded, s.NumFlushed)
+		}
+	}
+}
+
+// Without Close, dropping the last handle still sends what was added.
+func TestDroppedWithoutClose(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		done := queue.New[bool](8)
+		func() {
+			cfg := config(newFake())
+			cfg.NumWorkers = 2
+			bi := newIndexer(t, move cfg)
+			for i := 0; i < 3; i++ {
+				it := index("1")
+				d := done
+				it.OnSuccess = Box(move func(ctx context.Context, item *const BulkIndexerItem, res *const BulkIndexerResponseItem) {
+					_ = d.TrySend(true)
+				})
+				add(t, bi, move it)
+			}
+		}()
+		for i := 0; i < 3; i++ {
+			v, ok := done.RecvTimeout(10 * time.Second)
+			if !ok || v == nil {
+				t.Fatalf("round %d: items not sent", round)
+			}
+		}
+	}
+}
+
+// retry is an item that adds itself again, left times, from its callback.
+func retry(bi BulkIndexer, c tally, left int) BulkIndexerItem {
+	it := index("1")
+	it.OnSuccess = Box(move func(ctx context.Context, item *const BulkIndexerItem, res *const BulkIndexerResponseItem) {
+		bump(c, "ok")
+		_ = bi.Stats()
+		if left > 0 {
+			// Two for one, so that the queues are full.
+			if left%2 == 0 && bi.Add(ctx, index("extra")) != nil {
+				bump(c, "adderr")
+			}
+			if bi.Add(ctx, retry(bi, c, left-1)) != nil {
+				bump(c, "adderr")
+			}
+		}
+	})
+	return it
+}
+
+func TestAddFromCallback(t *testing.T) {
+	for _, workers := range []int{1, 3} {
+		for _, flushBytes := range []int{1, 200} {
+			c := newTally()
+			cfg := config(newFake())
+			cfg.NumWorkers = workers
+			cfg.FlushBytes = flushBytes
+			cfg.FlushInterval = 2 * time.Millisecond
+			bi := newIndexer(t, move cfg)
+			ths := Vec[thread.Handle]{}
+			for i := 0; i < 4; i++ {
+				b := bi
+				ths = append(ths, thread.Spawn(Box(move func() {
+					for j := 0; j < 10; j++ {
+						if b.Add(context.Background(), retry(b, c, 10)) != nil {
+							bump(c, "adderr")
+						}
+					}
+				})))
+			}
+			for i := range ths {
+				ths[i].Join()
+			}
+			// 40 chains of 11 items; Close must not come while they still grow.
+			for i := 0; i < 1000 && count(c, "ok") < 440; i++ {
+				if err := bi.Flush(context.Background()); err != nil {
+					t.Fatalf("Flush: %v", err)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			closeIt(t, bi)
+			s := bi.Stats()
+			if count(c, "ok") != 440 || count(c, "adderr") != 0 || s.NumAdded != 640 || s.NumFlushed != 640 {
+				t.Errorf("workers=%d bytes=%d: ok=%d adderr=%d added=%d flushed=%d", workers, flushBytes,
+					count(c, "ok"), count(c, "adderr"), s.NumAdded, s.NumFlushed)
+			}
+		}
+	}
+}
+
+func TestCloseAndFlushFromCallback(t *testing.T) {
+	c := newTally()
+	bi := newIndexer(t, config(newFake()))
+	it := index("1")
+	b := bi
+	it.OnSuccess = Box(move func(ctx context.Context, item *const BulkIndexerItem, res *const BulkIndexerResponseItem) {
+		if errors.Is(b.Flush(ctx), ErrCalledFromCallback) {
+			bump(c, "flush")
+		}
+		if errors.Is(b.Close(ctx), ErrCalledFromCallback) {
+			bump(c, "close")
+		}
+		if errors.Is(b.Add(ctx, index("2")), ErrIndexerClosed) {
+			bump(c, "add")
+		}
+	})
+	add(t, bi, move it)
+	if err := bi.Flush(context.Background()); err != nil && !errors.Is(err, ErrIndexerClosed) {
+		t.Errorf("Flush: %v", err)
+	}
+	closeIt(t, bi)
+	if count(c, "flush") != 1 || count(c, "close") != 1 || count(c, "add") != 1 {
+		t.Errorf("flush=%d close=%d add=%d", count(c, "flush"), count(c, "close"), count(c, "add"))
+	}
+}
+
+func TestDebugLogger(t *testing.T) {
+	c := newTally()
+	cfg := config(newFake())
+	cfg.DebugLogger = Box(move func(msg string) {
+		if strings.Contains(msg, "foo-1") {
+			bump(c, "leak")
+		}
+		if strings.Contains(msg, "flush: 1 items") {
+			bump(c, "flush")
+		}
+	})
+	bi := newIndexer(t, move cfg)
+	add(t, bi, index("1"))
+	closeIt(t, bi)
+	if count(c, "flush") != 1 || count(c, "leak") != 0 {
+		t.Errorf("flush=%d leak=%d", count(c, "flush"), count(c, "leak"))
+	}
+}
+
+// A callback may put a whole large batch back: the own list of a worker takes
+// it without cost that grows with its square.
+func TestManyAddsFromOneCallback(t *testing.T) {
+	c := newTally()
+	bi := newIndexer(t, config(newFake()))
+	it := index("first")
+	b := bi
+	it.OnSuccess = Box(move func(ctx context.Context, item *const BulkIndexerItem, res *const BulkIndexerResponseItem) {
+		for i := 0; i < 20000; i++ {
+			if b.Add(ctx, counted(c, strconv.Itoa(i))) != nil {
+				bump(c, "adderr")
+			}
+		}
+		bump(c, "done")
+	})
+	add(t, bi, move it)
+	// Not Flush alone: the items are added while it is under way.
+	for i := 0; i < 1000 && count(c, "ok") < 20000; i++ {
+		if err := bi.Flush(context.Background()); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	closeIt(t, bi)
+	if count(c, "done") != 1 || count(c, "ok") != 20000 || count(c, "adderr") != 0 {
+		t.Errorf("done=%d ok=%d adderr=%d", count(c, "done"), count(c, "ok"), count(c, "adderr"))
+	}
+}

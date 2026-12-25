@@ -1,0 +1,193 @@
+package esutil
+
+import (
+	"context"
+	"errors"
+	"io"
+	"mem"
+	"net/http"
+	"queue"
+	"strings"
+	"sync"
+
+	"database/elasticsearch/transport"
+)
+
+type seen struct {
+	method, path, query, body, contentType, meta, custom string
+}
+
+type reply struct {
+	status int // 0: 200
+	body   string
+}
+
+type answerFunc func(n int, body string) reply & Owned & Sendable & Shareable
+
+// recorder notes the calls of the instrumentation and of Perform, in order.
+type recorder struct {
+	log sync.Mutex[Vec[string]]
+}
+
+func (r *const recorder) note(s string) {
+	r.log.With(func(l *Vec[string]) { *l = append(move *l, s) })
+}
+
+func (r *const recorder) joined() string {
+	out := ""
+	r.log.With(func(l *Vec[string]) { out = strings.Join((*l)[:], ",") })
+	return out
+}
+
+func (r *const recorder) Start(ctx context.Context, name string) context.Context {
+	r.note("start " + name)
+	return context.WithValue(ctx, "instr", name)
+}
+func (r *const recorder) Close(ctx context.Context)                   { r.note("close") }
+func (r *const recorder) RecordError(ctx context.Context, err error) { r.note("error") }
+func (r *const recorder) RecordPathPart(ctx context.Context, part, value string) {
+	r.note("part " + part + "=" + value)
+}
+func (r *const recorder) RecordRequestBody(ctx context.Context, endpoint string, body []const byte) {
+	r.note("body " + endpoint)
+}
+func (r *const recorder) BeforeRequest(req *const http.Request, endpoint string) {
+	r.note("before " + endpoint)
+}
+func (r *const recorder) AfterRequest(req *const http.Request, system, endpoint string) {
+	r.note("after " + system + " " + endpoint)
+}
+func (r *const recorder) AfterResponse(ctx context.Context, res *const http.Response) {}
+
+// fake is a transport that answers _bulk requests without a network.
+type fake struct {
+	calls  sync.Mutex[Vec[seen]]
+	answer ?Box[answerFunc] // the default accepts everything
+	fail   string           // if not empty, Perform fails
+	hold   ?queue.Queue[bool] // Perform waits until it is closed
+	held   queue.Queue[bool]  // told when a request starts to wait
+	instr  ?sync.Ref[recorder]
+}
+
+func newFake() fake {
+	return fake{calls: sync.NewMutex(Vec[seen]{}), held: queue.New[bool](64)}
+}
+
+func (f *const fake) Perform(req *http.Request) (http.Response, error) {
+	body := ""
+	if b := mem.Take(&req.Body); b != nil {
+		data, err := io.ReadAll(&b)
+		if err != nil {
+			return _, err
+		}
+		body = string(data[:])
+	}
+	s := seen{
+		method:      req.Method,
+		path:        req.URL.EscapedPath(),
+		query:       req.URL.RawQuery,
+		body:        body,
+		contentType: req.Header.Get("Content-Type"),
+		meta:        req.Header.Get("X-Elastic-Client-Meta"),
+		custom:      req.Header.Get("X-Custom"),
+	}
+	n := 0
+	f.calls.With(func(l *Vec[seen]) {
+		*l = append(move *l, s)
+		n = len(*l)
+	})
+	if f.instr != nil {
+		v := context.Value[string, string](req.Context(), "instr") ?? ""
+		f.instr.Get().note("perform " + v)
+	}
+	if h := f.hold; h != nil {
+		_ = f.held.TrySend(true)
+		_ = h.Recv()
+	}
+	if f.fail != "" {
+		return _, errors.New(f.fail)
+	}
+	r := reply{}
+	if f.answer != nil {
+		r = f.answer(n, body)
+	} else {
+		r.body = accept(body)
+	}
+	return response(r), nil
+}
+
+func (f *const fake) Instrumentation() ?*const transport.Instrumentation {
+	if f.instr != nil {
+		return f.instr.Get()
+	}
+	return nil
+}
+
+func (f *const fake) requests() int {
+	n := 0
+	f.calls.With(func(l *Vec[seen]) { n = len(*l) })
+	return n
+}
+
+func (f *const fake) call(i int) seen {
+	var s seen
+	f.calls.With(func(l *Vec[seen]) { s = (*l)[i] })
+	return s
+}
+
+type stringBody struct {
+	s   string
+	off int
+}
+
+func (b *stringBody) Read(p []byte) (int, error) {
+	if b.off >= len(b.s) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.s[b.off:])
+	b.off += n
+	return n, nil
+}
+
+func (b *stringBody) Close() error { return nil }
+
+func response(r reply) http.Response {
+	status := r.status
+	if status == 0 {
+		status = 200
+	}
+	body := r.body
+	return http.Response{StatusCode: status, Body: Box(stringBody{s: body})}
+}
+
+// accept answers as a server does that applies every action.
+func accept(body string) string {
+	var out strings.Builder
+	out.WriteString(`{"took":1,"errors":false,"items":[`)
+	first := true
+	for _, line := range strings.Split(body, "\n") {
+		op := ""
+		if strings.HasPrefix(line, `{"index":{`) {
+			op = "index"
+		} else if strings.HasPrefix(line, `{"create":{`) {
+			op = "create"
+		} else if strings.HasPrefix(line, `{"update":{`) {
+			op = "update"
+		} else if strings.HasPrefix(line, `{"delete":{`) {
+			op = "delete"
+		} else {
+			continue
+		}
+		if !first {
+			out.WriteString(",")
+		}
+		first = false
+		status := "201"
+		if op == "update" || op == "delete" {
+			status = "200"
+		}
+		out.WriteString(`{"` + op + `":{"_index":"t","_id":"x","status":` + status + `}}`)
+	}
+	out.WriteString("]}")
+	return out.String()
+}

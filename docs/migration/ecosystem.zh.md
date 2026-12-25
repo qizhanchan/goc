@@ -42,6 +42,7 @@
 | **结构化日志** | `log/slog` + `uber-go/zap` | `log/slog`（含 `handlers.goc`） | ✅ | 原生 `slog` 99% + 融合 `zap` 特性：缓冲池化 `FastJSONHandler`、`ConsoleHandler`、`SamplingHandler`、`NewTeeHandler`、`AsyncWriter`、`Err`、`NewLogLogger` |
 | **Metrics / 观测** | `prometheus/client_golang` | `expvar/metrics` | ✅ | 显式 `Registry`（无全局默认），`Counter`/`Gauge`/`Histogram` 及 `*Vec`、Prometheus 文本格式导出、`Handler()` 挂载 `http.ServeMux` |
 | **PostgreSQL 驱动** | `jackc/pgx` | `database/postgres` | ✅ | PG v3 线协议、SCRAM-SHA-256、TLS、简单/扩展查询、对接 `std/database/sql` 的泛型 `sql.DB[Conn]` |
+| **Elasticsearch** | `elastic/go-elasticsearch/v9` | `database/elasticsearch` | ✅ | 全部 595 个原始端点（`esapi`）、全部 597 个强类型端点（`typed`）、`BulkIndexer`（`esutil`）、节点池、重试、节点发现、指标、日志。请求是一个结构体字面量，取代函数式选项、builder 和 `esdsl`；路径参数自动转义；阻塞式、线程安全（`async` 代码里用 `exec.Offload`）。`typed` 单独成包：import 它会让编译多几秒、多用 1 GB 以上内存 |
 | **SQL 扩展** | `jmoiron/sqlx` | `database/sqlx` | ✅ | 编译期 `meta` 扫描（`Select`/`ScanAll` 复用列映射计划）、`Rebind`、`In`、`NamedStruct`/`NamedMap`、`DB[C]`/`Tx[C]` |
 | **ORM** | `go-gorm/gorm` | `database/orm` | ✅ | 编译期 Schema/Tag、MySQL/Postgres/SQLite 方言、泛型 CRUD/QueryBuilder、软删、事务、Hooks、嵌入结构体、关联批量加载（**不含 AutoMigrate**） |
 

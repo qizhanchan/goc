@@ -1,0 +1,128 @@
+package transport
+
+import (
+	"compress/gzip"
+	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"time"
+)
+
+// An Interceptor sees every request on its way to a node and every response on
+// its way back. It may change either, answer without calling next, or call next
+// more than once if it replaces the request's body. Intercept is called by many
+// threads at once.
+//
+// (goc: Go's interceptors are functions that take and return functions. A
+// function value here cannot take a function, so an interceptor is a type.)
+type Interceptor interface {
+	Sendable
+	Shareable
+	Intercept(req *http.Request, next *const Next) (http.Response, error)
+}
+
+// Next is the rest of the chain: the interceptors to the right and then the
+// round tripper.
+type Next struct {
+	rest      []const Box[Interceptor]
+	transport *const RoundTripper
+}
+
+// RoundTrip passes req on.
+func (n *const Next) RoundTrip(req *http.Request) (http.Response, error) {
+	if len(n.rest) == 0 {
+		return n.transport.RoundTrip(req)
+	}
+	after := Next{rest: n.rest[1:], transport: n.transport}
+	return n.rest[0].Intercept(req, &after)
+}
+
+// maxLogBody caps the bytes of a body that LoggingInterceptor logs.
+const maxLogBody = 10 * 1024
+
+type loggingInterceptor struct {
+	handler      Box[LogHandler]
+	requestBody  bool
+	responseBody bool
+}
+
+// LoggingInterceptor logs every round trip to handler: at Info, or at Error
+// when there is no response. The bodies are logged, up to 10 KiB each, if
+// asked for. No header is logged.
+//
+// (goc: Go's takes the logger from the request's context, which here cannot
+// hold one.)
+func LoggingInterceptor(move handler Box[LogHandler], requestBody, responseBody bool) Box[Interceptor] {
+	return Box(loggingInterceptor{handler: move handler, requestBody: requestBody, responseBody: responseBody})
+}
+
+func (l *const loggingInterceptor) Intercept(req *http.Request, next *const Next) (http.Response, error) {
+	start := time.Now()
+	res, err := next.RoundTrip(req)
+	dur := time.Since(start)
+
+	attrs := Vec[slog.Attr]{}
+	attrs = append(attrs, slog.String("method", req.Method))
+	attrs = append(attrs, slog.String("url", req.URL.Redacted()))
+	attrs = append(attrs, slog.Duration("duration", dur))
+	if err != nil {
+		attrs = append(attrs, slog.String("error", err.Error()))
+		emit(&l.handler, req.Context(), slog.LevelError, "request failed", attrs[:])
+		return _, err
+	}
+	attrs = append(attrs, slog.Int("status", res.StatusCode))
+	if l.requestBody && req.GetBody != nil {
+		if body, berr := req.GetBody(); berr == nil {
+			data := readCapped(&body, req.Header.Get("Content-Encoding") == "gzip")
+			if len(data) > 0 {
+				attrs = append(attrs, slog.String("request.body", string(data[:])))
+			}
+		}
+	}
+	if l.responseBody {
+		data := bufferBody(&res)
+		if len(data) > 0 {
+			attrs = append(attrs, slog.String("response.body", string(data[:min(len(data), maxLogBody)])))
+		}
+	}
+	emit(&l.handler, req.Context(), slog.LevelInfo, "request", attrs[:])
+	return move res, nil
+}
+
+// readCapped reads the start of a request body, as text even if it was
+// compressed. What cannot be read is left out: this is for a log.
+func readCapped(body *io.Reader, compressed bool) Vec[byte] {
+	if !compressed {
+		return readUpTo(body, maxLogBody)
+	}
+	zr, err := gzip.NewReader(body)
+	if err != nil {
+		return Vec[byte]{}
+	}
+	return readUpTo(&zr, maxLogBody)
+}
+
+func readUpTo(r *io.Reader, n int) Vec[byte] {
+	buf := make(Vec[byte], n)
+	got := 0
+	for got < n {
+		m, err := r.Read(buf[got:])
+		got += m
+		if err != nil {
+			break
+		}
+	}
+	buf.Truncate(got)
+	return buf
+}
+
+// emit hands one record to a handler, as a slog.Logger does.
+func emit(h *const Box[LogHandler], ctx context.Context, level slog.Level, msg string, attrs []const slog.Attr) {
+	if !h.Enabled(ctx, level) {
+		return
+	}
+	r := slog.NewRecord(time.Now(), level, msg, 0)
+	r.AddAttrs(attrs...)
+	_ = h.Handle(ctx, r)
+}
