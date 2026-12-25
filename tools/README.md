@@ -51,3 +51,6 @@ only), and a fuzzer for them (`fuzz.c`). The kernels read and write values
 where they lie: strings, `Vec`, maps, optionals, `Box` and `json.Value`. A
 change to one of those layouts in the runtime or the compiler has to be made
 in `simd.c` too; `TestKernels` in `std/encoding/json` notices.
+
+`bytesimd/` is the same for `std/internal/bytealg`: base64, base32, hex,
+searches, and the fields of a CSV record. Both `gen.sh` use `simdgen.sh`.

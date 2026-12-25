@@ -15,6 +15,7 @@ package csv
 
 import (
 	"errors"
+	"internal/bytealg"
 	"io"
 )
 
@@ -191,12 +192,7 @@ func isSpace(r rune) bool {
 // indexRune is bytes.IndexRune on b[lo:hi], relative to lo.
 func indexRune(b []const byte, lo, hi int, r rune) int {
 	if r >= 0 && r < 0x80 {
-		for i := lo; i < hi; i++ {
-			if b[i] == byte(r) {
-				return i - lo
-			}
-		}
-		return -1
+		return bytealg.IndexByte(b[lo:hi], byte(r))
 	}
 	for i := lo; i < hi; {
 		c, n := decodeRune(b[:hi], i)
@@ -209,12 +205,7 @@ func indexRune(b []const byte, lo, hi int, r rune) int {
 }
 
 func indexByte(b []const byte, lo, hi int, c byte) int {
-	for i := lo; i < hi; i++ {
-		if b[i] == c {
-			return i - lo
-		}
-	}
-	return -1
+	return bytealg.IndexByte(b[lo:hi], c)
 }
 
 // ---- Reader -------------------------------------------------------------------
@@ -264,11 +255,13 @@ type Reader struct {
 	TrailingComma bool
 
 	r     *io.Reader
-	rbuf  [4096]byte
+	rbuf  Vec[byte] // rbuf[rlo:rhi] is what was read and not used yet
 	rlo   int
 	rhi   int
 	rdone bool
 	rerr  error
+	// The last read filled all the room there was: more may help.
+	rfull bool
 
 	numLine int
 	offset  int64
@@ -276,6 +269,15 @@ type Reader struct {
 	recordBuffer   Vec[byte]
 	fieldIndexes   Vec[int]
 	fieldPositions Vec[position]
+
+	// Of a record that wholeRecord read: its fields (see
+	// bytealg.CSVRecord), and where in rbuf and on which line it began.
+	// Their positions are found only when FieldPos asks for them.
+	ends      Vec[uint32]
+	at        Vec[[2]int]
+	whole     int // the number of fields; 0: fieldPositions has them
+	wholeAt   int
+	wholeLine int
 }
 
 // NewReader returns a new Reader that reads from r.
@@ -300,7 +302,23 @@ func (r *Reader) Read() (Vec[string], error) {
 //
 // If this is called with an out-of-bounds index, it panics.
 func (r *Reader) FieldPos(field int) (int, int) {
-	if field < 0 || field >= len(r.fieldPositions) {
+	if r.whole > 0 && field >= 0 && field < r.whole {
+		start := r.wholeAt
+		if field > 0 {
+			start += int(r.ends[2*field-2]) + 1
+		}
+		line := r.wholeLine
+		col := 1
+		for i := r.wholeAt; i < start; i++ {
+			col++
+			if r.rbuf[i] == '\n' {
+				line++
+				col = 1
+			}
+		}
+		return line, col
+	}
+	if field < 0 || r.whole > 0 || field >= len(r.fieldPositions) {
 		panic("out of range index passed to FieldPos")
 	}
 	p := r.fieldPositions[field]
@@ -338,14 +356,30 @@ func (r *Reader) ReadAll() (Vec[Vec[string]], error) {
 	}
 }
 
-// fill reads more input into rbuf; false at the end of input or on error.
-func (r *Reader) fill() bool {
+const minBuffer = 4096
+const maxBuffer = 1 << 16 // but a longer line has a longer one
+
+// more reads more input after rbuf[rlo:rhi], which it may move; false at the
+// end of input or on error.
+func (r *Reader) more() bool {
 	if r.rdone {
 		return false
 	}
-	n, err := r.r.Read(r.rbuf[:])
-	r.rlo = 0
-	r.rhi = n
+	if r.rlo > 0 {
+		b := r.rbuf[:]
+		n := r.rhi - r.rlo
+		for i := 0; i < n; i++ {
+			b[i] = b[r.rlo+i]
+		}
+		r.rlo = 0
+		r.rhi = n
+	}
+	if r.rhi == len(r.rbuf) || (r.rfull && len(r.rbuf) < maxBuffer) {
+		_ = bytealg.Extend(&r.rbuf, max(minBuffer, len(r.rbuf)))
+	}
+	n, err := r.r.Read(r.rbuf[r.rhi:])
+	r.rhi += n
+	r.rfull = r.rhi == len(r.rbuf)
 	if err != nil {
 		r.rdone = true
 		if err.Error() != "EOF" {
@@ -357,6 +391,144 @@ func (r *Reader) fill() bool {
 	return n > 0
 }
 
+// wholeRecord reads a record that is in order and ends within the buffer.
+// false means that it read nothing (but empty lines): there is no such record,
+// or something about it needs a closer look, which readRecord takes.
+func (r *Reader) wholeRecord(out *Vec[string]) bool {
+	var n, crs, lines int
+	for {
+		for r.rlo < r.rhi {
+			c := r.rbuf[r.rlo]
+			k := 1
+			if c == '\r' {
+				if r.rlo+1 < r.rhi && r.rbuf[r.rlo+1] != '\n' {
+					return false
+				}
+				if r.rlo+1 == r.rhi {
+					break
+				}
+				k = 2
+			} else if c != '\n' {
+				if r.Comment != 0 && (c == byte(r.Comment) || r.Comment >= 0x80) {
+					return false
+				}
+				break
+			}
+			r.rlo += k
+			r.offset += int64(k)
+			r.numLine++
+		}
+		n, crs, lines = bytealg.CSVRecord(r.rbuf[r.rlo:r.rhi], byte(r.Comma), &r.ends)
+		if n > 0 {
+			break
+		}
+		// A newline in quotes, or after a quote too many. In that case reading
+		// on could wait for input that need not come.
+		if bytealg.IndexByte(r.rbuf[r.rlo:r.rhi], '\n') >= 0 {
+			return false
+		}
+		for {
+			old := r.rhi - r.rlo
+			if !r.more() {
+				return false
+			}
+			if bytealg.IndexByte(r.rbuf[old:r.rhi], '\n') >= 0 {
+				break
+			}
+		}
+	}
+
+	b := r.rbuf[r.rlo:r.rhi]
+	size := int(r.ends[2*n-2]) + 1
+	last := size - 1 // where the last field ends
+	if crs > 0 {
+		if crs > 1 || last == 0 || b[last-1] != '\r' {
+			return false
+		}
+		last--
+	}
+	r.at.Truncate(0)
+	start := 0
+	before := 0
+	doubled := false
+	for i := 0; i < n; i++ {
+		end := int(r.ends[2*i])
+		next := end + 1
+		quotes := int(r.ends[2*i+1])
+		if i == n-1 {
+			end = last
+		}
+		if quotes != before {
+			if end-start < 2 || b[start] != '"' || b[end-1] != '"' {
+				return false
+			}
+			start++
+			end--
+			if quotes-before > 2 {
+				doubled = true
+			}
+			before = quotes
+		}
+		r.at = append(r.at, [2]int{start, end})
+		start = next
+	}
+	good := true
+	text := bytealg.NewString(last, func(t []byte) {
+		copy(t, b[:last])
+		if !doubled {
+			return
+		}
+		before := 0
+		for i := 0; i < n; i++ {
+			quotes := int(r.ends[2*i+1])
+			if quotes-before > 2 {
+				start := r.at[i][0]
+				size := singleQuotes(t[start:r.at[i][1]])
+				if size < 0 {
+					good = false
+					return
+				}
+				r.at[i][1] = start + size
+			}
+			before = quotes
+		}
+	})
+	if !good {
+		return false
+	}
+	*out = bytealg.Cut(make(Vec[string], 0, n), text, r.at[:])
+	r.whole = n
+	r.wholeAt = r.rlo
+	r.wholeLine = r.numLine + 1
+	r.numLine += lines
+	r.offset += int64(size)
+	r.rlo += size
+	return true
+}
+
+// singleQuotes replaces each two quotes in b by one, and returns how long it is
+// then; -1 if there is a quote on its own.
+func singleQuotes(b []byte) int {
+	i := bytealg.IndexByte(b, '"')
+	if i < 0 {
+		return len(b)
+	}
+	n := i
+	for i < len(b) {
+		c := b[i]
+		b[n] = c
+		n++
+		i++
+		if c == '"' {
+			if i == len(b) || b[i] != '"' {
+				return -1
+			}
+			i++
+		}
+	}
+	return n
+}
+
 // readLine reads the next line (with the trailing newline, if present).
 // If some bytes were read, the error is nil; at the end of the input it is
 // errEOF. A trailing \r at the end of the input is dropped and \r\n is
@@ -364,18 +536,14 @@ func (r *Reader) fill() bool {
 func (r *Reader) readLine() (Vec[byte], error) {
 	line := Vec[byte]{}
 	for {
-		if r.rlo >= r.rhi && !r.fill() {
+		if r.rlo >= r.rhi && !r.more() {
 			break
 		}
+		i := r.rhi
 		found := false
-		i := r.rlo
-		for i < r.rhi {
-			c := r.rbuf[i]
-			i++
-			if c == '\n' {
-				found = true
-				break
-			}
+		if k := bytealg.IndexByte(r.rbuf[r.rlo:r.rhi], '\n'); k >= 0 {
+			found = true
+			i = r.rlo + k + 1
 		}
 		line = append(line, r.rbuf[r.rlo:i]...)
 		r.rlo = i
@@ -393,22 +561,16 @@ func (r *Reader) readLine() (Vec[byte], error) {
 		}
 	} else if line[readSize-1] != '\n' && line[readSize-1] == '\r' {
 		// For backwards compatibility, drop trailing \r before EOF.
-		line = truncate(line, readSize-1)
+		line.Truncate(readSize - 1)
 	}
 	r.numLine++
 	r.offset += int64(readSize)
 	// Normalize \r\n to \n on all input lines.
 	if n := len(line); n >= 2 && line[n-2] == '\r' && line[n-1] == '\n' {
 		line[n-2] = '\n'
-		line = truncate(line, n-1)
+		line.Truncate(n - 1)
 	}
 	return line, err
-}
-
-func truncate(move v Vec[byte], n int) Vec[byte] {
-	out := make(Vec[byte], n)
-	copy(out[:], v[:n])
-	return out
 }
 
 // lengthNL reports the number of bytes for the trailing \n of b[lo:].
@@ -429,6 +591,15 @@ func (r *Reader) readRecord() (Vec[string], error) {
 	if r.Comma == r.Comment || !validDelim(r.Comma) || (r.Comment != 0 && !validDelim(r.Comment)) {
 		return Vec[string]{}, errInvalidDelim
 	}
+
+	if r.Comma < 0x80 && !r.LazyQuotes && !r.TrimLeadingSpace {
+		dst := Vec[string]{}
+		if r.wholeRecord(&dst) {
+			err := r.checkCount(len(dst), r.wholeLine)
+			return dst, err
+		}
+	}
+	r.whole = 0
 
 	// Read line (automatically skipping past empty lines and any comments).
 	line := Vec[byte]{}
@@ -590,13 +761,20 @@ parseField:
 		preIdx = idx
 	}
 
-	// Check or update the expected fields per record.
-	if r.FieldsPerRecord > 0 {
-		if len(dst) != r.FieldsPerRecord && err == nil {
-			err = parseError(recLine, recLine, 1, ErrFieldCount)
-		}
-	} else if r.FieldsPerRecord == 0 {
-		r.FieldsPerRecord = len(dst)
+	if e := r.checkCount(len(dst), recLine); err == nil {
+		err = e
 	}
 	return dst, err
+}
+
+// checkCount checks or updates the expected fields per record.
+func (r *Reader) checkCount(n int, recLine int) error {
+	if r.FieldsPerRecord > 0 {
+		if n != r.FieldsPerRecord {
+			return parseError(recLine, recLine, 1, ErrFieldCount)
+		}
+	} else if r.FieldsPerRecord == 0 {
+		r.FieldsPerRecord = n
+	}
+	return nil
 }

@@ -1,0 +1,428 @@
+// Package bytealg has the loops over bytes that several packages of the
+// standard library share: searches, conversions of whole blocks, and strings
+// and Vecs made without writing their bytes twice. On arm64 the loops are NEON
+// kernels (tools/bytesimd); elsewhere the callers' own loops do all the work,
+// as the functions that convert may always take less than they are given.
+package bytealg
+
+import (
+	"math/bits"
+	"sync/atomic"
+)
+
+const ones8 uint64 = 0x0101010101010101
+const highs8 uint64 = 0x8080808080808080
+
+// Load8 reads b[n:n+8] as a little-endian word (one load instruction).
+func Load8(b []const byte, n int) uint64 {
+	w := b[n : n+8]
+	return uint64(w[0]) | uint64(w[1])<<8 | uint64(w[2])<<16 | uint64(w[3])<<24 |
+		uint64(w[4])<<32 | uint64(w[5])<<40 | uint64(w[6])<<48 | uint64(w[7])<<56
+}
+
+// Store8 writes b[n:n+8] as a little-endian word.
+func Store8(b []byte, n int, x uint64) {
+	w := b[n : n+8]
+	w[0] = byte(x)
+	w[1] = byte(x >> 8)
+	w[2] = byte(x >> 16)
+	w[3] = byte(x >> 24)
+	w[4] = byte(x >> 32)
+	w[5] = byte(x >> 40)
+	w[6] = byte(x >> 48)
+	w[7] = byte(x >> 56)
+}
+
+// zero8 marks (in the high bit of each byte) the zero bytes of x. Bytes above
+// the lowest marked one may be marked wrongly: only the lowest is used.
+func zero8(x uint64) uint64 { return (x - ones8) &^ x & highs8 }
+
+// kernelAfter is the length from which a search goes to a kernel.
+const kernelAfter = 24
+
+// IndexByte returns the index of the first c in b, or -1.
+func IndexByte(b []const byte, c byte) int {
+	n := 0
+	w := ones8 * uint64(c)
+	for n+8 <= len(b) {
+		if m := zero8(Load8(b, n) ^ w); m != 0 {
+			return n + bits.TrailingZeros64(m)>>3
+		}
+		n += 8
+		if haveKernels && n == kernelAfter {
+			i := unsafe(bkIndexByte(unsafe.Of(&b[0]).Add(n), len(b)-n, uint32(c)))
+			if i < 0 {
+				return -1
+			}
+			return n + i
+		}
+	}
+	for ; n < len(b); n++ {
+		if b[n] == c {
+			return n
+		}
+	}
+	return -1
+}
+
+// Compact removes the bytes x and y from b, moving the others forward, and
+// returns how many are left.
+func Compact(b []byte, x, y byte) int {
+	n := 0
+	i := 0
+	for i+8 <= len(b) {
+		w := Load8(b, i)
+		if zero8(w^ones8*uint64(x))|zero8(w^ones8*uint64(y)) == 0 {
+			Store8(b, n, w)
+			n += 8
+			i += 8
+			continue
+		}
+		for end := i + 8; i < end; i++ {
+			c := b[i]
+			b[n] = c
+			if c != x && c != y {
+				n++
+			}
+		}
+	}
+	for ; i < len(b); i++ {
+		c := b[i]
+		b[n] = c
+		if c != x && c != y {
+			n++
+		}
+	}
+	return n
+}
+
+// A Class is a set of bytes.
+type Class struct {
+	has [256]bool
+	// nibbles is the set as the kernel tests it, if it can be.
+	nibbles [32]byte
+	split   bool
+}
+
+// NewClass returns the set of the bytes of s.
+func NewClass(s string) Class {
+	var c Class
+	for i := 0; i < len(s); i++ {
+		c.has[s[i]] = true
+	}
+	c.index()
+	return c
+}
+
+// Complement returns the set of the bytes not in c.
+func (c *const Class) Complement() Class {
+	var d Class
+	for i := range d.has {
+		d.has[i] = !c.has[i]
+	}
+	d.index()
+	return d
+}
+
+// index finds nibbles. Bytes with one high nibble are a row of the set; each
+// different row gets a bit.
+func (c *Class) index() {
+	var rows [8]uint
+	n := 0
+	for hi := 0; hi < 16; hi++ {
+		var row uint
+		for lo := 0; lo < 16; lo++ {
+			if c.has[hi<<4|lo] {
+				row |= 1 << uint(lo)
+			}
+		}
+		if row == 0 {
+			continue
+		}
+		k := 0
+		for k < n && rows[k] != row {
+			k++
+		}
+		if k == n {
+			if n == 8 {
+				return
+			}
+			rows[n] = row
+			n++
+		}
+		c.nibbles[16+hi] = 1 << uint(k)
+	}
+	for k := 0; k < n; k++ {
+		for lo := 0; lo < 16; lo++ {
+			if rows[k]>>uint(lo)&1 != 0 {
+				c.nibbles[lo] |= 1 << uint(k)
+			}
+		}
+	}
+	c.split = true
+}
+
+// Has reports whether b is in c.
+func (c *const Class) Has(b byte) bool { return c.has[b] }
+
+// Index returns the index of the first byte of b at or after n that is in c,
+// or len(b).
+func (c *const Class) Index(b []const byte, n int) int {
+	long := n + 16
+	for n < len(b) {
+		if c.has[b[n]] {
+			return n
+		}
+		n++
+		if haveKernels && n == long && c.split && n < len(b) {
+			return n + unsafe(bkIndexClass(unsafe.Of(&b[0]).Add(n), len(b)-n, unsafe.Of(&c.nibbles[0]), 0))
+		}
+	}
+	return n
+}
+
+// CSVRecord finds the fields of the first record of the CSV text b, taking
+// each quote to begin or end a part where commas and newlines mean nothing.
+// For each field ends gets where the comma or newline is that ends it, and how
+// many quotes there are before that. The results are how many fields there
+// are, or -1 when no newline ends the record, and how many '\r' and '\n' are in
+// it. ends keeps its length: it is as long as it ever had to be.
+func CSVRecord(b []const byte, comma byte, ends *Vec[uint32]) (int, int, int) {
+	if len(*ends) == 0 {
+		*ends = make(Vec[uint32], 64)
+	}
+	if len(b) == 0 || len(b) > 1<<31 {
+		return -1, 0, 0
+	}
+	if haveKernels {
+		var info [2]int64
+		for {
+			n := unsafe(bkCsvRecord(unsafe.Of(&b[0]), len(b), uint32(comma), unsafe.Of(&(*ends)[0]), len(*ends)/2, unsafe.Of(&info[0])))
+			if n != -2 {
+				return n, int(info[0]), int(info[1])
+			}
+			*ends = make(Vec[uint32], 4*len(*ends))
+		}
+	}
+	fields := 0
+	quotes := 0
+	crs := 0
+	lines := 0
+	for i, c := range b {
+		if c == '"' {
+			quotes++
+		} else if c == '\r' {
+			crs++
+		} else if c == '\n' || c == comma {
+			if c == '\n' {
+				lines++
+			}
+			if quotes&1 != 0 {
+				continue
+			}
+			if 2*fields == len(*ends) {
+				*ends = append(*ends, 0)
+				*ends = append(*ends, 0)
+			}
+			(*ends)[2*fields] = uint32(i)
+			(*ends)[2*fields+1] = uint32(quotes)
+			fields++
+			if c == '\n' {
+				return fields, crs, lines
+			}
+		}
+	}
+	return -1, 0, 0
+}
+
+// Base64 writes the base64 characters (of table, all 64) of whole groups of 3
+// bytes of src to dst, and returns how many bytes of src it did.
+func Base64(dst []byte, src []const byte, table []const byte) int {
+	n := min(len(src), len(dst)/4*3)
+	if !haveKernels || n < 16 || len(table) < 64 {
+		return 0
+	}
+	return unsafe(bkBase64Encode(unsafe.Of(&dst[0]), unsafe.Of(&src[0]), n, unsafe.Of(&table[0])))
+}
+
+// Unbase64 writes the bytes of whole groups of 4 characters of src to dst,
+// and returns how many bytes of src it did. values has the value of each
+// character, or 0xff.
+func Unbase64(dst []byte, src []const byte, values []const byte) int {
+	n := min(len(src), len(dst)/3*4)
+	if !haveKernels || n < 16 || len(values) < 128 {
+		return 0
+	}
+	return unsafe(bkBase64Decode(unsafe.Of(&dst[0]), unsafe.Of(&src[0]), n, unsafe.Of(&values[0])))
+}
+
+// Base32 is Base64 for groups of 5 bytes and 32 characters.
+func Base32(dst []byte, src []const byte, table []const byte) int {
+	n := min(len(src), len(dst)/8*5)
+	if !haveKernels || n < 16 || len(table) < 32 {
+		return 0
+	}
+	return unsafe(bkBase32Encode(unsafe.Of(&dst[0]), unsafe.Of(&src[0]), n, unsafe.Of(&table[0])))
+}
+
+// Unbase32 is Unbase64 for groups of 8 characters.
+func Unbase32(dst []byte, src []const byte, values []const byte) int {
+	n := min(len(src), len(dst)/5*8)
+	if !haveKernels || n < 16 || len(values) < 128 {
+		return 0
+	}
+	return unsafe(bkBase32Decode(unsafe.Of(&dst[0]), unsafe.Of(&src[0]), n, unsafe.Of(&values[0])))
+}
+
+// Hex writes the hexadecimal digits of src to dst, and returns how many bytes
+// of src it did.
+func Hex(dst []byte, src []const byte) int {
+	n := min(len(src), len(dst)/2)
+	if !haveKernels || n < 8 {
+		return 0
+	}
+	return unsafe(bkHexEncode(unsafe.Of(&dst[0]), unsafe.Of(&src[0]), n))
+}
+
+// Unhex writes the bytes of pairs of hexadecimal digits of src to dst, and
+// returns how many bytes of src it did.
+func Unhex(dst []byte, src []const byte) int {
+	n := min(len(src), len(dst)*2)
+	if !haveKernels || n < 16 {
+		return 0
+	}
+	return unsafe(bkHexDecode(unsafe.Of(&dst[0]), unsafe.Of(&src[0]), n))
+}
+
+// A vecHeader is a Vec as the runtime has it (GocVec, goc_rt.h), a
+// stringHeader a string (GocString) and stringOwner what it points to
+// (GocStrOwner, rt_core.cpp).
+type vecHeader struct {
+	data unsafe.Ptr[byte]
+	len  int
+	cap  int
+}
+
+type stringOwner struct {
+	refs int64
+	len  int64
+}
+
+type stringHeader struct {
+	owner unsafe.Ptr[stringOwner]
+	data  unsafe.Ptr[byte]
+	len   int
+}
+
+// Extend makes v longer by n bytes, which have no particular values, and
+// returns them.
+func Extend(v *Vec[byte], n int) []byte from v {
+	old := len(*v)
+	if n < 0 {
+		panic("bytealg.Extend: negative count")
+	}
+	if cap(*v)-old < n {
+		grown := make(Vec[byte], 0, max(2*cap(*v), old+n))
+		grown = append(grown, (*v)[:]...)
+		*v = move grown
+	}
+	h := unsafe(unsafe.Cast[vecHeader](unsafe.Of(v)))
+	x := unsafe(h.Load())
+	x.len = old + n
+	unsafe(h.Store(x))
+	return (*v)[old:]
+}
+
+// NewString returns a string of n bytes, which fill has to write.
+func NewString(n int, fill func(b []byte)) string {
+	var s string
+	if n <= 0 {
+		return s
+	}
+	if !haveKernels {
+		v := make(Vec[byte], n)
+		fill(v[:])
+		return string(v)
+	}
+	unsafe(bkNewString(n, unsafe.Of(&s)))
+	b := []const byte(s)
+	fill(unsafe(unsafe.Cast[[]byte](unsafe.Of(&b)).Load()))
+	return s
+}
+
+// Cut appends to out the parts text[lo:hi] of a string, one for each pair lo,
+// hi of at; as text[lo:hi] does, but counts the references all at once.
+func Cut(move out Vec[string], text string, at []const [2]int) Vec[string] {
+	n := len(at)
+	if n == 0 {
+		return out
+	}
+	h := unsafe(unsafe.Cast[stringHeader](unsafe.Of(&text)).Load())
+	owner := h.owner
+	if owner.IsNil() || n < 3 {
+		for _, r := range at {
+			out = append(out, text[r[0]:r[1]])
+		}
+		return out
+	}
+	for _, r := range at {
+		if r[0] < 0 || r[1] < r[0] || r[1] > h.len {
+			panic("bytealg.Cut: out of range")
+		}
+	}
+	old := len(out)
+	if cap(out)-old < n {
+		grown := make(Vec[string], 0, max(2*cap(out), old+n))
+		for i := range out {
+			grown = append(grown, out[i])
+		}
+		out = move grown
+	}
+	atomic.AddInt64(&unsafe(owner.Raw()).refs, int64(n))
+	v := unsafe(unsafe.Cast[vecHeader](unsafe.Of(&out)))
+	x := unsafe(v.Load())
+	p := unsafe(unsafe.Cast[stringHeader](x.data)).Add(old)
+	for i, r := range at {
+		unsafe(p.Add(i).Store(stringHeader{owner: owner, data: h.data.Add(r[0]), len: r[1] - r[0]}))
+	}
+	x.len = old + n
+	unsafe(v.Store(x))
+	return out
+}
+
+// textBlock is how much of its input a Texts copies at a time: the most that a
+// string kept from it keeps alive.
+const textBlock = 4096
+
+// A Texts makes strings of parts of one input. Those near one another are
+// parts of one copy, so that most take no allocation. Until the last string is
+// made, no other thread may get one: the references are counted plainly.
+type Texts struct {
+	block string
+	at    int // block is a copy of input[at:end]
+	end   int
+}
+
+// Text returns string(input[lo:hi]). The input is the same in every call.
+func (t *Texts) Text(input []const byte, lo, hi int) string {
+	n := hi - lo
+	if n <= 0 {
+		return ""
+	}
+	if lo < t.at || hi > t.end {
+		if n > textBlock/4 {
+			return string(input[lo:hi])
+		}
+		t.at = lo
+		t.end = min(lo+textBlock, len(input))
+		t.block = string(input[lo:t.end])
+	}
+	var s string
+	if hi > len(input) {
+		panic("bytealg.Text: out of range")
+	}
+	h := unsafe(unsafe.Cast[stringHeader](unsafe.Of(&t.block)).Load())
+	unsafe(h.owner.Raw()).refs++
+	unsafe(unsafe.Cast[stringHeader](unsafe.Of(&s)).Store(stringHeader{owner: h.owner, data: h.data.Add(lo - t.at), len: n}))
+	return s
+}
