@@ -55,6 +55,10 @@ point. Only then is the seed updated, and only if needed.
   `tests/diag/run.sh` builds each at `-O2`, runs it and collects what a
   maintainer would see: the panic report, the traceback, the profile. Those
   are judged on whether they lead to the bug.
+- **`scripts/mod_get_check.sh`**: `goc get`, `goc mod`, `goc clean -modcache`
+  and builds that fetch modules, from git repositories it makes in a temporary
+  directory (no network): hashes against another implementation, tampering,
+  hostile repositories and arguments, processes at the same time.
 - **`examples/`**: the examples' output against `want.out` or the Go
   version, the textstat package's tests, and build checks of the C/C++
   examples whose libraries are installed.

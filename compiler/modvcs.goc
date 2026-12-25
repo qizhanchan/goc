@@ -1,0 +1,775 @@
+// Where module versions come from: the repository of a module path, its bare
+// clone in the cache, and which commit a version or a query names
+// (docs/modules.md, section 5).
+//
+// Module paths, versions, tags, branch names and file names are untrusted:
+// they come from goc.mod files of other modules and from repositories. Each
+// is checked against an allow-list before it is part of a git argument or a
+// path, and git runs with an argument vector, never through a shell.
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// --- checks of untrusted names ---
+
+// checkFetchPath says why a module at path cannot be fetched, or "": the
+// path becomes part of a URL and of directories in the cache. The first
+// element is a host name, so that no path can be the cache's own `cache`.
+func checkFetchPath(path string) string {
+	bad := "invalid module path " + strconv.Quote(path) + ": "
+	if len(path) > 512 {
+		return "invalid module path: longer than 512 bytes"
+	}
+	elems := strings.Split(path, "/")
+	for _, el := range elems {
+		if el == "" {
+			return bad + "an empty path element"
+		}
+		if el[0] == '.' || el[0] == '-' || el[len(el)-1] == '.' {
+			return bad + "an element starts with `.` or `-`, or ends with `.`"
+		}
+		for i := 0; i < len(el); i++ {
+			c := el[i]
+			if !(isAlnum(c) || c == '.' || c == '_' || c == '~' || c == '-') {
+				return bad + "only letters, digits and `-._~` are allowed"
+			}
+		}
+	}
+	if !strings.Contains(elems[0], ".") {
+		return bad + "the first element is not a host name"
+	}
+	return ""
+}
+
+func isAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+// validRefName: a branch, tag or commit a query may name.
+func validRefName(s string) bool {
+	if s == "" || len(s) > 200 || !isAlnum(s[0]) || strings.Contains(s, "..") || strings.Contains(s, "//") ||
+		strings.HasSuffix(s, "/") || strings.HasSuffix(s, ".") || strings.HasSuffix(s, ".lock") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(isAlnum(c) || c == '.' || c == '_' || c == '-' || c == '/' || c == '+') {
+			return false
+		}
+	}
+	return true
+}
+
+func isHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f')) {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// scrubMessage makes a tool's output fit to print: no user:password@ of a
+// URL (git's insteadOf may have put one there) and no control characters
+// (a server writes some of these lines).
+func scrubMessage(s string) string {
+	var b strings.Builder
+	for {
+		i := strings.Index(s, "://")
+		if i < 0 {
+			break
+		}
+		b.WriteString(s[:i+3])
+		s = s[i+3:]
+		end := strings.IndexAny(s, "/ \t\r\n'\"")
+		if end < 0 {
+			end = len(s)
+		}
+		if at := strings.LastIndex(s[:end], "@"); at >= 0 {
+			s = s[at+1:]
+		}
+	}
+	b.WriteString(s)
+	text := b.String()
+	var out strings.Builder
+	for i := 0; i < len(text); i++ {
+		if (text[i] < 32 && text[i] != '\n' && text[i] != '\t') || text[i] == 127 {
+			out.WriteByte('?')
+		} else {
+			out.WriteByte(text[i])
+		}
+	}
+	return strings.TrimSpace(out.String())
+}
+
+// --- which repository ---
+
+// ModRepo is the repository a module path is in.
+type ModRepo struct {
+	URL    string // https://…, or the directory $GOCVCSMAP gives
+	Local  bool   // from $GOCVCSMAP
+	Root   string // the module path of the repository's root
+	Subdir string // of the path in the repository, without the /vN
+	Major  string // N of the /vN the path ends in, else ""
+	GitDir string // the bare clone
+}
+
+// splitPathMajor splits a module path that ends in /vN.
+func splitPathMajor(path string) (string, string) {
+	if i := strings.LastIndex(path, "/"); i > 0 && i+2 < len(path) && path[i+1] == 'v' && semverNumber(path[i+2:]) &&
+		path[i+2:] != "0" && path[i+2:] != "1" {
+		return path[:i], path[i+2:]
+	}
+	return path, ""
+}
+
+func isGitDir(dir string) bool {
+	fi, err := os.Stat(filepath.Join(dir, "HEAD"))
+	if err != nil || fi.IsDir() {
+		return false
+	}
+	ob, oerr := os.Stat(filepath.Join(dir, "objects"))
+	return oerr == nil && ob.IsDir()
+}
+
+// mappedRepo looks a path up in $GOCVCSMAP, `prefix/=/abs/dir/` separated by
+// commas: a testing aid that takes repositories from local directories. The
+// repository is the first bare one on the way down, with or without `.git`.
+// It returns its directory and module path.
+func mappedRepo(path string) (string, string, string) {
+	env := os.Getenv("GOCVCSMAP")
+	if env == "" {
+		return "", "", ""
+	}
+	for _, ent := range strings.Split(env, ",") {
+		eq := strings.Index(ent, "=")
+		if eq <= 0 || !strings.HasSuffix(ent[:eq], "/") || !filepath.IsAbs(ent[eq+1:]) {
+			return "", "", "GOCVCSMAP: " + strconv.Quote(ent) + " is not of the form host.name/=/absolute/dir/"
+		}
+		prefix := ent[:eq]
+		if !strings.HasPrefix(path, prefix) {
+			continue
+		}
+		dir := ent[eq+1:]
+		root := strings.TrimSuffix(prefix, "/")
+		for _, el := range strings.Split(path[len(prefix):], "/") {
+			dir = filepath.Join(dir, el)
+			root += "/" + el
+			if isGitDir(dir) {
+				return dir, root, ""
+			}
+			if isGitDir(dir + ".git") {
+				return dir + ".git", root, ""
+			}
+		}
+		return "", "", "GOCVCSMAP: no bare git repository for " + path + " in " + ent[eq+1:]
+	}
+	return "", "", ""
+}
+
+// modRepoOf finds the repository of a module path; the string is an error.
+func modRepoOf(cache string, path string) (ModRepo, string) {
+	r := ModRepo{}
+	if msg := checkFetchPath(path); msg != "" {
+		return r, msg
+	}
+	base, major := splitPathMajor(path)
+	r.Major = major
+	dir, root, merr := mappedRepo(base)
+	if merr != "" {
+		return r, merr
+	}
+	if dir != "" {
+		r.URL = dir
+		r.Local = true
+		r.Root = root
+	} else {
+		elems := strings.Split(base, "/")
+		n := 0
+		switch elems[0] {
+		case "github.com", "gitlab.com", "bitbucket.org":
+			n = 3
+		}
+		for i := 1; i < len(elems); i++ {
+			if strings.HasSuffix(elems[i], ".git") {
+				n = i + 1
+				break
+			}
+		}
+		if n == 0 {
+			return r, "cannot tell the repository of " + path +
+				": known are github.com, gitlab.com and bitbucket.org (host/owner/repo) and paths with a `.git` element (host/path/repo.git/dir)"
+		}
+		if len(elems) < n {
+			return r, path + " is not a repository: the form is " + elems[0] + "/owner/repo"
+		}
+		r.Root = strings.Join(elems[:n], "/")
+		r.URL = "https://" + r.Root
+	}
+	r.Subdir = strings.TrimPrefix(base[len(r.Root):], "/")
+	sum := sha256.Sum256([]const byte(r.URL))
+	r.GitDir = filepath.Join(cache, "cache", "vcs", hex.EncodeToString(sum[:]))
+	return r, ""
+}
+
+// tagPrefix begins the version tags of the module: `dir/` in a directory.
+func (r *const ModRepo) tagPrefix() string {
+	if r.Subdir == "" {
+		return ""
+	}
+	return r.Subdir + "/"
+}
+
+// --- git ---
+
+// gitRepoVars point git at another repository than --git-dir says (`git
+// rev-parse --local-env-vars`): set when goc runs in a git hook.
+func isGitRepoVar(name string) bool {
+	switch name {
+	case "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_SHALLOW_FILE",
+		"GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_CONFIG", "GIT_QUARANTINE_PATH", "GIT_ALLOW_PROTOCOL",
+		"GIT_PROTOCOL_FROM_USER", "GIT_TERMINAL_PROMPT", "GIT_TEMPLATE_DIR", "GIT_CEILING_DIRECTORIES",
+		"GIT_EXTERNAL_DIFF", "LC_ALL", "LANGUAGE":
+		return true
+	}
+	return false
+}
+
+// setGit makes cmd, a `git` command, one on r's clone. Hooks, submodules, prompts
+// and every transport but https and ssh (and local directories, for
+// $GOCVCSMAP) are off, whatever the user's configuration says; its
+// credentials and insteadOf rules apply.
+func setGit(cmd *exec.Cmd, r *const ModRepo, args []const string) {
+	proto := "https:ssh"
+	fileProto := "never"
+	if r.Local {
+		proto = "file"
+		fileProto = "always"
+	}
+	for _, c := range []const string{
+		"core.hooksPath=/dev/null", "core.fsmonitor=false", "protocol.ext.allow=never",
+		"protocol.file.allow=" + fileProto, "submodule.recurse=false", "fetch.recurseSubmodules=false",
+		"gc.auto=0", "maintenance.auto=false", "transfer.bundleURI=false", "log.showSignature=false",
+	} {
+		cmd.Arg("-c")
+		cmd.Arg(c)
+	}
+	cmd.Arg("--git-dir=" + r.GitDir)
+	cmd.AddArgs(args)
+	ssh := false
+	for _, kv := range os.Environ() {
+		name := kv
+		if i := strings.Index(kv, "="); i > 0 {
+			name = kv[:i]
+		}
+		if name == "GIT_SSH" || name == "GIT_SSH_COMMAND" {
+			ssh = true
+		}
+		if !isGitRepoVar(name) {
+			cmd.Env.push(kv)
+		}
+	}
+	cmd.Env.push("GIT_ALLOW_PROTOCOL=" + proto)
+	cmd.Env.push("GIT_TERMINAL_PROMPT=0")
+	cmd.Env.push("GCM_INTERACTIVE=never")
+	cmd.Env.push("GIT_NO_REPLACE_OBJECTS=1")
+	cmd.Env.push("LC_ALL=C")
+	if !ssh {
+		cmd.Env.push("GIT_SSH_COMMAND=ssh -o ControlMaster=no -o BatchMode=yes")
+	}
+}
+
+// runGit runs git and returns its output, and an error message or "".
+func runGit(r *const ModRepo, args ...string) (string, string) {
+	cmd := exec.Command("git")
+	setGit(&cmd, r, args[:])
+	if cmd.Err != nil {
+		return "", "cannot run git: " + cmd.Err.Error()
+	}
+	var out bytes.Buffer
+	var errOut bytes.Buffer
+	var none strings.Reader
+	msg := ""
+	{
+		cmd.Stdin = &none
+		cmd.Stdout = &out
+		cmd.Stderr = &errOut
+		if err := cmd.Run(); err != nil {
+			msg = err.Error()
+		}
+	}
+	if msg != "" {
+		if text := scrubMessage(errOut.String()); text != "" {
+			msg = text
+		}
+		return "", "git " + args[0] + ": " + msg
+	}
+	return out.String(), ""
+}
+
+// freshClones are the clones this process updated: once is enough.
+var freshClones = sync.NewMutex[Vec[string]](Vec[string]{})
+
+// updateClone fetches the branches, tags and HEAD of the repository into
+// its bare clone, which it makes if need be.
+func updateClone(r *const ModRepo) string {
+	done := false
+	freshClones.With(func(d *Vec[string]) { done = slices.Contains((*d)[:], r.GitDir) })
+	if done {
+		return ""
+	}
+	lock, lerr := lockModFile(r.GitDir + ".lock")
+	if lerr != "" {
+		return lerr
+	}
+	defer lock.release()
+	if !isGitDir(r.GitDir) {
+		if err := os.MkdirAll(r.GitDir, 0755); err != nil {
+			return err.Error()
+		}
+		if _, msg := runGit(r, "init", "-q", "--bare", "--template="); msg != "" {
+			return msg
+		}
+	}
+	heads := "+refs/heads/*:refs/heads/*"
+	tags := "+refs/tags/*:refs/tags/*"
+	_, msg := runGit(r, "fetch", "-q", "-f", "--no-tags", "--prune", "--no-recurse-submodules", "--no-write-fetch-head", "--",
+		r.URL, heads, tags, "+HEAD:refs/goc/head")
+	if msg != "" && strings.Contains(msg, "remote ref HEAD") {
+		// The default branch does not exist: what there is may still do.
+		_, msg = runGit(r, "fetch", "-q", "-f", "--no-tags", "--prune", "--no-recurse-submodules", "--no-write-fetch-head", "--",
+			r.URL, heads, tags)
+	}
+	if msg != "" {
+		return "cannot fetch " + scrubMessage(r.URL) + ": " + msg
+	}
+	freshClones.With(func(d *Vec[string]) { d.push(r.GitDir) })
+	return ""
+}
+
+// commitOf is the commit a full ref name or an object name stands for, "".
+func commitOf(r *const ModRepo, rev string) string {
+	if !isGitDir(r.GitDir) {
+		return ""
+	}
+	out, msg := runGit(r, "rev-parse", "-q", "--verify", "--end-of-options", rev+"^{commit}")
+	h := strings.TrimSpace(out)
+	if msg != "" || !isHex(h) || len(h) < 40 {
+		return ""
+	}
+	return h
+}
+
+// commitTime is the time of a commit, in UTC.
+func commitTime(r *const ModRepo, hash string) (time.Time, string) {
+	out, msg := runGit(r, "log", "-1", "--no-color", "--format=%ct", hash, "--")
+	if msg != "" {
+		return time.Time{}, msg
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
+	if err != nil {
+		return time.Time{}, "git log: unexpected output"
+	}
+	return time.Unix(n, 0).UTC(), ""
+}
+
+// versionTags lists the module's versions among the tags; with a commit,
+// those that `--points-at` or `--merged` (how) selects for it.
+func versionTags(r *const ModRepo, how string, hash string) (Vec[string], string) {
+	vers := Vec[string]{}
+	var out string
+	var msg string
+	if how == "" {
+		out, msg = runGit(r, "for-each-ref", "--format=%(refname)", "refs/tags/")
+	} else {
+		out, msg = runGit(r, "for-each-ref", "--format=%(refname)", how+"="+hash, "refs/tags/")
+	}
+	if msg != "" {
+		return vers, msg
+	}
+	prefix := "refs/tags/" + r.tagPrefix()
+	for _, ln := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(ln, prefix) {
+			continue
+		}
+		v := ln[len(prefix):]
+		s, ok := parseSemver(v)
+		if !ok || s.Build != "" || isPseudoVersion(v) || !r.majorOK(&s) {
+			continue
+		}
+		vers.push(v)
+	}
+	return vers, ""
+}
+
+// majorOK: a version that the path's /vN, or having none, allows.
+func (r *const ModRepo) majorOK(s *const Semver) bool {
+	if r.Major == "" {
+		return s.Major == "0" || s.Major == "1"
+	}
+	return s.Major == r.Major
+}
+
+// --- pseudo-versions ---
+
+const pseudoTimeForm = "20060102150405"
+
+// pseudoParts splits a pseudo-version into what precedes the time (with its
+// `-` or `.`), the time and the commit.
+func pseudoParts(v string) (string, string, string, bool) {
+	s, ok := parseSemver(v)
+	if !ok || s.Pre == "" || s.Build != "" {
+		return "", "", "", false
+	}
+	i := strings.LastIndex(v, "-")
+	rev := v[i+1:]
+	if len(rev) != 12 || !isHex(rev) || i < 15 {
+		return "", "", "", false
+	}
+	ts := v[i-14 : i]
+	base := v[:i-14]
+	if !allDigits(ts) {
+		return "", "", "", false
+	}
+	zero := "v" + s.Major + ".0.0-"
+	if base != zero && !strings.HasSuffix(base, "-0.") && !strings.HasSuffix(base, ".0.") {
+		return "", "", "", false
+	}
+	return base, ts, rev, true
+}
+
+func isPseudoVersion(v string) bool {
+	_, _, _, ok := pseudoParts(v)
+	return ok
+}
+
+// nextNumber adds one to a decimal number of any length.
+func nextNumber(s string) string {
+	d := Vec[byte]{}
+	d = append(d, s...)
+	for i := len(d) - 1; i >= 0; i-- {
+		if d[i] != '9' {
+			d[i]++
+			return string(d)
+		}
+		d[i] = '0'
+	}
+	return "1" + string(d)
+}
+
+// pseudoBase begins the pseudo-version of a commit whose highest version
+// tag on it or before it is tag ("" for none), as in Go.
+func pseudoBase(r *const ModRepo, tag string) string {
+	if tag == "" {
+		if r.Major != "" {
+			return "v" + r.Major + ".0.0-"
+		}
+		return "v0.0.0-"
+	}
+	s, _ := parseSemver(tag)
+	if s.Pre != "" {
+		return tag + ".0."
+	}
+	return "v" + s.Major + "." + s.Minor + "." + nextNumber(s.Patch) + "-0."
+}
+
+func highestVersion(vers []const string) string {
+	best := ""
+	for _, v := range vers {
+		if best == "" || semverGreater(v, best) {
+			best = v
+		}
+	}
+	return best
+}
+
+// --- versions and queries ---
+
+// ModRev is a version of a module and its commit.
+type ModRev struct {
+	Version string
+	Hash    string
+	Time    time.Time
+	Ref     string // the tag's ref, "" for a pseudo-version
+}
+
+func revAt(r *const ModRepo, version string, hash string, ref string) (ModRev, string) {
+	t, msg := commitTime(r, hash)
+	return ModRev{Version: version, Hash: hash, Time: t, Ref: ref}, msg
+}
+
+// revOfVersion finds the commit of an exact version: a tag, or the commit a
+// pseudo-version names, whose time and base must be right. The clone is
+// updated only when it does not have it.
+func revOfVersion(r *const ModRepo, version string) (ModRev, string) {
+	s, ok := parseSemver(version)
+	if !ok || !r.majorOK(&s) {
+		return ModRev{}, "invalid version " + strconv.Quote(version)
+	}
+	if s.Build != "" {
+		return ModRev{}, version + ": versions with build metadata cannot be fetched"
+	}
+	base, ts, rev, pseudo := pseudoParts(version)
+	ref := rev
+	if !pseudo {
+		ref = "refs/tags/" + r.tagPrefix() + version
+	}
+	hash := commitOf(r, ref)
+	if hash == "" {
+		if msg := updateClone(r); msg != "" {
+			return ModRev{}, msg
+		}
+		hash = commitOf(r, ref)
+	}
+	if hash == "" {
+		if pseudo {
+			return ModRev{}, "no commit " + rev + " on a branch or tag of " + scrubMessage(r.URL)
+		}
+		return ModRev{}, "no tag " + r.tagPrefix() + version + " in " + scrubMessage(r.URL)
+	}
+	if !pseudo {
+		return revAt(r, version, hash, ref)
+	}
+	res, msg := revAt(r, version, hash, "")
+	if msg != "" {
+		return res, msg
+	}
+	if want := res.Time.Format(pseudoTimeForm); want != ts || !strings.HasPrefix(hash, rev) {
+		return res, version + " does not match its commit: the time of " + rev + " is " + want
+	}
+	if base != pseudoBase(r, "") {
+		// The version the base continues must be a tag before the commit:
+		// else any commit could be given any precedence.
+		tags, terr := versionTags(r, "--merged", hash)
+		if terr != "" {
+			return res, terr
+		}
+		found := false
+		for _, t := range tags {
+			if pseudoBase(r, t) == base {
+				found = true
+			}
+		}
+		if !found {
+			return res, version + " does not match its commit: no version tag before " + rev + " leads to " + base + "…"
+		}
+	}
+	return res, ""
+}
+
+// revOfQuery resolves what follows the @ of `goc get`: latest, a version, a
+// version prefix (v1, v1.2), a branch, a tag or a commit.
+func revOfQuery(r *const ModRepo, query string) (ModRev, string) {
+	if s, ok := parseSemver(query); ok {
+		if !r.majorOK(&s) {
+			want := "v0 or v1"
+			if r.Major != "" {
+				want = "v" + r.Major
+			}
+			return ModRev{}, "version " + query + " does not fit the module path, which is for " + want + " (from v2 on a path ends in /vN)"
+		}
+		return revOfVersion(r, query)
+	}
+	if query != "latest" && !validRefName(query) {
+		return ModRev{}, "invalid version or revision " + strconv.Quote(query)
+	}
+	if msg := updateClone(r); msg != "" {
+		return ModRev{}, msg
+	}
+	prefix := ""
+	if strings.HasPrefix(query, "v") {
+		parts := strings.Split(query[1:], ".")
+		if len(parts) <= 2 && semverNumber(parts[0]) && (len(parts) == 1 || semverNumber(parts[1])) {
+			prefix = query + "."
+		}
+	}
+	if query == "latest" || prefix != "" {
+		tags, msg := versionTags(r, "", "")
+		if msg != "" {
+			return ModRev{}, msg
+		}
+		release := Vec[string]{}
+		pre := Vec[string]{}
+		for _, t := range tags {
+			if !strings.HasPrefix(t, prefix) {
+				continue
+			}
+			if s, _ := parseSemver(t); s.Pre == "" {
+				release.push(t)
+			} else {
+				pre.push(t)
+			}
+		}
+		best := highestVersion(release[:])
+		if best == "" {
+			best = highestVersion(pre[:])
+		}
+		if best != "" {
+			return revOfVersion(r, best)
+		}
+	}
+	hash := ""
+	if query == "latest" {
+		hash = commitOf(r, "refs/goc/head")
+		if hash == "" {
+			return ModRev{}, scrubMessage(r.URL) + " has no version tags and no default branch"
+		}
+	} else {
+		hash = commitOf(r, "refs/heads/"+query)
+		if hash == "" {
+			hash = commitOf(r, "refs/tags/"+query)
+		}
+		if hash == "" && len(query) >= 7 && len(query) <= 64 && isHex(query) {
+			hash = commitOf(r, query)
+		}
+		if hash == "" {
+			return ModRev{}, "no version, branch, tag or commit " + query + " in " + scrubMessage(r.URL)
+		}
+	}
+	// A commit with a version tag is that version.
+	at, aerr := versionTags(r, "--points-at", hash)
+	if aerr != "" {
+		return ModRev{}, aerr
+	}
+	if v := highestVersion(at[:]); v != "" {
+		return revOfVersion(r, v)
+	}
+	before, berr := versionTags(r, "--merged", hash)
+	if berr != "" {
+		return ModRev{}, berr
+	}
+	res, msg := revAt(r, "", hash, "")
+	res.Version = pseudoBase(r, highestVersion(before[:])) + res.Time.Format(pseudoTimeForm) + "-" + hash[:12]
+	return res, msg
+}
+
+// --- trees ---
+
+// treeFile is one entry of a commit's tree.
+type treeFile struct {
+	Path string // in the module
+	Mode string // 100644, 100755, 120000 (a link), 160000 (a submodule)
+	OID  string
+	Size int64
+}
+
+// listTree lists the files below dir ("" for all) at a commit.
+func listTree(r *const ModRepo, hash string, dir string) (Vec[treeFile], string) {
+	files := Vec[treeFile]{}
+	rev := hash
+	if dir != "" {
+		// dir is a checked module path's: no `:` or `-` at its start.
+		rev = hash + ":" + dir
+	}
+	out, msg := runGit(r, "ls-tree", "-r", "-z", "-l", "--full-tree", rev)
+	if msg != "" {
+		return files, msg
+	}
+	for _, ent := range strings.Split(out, "\x00") {
+		if ent == "" {
+			continue
+		}
+		tab := strings.Index(ent, "\t")
+		if tab < 0 {
+			return files, "git ls-tree: unexpected output"
+		}
+		f := strings.Fields(ent[:tab])
+		if len(f) != 4 || !isHex(f[2]) {
+			return files, "git ls-tree: unexpected output"
+		}
+		size := int64(0)
+		if f[3] != "-" {
+			n, err := strconv.ParseInt(f[3], 10, 64)
+			if err != nil || n < 0 {
+				return files, "git ls-tree: unexpected output"
+			}
+			size = n
+		}
+		files.push(treeFile{Path: ent[tab+1:], Mode: f[0], OID: f[2], Size: size})
+	}
+	return files, ""
+}
+
+// blobText is a small file by its object name.
+func blobText(r *const ModRepo, f *const treeFile, limit int64) (string, string) {
+	if f.Size > limit {
+		return "", strconv.Quote(f.Path) + " is too large (" + strconv.FormatInt(f.Size, 10) + " bytes)"
+	}
+	return runGit(r, "cat-file", "blob", f.OID)
+}
+
+// moduleDirAt finds the directory of the module at a commit and its goc.mod:
+// that of the path without /vN, or the vN directory in it, as in Go.
+func moduleDirAt(r *const ModRepo, path string, hash string) (string, string, string) {
+	dirs := Vec[string]{r.Subdir}
+	if r.Major != "" {
+		dirs.push(strings.TrimPrefix(r.Subdir+"/v"+r.Major, "/"))
+	}
+	found := ""
+	text := ""
+	n := 0
+	why := ""
+	for _, d := range dirs {
+		name := strings.TrimPrefix(d+"/goc.mod", "/")
+		out, msg := runGit(r, "ls-tree", "-z", "-l", "--full-tree", hash, name)
+		if msg != "" {
+			return "", "", msg
+		}
+		f := strings.Fields(strings.TrimSuffix(out, "\x00"))
+		if len(f) < 5 {
+			continue
+		}
+		if f[0] != "100644" && f[0] != "100755" {
+			return "", "", name + " is not a regular file"
+		}
+		size, err := strconv.ParseInt(f[3], 10, 64)
+		if err != nil || !isHex(f[2]) {
+			return "", "", "git ls-tree: unexpected output"
+		}
+		t, berr := blobText(r, &treeFile{Path: name, OID: f[2], Size: size}, maxModFileSize)
+		if berr != "" {
+			return "", "", berr
+		}
+		for i := 0; i < len(t); i++ {
+			if (t[i] < 32 && t[i] != '\n' && t[i] != '\t' && t[i] != '\r') || t[i] == 127 {
+				return "", "", name + " has a control character" // error messages quote its words
+			}
+		}
+		mf := parseModText(name, t, false)
+		if mf.Path != path {
+			if mf.Path != "" {
+				why = name + " declares its path as " + mf.Path
+			} else if len(mf.Errors) > 0 {
+				why = mf.Errors[0]
+			}
+			continue
+		}
+		found = d
+		text = t
+		n++
+	}
+	if n > 1 {
+		return "", "", "the module " + path + " is both in " + strconv.Quote(dirs[0]) + " and in " + strconv.Quote(dirs[1])
+	}
+	if n == 0 {
+		msg := "no module " + path + " at commit " + hash[:12]
+		if why != "" {
+			return "", "", msg + ": " + why
+		}
+		return "", "", msg + ": no " + strings.TrimPrefix(r.Subdir+"/goc.mod", "/") + " there"
+	}
+	return found, text, ""
+}

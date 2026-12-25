@@ -27,11 +27,15 @@ EXT = ('package lib_test\n\nimport (\n\t"example.com/m/lib"\n\t"testing"\n)\n\n'
 EXT_BAD = EXT.replace("lib.Add(1, 2)", "lib.sub(1, 2)")
 
 
-def settle(s, last, quiet=2.0):
-    """Diagnostics until none comes for `quiet` seconds: the last per file."""
+def settle(s, last, done, quiet=1.0, limit=120.0):
+    """Diagnostics until done(last) holds (a loaded machine checks slowly),
+    then until none comes for `quiet` seconds: the last per file."""
+    import time
+    end = time.time() + limit
     while True:
+        ok = done(last)
         try:
-            m = s.msgs.get(timeout=quiet)
+            m = s.msgs.get(timeout=quiet if ok else max(0.1, end - time.time()))
         except queue.Empty:
             return
         if m is None:
@@ -39,6 +43,8 @@ def settle(s, last, quiet=2.0):
         if m.get("method") == "textDocument/publishDiagnostics":
             last[os.path.basename(m["params"]["uri"])] = [
                 d["message"] for d in m["params"]["diagnostics"]]
+        if not ok and time.time() > end:
+            return
 
 
 ROOT = ""
@@ -75,19 +81,19 @@ def main():
             s.send({"jsonrpc": "2.0", "method": "textDocument/didOpen",
                     "params": {"textDocument": {"uri": uri(name), "languageId": "goc",
                                                 "version": 1, "text": files[name]}}})
-        settle(s, last)
+        settle(s, last, lambda l: len(l) == 3)
         show("open", last)
 
         # The external tests see the exported names only.
         s.send({"jsonrpc": "2.0", "method": "textDocument/didChange",
                 "params": {"textDocument": {"uri": uri("lib/ext_test.goc"), "version": 2},
                            "contentChanges": [{"text": EXT_BAD}]}})
-        settle(s, last)
+        settle(s, last, lambda l: len(l["ext_test.goc"]) == 1)
         show("unexported", last)
         s.send({"jsonrpc": "2.0", "method": "textDocument/didChange",
                 "params": {"textDocument": {"uri": uri("lib/ext_test.goc"), "version": 3},
                            "contentChanges": [{"text": EXT}]}})
-        settle(s, last)
+        settle(s, last, lambda l: len(l["ext_test.goc"]) == 0)
         show("fixed", last)
 
         # References to Add, asked from lib.goc, reach both test packages.

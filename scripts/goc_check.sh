@@ -864,6 +864,9 @@ done
 GOCMODCACHE="$PWD/tests/modcache"
 export GOCMODCACHE
 unset GOCWORK
+# Fetching modules (goc get, goc mod), beside the rest of this part.
+GOC="$GOC" scripts/mod_get_check.sh >"$out/mod_get.out" 2>&1 &
+mod_get_pid=$!
 for d in tests/modules/*/; do
   name=$(basename "$d")
   if [ -f "$d/want.err" ]; then
@@ -922,6 +925,8 @@ if [ $work_ok = 1 ]; then
 else
   echo "goc workspace and module cache: FAILED"; status=1
 fi
+wait $mod_get_pid || status=1
+cat "$out/mod_get.out"
 # An external test that reaches its package's C file through another
 # package: the file is linked once.
 if guarded "$GOC" test -O "$O" -v tests/modules/csources/lib >"$out/csources_test.out" 2>&1 &&

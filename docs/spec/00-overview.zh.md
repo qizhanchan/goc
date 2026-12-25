@@ -205,6 +205,7 @@ C/C++ 生态互通优先于与 Go 相像。语言本身不带调度器与强制�
 - **工作区**：模块根目录或其上层的 `goc.work`（`use 目录`、`replace 路径 => 目录`）让列出的模块都按各自的目录构建，不管要求的是哪个版本；`GOCWORK=off` 关闭。完整规则、模块缓存以及与 Go 的差异见 [`docs/modules.zh.md`](../modules.zh.md)。
 - **`internal` 包规则**：与 Go 工具链一致，导入路径包含 `internal` 段的包（如 `a/b/internal/c`），只能被路径以 `internal` 父目录（`a/b`）为前缀的包导入；`std` 顶层 `internal/...` 仅限标准库内部导入。该规则由构建加载器强制执行。
 - **链接外部 C++ 库**：默认工具链配置或通过 `//goc:cxxstdlib system` 链接平台 C++ 标准库，并通过 `//goc:pkg-config` 发现外部库（构建指令见 Spec3.2.2，单一构建配置约束见 Spec32.2.16）。
+- **获取模块**：`goc get`、`goc mod` 和构建用 git 从模块路径对应的仓库获取所需版本，放入共用的缓存。`goc.sum` 记录每个版本的 Go `h1:` 哈希，内容不同即报错。`GOCMOD=readonly` 让构建既不获取也不写入（[`docs/modules.zh.md`](../modules.zh.md) 第 4 至 6 节）。
 
 ### 5.4 工具链命令
 
@@ -212,6 +213,7 @@ C/C++ 生态互通优先于与 Go 相像。语言本身不带调度器与强制�
 
 - **`fmt`**：对齐 `gofmt`（制表符缩进、单一风格、无格式选项，保留人工换行）。
 - **`vet`**：对齐 `go vet`，报告可能的错误，不改代码。检查 printf 格式串、自赋值、冗余布尔条件、不可达代码和 struct tag；对通过类型检查的包，还检查多余的 `move`（Spec14.1.1、Spec15.2.2）、声明里的 `?error` 和 `??T`、对已收窄的可空值调用 `mem.Take`/`mem.Replace`、`async` 函数经同包的其他函数发出的阻塞调用（Spec27.3.11），并转述编译器的警告。检查导出类型有没有写 `@assert`（Spec3.1.5）的一项默认关闭。`//goc:nolint` 压掉一条提示（Spec3.2.4）。全部检查、选项和 JSON 输出见 [`docs/vet.zh.md`](../vet.zh.md)。
+- **`get`、`mod`、`clean -modcache`**：添加和更新依赖的模块，维护 `goc.mod` 与 `goc.sum`（`mod init`、`tidy`、`download`、`verify`、`why`、`graph`），删除模块缓存。参数既不是命令也不是存在的路径时报错。
 - **`debug`**：无优化构建并生成调试信息（macOS 附带 `.dSYM`），在 `lldb` 中加载 goc 格式化器以可读形式展示 `string`、`Vec`、`map`、`?T`、`enum` 等类型。
 - **`lsp`**：语言服务器提供 Go 风格声明悬停，并附加借用检查推导出的借用来源说明。
 - **`audit`**：列出被审计包自身的 `unsafe(…)`、`unsafe func`、`unsafe @assume`、`unsafe @extern`、`unsafe @export`、`unsafe @trust` 与 `unsafe @contract` 清单（见 Spec28.2.6、Spec29.1.7）。

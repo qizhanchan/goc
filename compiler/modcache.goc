@@ -1,0 +1,1012 @@
+// The module cache: downloading a version into it, its hashes, and goc.sum
+// (docs/modules.md, sections 4 and 6).
+//
+//	cache/goc-modcache                     marks the directory as goc's
+//	cache/vcs/<sha256 of the URL>/         bare clones (modvcs.goc)
+//	cache/download/<path>/@v/<version>.X   info, mod, zip, ziphash, lock
+//	cache/lock/<sha256 of a path>          locks on goc.mod and goc.sum files
+//	cache/tmp/                             work in progress
+//	<path>@<version>/                      an extracted version, read-only
+package main
+
+import (
+	"archive/zip"
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	maxModFileSize int64 = 16 << 20  // a goc.mod, and a LICENSE
+	maxModuleSize  int64 = 500 << 20 // all files of a module, and its zip
+	maxModuleFiles       = 100000
+)
+
+// What a command may do about module versions that are not there, and
+// hashes that goc.sum does not have.
+const (
+	modOffline  = 0 // `goc lsp`: neither fetch nor write; report what is missing
+	modBuild    = 1 // fetch what goc.mod requires; add new hashes to goc.sum
+	modReadonly = 2 // GOCMOD=readonly: neither; a hash goc.sum lacks is an error
+	modCommand  = 3 // `goc get`, `goc mod`: as modBuild, but the command writes goc.sum
+)
+
+// modMode is one of them for the whole process. Offline unless main says
+// otherwise, so that nothing fetches by accident.
+var modMode int
+
+func setModMode(mode int) {
+	unsafe(modMode) = mode // set once by main, before loading starts
+}
+
+// envModMode is the mode of a build, from $GOCMOD; the string is an error.
+func envModMode() (int, string) {
+	switch env := os.Getenv("GOCMOD"); env {
+	case "":
+		return modBuild, ""
+	case "readonly":
+		return modReadonly, ""
+	default:
+		return modReadonly, "GOCMOD=" + env + ": the only value is `readonly`"
+	}
+}
+
+func modMayFetch() bool { return modMode == modBuild || modMode == modCommand }
+
+// --- locks ---
+
+unsafe @extern("flock")
+unsafe func cFlock(fd int32, op int32) int32
+
+// modLock is an exclusive lock between processes (and threads) on a file
+// of its own; closing the file, or the end of the process, releases it.
+type modLock struct {
+	f os.File
+}
+
+func noLock() modLock {
+	return modLock{f: os.NewFile(^uintptr(0), "")}
+}
+
+// lockModFile waits for the lock at path, making the file.
+func lockModFile(path string) (modLock, string) {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return noLock(), err.Error()
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0644)
+	if err != nil {
+		return noLock(), err.Error()
+	}
+	fd := int32(f.Fd())
+	// LOCK_EX, on Darwin and Linux. A signal ends the wait: again, but not
+	// for ever on a file system without locks.
+	for try := 0; unsafe(cFlock(fd, 2)) != 0; try++ {
+		if try == 100 {
+			return noLock(), "cannot lock " + path
+		}
+	}
+	return modLock{f: move f}, ""
+}
+
+func (l *modLock) release() {
+	l.f.Close()
+}
+
+// lockEdited locks a goc.mod or goc.sum for a read and write of it.
+func lockEdited(cache string, file string) (modLock, string) {
+	if msg := markModCache(cache); msg != "" {
+		return noLock(), msg
+	}
+	sum := sha256.Sum256([]const byte(file))
+	return lockModFile(filepath.Join(cache, "cache", "lock", hex.EncodeToString(sum[:])))
+}
+
+const modCacheMark = "goc-modcache"
+
+// markModCache makes the cache directory, with the file by which `goc clean
+// -modcache` knows it.
+func markModCache(cache string) string {
+	if cache == "" {
+		return "there is no module cache (set GOCMODCACHE or HOME)"
+	}
+	mark := filepath.Join(cache, "cache", modCacheMark)
+	if _, err := os.Stat(mark); err == nil {
+		return ""
+	}
+	if err := os.MkdirAll(filepath.Join(cache, "cache"), 0755); err != nil {
+		return err.Error()
+	}
+	if err := os.WriteFile(mark, "This directory is goc's module cache; `goc clean -modcache` removes it.\n", 0644); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+// --- hashes ---
+
+// hashedFile is a file's name, as hashed, and the SHA-256 of what it holds.
+type hashedFile struct {
+	Name string
+	Sum  string // hex
+}
+
+func sha256Hex(data []const byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// hash1 is Go's `h1:` directory hash (golang.org/x/mod/sumdb/dirhash): the
+// SHA-256 of a line `<hex sum>  <name>\n` for every file, sorted by name.
+func hash1(files *const Vec[hashedFile]) string {
+	idx := Vec[int]{}
+	for i := 0; i < len(*files); i++ {
+		idx.push(i)
+	}
+	slices.SortFunc(idx[:], func(a int, b int) int { return compareStrings((*files)[a].Name, (*files)[b].Name) })
+	var text strings.Builder
+	for _, i := range idx {
+		text.WriteString((*files)[i].Sum)
+		text.WriteString("  ")
+		text.WriteString((*files)[i].Name)
+		text.WriteString("\n")
+	}
+	sum := sha256.Sum256([]const byte(text.String()))
+	return "h1:" + base64.StdEncoding.EncodeToString(sum[:])
+}
+
+// hashModText is the hash of a goc.mod, for the `/goc.mod` line of goc.sum.
+func hashModText(text string) string {
+	return hash1(&Vec[hashedFile]{hashedFile{Name: "goc.mod", Sum: sha256Hex([]const byte(text))}})
+}
+
+// validHash: h1: and the base64 of 32 bytes.
+func validHash(h string) bool {
+	if !strings.HasPrefix(h, "h1:") || len(h) != 3+44 {
+		return false
+	}
+	b, err := base64.StdEncoding.DecodeString(h[3:])
+	return err == nil && len(b) == 32
+}
+
+// hashModuleDir hashes the files below dir as the zip of the version would
+// be. Anything but files and directories in it is an error.
+func hashModuleDir(dir string, prefix string) (string, string) {
+	files := Vec[hashedFile]{}
+	msg := hashDirInto(dir, prefix, &files)
+	if msg != "" {
+		return "", msg
+	}
+	return hash1(&files), ""
+}
+
+func hashDirInto(dir string, prefix string, files *Vec[hashedFile]) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err.Error()
+	}
+	for _, e := range entries {
+		full := filepath.Join(dir, e.Name())
+		if e.IsDir() {
+			if msg := hashDirInto(full, prefix+e.Name()+"/", files); msg != "" {
+				return msg
+			}
+			continue
+		}
+		if !e.Type().IsRegular() {
+			return full + " is not a regular file"
+		}
+		data, rerr := os.ReadFile(full)
+		if rerr != nil {
+			return rerr.Error()
+		}
+		files.push(hashedFile{Name: prefix + e.Name(), Sum: sha256Hex(data[:])})
+	}
+	return ""
+}
+
+// --- names in a module ---
+
+// checkModuleFile says why name cannot be a file of a module, or "". The
+// rules are Go's (module.CheckFilePath) but for Windows' reserved names.
+func checkModuleFile(name string) string {
+	bad := "invalid file name " + strconv.Quote(name) + ": "
+	if name == "" || len(name) > 4096 {
+		return bad + "empty or too long"
+	}
+	if name[0] == '/' {
+		return bad + "an absolute path"
+	}
+	if !utf8.ValidString(name) {
+		return bad + "not UTF-8"
+	}
+	for _, el := range strings.Split(name, "/") {
+		if el == "" || el == "." || el == ".." {
+			return bad + "an empty, `.` or `..` element"
+		}
+		if strings.ToLower(el) == ".git" {
+			return bad + "a .git element"
+		}
+	}
+	for _, r := range name {
+		if r < 128 {
+			if r != '/' && !(isAlnum(byte(r)) || strings.IndexByte("!#$%&()+,-.=@[]^_{}~ ", byte(r)) >= 0) {
+				return bad + "the character " + strconv.Quote(string(r)) + " is not allowed"
+			}
+		} else if !unicode.IsLetter(r) {
+			return bad + "the character " + strconv.Quote(string(r)) + " is not allowed"
+		}
+	}
+	return ""
+}
+
+// foldName maps names that a case-insensitive file system takes for the
+// same to one string.
+func foldName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		low := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < low {
+				low = f
+			}
+		}
+		b.WriteRune(low)
+	}
+	return b.String()
+}
+
+// nameSet finds files, and directories above them, that differ in case only.
+type nameSet struct {
+	seen map[string]string // folded -> the name; directories end in /
+}
+
+func (n *nameSet) add(name string) string {
+	key := foldName(name)
+	if old, ok := n.seen[key]; ok {
+		return "case-insensitive file name collision: " + strconv.Quote(old) + " and " + strconv.Quote(name)
+	}
+	if old, ok := n.seen[key+"/"]; ok {
+		return "file name collision: " + strconv.Quote(old) + " and " + strconv.Quote(name)
+	}
+	n.seen[key] = name
+	for i := strings.LastIndex(name, "/"); i > 0; i = strings.LastIndex(name[:i], "/") {
+		dir := name[:i+1]
+		dk := foldName(dir)
+		if old, ok := n.seen[dk[:len(dk)-1]]; ok {
+			return "file name collision: " + strconv.Quote(old) + " and " + strconv.Quote(dir)
+		}
+		if old, ok := n.seen[dk]; ok {
+			if old != dir {
+				return "case-insensitive file name collision: " + strconv.Quote(old) + " and " + strconv.Quote(dir)
+			}
+			break
+		}
+		n.seen[dk] = dir
+	}
+	return ""
+}
+
+// linkEscapes: the target of a symbolic link at name (in the module) is
+// not in the module.
+func linkEscapes(name string, target string) bool {
+	if target == "" || target[0] == '/' {
+		return true
+	}
+	depth := strings.Count(name, "/")
+	for _, el := range strings.Split(target, "/") {
+		switch el {
+		case "", ".":
+		case "..":
+			depth--
+			if depth < 0 {
+				return true
+			}
+		default:
+			depth++
+		}
+	}
+	return false
+}
+
+// moduleFiles chooses the files of a tree that are the module's: not those
+// of modules nested in it, not `vendor` directories, no links and no
+// submodules. Links that lead out of the module, names that are not
+// allowed and too much data are errors.
+func moduleFiles(r *const ModRepo, tree *const Vec[treeFile]) (Vec[treeFile], string) {
+	out := Vec[treeFile]{}
+	nested := map[string]bool{}
+	for _, f := range *tree {
+		if strings.HasSuffix(f.Path, "/goc.mod") {
+			nested[strings.TrimSuffix(f.Path, "/goc.mod")] = true
+		}
+	}
+	names := nameSet{seen: map[string]string{}}
+	total := int64(0)
+	for _, f := range *tree {
+		skip := false
+		for i := 0; i < len(f.Path); i++ {
+			if f.Path[i] == '/' {
+				dir := f.Path[:i]
+				if nested[dir] || dir == "vendor" || strings.HasSuffix(dir, "/vendor") {
+					skip = true
+				}
+			}
+		}
+		if skip || f.Mode == "160000" {
+			continue
+		}
+		if f.Mode == "120000" {
+			target, msg := blobText(r, &f, 4096)
+			if msg != "" {
+				return out, msg
+			}
+			if linkEscapes(f.Path, target) {
+				return out, "the symbolic link " + strconv.Quote(f.Path) + " leads out of the module, to " + strconv.Quote(target)
+			}
+			continue
+		}
+		if f.Mode != "100644" && f.Mode != "100755" && f.Mode != "100664" {
+			return out, strconv.Quote(f.Path) + " has an unknown file mode"
+		}
+		if msg := checkModuleFile(f.Path); msg != "" {
+			return out, msg
+		}
+		if msg := names.add(f.Path); msg != "" {
+			return out, msg
+		}
+		if (f.Path == "goc.mod" || f.Path == "LICENSE") && f.Size > maxModFileSize {
+			return out, f.Path + " is too large"
+		}
+		// Compared before adding: the sizes are the repository's word.
+		if f.Size > maxModuleSize-total {
+			return out, "the module is larger than " + strconv.FormatInt(maxModuleSize>>20, 10) + " MB"
+		}
+		total += f.Size
+		out.push(treeFile{Path: f.Path, Mode: f.Mode, OID: f.OID, Size: f.Size})
+		if len(out) > maxModuleFiles {
+			return out, "the module has more than " + strconv.Itoa(maxModuleFiles) + " files"
+		}
+	}
+	return out, ""
+}
+
+// --- the zip ---
+
+func readFull(r *bufio.Reader, buf []byte) bool {
+	n := 0
+	for n < len(buf) {
+		k, err := r.Read(buf[n:])
+		n += k
+		if err != nil && n < len(buf) {
+			return false
+		}
+	}
+	return true
+}
+
+// writeModuleZip writes the files into a zip at dst, under prefix, and
+// returns their hash. git writes them all into a file first, one after the
+// other: their sizes are known and checked.
+func writeModuleZip(r *const ModRepo, files *const Vec[treeFile], prefix string, tmp string, dst string) (string, string) {
+	var ids strings.Builder
+	for _, f := range *files {
+		ids.WriteString(f.OID + "\n")
+	}
+	blobs := filepath.Join(tmp, "blobs")
+	{
+		cmd := exec.Command("git")
+		setGit(&cmd, r, []const string{"cat-file", "--batch"})
+		if cmd.Err != nil {
+			return "", "cannot run git: " + cmd.Err.Error()
+		}
+		in := strings.NewReader(ids.String())
+		out, oerr := os.Create(blobs)
+		if oerr != nil {
+			return "", oerr.Error()
+		}
+		cmd.Stdin = &in
+		cmd.Stdout = &out
+		if err := cmd.Run(); err != nil {
+			return "", "git cat-file: " + err.Error()
+		}
+	}
+	bf, berr := os.Open(blobs)
+	if berr != nil {
+		return "", berr.Error()
+	}
+	br := bufio.NewReader(&bf)
+	zf, zerr := os.Create(dst)
+	if zerr != nil {
+		return "", zerr.Error()
+	}
+	hashed := Vec[hashedFile]{}
+	{
+		zw := zip.NewWriter(&zf)
+		for _, f := range *files {
+			head, herr := br.ReadString('\n')
+			if herr != nil || strings.TrimSpace(head) != f.OID+" blob "+strconv.FormatInt(f.Size, 10) {
+				return "", "git cat-file: unexpected output for " + f.Path
+			}
+			data := make(Vec[byte], int(f.Size)+1)
+			if !readFull(&br, data[:]) || data[int(f.Size)] != '\n' {
+				return "", "git cat-file: short output for " + f.Path
+			}
+			w, cerr := zw.Create(prefix + f.Path)
+			if cerr != nil {
+				return "", cerr.Error()
+			}
+			if _, werr := w.Write(data[:int(f.Size)]); werr != nil {
+				return "", werr.Error()
+			}
+			hashed.push(hashedFile{Name: prefix + f.Path, Sum: sha256Hex(data[:int(f.Size)])})
+		}
+		if err := zw.Close(); err != nil {
+			return "", err.Error()
+		}
+	}
+	if err := zf.Sync(); err != nil {
+		return "", err.Error()
+	}
+	if err := zf.Close(); err != nil {
+		return "", err.Error()
+	}
+	os.Remove(blobs)
+	return hash1(&hashed), ""
+}
+
+// readModuleZip reads a zip of the cache: every name is checked as if the
+// zip came from outside. With a directory the files are written there, all
+// new and read-only. It returns the hash of what the zip holds.
+func readModuleZip(path string, prefix string, dir string) (string, string) {
+	fi, serr := os.Stat(path)
+	if serr != nil {
+		return "", serr.Error()
+	}
+	if fi.Size() > maxModuleSize {
+		return "", path + " is too large"
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err.Error()
+	}
+	f := bytes.NewReader(raw[:])
+	zr, zerr := zip.NewReader(&f, int64(len(raw)))
+	if zerr != nil {
+		return "", path + ": " + zerr.Error()
+	}
+	names := nameSet{seen: map[string]string{}}
+	hashed := Vec[hashedFile]{}
+	made := map[string]bool{}
+	total := int64(0)
+	for i := 0; i < len(zr.File); i++ {
+		full := zr.File[i].FileHeader.Name
+		if !strings.HasPrefix(full, prefix) {
+			return "", path + ": " + strconv.Quote(full) + " is not below " + prefix
+		}
+		name := full[len(prefix):]
+		if msg := checkModuleFile(name); msg != "" {
+			return "", path + ": " + msg
+		}
+		if msg := names.add(name); msg != "" {
+			return "", path + ": " + msg
+		}
+		size := zr.File[i].FileHeader.UncompressedSize64
+		if size > uint64(maxModuleSize-total) || i >= maxModuleFiles {
+			return "", path + ": the module is too large"
+		}
+		total += int64(size)
+		rd, oerr := zr.File[i].Open()
+		if oerr != nil {
+			return "", path + ": " + oerr.Error()
+		}
+		data := make(Vec[byte], 0, int(size)+1)
+		buf := make(Vec[byte], 64<<10)
+		for {
+			// Read fails once more than the size the zip states comes out.
+			n, rerr := rd.Read(buf[:])
+			data = append(data, buf[:n]...)
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				return "", path + ": " + name + ": " + rerr.Error()
+			}
+		}
+		hashed.push(hashedFile{Name: full, Sum: sha256Hex(data[:])})
+		if dir == "" {
+			continue
+		}
+		dst := filepath.Join(dir, name)
+		if parent := filepath.Dir(dst); !made[parent] {
+			if merr := os.MkdirAll(parent, 0755); merr != nil {
+				return "", merr.Error()
+			}
+			made[parent] = true
+		}
+		out, cerr := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0444)
+		if cerr != nil {
+			return "", cerr.Error()
+		}
+		if _, werr := out.Write(data[:]); werr != nil {
+			return "", werr.Error()
+		}
+		if werr := out.Close(); werr != nil {
+			return "", werr.Error()
+		}
+	}
+	return hash1(&hashed), ""
+}
+
+// --- a version in the cache ---
+
+// cachedFile is a file about a module version: ext is info, mod, zip,
+// ziphash or lock.
+func cachedFile(cache string, path string, version string, ext string) string {
+	return filepath.Join(cache, "cache", "download", modCacheEscape(path), "@v", modCacheEscape(version)+"."+ext)
+}
+
+func fileExists(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir()
+}
+
+func dirExists(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.IsDir()
+}
+
+// versionInfo is the JSON of a version's .info file.
+func versionInfo(r *const ModRepo, rev *const ModRev) string {
+	s := "{\"Version\":" + lspQuote(rev.Version) + ",\"Time\":" + lspQuote(rev.Time.Format("2006-01-02T15:04:05Z")) +
+		",\"Origin\":{\"VCS\":\"git\",\"URL\":" + lspQuote(r.URL)
+	if r.Subdir != "" {
+		s += ",\"Subdir\":" + lspQuote(r.Subdir)
+	}
+	s += ",\"Hash\":" + lspQuote(rev.Hash)
+	if rev.Ref != "" {
+		s += ",\"Ref\":" + lspQuote(rev.Ref)
+	}
+	return s + "}}\n"
+}
+
+// cachedModText is the goc.mod of a version if the cache has it: the file
+// it is in and its text. A version somebody put there as a directory only
+// has it inside.
+func cachedModText(cache string, path string, version string) (string, string, bool) {
+	file := cachedFile(cache, path, version, "mod")
+	if text, err := os.ReadFileString(file); err == nil {
+		return file, text, true
+	}
+	dir := cachedModuleDir(cache, path, version)
+	if dirExists(dir) {
+		file = filepath.Join(dir, "goc.mod")
+		text, err := os.ReadFileString(file)
+		return file, text, err == nil
+	}
+	return "", "", false
+}
+
+// fetchMod puts the .mod and .info of a version into the cache.
+func fetchMod(cache string, path string, version string) string {
+	repo, msg := modRepoOf(cache, path)
+	if msg != "" {
+		return msg
+	}
+	if _, ok := parseSemver(version); !ok {
+		return "invalid version " + strconv.Quote(version)
+	}
+	if msg = checkPathMajor(path, version); msg != "" {
+		return msg
+	}
+	if msg = markModCache(cache); msg != "" {
+		return msg
+	}
+	lock, lerr := lockModFile(cachedFile(cache, path, version, "lock"))
+	if lerr != "" {
+		return lerr
+	}
+	defer lock.release()
+	if fileExists(cachedFile(cache, path, version, "mod")) {
+		return ""
+	}
+	fmt.Fprintln(&os.Stderr(), "goc: downloading "+path+" "+version)
+	rev, rerr := revOfVersion(&repo, version)
+	if rerr != "" {
+		return rerr
+	}
+	_, text, derr := moduleDirAt(&repo, path, rev.Hash)
+	if derr != "" {
+		return derr
+	}
+	if err := writeFileAtomic(cachedFile(cache, path, version, "info"), versionInfo(&repo, &rev), 0644); err != nil {
+		return err.Error()
+	}
+	if err := writeFileAtomic(cachedFile(cache, path, version, "mod"), text, 0644); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+// makeZip builds the zip of a version whose .mod is in the cache; its lock
+// is held.
+func makeZip(cache string, path string, version string) string {
+	repo, msg := modRepoOf(cache, path)
+	if msg != "" {
+		return msg
+	}
+	rev, rerr := revOfVersion(&repo, version)
+	if rerr != "" {
+		return rerr
+	}
+	dir, text, derr := moduleDirAt(&repo, path, rev.Hash)
+	if derr != "" {
+		return derr
+	}
+	if have, err := os.ReadFileString(cachedFile(cache, path, version, "mod")); err != nil || have != text {
+		return "its goc.mod is not the one in the cache: the repository changed what the version is"
+	}
+	tree, terr := listTree(&repo, rev.Hash, dir)
+	if terr != "" {
+		return terr
+	}
+	files, ferr := moduleFiles(&repo, &tree)
+	if ferr != "" {
+		return ferr
+	}
+	if dir != "" {
+		// As in Go, a module in a directory gets the repository's LICENSE
+		// if it has none.
+		has := false
+		for _, f := range files {
+			if f.Path == "LICENSE" {
+				has = true
+			}
+		}
+		if out, lmsg := runGit(&repo, "ls-tree", "-z", "-l", "--full-tree", rev.Hash, "LICENSE"); !has && lmsg == "" {
+			f := strings.Fields(strings.TrimSuffix(out, "\x00"))
+			if len(f) == 5 && (f[0] == "100644" || f[0] == "100755") && isHex(f[2]) {
+				if n, err := strconv.ParseInt(f[3], 10, 64); err == nil && n <= maxModFileSize {
+					files.push(treeFile{Path: "LICENSE", Mode: f[0], OID: f[2], Size: n})
+				}
+			}
+		}
+	}
+	tmp, merr := modTempDir(cache)
+	if merr != "" {
+		return merr
+	}
+	defer removeTempDir(tmp)
+	part := filepath.Join(tmp, "zip")
+	sum, zerr := writeModuleZip(&repo, &files, path+"@"+version+"/", tmp, part)
+	if zerr != "" {
+		return zerr
+	}
+	// The hash first: a zip without one is hashed again and taken.
+	if err := writeFileAtomic(cachedFile(cache, path, version, "ziphash"), sum, 0644); err != nil {
+		return err.Error()
+	}
+	if err := os.Rename(part, cachedFile(cache, path, version, "zip")); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+// modTempDir is a new directory in the cache, on its file system.
+func modTempDir(cache string) (string, string) {
+	base := filepath.Join(cache, "cache", "tmp")
+	if err := os.MkdirAll(base, 0755); err != nil {
+		return "", err.Error()
+	}
+	dir, err := makeTempDir(base, "mod-*")
+	if err != nil {
+		return "", err.Error()
+	}
+	return dir, ""
+}
+
+// cachedZipHash is the hash the cache has for a version, "" for none.
+func cachedZipHash(cache string, path string, version string) (string, string) {
+	file := cachedFile(cache, path, version, "ziphash")
+	text, err := os.ReadFileString(file)
+	if err != nil {
+		return "", ""
+	}
+	h := strings.TrimSpace(text)
+	if !validHash(h) {
+		return "", file + " does not hold a hash; run `goc clean -modcache`"
+	}
+	return h, ""
+}
+
+func hashMismatch(what string, got string, gotFrom string, want string, wantFrom string) string {
+	return what + ": hash mismatch: " + got + " (" + gotFrom + ") is not " + want + " (" + wantFrom + ")\n" +
+		"\tSECURITY ERROR: this is not the code the version had before; it may be an attack. Nothing was changed."
+}
+
+// fetchModule makes the directory of a version, from its zip, which it
+// builds if need be (fetch). want is goc.sum's hash and wantFrom its file,
+// "" for none: they are compared before anything is extracted. It returns
+// the hash.
+func fetchModule(cache string, path string, version string, want string, wantFrom string, fetch bool) (string, string) {
+	what := path + "@" + version
+	if msg := checkFetchPath(path); msg != "" {
+		return "", msg
+	}
+	if msg := markModCache(cache); msg != "" {
+		return "", msg
+	}
+	lock, lerr := lockModFile(cachedFile(cache, path, version, "lock"))
+	if lerr != "" {
+		return "", lerr
+	}
+	defer lock.release()
+	zipFile := cachedFile(cache, path, version, "zip")
+	if !fileExists(zipFile) {
+		if !fetch {
+			return "", "not in the module cache"
+		}
+		if msg := makeZip(cache, path, version); msg != "" {
+			return "", msg
+		}
+	}
+	have, herr := cachedZipHash(cache, path, version)
+	if herr != "" {
+		return "", herr
+	}
+	dir := cachedModuleDir(cache, path, version)
+	if have != "" && want != "" && have != want {
+		return "", hashMismatch(what, have, "downloaded", want, wantFrom)
+	}
+	if have != "" && dirExists(dir) {
+		return have, ""
+	}
+	prefix := what + "/"
+	got, zerr := readModuleZip(zipFile, prefix, "")
+	if zerr != "" {
+		return "", zerr
+	}
+	if have != "" && got != have {
+		return "", hashMismatch(what, got, zipFile, have, cachedFile(cache, path, version, "ziphash"))
+	}
+	if want != "" && got != want {
+		return "", hashMismatch(what, got, zipFile, want, wantFrom)
+	}
+	if !dirExists(dir) {
+		if msg := extractModule(cache, zipFile, prefix, got, dir); msg != "" {
+			return "", msg
+		}
+	}
+	if have == "" {
+		if err := writeFileAtomic(cachedFile(cache, path, version, "ziphash"), got, 0644); err != nil {
+			return "", err.Error()
+		}
+	}
+	return got, ""
+}
+
+// extractModule writes the files of a zip whose hash is sum to dir, which
+// appears complete and read-only, or not at all.
+func extractModule(cache string, zipFile string, prefix string, sum string, dir string) string {
+	tmp, terr := modTempDir(cache)
+	if terr != "" {
+		return terr
+	}
+	defer removeTempDir(tmp)
+	part := filepath.Join(tmp, "m")
+	if err := os.Mkdir(part, 0755); err != nil {
+		return err.Error()
+	}
+	again, xerr := readModuleZip(zipFile, prefix, part)
+	if xerr != "" {
+		return xerr
+	}
+	if again != sum {
+		return zipFile + " changed while it was read"
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0755); err != nil {
+		return err.Error()
+	}
+	chmodDirs(part, 0555, false)
+	if err := os.Rename(part, dir); err != nil {
+		chmodDirs(part, 0755, true)
+		return err.Error()
+	}
+	// Last: a directory that is read-only itself cannot be moved.
+	os.Chmod(dir, 0555)
+	return ""
+}
+
+// chmodDirs sets the mode of the directories below dir (links are not
+// followed), and with top of dir itself.
+func chmodDirs(dir string, mode os.FileMode, top bool) {
+	if top {
+		os.Chmod(dir, mode)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			full := filepath.Join(dir, e.Name())
+			if mode&0200 != 0 {
+				os.Chmod(full, mode)
+			}
+			chmodDirs(full, mode, false)
+			if mode&0200 == 0 {
+				os.Chmod(full, mode)
+			}
+		}
+	}
+}
+
+// --- goc.sum ---
+
+// ModSums is what the goc.sum files of a build say, and what it adds.
+type ModSums struct {
+	Known map[string]string // "path version" or "path version/goc.mod" -> hash
+	From  map[string]string // the same key -> the file
+	Used  map[string]string // the keys this build looked up -> the right hash
+	New   Vec[string]       // keys to add to File
+	File  string            // where new hashes go: goc.sum or goc.work.sum
+}
+
+// parseSumText reads the lines of a goc.sum; the string is an error.
+func parseSumText(file string, text string, known *map[string]string, from *map[string]string) string {
+	lines := strings.Split(text, "\n")
+	for i := 0; i < len(lines); i++ {
+		f := strings.Fields(lines[i])
+		if len(f) == 0 {
+			continue
+		}
+		pos := file + ":" + strconv.Itoa(i+1)
+		if len(f) != 3 || !validImportPath(f[0]) {
+			return pos + ": malformed line: the form is `path version h1:hash`"
+		}
+		if _, ok := parseSemver(strings.TrimSuffix(f[1], "/goc.mod")); !ok {
+			return pos + ": invalid version " + strconv.Quote(f[1])
+		}
+		if !validHash(f[2]) {
+			return pos + ": not an h1: hash: " + strconv.Quote(f[2])
+		}
+		key := f[0] + " " + f[1]
+		if old, ok := (*known)[key]; ok {
+			if old != f[2] {
+				return hashMismatch(key, f[2], pos, old, (*from)[key])
+			}
+			continue
+		}
+		(*known)[key] = f[2]
+		(*from)[key] = file
+	}
+	return ""
+}
+
+func (s *ModSums) read(file string) string {
+	data, err := os.ReadFile(file) // its error says which file, and whether there is one
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ""
+		}
+		return err.Error()
+	}
+	return parseSumText(file, string(data), &s.Known, &s.From)
+}
+
+// check compares the hash of a key with goc.sum's; the string is an error.
+// got came from gotFrom. A hash that is not known yet is trusted and noted,
+// but with GOCMOD=readonly.
+func (s *ModSums) check(key string, got string, gotFrom string) string {
+	if want, ok := s.Known[key]; ok {
+		if want != got {
+			return hashMismatch(key, got, gotFrom, want, s.From[key])
+		}
+		s.Used[key] = got
+		return ""
+	}
+	if modMode == modReadonly {
+		return key + ": no hash in " + s.File + ", which GOCMOD=readonly does not change; run `goc mod tidy` or `goc mod download`"
+	}
+	if modMode == modOffline {
+		return ""
+	}
+	s.Known[key] = got
+	s.From[key] = gotFrom
+	s.Used[key] = got
+	s.New.push(key)
+	return ""
+}
+
+func sumText(sums *const map[string]string) string {
+	keys := Vec[string]{}
+	for k, _ := range *sums {
+		keys.push(k)
+	}
+	// `path version` before `path version/goc.mod`, versions in order.
+	slices.SortFunc(keys[:], func(a string, b string) int { return compareSumKeys(a, b) })
+	var b strings.Builder
+	for _, k := range keys {
+		if h, ok := (*sums)[k]; ok {
+			b.WriteString(k + " " + h + "\n")
+		}
+	}
+	return b.String()
+}
+
+func compareSumKeys(a string, b string) int {
+	i := strings.Index(a, " ")
+	j := strings.Index(b, " ")
+	if a[:i] != b[:j] {
+		return compareStrings(a[:i], b[:j])
+	}
+	va := strings.TrimSuffix(a[i+1:], "/goc.mod")
+	vb := strings.TrimSuffix(b[j+1:], "/goc.mod")
+	if va != vb {
+		if semverGreater(va, vb) {
+			return 1
+		}
+		return -1
+	}
+	return compareStrings(a, b)
+}
+
+// writeNew adds the new hashes to the file, under a lock: another goc may
+// have added the same ones, which must agree. exact writes the hashes in
+// Used and no others (`goc mod tidy`).
+func (s *ModSums) writeNew(cache string, exact bool) string {
+	if s.File == "" || (len(s.New) == 0 && !exact) {
+		return ""
+	}
+	lock, lerr := lockEdited(cache, s.File)
+	if lerr != "" {
+		return lerr
+	}
+	defer lock.release()
+	known := map[string]string{}
+	from := map[string]string{}
+	data, err := os.ReadFile(s.File)
+	if err != nil && !os.IsNotExist(err) {
+		return err.Error()
+	}
+	old := string(data)
+	if msg := parseSumText(s.File, old, &known, &from); msg != "" {
+		return msg
+	}
+	for _, k := range s.New {
+		h := s.Known[k]
+		if have, ok := known[k]; ok && have != h {
+			return hashMismatch(k, h, "downloaded", have, s.File)
+		}
+		known[k] = h
+	}
+	text := ""
+	if exact {
+		text = sumText(&s.Used)
+	} else {
+		text = sumText(&known)
+	}
+	s.New = Vec[string]{}
+	if text == old {
+		return ""
+	}
+	if text == "" {
+		os.Remove(s.File)
+		return ""
+	}
+	if werr := writeFileAtomic(s.File, text, 0644); werr != nil {
+		return "cannot write " + s.File + ": " + werr.Error()
+	}
+	return ""
+}
