@@ -29,7 +29,7 @@ The diagnostics quoted are the current compiler's, verbatim, and the examples ha
 
 | Go | goc |
 |---|---|
-| `go.mod` | `goc.mod` (goc does not read `go.mod`): `module example.com/app`; `require` / `replace` as in Go |
+| `go.mod` | `goc.mod` (goc does not read `go.mod`): `module example.com/app`; `require` / `replace path => dir` as in Go; `go.work` is `goc.work` ([modules](../modules.md)) |
 | `*.go` | `*.goc` |
 | `go build/run/test/vet ./...` | `goc build/run/test/vet ./...` |
 | `go test ./pkg -run X` | `goc test -run X ./pkg`: flags go **before** the package path; after it they are taken as file names |

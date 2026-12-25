@@ -863,6 +863,7 @@ done
 
 GOCMODCACHE="$PWD/tests/modcache"
 export GOCMODCACHE
+unset GOCWORK
 for d in tests/modules/*/; do
   name=$(basename "$d")
   if [ -f "$d/want.err" ]; then
@@ -883,6 +884,44 @@ for d in tests/modules/*/; do
     echo "goc $d: FAILED"; cat "$out/m_$name.build" "$out/m_$name.err" 2>/dev/null | head -10; status=1
   fi
 done
+# The workspace of tests/modules/workspace, as every command sees it.
+work_ok=1
+w="$PWD/tests/modules/workspace"
+work_step() { # NAME, then the command: it must succeed
+  work_name=$1; shift
+  guarded "$@" >"$out/work.out" 2>&1 || { echo "goc.work: $work_name:"; head -5 "$out/work.out"; work_ok=0; }
+}
+work_fails() { # NAME, what it must say, then the command: it must fail
+  work_name=$1; work_msg=$2; shift 2
+  if guarded "$@" >"$out/work.out" 2>&1 || ! grep -qF -- "$work_msg" "$out/work.out"; then
+    echo "goc.work: $work_name:"; head -5 "$out/work.out"; work_ok=0
+  fi
+}
+work_step "test of a used module" "$GOC" test -O "$O" "$w/lib"
+work_step "test of the package beside goc.work" "$GOC" test -O "$O" "$w"
+work_step "vet" "$GOC" vet "$w" "$w/lib/..."
+work_step "-check" "$GOC" -check "$w/lib/sub"
+work_step "audit" "$GOC" audit "$w"
+work_step "GOCWORK=file" env GOCWORK="$w/goc.work" "$GOC" -check "$w"
+work_fails "a module not listed" "is contained in a module that is not one of the workspace modules" "$GOC" -check "$w/unlisted"
+work_fails "vet of a module not listed" "or set GOCWORK=off" "$GOC" vet "$w/unlisted"
+work_fails "test of a module not listed" "or set GOCWORK=off" "$GOC" test "$w/unlisted"
+work_step "GOCWORK=off, a module not listed" env GOCWORK=off "$GOC" -check "$w/unlisted"
+work_fails "GOCWORK=off" "example.com/lib: no goc.mod in" env GOCWORK=off "$GOC" -check "$w"
+work_fails "GOCWORK, no such file" "no such file" env GOCWORK="$w/none.work" "$GOC" -check "$w"
+work_fails "GOCWORK, a relative path" "must be \`off\` or the absolute path" env GOCWORK=goc.work "$GOC" -check "$w"
+# Without GOCMODCACHE the module cache is `mod` in the directory of goc's caches.
+mkdir -p "$out/modhome/.cache/goc" "$out/modgoc"
+ln -s "$GOCMODCACHE" "$out/modhome/.cache/goc/mod"
+ln -s "$GOCMODCACHE" "$out/modgoc/mod"
+work_step "module cache under HOME" env -u GOCMODCACHE -u GOCCACHE HOME="$out/modhome" "$GOC" -check tests/modules/semver
+work_step "module cache under GOCCACHE" env -u GOCMODCACHE GOCCACHE="$out/modgoc" "$GOC" -check tests/modules/semver
+work_fails "no module cache" "there is no module cache" env -u GOCMODCACHE -u GOCCACHE -u HOME "$GOC" -check tests/modules/semver
+if [ $work_ok = 1 ]; then
+  echo "goc workspace and module cache: ok"
+else
+  echo "goc workspace and module cache: FAILED"; status=1
+fi
 # An external test that reaches its package's C file through another
 # package: the file is linked once.
 if guarded "$GOC" test -O "$O" -v tests/modules/csources/lib >"$out/csources_test.out" 2>&1 &&

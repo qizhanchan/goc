@@ -77,7 +77,7 @@ bin/goc lsp                               # 语言服务器
 ```
 
 一个目录是一个包。多个包的程序在模块根目录放 `goc.mod`（`module example.com/app`），用 `import "example.com/app/geom"` 引入，
-见 `tests/modules/shapes`。
+见 `tests/modules/shapes`。版本、`replace` 与 `goc.work` 工作区见 [docs/modules.zh.md](docs/modules.zh.md)。
 
 编译成 WebAssembly 或汇编（`Spec33`）：
 

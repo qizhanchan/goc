@@ -42,10 +42,10 @@ source line, which the `fail_*.goc` tests rely on.
 
 ## 2. Front end
 
-**Loading** (`loader.goc`). One directory is one package. The loader reads
-`goc.mod` (module path, `require`, `replace`; Go's minimal version
-selection), resolves imports against the module, the standard library root
-and requirements, and enforces `internal` visibility. It reports missing
+**Loading** (`loader.goc`, `modfile.goc`). One directory is one package. The
+loader reads `goc.mod` and `goc.work` ([modules](../modules.md); Go's minimal
+version selection), resolves imports against the main modules, the standard
+library root and requirements, and enforces `internal` visibility. It reports missing
 packages and import cycles with positions. Before parsing it evaluates
 build constraints (`//goc:build`, `-tags`, `_os`/`_arch` file suffixes).
 

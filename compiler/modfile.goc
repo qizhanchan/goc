@@ -1,0 +1,821 @@
+// goc.mod and goc.work: parsing, versions, and which directory each module
+// of a build comes from (docs/modules.md).
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+type ReplaceRule struct {
+	From string
+	To   string // an absolute directory
+	Pos  string // "file:line" of the directive
+}
+
+type RequireRule struct {
+	Path    string
+	Version string
+	Pos     string
+	// OwnReplace: the goc.mod with this line is a dependency's and replaces
+	// the module too, which has no effect there: said when it is not found.
+	OwnReplace bool
+}
+
+// MainModule is a module whose own directory the build uses: the one built,
+// or each module a goc.work names.
+type MainModule struct {
+	Path string
+	Dir  string
+	Pos  string // of the `use` line, "" without a goc.work
+}
+
+type ModInfo struct {
+	Path     string // of the goc.mod above the package built, "" without one
+	Dir      string
+	Mains    Vec[MainModule]
+	Replaces Vec[ReplaceRule]  // those in effect, at most one for a path
+	Selected map[string]string // module path -> highest semver (MVS)
+	ModCache string
+	WorkFile string      // the goc.work in effect, "" for none
+	Files    Vec[string] // every goc.mod and goc.work read
+	Errors   Vec[string]
+}
+
+// ModFile is one parsed goc.mod or goc.work.
+type ModFile struct {
+	File     string
+	Path     string
+	Requires Vec[RequireRule]
+	Replaces Vec[ReplaceRule]
+	Uses     Vec[MainModule] // goc.work's `use` lines, Path not filled in
+	Errors   Vec[string]
+	hasGoc   bool
+}
+
+// --- syntax ---
+
+// modTokens splits a line into words; `(` and `)` are words of their own,
+// `//` starts a comment, and a word with blanks is written in double quotes
+// (without escapes). False when a quote is not closed.
+func modTokens(line string) (Vec[string], bool) {
+	toks := Vec[string]{}
+	i := 0
+	for i < len(line) {
+		ch := line[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' {
+			i++
+			continue
+		}
+		if strings.HasPrefix(line[i:], "//") {
+			break
+		}
+		if ch == '(' || ch == ')' {
+			toks = append(toks, line[i:i+1])
+			i++
+			continue
+		}
+		if ch == '"' {
+			end := strings.Index(line[i+1:], "\"")
+			if end < 0 {
+				return toks, false
+			}
+			toks = append(toks, line[i+1:i+1+end])
+			i += end + 2
+			continue
+		}
+		start := i
+		for i < len(line) && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' && line[i] != '(' && line[i] != ')' &&
+			line[i] != '"' && !strings.HasPrefix(line[i:], "//") {
+			i++
+		}
+		toks = append(toks, line[start:i])
+	}
+	return toks, true
+}
+
+// modDirectives lists what a goc.mod, or a goc.work, may say.
+func modDirectives(work bool) string {
+	if work {
+		return "goc, use, replace"
+	}
+	return "module, goc, require, replace"
+}
+
+// parseModText parses a goc.mod, or with work a goc.work. Every line it
+// does not understand is an error.
+func parseModText(file string, text string, work bool) ModFile {
+	m := ModFile{File: file}
+	block := ""
+	blockPos := ""
+	lines := strings.Split(text, "\n")
+	for li := 0; li < len(lines); li++ {
+		pos := file + ":" + strconv.Itoa(li+1)
+		f, ok := modTokens(lines[li])
+		if !ok {
+			m.Errors = append(m.Errors, pos+": unclosed quote")
+			continue
+		}
+		if len(f) == 0 {
+			continue
+		}
+		if block != "" {
+			if len(f) == 1 && f[0] == ")" {
+				block = ""
+				continue
+			}
+			modDirective(&m, work, pos, block, f[:])
+			continue
+		}
+		if len(f) == 2 && f[1] == "(" && (f[0] == "require" && !work || f[0] == "use" && work || f[0] == "replace") {
+			block = f[0]
+			blockPos = pos
+			continue
+		}
+		modDirective(&m, work, pos, f[0], f[1:])
+	}
+	if block != "" {
+		m.Errors = append(m.Errors, blockPos+": "+block+" ( without a closing )")
+	}
+	if !work && m.Path == "" && len(m.Errors) == 0 {
+		m.Errors = append(m.Errors, file+":1: no module line")
+	}
+	return m
+}
+
+func modDirective(m *ModFile, work bool, pos string, verb string, f []const string) {
+	known := verb == "goc" || verb == "replace" || (work && verb == "use") || (!work && (verb == "module" || verb == "require"))
+	if !known {
+		m.Errors = append(m.Errors, pos+": unknown directive "+strconv.Quote(verb)+" (known: "+modDirectives(work)+")")
+		return
+	}
+	for _, t := range f {
+		if t == "(" || t == ")" {
+			m.Errors = append(m.Errors, pos+": unexpected "+t+" in "+verb)
+			return
+		}
+	}
+	switch verb {
+	case "module":
+		if len(f) != 1 || !validImportPath(f[0]) {
+			m.Errors = append(m.Errors, pos+": usage: module path")
+		} else if m.Path != "" {
+			m.Errors = append(m.Errors, pos+": a second module line")
+		} else if msg := checkPathMajor(f[0], ""); msg != "" {
+			m.Errors = append(m.Errors, pos+": "+msg)
+		} else {
+			m.Path = f[0]
+		}
+	case "goc":
+		if len(f) != 1 {
+			m.Errors = append(m.Errors, pos+": usage: goc MAJOR.MINOR")
+			return
+		}
+		major, minor, ok := parseLangVersion(f[0])
+		if !ok {
+			m.Errors = append(m.Errors, pos+": usage: goc MAJOR.MINOR: invalid version "+f[0])
+			return
+		}
+		if m.hasGoc {
+			m.Errors = append(m.Errors, pos+": a second goc line")
+			return
+		}
+		m.hasGoc = true
+		ownMajor, ownMinor := compilerLangVersion()
+		if major > ownMajor || (major == ownMajor && minor > ownMinor) {
+			m.Errors = append(m.Errors, pos+": needs goc "+f[0]+", this compiler is goc "+
+				strconv.Itoa(ownMajor)+"."+strconv.Itoa(ownMinor))
+		}
+	case "require":
+		if len(f) != 2 || !validModPath(f[0]) {
+			m.Errors = append(m.Errors, pos+": usage: require path vMAJOR.MINOR.PATCH")
+			return
+		}
+		if _, ok := parseSemver(f[1]); !ok {
+			m.Errors = append(m.Errors, pos+": usage: require path vMAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]: invalid version "+f[1])
+			return
+		}
+		if msg := checkPathMajor(f[0], f[1]); msg != "" {
+			m.Errors = append(m.Errors, pos+": "+msg)
+			return
+		}
+		m.Requires = append(m.Requires, RequireRule{Path: f[0], Version: f[1], Pos: pos})
+	case "replace":
+		if len(f) != 3 || f[1] != "=>" || !validImportPath(f[0]) || !isDirPath(f[2]) {
+			m.Errors = append(m.Errors, pos+": unsupported replace: the only form is `replace path => dir`, "+
+				"dir starting with ./ or ../ or absolute (no versions, no other module's path)")
+			return
+		}
+		to := modFileDir(m.File, f[2])
+		for _, r := range m.Replaces {
+			if r.From == f[0] {
+				if r.To != to {
+					m.Errors = append(m.Errors, pos+": "+f[0]+" is replaced by another directory at "+r.Pos)
+				}
+				return
+			}
+		}
+		m.Replaces = append(m.Replaces, ReplaceRule{From: f[0], To: to, Pos: pos})
+	case "use":
+		if len(f) != 1 || f[0] == "" {
+			m.Errors = append(m.Errors, pos+": usage: use dir")
+			return
+		}
+		dir := modFileDir(m.File, f[0])
+		for _, u := range m.Uses {
+			if sameDir(u.Dir, dir) {
+				m.Errors = append(m.Errors, pos+": use "+f[0]+": the directory is listed already at "+u.Pos)
+				return
+			}
+		}
+		m.Uses = append(m.Uses, MainModule{Dir: dir, Pos: pos})
+	}
+}
+
+// isDirPath: a replace target is a directory, not a module path (as in Go).
+func isDirPath(p string) bool {
+	return p == "." || p == ".." || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../") || filepath.IsAbs(p)
+}
+
+// modFileDir is a directory a goc.mod or goc.work names, relative to it.
+func modFileDir(file string, dir string) string {
+	if filepath.IsAbs(dir) {
+		return filepath.Clean(dir)
+	}
+	return filepath.Join(filepath.Dir(file), dir)
+}
+
+func sameDir(a string, b string) bool {
+	if a == b {
+		return true
+	}
+	ra, ea := filepath.EvalSymlinks(a)
+	rb, eb := filepath.EvalSymlinks(b)
+	return ea == nil && eb == nil && ra == rb
+}
+
+// validModPath: the path of a module that can be required.
+func validModPath(p string) bool {
+	return validImportPath(p) && strings.Contains(p, ".")
+}
+
+// --- versions ---
+
+// smallNumber parses a decimal number of at most 9 digits without leading
+// zeros.
+func smallNumber(s string) (int, bool) {
+	if !semverNumber(s) || len(s) > 9 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(s)
+	return n, err == nil
+}
+
+// parseLangVersion parses the version of a goc line, MAJOR.MINOR.
+func parseLangVersion(v string) (int, int, bool) {
+	parts := strings.Split(v, ".")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	a, okA := smallNumber(parts[0])
+	b, okB := smallNumber(parts[1])
+	return a, b, okA && okB
+}
+
+// compilerLangVersion is the compiler's own, from what `goc version` says.
+func compilerLangVersion() (int, int) {
+	parts := strings.Split(strings.Fields(gocVersion)[1], ".")
+	a, _ := smallNumber(parts[0])
+	b, _ := smallNumber(parts[1])
+	return a, b
+}
+
+// Semver is vMAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]. The numbers stay
+// strings: they may have any length.
+type Semver struct {
+	Major string
+	Minor string
+	Patch string
+	Pre   string // without the `-`
+	Build string // without the `+`
+}
+
+func allDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func semverNumber(s string) bool {
+	return allDigits(s) && (len(s) == 1 || s[0] != '0')
+}
+
+// semverIdents checks dot-separated identifiers of letters, digits and `-`.
+// Numeric ones have no leading zeros in a pre-release.
+func semverIdents(s string, pre bool) bool {
+	for _, id := range strings.Split(s, ".") {
+		if id == "" || (pre && allDigits(id) && !semverNumber(id)) {
+			return false
+		}
+		for i := 0; i < len(id); i++ {
+			c := id[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func parseSemver(v string) (Semver, bool) {
+	s := Semver{}
+	if !strings.HasPrefix(v, "v") {
+		return s, false
+	}
+	rest := v[1:]
+	if i := strings.Index(rest, "+"); i >= 0 {
+		s.Build = rest[i+1:]
+		rest = rest[:i]
+		if !semverIdents(s.Build, false) {
+			return s, false
+		}
+	}
+	if i := strings.Index(rest, "-"); i >= 0 {
+		s.Pre = rest[i+1:]
+		rest = rest[:i]
+		if !semverIdents(s.Pre, true) {
+			return s, false
+		}
+	}
+	parts := strings.Split(rest, ".")
+	if len(parts) != 3 || !semverNumber(parts[0]) || !semverNumber(parts[1]) || !semverNumber(parts[2]) {
+		return s, false
+	}
+	s.Major = parts[0]
+	s.Minor = parts[1]
+	s.Patch = parts[2]
+	return s, true
+}
+
+func compareStrings(a string, b string) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+// compareNumbers compares decimal numbers of any length.
+func compareNumbers(a string, b string) int {
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return compareStrings(a, b)
+}
+
+// comparePre is the precedence of pre-releases (semver 2.0.0, 11): none is
+// above any; numeric identifiers compare as numbers and below the others;
+// of two lists where one begins the other, the longer is above.
+func comparePre(a string, b string) int {
+	if a == b {
+		return 0
+	}
+	if a == "" {
+		return 1
+	}
+	if b == "" {
+		return -1
+	}
+	as := strings.Split(a, ".")
+	bs := strings.Split(b, ".")
+	for i := 0; i < len(as) && i < len(bs); i++ {
+		if as[i] == bs[i] {
+			continue
+		}
+		na := allDigits(as[i])
+		nb := allDigits(bs[i])
+		if na && nb {
+			return compareNumbers(as[i], bs[i])
+		}
+		if na {
+			return -1
+		}
+		if nb {
+			return 1
+		}
+		return compareStrings(as[i], bs[i])
+	}
+	if len(as) < len(bs) {
+		return -1
+	}
+	return 1
+}
+
+// semverGreater: a is chosen over b. Build metadata has no precedence; it
+// only breaks a tie, so that the choice does not depend on the order in
+// which the requirements are read.
+func semverGreater(a string, b string) bool {
+	x, okA := parseSemver(a)
+	y, okB := parseSemver(b)
+	if !okA || !okB {
+		return false
+	}
+	c := compareNumbers(x.Major, y.Major)
+	if c == 0 {
+		c = compareNumbers(x.Minor, y.Minor)
+	}
+	if c == 0 {
+		c = compareNumbers(x.Patch, y.Patch)
+	}
+	if c == 0 {
+		c = comparePre(x.Pre, y.Pre)
+	}
+	if c == 0 {
+		c = compareStrings(x.Build, y.Build)
+	}
+	return c > 0
+}
+
+// checkPathMajor applies Go's major version suffix rule: a module of major
+// version N >= 2 has a path that ends in /vN; v0 and v1 have no suffix.
+// It returns what is wrong, or "". version "": the path alone.
+func checkPathMajor(path string, version string) string {
+	last := path
+	if i := strings.LastIndex(path, "/"); i >= 0 {
+		last = path[i+1:]
+	}
+	suffix := ""
+	if last != path && len(last) > 1 && last[0] == 'v' && allDigits(last[1:]) {
+		suffix = last[1:]
+		if !semverNumber(suffix) || suffix == "0" || suffix == "1" {
+			return "invalid module path " + path + ": /" + last + " is not a major version suffix (those are /v2, /v3, …; v0 and v1 have none)"
+		}
+	}
+	if version == "" {
+		return ""
+	}
+	v, _ := parseSemver(version)
+	if suffix == "" && v.Major != "0" && v.Major != "1" {
+		return path + " " + version + ": the path of a module at major version " + v.Major + " ends in /v" + v.Major
+	}
+	if suffix != "" && v.Major != suffix {
+		return path + " " + version + ": the path is that of major version " + suffix + ", not " + v.Major
+	}
+	return ""
+}
+
+// --- the module cache ---
+
+// modCacheDir is where the versions of required modules are: $GOCMODCACHE,
+// else `mod` next to the build cache; "" when there is no such place.
+func modCacheDir() string {
+	dir := os.Getenv("GOCMODCACHE")
+	if dir == "" {
+		base := gocCacheBase()
+		if base == "" {
+			return ""
+		}
+		dir = filepath.Join(base, "mod")
+	}
+	if ad, err := filepath.Abs(dir); err == nil {
+		return ad
+	}
+	return dir
+}
+
+// modCacheEscape writes upper-case letters as `!` and the lower-case one,
+// as Go's cache does: file systems may take Foo and foo for the same name.
+func modCacheEscape(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			b.WriteByte('!')
+			b.WriteByte(s[i] + ('a' - 'A'))
+		} else {
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+// cachedModuleDir is the directory of a module version in the cache.
+func cachedModuleDir(cache string, path string, version string) string {
+	return filepath.Join(cache, modCacheEscape(path)+"@"+modCacheEscape(version))
+}
+
+// --- resolution ---
+
+// fileAbove is the file called name in dir or the nearest directory above.
+func fileAbove(dir string, name string) string {
+	for {
+		cand := filepath.Join(dir, name)
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+			return cand
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir || parent == "" {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+// findWorkFile is the goc.work for the module in dir: none with
+// GOCWORK=off, else the one $GOCWORK names, else the nearest from dir
+// upwards. The second result is an error.
+func findWorkFile(dir string) (string, string) {
+	env := os.Getenv("GOCWORK")
+	if env == "off" {
+		return "", ""
+	}
+	if env == "" {
+		return fileAbove(dir, "goc.work"), ""
+	}
+	if !filepath.IsAbs(env) {
+		return "", "GOCWORK=" + env + ": must be `off` or the absolute path of a goc.work"
+	}
+	if fi, err := os.Stat(env); err != nil || fi.IsDir() {
+		return "", "GOCWORK=" + env + ": no such file"
+	}
+	return filepath.Clean(env), ""
+}
+
+// readModFile reads and parses a goc.mod or goc.work; m gets its errors.
+func readModFile(m *ModInfo, file string, work bool) ModFile {
+	m.Files = append(m.Files, file)
+	text, err := os.ReadFileString(file)
+	if err != nil {
+		m.Errors = append(m.Errors, file+": "+err.Error())
+		return ModFile{File: file}
+	}
+	f := parseModText(file, text, work)
+	for _, e := range f.Errors {
+		m.Errors = append(m.Errors, e)
+	}
+	return f
+}
+
+// findMod resolves the modules of a build of the package in startDir.
+func findMod(startDir string) ModInfo {
+	m := ModInfo{Dir: startDir, Selected: map[string]string{}, ModCache: modCacheDir()}
+	own := ModFile{}
+	modFile := fileAbove(startDir, "goc.mod")
+	if modFile != "" {
+		m.Dir = filepath.Dir(modFile)
+		own = readModFile(&m, modFile, false)
+		m.Path = own.Path
+	}
+	work, werr := findWorkFile(m.Dir)
+	if werr != "" {
+		m.Errors = append(m.Errors, werr)
+	}
+	requires := Vec[RequireRule]{}
+	if work == "" {
+		if modFile == "" {
+			return m
+		}
+		m.Mains = append(m.Mains, MainModule{Path: m.Path, Dir: m.Dir})
+		m.Replaces = move own.Replaces
+		requires = move own.Requires
+	} else {
+		requires = loadWorkspace(&m, work, modFile)
+	}
+	if len(m.Errors) == 0 {
+		resolveMVS(&m, move requires)
+	}
+	return m
+}
+
+// loadWorkspace reads a goc.work and the goc.mod of every module it uses,
+// each a main module of the build; it returns what they require. modFile
+// is the goc.mod of the package built, "" without one.
+func loadWorkspace(m *ModInfo, work string, modFile string) Vec[RequireRule] {
+	requires := Vec[RequireRule]{}
+	m.WorkFile = work
+	wf := readModFile(m, work, true)
+	listed := modFile == ""
+	mods := Vec[ModFile]{}
+	for _, u := range wf.Uses {
+		file := filepath.Join(u.Dir, "goc.mod")
+		if fi, err := os.Stat(u.Dir); err != nil || !fi.IsDir() {
+			m.Errors = append(m.Errors, u.Pos+": use: no directory "+u.Dir)
+			continue
+		}
+		if fi, err := os.Stat(file); err != nil || fi.IsDir() {
+			m.Errors = append(m.Errors, u.Pos+": use: no goc.mod in "+u.Dir)
+			continue
+		}
+		var mf ModFile
+		if sameDir(u.Dir, m.Dir) && modFile != "" {
+			// Read already, and its errors reported.
+			listed = true
+			text, _ := os.ReadFileString(file)
+			mf = parseModText(file, text, false)
+		} else {
+			mf = readModFile(m, file, false)
+		}
+		if mf.Path == "" {
+			continue
+		}
+		if i := m.mainModule(mf.Path); i >= 0 {
+			m.Errors = append(m.Errors, u.Pos+": use: module "+mf.Path+" is in the workspace already, from "+m.Mains[i].Pos)
+			continue
+		}
+		m.Mains = append(m.Mains, MainModule{Path: mf.Path, Dir: u.Dir, Pos: u.Pos})
+		mods.push(move mf)
+	}
+	if !listed && len(m.Errors) == 0 {
+		add := m.Dir
+		if rel, err := filepath.Rel(filepath.Dir(work), m.Dir); err == nil {
+			add = rel
+			if !strings.HasPrefix(add, ".") {
+				add = "./" + add
+			}
+		}
+		m.Errors = append(m.Errors, "directory "+m.Dir+" is contained in a module that is not one of the workspace modules listed in "+
+			work+"; add `use "+add+"` to it, or set GOCWORK=off to build without it")
+	}
+	// goc.work's replaces come first; those of the modules must agree on
+	// what it does not say. A module of the workspace is not replaced.
+	for _, r := range wf.Replaces {
+		if m.mainModule(r.From) >= 0 {
+			m.Errors = append(m.Errors, r.Pos+": "+r.From+" is a module of the workspace and cannot be replaced")
+			continue
+		}
+		m.Replaces = append(m.Replaces, r)
+	}
+	for i := 0; i < len(mods); i++ {
+		for _, r := range mods[i].Replaces {
+			if m.mainModule(r.From) >= 0 {
+				continue
+			}
+			k := m.replaceOf(r.From)
+			if k < 0 {
+				m.Replaces = append(m.Replaces, r)
+			} else if !strings.HasPrefix(m.Replaces[k].Pos, work+":") && !sameDir(m.Replaces[k].To, r.To) {
+				m.Errors = append(m.Errors, r.Pos+": conflicting replacements of "+r.From+": "+r.To+" here, "+
+					m.Replaces[k].To+" at "+m.Replaces[k].Pos+"; a replace in "+work+" decides")
+			}
+		}
+		for _, r := range mods[i].Requires {
+			requires = append(requires, r)
+		}
+	}
+	return requires
+}
+
+// mainModule is the index in m.Mains of the module at path, or -1.
+func (m *const ModInfo) mainModule(path string) int {
+	for i := 0; i < len(m.Mains); i++ {
+		if m.Mains[i].Path == path {
+			return i
+		}
+	}
+	return -1
+}
+
+// replaceOf is the index in m.Replaces of the module at path, or -1.
+func (m *const ModInfo) replaceOf(path string) int {
+	for i := 0; i < len(m.Replaces); i++ {
+		if m.Replaces[i].From == path {
+			return i
+		}
+	}
+	return -1
+}
+
+// resolveMVS is minimal version selection: of every module that can be
+// reached from the main modules' requirements, the highest version any
+// goc.mod on the way names. A main module and a replaced one are the
+// directory they are in, whatever version is asked for. A replace needs no
+// require beside it, so replaced directories are followed too when nothing
+// requires them.
+func resolveMVS(m *ModInfo, move queue Vec[RequireRule]) {
+	visited := map[string]bool{}
+	nReplace := 0
+	for qi := 0; ; qi++ {
+		if qi == len(queue) {
+			for nReplace < len(m.Replaces) && visited[m.Replaces[nReplace].From] {
+				nReplace++
+			}
+			if nReplace == len(m.Replaces) {
+				return
+			}
+			queue = append(queue, RequireRule{Path: m.Replaces[nReplace].From, Pos: m.Replaces[nReplace].Pos})
+		}
+		req := queue[qi]
+		if m.mainModule(req.Path) >= 0 {
+			visited[req.Path] = true
+			continue
+		}
+		if req.Version != "" {
+			if prev, ok := m.Selected[req.Path]; !ok || semverGreater(req.Version, prev) {
+				m.Selected[req.Path] = req.Version
+			}
+		}
+		rep := m.replaceOf(req.Path)
+		key := req.Path
+		if rep < 0 {
+			key = req.Path + "@" + req.Version
+		}
+		if visited[key] {
+			continue
+		}
+		visited[key] = true
+		dir := ""
+		if rep >= 0 {
+			dir = m.Replaces[rep].To
+			if _, err := os.Stat(filepath.Join(dir, "goc.mod")); err != nil {
+				// Nothing requires it: an import of it says what is missing.
+				if req.Version != "" {
+					m.Errors = append(m.Errors, m.Replaces[rep].Pos+": replace "+req.Path+": no goc.mod in "+dir)
+				}
+				continue
+			}
+		} else {
+			dir = moduleVersionDir(m, &req)
+			if dir == "" {
+				continue
+			}
+		}
+		sub := readModFile(m, filepath.Join(dir, "goc.mod"), false)
+		if rep < 0 && sub.Path != "" && sub.Path != req.Path {
+			m.Errors = append(m.Errors, sub.File+": the module declares its path as "+sub.Path+" but was required as "+req.Path+" at "+req.Pos)
+			continue
+		}
+		// Only the main modules' replaces apply (as in Go), not sub's.
+		for _, r := range sub.Requires {
+			next := RequireRule{Path: r.Path, Version: r.Version, Pos: r.Pos}
+			for _, sr := range sub.Replaces {
+				if sr.From == r.Path {
+					next.OwnReplace = true
+				}
+			}
+			queue = append(queue, move next)
+		}
+	}
+}
+
+// moduleVersionDir is the directory of a required module version, "" (and
+// an error in m) when it is not there. Every version MVS looks at and every
+// one it selects comes from here: this is where a download goes.
+func moduleVersionDir(m *ModInfo, req *const RequireRule) string {
+	hint := ""
+	if req.OwnReplace {
+		hint = "; the replace in that goc.mod has no effect, only the main module's do: repeat it there, or list both modules in a goc.work"
+	}
+	what := req.Pos + ": " + req.Path + "@" + req.Version
+	if m.ModCache == "" {
+		m.Errors = append(m.Errors, what+": there is no module cache (set GOCMODCACHE or HOME)"+hint)
+		return ""
+	}
+	dir := cachedModuleDir(m.ModCache, req.Path, req.Version)
+	if _, err := os.Stat(dir); err != nil {
+		m.Errors = append(m.Errors, what+" is not in the module cache ("+dir+")"+hint)
+		return ""
+	}
+	return dir
+}
+
+// moduleImportDir finds the module a package belongs to: the one with the
+// longest path that begins the import path, so a nested module wins over
+// the one around it. For the same path a main module comes before a
+// replace, a replace before the cache. "" when there is none.
+func (m *const ModInfo) moduleImportDir(imp string) string {
+	cand := imp
+	for {
+		dir := ""
+		if i := m.mainModule(cand); i >= 0 {
+			dir = m.Mains[i].Dir
+		} else if k := m.replaceOf(cand); k >= 0 {
+			dir = m.Replaces[k].To
+		} else if ver, ok := m.Selected[cand]; ok && m.ModCache != "" {
+			dir = cachedModuleDir(m.ModCache, cand, ver)
+		}
+		if dir != "" {
+			return filepath.Join(dir, strings.TrimPrefix(imp[len(cand):], "/"))
+		}
+		idx := strings.LastIndex(cand, "/")
+		if idx < 0 {
+			return ""
+		}
+		cand = cand[:idx]
+	}
+}
+
+// workspaceModules are the modules of the goc.work that holds the module
+// in dir, or that module alone (`goc lsp`: what a file may import).
+func workspaceModules(dir string) Vec[MainModule] {
+	m := findMod(dir)
+	return move m.Mains
+}

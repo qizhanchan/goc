@@ -25,7 +25,7 @@ Go 里这样写，goc 报什么错，改成什么样。每一节末尾链到规�
 
 | Go | goc |
 |---|---|
-| `go.mod` | `goc.mod`（goc 不读 `go.mod`）：`module example.com/app`，`require` / `replace` 写法同 Go |
+| `go.mod` | `goc.mod`（goc 不读 `go.mod`）：`module example.com/app`，`require` / `replace 路径 => 目录` 写法同 Go；`go.work` 对应 `goc.work`（[模块](../modules.zh.md)） |
 | `*.go` | `*.goc` |
 | `go build/run/test/vet ./...` | `goc build/run/test/vet ./...` |
 | `go test ./pkg -run X` | `goc test -run X ./pkg`：标志写在包路径**前面**，写在后面会被当成文件名 |

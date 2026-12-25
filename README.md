@@ -77,7 +77,7 @@ bin/goc lsp                               # Language server
 ```
 
 Each directory is a package. Multi-package programs place a `goc.mod` (`module example.com/app`) at the module root and import via `import "example.com/app/geom"`;
-see `tests/modules/shapes`.
+see `tests/modules/shapes`. Versions, `replace` and `goc.work` workspaces: [docs/modules.md](docs/modules.md).
 
 Compiling to WebAssembly or assembly (`Spec33`):
 

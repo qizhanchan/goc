@@ -27,6 +27,8 @@ def main():
         run_refs(goc, os.path.realpath(d))
     with tempfile.TemporaryDirectory() as d:
         run_slow(goc, os.path.realpath(d))
+    with tempfile.TemporaryDirectory() as d:
+        run_work(goc, os.path.realpath(d))
 
 
 def run(goc, d):
@@ -288,6 +290,59 @@ def run_slow(goc, d):
                 "f1 in items: %s" % any(x["label"] == "f1" for x in r["items"]) if n == 1 else
                 "line %d" % (r["range"]["start"]["line"] + 1))
         print("%s during a long check: %s; diagnostics before it: %d" % (method.split("/")[1], what, diags))
+    s.proc.kill()
+
+
+# A goc.work that appears, breaks and is repaired: the packages open are
+# checked again, and references and completion reach its other modules.
+def run_work(goc, d):
+    main_go = 'package main\n\nimport "example.com/lib"\n\nfunc main() {\n\t_ = lib.Twice(2)\n}\n'
+    lib = "package lib\n\nfunc Twice(x int) int {\n\treturn x * 2\n}\n"
+    files = {"app/goc.mod": "module example.com/app\n", "app/main.goc": main_go,
+             "lib/goc.mod": "module example.com/lib\n", "lib/lib.goc": lib}
+    for n, t in files.items():
+        os.makedirs(os.path.dirname(os.path.join(d, n)), exist_ok=True)
+        with open(os.path.join(d, n), "w") as f:
+            f.write(t)
+    uri = "file://" + os.path.join(d, "app/main.goc")
+    s = Server(goc, {k: v for k, v in os.environ.items() if k != "GOCWORK"})
+    s.send({"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": {"rootUri": "file://" + d, "capabilities": {}}})
+    s.reply("init")
+
+    def diags():
+        m = s.notification("textDocument/publishDiagnostics")
+        return [x["message"].replace(d + "/", "") for x in m["params"]["diagnostics"]]
+
+    def work(text, kind):
+        with open(os.path.join(d, "goc.work"), "w") as f:
+            f.write(text)
+        s.send({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles",
+                "params": {"changes": [{"uri": "file://" + os.path.join(d, "goc.work"), "type": kind}]}})
+        return diags()
+
+    def ask(id, method, text, find, name, **more):
+        i = text.index(find)
+        p = {"textDocument": {"uri": "file://" + os.path.join(d, name)},
+             "position": {"line": text.count("\n", 0, i), "character": i - text.rfind("\n", 0, i) - 1}}
+        p.update(more)
+        s.send({"jsonrpc": "2.0", "id": id, "method": method, "params": p})
+        return s.reply(id)["result"]
+
+    s.send({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uri, "languageId": "goc", "version": 1, "text": main_go}}})
+    print("without goc.work:", diags())
+    print("goc.work appears:", work("use (\n\t./app\n\t./lib\n)\n", 1))
+    r = ask(1, "textDocument/definition", main_go, "Twice", "app/main.goc")
+    print("definition in another module:", os.path.relpath(r["uri"][7:], d))
+    r = ask(2, "textDocument/references", main_go, "Twice", "app/main.goc", context={"includeDeclaration": True})
+    print("references:", " ".join(sorted(os.path.relpath(x["uri"][7:], d) for x in r)))
+    print("goc.work breaks:", work("use ./app\nuses ./lib\n", 2))
+    print("goc.work repaired:", work("use ./app\nuse ./lib\n", 2))
+    typed = main_go.replace("example.com/lib", "example.com/l")
+    s.send({"jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": typed}]}})
+    r = ask(3, "textDocument/completion", typed, "\"\n\nfunc", "app/main.goc")
+    print("import completion:", " ".join(x["label"] for x in r["items"] if x["label"].startswith("example.com/")))
     s.proc.kill()
 
 
