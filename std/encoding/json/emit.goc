@@ -1,0 +1,412 @@
+package json
+
+import (
+	"encoding"
+	"encoding/json/jsontext"
+	"strconv"
+	"sync/atomic"
+)
+
+// Marshal writes values of most types with one kernel (jkMarshal, simd.c in
+// tools/jsonsimd), which follows a description of the type: how its values lie
+// in memory and what is written for them. What it does not take, which are
+// types with a MarshalJSON or MarshalText of their own, enums with payloads
+// (but Value) and some rare things, and every error, go through jsontext.
+
+// A desc describes the values of a type to jkMarshal: struct Desc there.
+type desc struct {
+	kind   int
+	size   int
+	count  int // of fields or elements; for descOpt the offset of the value
+	elem   unsafe.Ptr[desc]
+	fields unsafe.Ptr[descField]
+	key    unsafe.Ptr[desc]
+
+	owner uintptr // the first desc of a type: see descOf
+	hint  atomic.Int64
+}
+
+const (
+	descNone = iota // written by jsontext
+	descString
+	descInt
+	descUint
+	descFloat
+	descBool
+	descStruct
+	descSlice
+	descArray
+	descMap
+	descOpt
+	descPtr
+	descEnum
+	descValue
+	descBytes
+)
+
+type descField struct {
+	text  unsafe.Ptr[byte] // ,"name":
+	n     int
+	off   int
+	of    unsafe.Ptr[desc]
+	flags int // optOmitEmpty, optOmitZero, optString
+}
+
+// descs has the descriptions made so far, by a hash of their owners. They are
+// kept for good.
+var descs [1024]atomic.Uint64
+
+const descProbes = 8
+
+// describer tells T from every type that is described in another way: the
+// address of the method table of describer[T], as typeMark.
+type describer[T any] struct{ _ byte }
+
+type described interface{ describe(b *descBuilder) unsafe.Ptr[desc] }
+
+func (d describer[T]) describe(b *descBuilder) unsafe.Ptr[desc] { return descBuild[T](b) }
+
+func descMark[T any]() uintptr {
+	m := describer[T]{}
+	var k *const described = &m
+	return uintptr(unsafe(unsafe.Cast[uint64](unsafe.Of(&k)).Add(1).Load()))
+}
+
+// descOf returns the description of T.
+func descOf[T any]() unsafe.Ptr[desc] {
+	owner := descMark[T]()
+	at := int(uint64(owner)*0x9E3779B97F4A7C15>>54) & (len(descs) - 1)
+	for i := 0; i < descProbes; i++ {
+		p := unsafe.FromAddr[desc](uintptr(descs[(at+i)&(len(descs)-1)].Load()))
+		if p.IsNil() {
+			break
+		}
+		if unsafe(p.Raw()).owner == owner {
+			return p
+		}
+	}
+	return newDesc[T](owner, at)
+}
+
+func newDesc[T any](owner uintptr, at int) unsafe.Ptr[desc] {
+	var b descBuilder
+	root := descBuild[T](&b)
+	if b.bad || root.IsNil() {
+		root = unsafe.Leak(Box(desc{}))
+	}
+	unsafe(root.Raw()).owner = owner
+	for i := 0; i < descProbes; i++ {
+		if descs[(at+i)&(len(descs)-1)].CompareAndSwap(0, uint64(root.Addr())) {
+			break
+		}
+	}
+	return root
+}
+
+// A descBuilder makes the description of one type, with all within it.
+type descBuilder struct {
+	bad   bool // there is something jkMarshal does not take
+	marks Vec[uintptr]
+	made  Vec[unsafe.Ptr[desc]]
+}
+
+func (b *descBuilder) none() unsafe.Ptr[desc] {
+	b.bad = true
+	return unsafe.FromAddr[desc](0)
+}
+
+// nowhere is a pointer of which only the type counts, and the distance to its
+// fields: there is no value.
+func nowhere[T any]() *const T { return unsafe(unsafe.FromAddr[T](1 << 20).Raw()) }
+
+func sizeOf[T any](p *const T) int { return int(unsafe.Sizeof(*p)) }
+
+func alignOf[T any](p *const T) int { return int(unsafe.Alignof(*p)) }
+
+// descBuild returns the description of T. That of a type within itself may not
+// be complete yet, but for its kind and size.
+func descBuild[T any](b *descBuilder) unsafe.Ptr[desc] {
+	owner := descMark[T]()
+	for i := 0; i < len(b.marks); i++ {
+		if b.marks[i] == owner {
+			return b.made[i]
+		}
+	}
+	p := unsafe.Leak(Box(desc{}))
+	b.marks = append(b.marks, owner)
+	b.made = append(b.made, p)
+	d := unsafe(p.Raw())
+	d.size = sizeOf(nowhere[T]())
+	const if meta.TypeID[T]() == meta.TypeID[Value]() {
+		d.key = descBuild[string](b)
+		d.kind = descValue
+		return p
+	} else if meta.TypeID[T]() == meta.TypeID[Raw]() || meta.TypeID[T]() == meta.TypeID[RawMessage]() || meta.TypeID[T]() == meta.TypeID[jsontext.Value]() || meta.TypeID[T]() == meta.TypeID[Number]() {
+		return b.none()
+	} else if meta.Kind[T]() != kindOpt && meta.Kind[T]() != kindPtr && meta.Kind[T]() != kindBox && (meta.Implements[T, Marshaler]() || meta.Implements[T, encoding.TextMarshaler]()) {
+		return b.none()
+	} else {
+		const switch meta.Kind[T]() {
+		case meta.Bool:
+			d.kind = descBool
+		case meta.Int:
+			d.kind = descInt
+		case meta.Uint:
+			d.kind = descUint
+		case meta.Float:
+			d.kind = descFloat
+		case meta.String:
+			d.kind = descString
+		case kindSlice:
+			var zero T
+			descSliceOf(b, d, zero)
+		case kindVec:
+			var zero T
+			descVecOf(b, d, zero)
+		case kindArray:
+			descArrayOf(b, d, (*nowhere[T]())[:])
+		case kindMap:
+			var zero T
+			descMapOf(b, d, zero)
+		case kindOpt:
+			descOptOf(b, d, nowhere[T]())
+		case kindBox:
+			descBoxOf(b, d, nowhere[T]())
+		case kindStruct:
+			d.kind = descStruct
+			fields := Vec[descField]{}
+			outer := Vec[string]{}
+			descFields(b, &fields, nowhere[T](), 0, &outer)
+			d.count = len(fields)
+			d.fields = keepFields(move fields)
+		case kindEnum:
+			descEnumOf[T](b, d)
+		default:
+			return b.none()
+		}
+	}
+	return p
+}
+
+func descSliceOf[E any](b *descBuilder, d *desc, v []const E) {
+	const if meta.TypeID[E]() == meta.TypeID[byte]() {
+		d.kind = descBytes
+	} else {
+		d.kind = descSlice
+		d.elem = descBuild[E](b)
+	}
+}
+
+func descVecOf[E any](b *descBuilder, d *desc, v Vec[E]) { descSliceOf(b, d, v[:]) }
+
+func descArrayOf[E any](b *descBuilder, d *desc, v []const E) {
+	d.kind = descArray
+	d.count = len(v)
+	d.elem = descBuild[E](b)
+}
+
+func descMapOf[K comparable & Copy, V any](b *descBuilder, d *desc, v map[K]V) {
+	const if meta.Kind[K]() == meta.String || meta.Kind[K]() == meta.Int || meta.Kind[K]() == meta.Uint {
+		// The names are the keys as they are, whatever methods K has.
+		key := unsafe.Leak(Box(desc{}))
+		k := unsafe(key.Raw())
+		k.size = sizeOf(nowhere[K]())
+		k.kind = descString
+		const if meta.Kind[K]() == meta.Int {
+			k.kind = descInt
+		} else if meta.Kind[K]() == meta.Uint {
+			k.kind = descUint
+		}
+		d.kind = descMap
+		d.key = key
+		d.elem = descBuild[V](b)
+	} else {
+		b.bad = true
+	}
+}
+
+func descOptOf[E any](b *descBuilder, d *desc, v *const ?E) {
+	const if meta.Kind[E]() == kindBox {
+		// A Box, or a null pointer.
+		if d.size != sizeOf(nowhere[E]()) {
+			b.bad = true
+			return
+		}
+		descBoxOf(b, d, nowhere[E]())
+	} else const if meta.Kind[E]() == kindPtr {
+		b.bad = true
+	} else {
+		d.kind = descOpt
+		d.count = alignOf(nowhere[E]())
+		d.elem = descBuild[E](b)
+	}
+}
+
+func descBoxOf[E any](b *descBuilder, d *desc, v *const Box[E]) {
+	const if meta.Kind[E]() == meta.Interface || meta.Kind[E]() == meta.Func {
+		b.bad = true
+	} else {
+		d.kind = descPtr
+		d.elem = descBuild[E](b)
+	}
+}
+
+func descEnumOf[T any](b *descBuilder, d *desc) {
+	const if meta.HasHidden[T]() {
+		b.bad = true
+	} else {
+		d.kind = descEnum
+		fields := Vec[descField]{}
+		const for _, x := range meta.Variants[T]() {
+			fields = append(fields, descField{})
+		}
+		const for _, x := range meta.Variants[T]() {
+			if x.HasPayload || x.Index >= len(fields) {
+				b.bad = true
+				return
+			}
+			tag := parseTag(x.Name, x.Tag("json"))
+			text := Vec[byte]{}
+			if tag.skip {
+				text = append(text, "null"...)
+			} else {
+				quoteName(&text, tag.name)
+			}
+			fields[x.Index].n = len(text)
+			fields[x.Index].text = keepText(move text)
+		}
+		d.count = len(fields)
+		d.fields = keepFields(move fields)
+	}
+}
+
+// descFields adds T's fields, those of embedded structs in their place, as
+// encodeStructFields writes them. base is where v is in the outermost struct.
+func descFields[T any](b *descBuilder, fields *Vec[descField], v *const T, base int, outer *const Vec[string]) {
+	own := Vec[string]{}
+	if hasFlat[T]() {
+		own = directNames(v)
+	}
+	const for _, f := range meta.Fields[T]() {
+		const if f.Tag("json") != "-" {
+			off := base + int(unsafe.Of(f.Of(v)).Addr()-unsafe.Of(v).Addr())
+			if f.Embedded && embedFlat(f.Tag("json")) && isStructKind(f.Of(v)) {
+				deeper := Vec[string]{}
+				for i := 0; i < len(outer); i++ {
+					deeper.push((*outer)[i])
+				}
+				for i := 0; i < len(own); i++ {
+					deeper.push(own[i])
+				}
+				descFlat(b, fields, f.Of(v), off, &deeper)
+			} else {
+				tag := parseTag(f.Name, f.Tag("json"))
+				if len(outer) == 0 || !nameIn(outer, tag.name) {
+					descOne(b, fields, f.Of(v), off, &tag)
+				}
+			}
+		}
+	}
+}
+
+func descFlat[E any](b *descBuilder, fields *Vec[descField], v *const E, base int, outer *const Vec[string]) {
+	const if meta.Kind[E]() == kindStruct {
+		descFields(b, fields, v, base, outer)
+	}
+}
+
+func descOne[F any](b *descBuilder, fields *Vec[descField], p *const F, off int, tag *const tagInfo) {
+	of := descBuild[F](b)
+	if b.bad {
+		return
+	}
+	kind := unsafe(of.Raw()).kind
+	field := descField{off: off, of: of}
+	if tag.omitEmpty {
+		field.flags |= 1
+	}
+	if tag.omitZero {
+		field.flags |= 2
+		// Those whose zero value is not all there is to it.
+		if kind == descStruct || kind == descArray || kind == descEnum || kind == descValue || zeroSelf[F]() {
+			b.bad = true
+			return
+		}
+	}
+	if tag.quoted {
+		field.flags |= 4
+		if kind != descInt && kind != descUint {
+			b.bad = true
+			return
+		}
+	}
+	text := Vec[byte]{}
+	text = append(text, ',')
+	quoteName(&text, tag.name)
+	text = append(text, ':')
+	field.n = len(text)
+	field.text = keepText(move text)
+	fields.push(field)
+}
+
+// zeroSelf reports whether F or what it is an optional of has an IsZero.
+func zeroSelf[F any]() bool {
+	const if meta.Implements[F, isZeroer]() {
+		return true
+	} else const if meta.Kind[F]() == kindOpt {
+		return optZeroSelf(nowhere[F]())
+	}
+	return false
+}
+
+func optZeroSelf[E any](v *const ?E) bool { return meta.Implements[E, isZeroer]() }
+
+func quoteName(text *Vec[byte], name string) {
+	d := desc{kind: descString}
+	unsafe(jkMarshal(unsafe.Of(text), unsafe.Of(&d), unsafe.Cast[byte](unsafe.Of(&name)), strconv.Internal.Pow10()))
+}
+
+// keepText returns text for good, with 16 bytes after it, which jkMarshal
+// may read.
+func keepText(move text Vec[byte]) unsafe.Ptr[byte] {
+	for i := 0; i < 16; i++ {
+		text = append(text, 0)
+	}
+	p := unsafe.SliceData(text)
+	unsafe.Leak(Box(move text))
+	return p
+}
+
+func keepFields(move fields Vec[descField]) unsafe.Ptr[descField] {
+	p := unsafe.SliceData(fields)
+	unsafe.Leak(Box(move fields))
+	return p
+}
+
+// marshalKernel is Marshal for a value jkMarshal takes; false: it does not.
+func marshalKernel[T any](v *const T, out *Vec[byte]) bool {
+	if !haveKernels {
+		return false
+	}
+	p := descOf[T]()
+	d := unsafe(p.Raw())
+	if d.kind == descNone {
+		return false
+	}
+	// As much room as the last value of the type took, within reason.
+	room := min(int(d.hint.Load()), 1<<20)
+	buf := make(Vec[byte], 0, room+room/8+256)
+	if unsafe(jkMarshal(unsafe.Of(&buf), p, unsafe.Cast[byte](unsafe.Of(v)), strconv.Internal.Pow10())) == 0 {
+		return false
+	}
+	d.hint.Store(int64(len(buf)))
+	if cap(buf)/2 > len(buf)+256 {
+		// Not much of it is used.
+		small := make(Vec[byte], 0, len(buf))
+		small = append(small, buf[:]...)
+		*out = move small
+		return true
+	}
+	*out = move buf
+	return true
+}

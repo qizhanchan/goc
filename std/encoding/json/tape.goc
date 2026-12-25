@@ -1,0 +1,386 @@
+package json
+
+import (
+	"encoding/json/jsontext"
+	"math/bits"
+	"strconv"
+	"sync/atomic"
+)
+
+// Unmarshal first reads its input optimistically: jkIndex finds, 64 bytes at
+// a time, where the tokens are, and tapeValue (fastdec.goc) goes from one to
+// the next. That path makes no errors. At anything it does not take (most
+// often an error) it gives up, and the input is decoded again from the start
+// through jsontext. This gives the same result: what was stored so far is
+// stored again. (Not so for a type with an UnmarshalJSON or UnmarshalText of
+// its own, which could tell; so the tape does not call those either.)
+
+// tapeWindow is how much input is indexed at a time; a multiple of 64.
+const tapeWindow = 8192
+
+// The fields up to pairs are the struct Tape of the kernels.
+type tape struct {
+	src   unsafe.Ptr[byte]
+	size  int
+	at    int  // offset of the current token
+	ch    byte // its first byte; 0 at the end of the input
+	next  int  // in offs: the token after it
+	mark  int // no mark is between the last string asked about and here
+	count int
+	offs  unsafe.Ptr[uint32]
+	marks unsafe.Ptr[uint64] // a bit per byte of the window: see jkIndex
+	base  int                // the window's offset
+	end   int                // and its end
+	depth int
+	state [4]uint64
+	pow10 unsafe.Ptr[uint64]
+
+	// Strings are parts of these, so most take no allocation: block is a copy
+	// of input[blockAt:blockEnd], arena has text whose escapes are gone.
+	block     string
+	blockAt   int
+	blockEnd  int
+	arena     string
+	arenaUsed int
+	stack     Vec[treeSlot] // of jkTree
+	replaced  Vec[treeSlot]
+	pairs     Vec[tapePair] // of jkPairs
+
+	input   []const byte
+	storage Vec[uint64]
+	memo    Vec[fieldMemo] // a power of two of them
+	sizes   [32]uint16 // see sizeSlot
+}
+
+// A treeSlot is a value that jkTree is not done with, and its name if it is a
+// member; the members of an object lie so in its map, too.
+type treeSlot struct {
+	name  string
+	value Value
+}
+
+type tapePair struct {
+	name  string
+	value string
+}
+
+// A fieldMemo remembers which field of a struct type a name was found to be:
+// the types and names of an input are few.
+type fieldMemo struct {
+	owner uintptr // the type: see typeMark
+	tail  uint64  // the last 8 bytes of the name, or all of it
+	at    int32   // where the name was
+	n     int32
+	field int // -1: none
+}
+
+// nameTail returns the last 8 bytes of input[start:end], or all of it.
+func (t *const tape) nameTail(start, end int) uint64 {
+	if end < 8 {
+		return 0
+	}
+	w := jsontext.Internal.Load8(t.input, end-8)
+	if n := end - start; n < 8 {
+		// n is 0 for the name "": shifted out.
+		w = w >> 1 >> uint(63-8*n)
+	}
+	return w
+}
+
+func (t *tape) newMemo() {
+	slots := 16
+	for slots < 256 && slots*64 < t.size {
+		slots *= 2
+	}
+	t.memo = make(Vec[fieldMemo], slots)
+}
+
+func (t *const tape) memoAt(owner uintptr, tail uint64, n int) int {
+	h := (tail ^ uint64(owner) ^ uint64(n)<<56) * 0x9E3779B97F4A7C15
+	return int(h>>40) & (len(t.memo) - 1)
+}
+
+// recall returns the field the name input[start:end] was for owner, and
+// whether it is known.
+func (t *const tape) recall(m *const fieldMemo, owner uintptr, tail uint64, start, end int) bool {
+	n := end - start
+	if m.owner != owner || m.tail != tail || int(m.n) != n || end < 8 {
+		return false
+	}
+	if n <= 8 {
+		return true
+	}
+	// The rest, by words from the front (the last may overlap the tail).
+	a := int(m.at)
+	for i := 0; i < n-8; i += 8 {
+		if jsontext.Internal.Load8(t.input, a+i) != jsontext.Internal.Load8(t.input, start+i) {
+			return false
+		}
+	}
+	return true
+}
+
+// newTape returns a tape on input, at its first token.
+func newTape(input []const byte) tape from input {
+	var t tape
+	t.input = input
+	t.size = len(input)
+	t.pow10 = strconv.Internal.Pow10()
+	t.src = unsafe.SliceData(input)
+	window := min((len(input)+63)&^63, tapeWindow)
+	words := window / 64
+	t.storage = make(Vec[uint64], 0, words+window/2+36)
+	t.marks = unsafe.SliceData(t.storage)
+	t.offs = unsafe(unsafe.Cast[uint32](t.marks.Add(words)))
+	return t
+}
+
+// advance goes to the next token.
+func (t *tape) advance() {
+	if t.next == t.count {
+		t.refill()
+		return
+	}
+	at := int(unsafe(t.offs.Add(t.next).Load()))
+	t.next++
+	t.at = at
+	t.ch = unsafe(t.src.Add(at).Load())
+}
+
+func (t *tape) refill() { unsafe(jkRefill(unsafe.Of(t))) }
+
+func (t *const tape) byteAt(n int) byte { return unsafe(t.src.Add(n).Load()) }
+
+// plain reports whether the string contents input[start:end] have no escape or
+// control. It is asked about strings in their order.
+func (t *tape) plain(start, end int) bool {
+	if start < t.base {
+		// The marks of the window before are gone.
+		return jsontext.Internal.PlainEnd(t.input[start:end]) == end-start
+	}
+	if t.mark < start {
+		t.seekMark(start)
+	}
+	return t.mark >= end
+}
+
+// seekMark sets t.mark to the first mark of the window from start on, or to the
+// window's end.
+func (t *tape) seekMark(start int) {
+	at := start - t.base
+	w := at >> 6
+	m := unsafe(t.marks.Add(w).Load()) >> uint(at&63) << uint(at&63)
+	for m == 0 {
+		w++
+		if t.base+w<<6 >= t.end {
+			t.mark = t.end
+			return
+		}
+		m = unsafe(t.marks.Add(w).Load())
+	}
+	t.mark = t.base + w<<6 + bits.TrailingZeros64(m)
+}
+
+// quoted reads the string token that is current, and goes to the token after
+// it: the contents are input[start:end].
+func (t *tape) quoted() (int, int, bool) {
+	start := t.at + 1
+	t.advance()
+	end := t.at
+	if t.ch != '"' {
+		return 0, 0, false
+	}
+	t.advance()
+	return start, end, true
+}
+
+// string passes the string that is current.
+func (t *tape) string(out *string) bool {
+	return unsafe(jkString(unsafe.Of(t), unsafe.Of(out))) != 0
+}
+
+// ends reports whether a number or literal may end before c.
+func ends(c byte) bool {
+	return c == ',' || c == '}' || c == ']' || c == '\n' || c == ' ' || c == '\r' || c == '\t'
+}
+
+// literal reads null, true or false, whose first byte is current.
+func (t *tape) literal(rest string) bool {
+	// The input ends in a bracket, after which there is nothing to read.
+	at := t.at + 1
+	if at+len(rest) >= t.size {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if t.byteAt(at+i) != rest[i] {
+			return false
+		}
+	}
+	if !ends(t.byteAt(at + len(rest))) {
+		return false
+	}
+	t.advance()
+	return true
+}
+
+func (t *tape) null() bool { return t.literal("ull") }
+
+// digits reads the decimal digits at n (the input does not end in one).
+func (t *const tape) digits(n int, v uint64) (uint64, int) {
+	c := t.byteAt(n) - '0'
+	for c <= 9 {
+		v = v*10 + uint64(c)
+		n++
+		c = t.byteAt(n) - '0'
+	}
+	return v, n
+}
+
+// integer reads the integer at n, of at most 18 digits: its magnitude, sign
+// and end, which is -1 for anything else.
+func (t *const tape) integer(n int) (uint64, bool, int) {
+	neg := t.byteAt(n) == '-'
+	if neg {
+		n++
+	}
+	v, end := t.digits(n, 0)
+	if end-n > 18 || end == n || (t.byteAt(n) == '0' && end-n > 1) {
+		return 0, false, -1
+	}
+	return v, neg, end
+}
+
+// A tapeNumber is a number as jkNumber gives it.
+type tapeNumber struct {
+	mantissa uint64
+	exp      int
+	digits   int
+	neg      int
+	whole    int // not 0: no fraction or exponent
+	exact    int // not 0: value is the number, rounded
+	value    float64
+}
+
+// number passes the number that is current.
+func (t *tape) number(n *tapeNumber) bool {
+	return unsafe(jkNumber(unsafe.Of(t), unsafe.Of(n))) != 0
+}
+
+func (t *tape) int(bitSize int, out *int64) bool {
+	var n tapeNumber
+	if !t.number(&n) || n.whole == 0 || n.digits > 18 {
+		return false
+	}
+	i := int64(n.mantissa)
+	if n.neg != 0 {
+		i = -i
+	}
+	if shift := uint(64 - bitSize); i<<shift>>shift != i {
+		return false
+	}
+	*out = i
+	return true
+}
+
+func (t *tape) uint(bitSize int, out *uint64) bool {
+	var n tapeNumber
+	if !t.number(&n) || n.whole == 0 || n.digits > 18 || n.neg != 0 || n.mantissa>>uint(bitSize-1)>>1 != 0 {
+		return false
+	}
+	*out = n.mantissa
+	return true
+}
+
+func (t *tape) float(bitSize int, out *float64) bool {
+	var n tapeNumber
+	if !t.number(&n) {
+		return false
+	}
+	if n.exact != 0 && bitSize == 64 {
+		*out = n.value
+		return true
+	}
+	if n.digits > 19 {
+		return false
+	}
+	f, ok := strconv.Internal.DecimalFloat(n.mantissa, n.exp, n.neg != 0, bitSize)
+	*out = f
+	return ok
+}
+
+// numberEnd returns the end of the number at n, or -1.
+func (t *const tape) numberEnd(n int) int {
+	if t.byteAt(n) == '-' {
+		n++
+	}
+	_, end := t.digits(n, 0)
+	if end == n || (end-n > 1 && t.byteAt(n) == '0') {
+		return -1
+	}
+	n = end
+	if t.byteAt(n) == '.' {
+		_, end = t.digits(n+1, 0)
+		if end == n+1 {
+			return -1
+		}
+		n = end
+	}
+	if t.byteAt(n)|0x20 == 'e' {
+		n++
+		if c := t.byteAt(n); c == '-' || c == '+' {
+			n++
+		}
+		_, end = t.digits(n, 0)
+		if end == n {
+			return -1
+		}
+		n = end
+	}
+	if !ends(t.byteAt(n)) {
+		return -1
+	}
+	return n
+}
+
+// open enters the composite whose bracket is current.
+func (t *tape) open() bool {
+	if t.depth == 64 { // jsontext's maxNestingDepth
+		return false
+	}
+	t.depth++
+	t.advance()
+	return true
+}
+
+func (t *tape) close() {
+	t.depth--
+	t.advance()
+}
+
+// skip checks and passes a value, and returns its end, or -1.
+func (t *tape) skip() int { return unsafe(jkSkip(unsafe.Of(t))) }
+
+// sizeSlot returns where sizes has the size of the last map that began with the
+// name at the current token: a good guess, as such maps are often alike.
+func (t *const tape) sizeSlot() int {
+	if t.at+8 > t.size {
+		return 0
+	}
+	return int(jsontext.Internal.Load8(t.input, t.at) * 0x9E3779B97F4A7C15 >> 59)
+}
+
+// tapeable reports whether a tape may read input: a composite value, whose
+// closing bracket ends every scan of a number or literal.
+func tapeable(input []const byte) bool {
+	n := len(input)
+	for n > 0 && (input[n-1] == '\n' || input[n-1] == ' ' || input[n-1] == '\r' || input[n-1] == '\t') {
+		n--
+	}
+	return n > 1 && (input[n-1] == '}' || input[n-1] == ']') && n < 1<<31
+}
+
+// tapeMisses counts, for groups of types, the inputs that a tape gave up on
+// though they were good: such a type is better read the general way at once.
+var tapeMisses [64]atomic.Uint32
+
+const tapeMaxMisses = 8

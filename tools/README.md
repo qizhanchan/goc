@@ -44,3 +44,10 @@ go run ./typed -schema <elasticsearch-specification>/output/schema/schema.json -
 
 Use the commit of the specification that the header of go-elasticsearch's
 `typedapi` files names (9fcf6a64c550d2e8090c8134867f200b56fd7fc7 for 9.5.0).
+
+`jsonsimd/` has the NEON kernels of `std/encoding/json` in C (`simd.c`), the
+script that makes the package's `.S` files from them (`gen.sh`, needs clang
+only), and a fuzzer for them (`fuzz.c`). The kernels read and write values
+where they lie: strings, `Vec`, maps, optionals, `Box` and `json.Value`. A
+change to one of those layouts in the runtime or the compiler has to be made
+in `simd.c` too; `TestKernels` in `std/encoding/json` notices.

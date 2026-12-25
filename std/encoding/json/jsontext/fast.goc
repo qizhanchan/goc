@@ -1,0 +1,436 @@
+// Fused reads for encoding/json: each does what several ReadToken/PeekKind
+// calls do, for the input that needs nothing special. They keep the decoder's
+// state exactly as those calls would. When anything is unusual (an error, an
+// escape, a duplicate-name check, input still to be fetched) they change
+// nothing and report it, and the caller takes the general path, which also
+// makes the errors.
+package jsontext
+
+import (
+	"math/bits"
+	"strconv"
+)
+
+// Step is what NextName and NextElem found.
+type Step int
+
+const (
+	StepSlow Step = iota // undecided: use PeekKind and ReadToken
+	StepEnd              // the end delimiter, consumed
+	StepItem             // another member or element: its value is next
+)
+
+// canRead: a value may come next (not an object name).
+func (m *const stateMachine) canRead() bool {
+	return !m.Last.NeedObjectName() && m.Last.isValidNamespace()
+}
+
+// NextName reads up to the value of the object's next member; the name's
+// text is then d.Text(start, end).
+func (d *Decoder) NextName() (Step, int, int) {
+	last := d.st.Tokens.Last
+	if d.peekPos != 0 || !last.NeedObjectName() || !d.opts.flags.Get(fAllowDuplicateNames) || d.st.Tokens.depth == 0 {
+		return StepSlow, 0, 0
+	}
+	n := skipSpace(d.text(), d.prevEnd)
+	if n >= len(d.text()) {
+		return StepSlow, 0, 0
+	}
+	c := d.text()[n]
+	if c == '}' {
+		d.st.Tokens.pop()
+		d.st.Names.pop()
+		d.prevStart = n + 1
+		d.prevEnd = n + 1
+		return StepEnd, 0, 0
+	}
+	if last.Length() > 0 {
+		if c != ',' {
+			return StepSlow, 0, 0
+		}
+		n = skipSpace(d.text(), n+1)
+		if n >= len(d.text()) {
+			return StepSlow, 0, 0
+		}
+		c = d.text()[n]
+	}
+	if c != '"' {
+		return StepSlow, 0, 0
+	}
+	end := verbatimEnd(d.text(), n+1)
+	if end < 0 {
+		return StepSlow, 0, 0
+	}
+	v := end + 1
+	if v < len(d.text()) && d.text()[v] != ':' {
+		v = skipSpace(d.text(), v)
+	}
+	if v >= len(d.text()) || d.text()[v] != ':' {
+		return StepSlow, 0, 0
+	}
+	v = skipSpace(d.text(), v+1)
+	if v >= len(d.text()) {
+		return StepSlow, 0, 0
+	}
+	d.st.Names.replaceLastQuoted(d.baseOffset+int64(n), end+1-n)
+	d.st.Tokens.Last++
+	d.prevStart = n
+	d.prevEnd = end + 1
+	d.peekPos = v
+	return StepItem, n + 1, end
+}
+
+// Text is the input between two offsets a fused read gave, until the next
+// read.
+func (d *const Decoder) Text(start, end int) []const byte { return d.text()[start:end] }
+
+// NextElem reads up to the array's next element.
+func (d *Decoder) NextElem() Step {
+	last := d.st.Tokens.Last
+	if d.peekPos != 0 || !last.isArray() || d.st.Tokens.depth == 0 {
+		return StepSlow
+	}
+	n := skipSpace(d.text(), d.prevEnd)
+	if n >= len(d.text()) {
+		return StepSlow
+	}
+	c := d.text()[n]
+	if c == ']' {
+		d.st.Tokens.pop()
+		d.prevStart = n + 1
+		d.prevEnd = n + 1
+		return StepEnd
+	}
+	if last.Length() > 0 {
+		if c != ',' {
+			return StepSlow
+		}
+		n = skipSpace(d.text(), n+1)
+		if n >= len(d.text()) {
+			return StepSlow
+		}
+		c = d.text()[n]
+	}
+	if c == ',' || c == ':' || c == ']' || c == '}' {
+		return StepSlow
+	}
+	d.peekPos = n
+	return StepItem
+}
+
+// Begin reads the '{' or '[' that is next.
+func (d *Decoder) Begin(want Kind) bool {
+	n := d.peekPos
+	if n <= 0 || Kind(d.text()[n]) != want || !d.st.Tokens.canRead() || d.st.Tokens.depth >= maxNestingDepth {
+		return false
+	}
+	if want == '{' {
+		if !d.opts.flags.Get(fAllowDuplicateNames) {
+			return false
+		}
+		d.st.Tokens.Last++
+		d.st.Tokens.push(d.st.Tokens.Last)
+		d.st.Tokens.Last = stateTypeObject
+		d.st.Names.push()
+	} else {
+		d.st.Tokens.Last++
+		d.st.Tokens.push(d.st.Tokens.Last)
+		d.st.Tokens.Last = stateTypeArray
+	}
+	d.opts.flags.Clear(fTagFlags)
+	d.peekPos = 0
+	d.prevStart = n + 1
+	d.prevEnd = n + 1
+	return true
+}
+
+// took records the scalar value buf[start:end] as read.
+func (d *Decoder) took(start, end int) {
+	d.st.Tokens.Last++
+	d.peekPos = 0
+	d.prevStart = start
+	d.prevEnd = end
+}
+
+// TakeString reads a string without escapes: its text is d.Text(start, end).
+func (d *Decoder) TakeString() (int, int, bool) {
+	n := d.peekPos
+	if n <= 0 || d.text()[n] != '"' || !d.st.Tokens.canRead() {
+		return 0, 0, false
+	}
+	end := verbatimEnd(d.text(), n+1)
+	if end < 0 {
+		return 0, 0, false
+	}
+	d.took(n, end+1)
+	return n + 1, end, true
+}
+
+// TakeEscaped reads a string with escapes and returns its text.
+func (d *Decoder) TakeEscaped() (string, bool) {
+	n := d.peekPos
+	if n <= 0 || d.text()[n] != '"' || !d.st.Tokens.canRead() {
+		return "", false
+	}
+	// The closing quote first: the text is no longer than the literal.
+	b := d.text()
+	end := skipPlain(b, n+1)
+	for end < len(b) && b[end] != '"' {
+		if b[end] == '\\' {
+			end++
+		}
+		end = skipPlain(b, end+1)
+	}
+	if end >= len(b) {
+		return "", false
+	}
+	out := make(Vec[byte], end-n)
+	size := unescape(out[:], b[n+1:end])
+	if size < 0 {
+		return "", false
+	}
+	d.took(n, end+1)
+	return string(out[:size]), true
+}
+
+// TakeLiteral reads the null, true or false that is next, and reports its
+// first byte (0 for none).
+func (d *Decoder) TakeLiteral() byte {
+	n := d.peekPos
+	if n <= 0 || !d.st.Tokens.canRead() {
+		return 0
+	}
+	c := d.text()[n]
+	size := 4
+	if c == 'n' {
+		if !hasLiteral(d.text()[n:], "null") {
+			return 0
+		}
+	} else if c == 't' {
+		if !hasLiteral(d.text()[n:], "true") {
+			return 0
+		}
+	} else if c == 'f' {
+		if !hasLiteral(d.text()[n:], "false") {
+			return 0
+		}
+		size = 5
+	} else {
+		return 0
+	}
+	d.took(n, n+size)
+	return c
+}
+
+// TakeInt reads an integer of at most 18 digits that bitSize bits hold.
+func (d *Decoder) TakeInt(bitSize int) (int64, bool) {
+	start := d.peekPos
+	if start <= 0 || !d.st.Tokens.canRead() {
+		return 0, false
+	}
+	neg := d.text()[start] == '-'
+	n := start
+	if neg {
+		n++
+	}
+	v, end := d.integer(n)
+	if end < 0 {
+		return 0, false
+	}
+	i := int64(v)
+	if neg {
+		i = -i
+	}
+	if shift := uint(64 - bitSize); i<<shift>>shift != i {
+		return 0, false
+	}
+	d.took(start, end)
+	return i, true
+}
+
+// TakeUint is TakeInt for the unsigned types.
+func (d *Decoder) TakeUint(bitSize int) (uint64, bool) {
+	start := d.peekPos
+	if start <= 0 || !d.st.Tokens.canRead() {
+		return 0, false
+	}
+	v, end := d.integer(start)
+	if end < 0 || v>>uint(bitSize-1)>>1 != 0 {
+		return 0, false
+	}
+	d.took(start, end)
+	return v, true
+}
+
+// integer reads the digits at n; the end is -1 when they are not an integer
+// of at most 18 digits.
+func (d *const Decoder) integer(n int) (uint64, int) {
+	first := n
+	var v uint64
+	for n < len(d.text()) {
+		c := d.text()[n] - '0'
+		if c > 9 {
+			break
+		}
+		v = v*10 + uint64(c)
+		n++
+	}
+	digits := n - first
+	if digits == 0 || digits > 18 || (digits > 1 && d.text()[first] == '0') {
+		return 0, -1
+	}
+	if n < len(d.text()) {
+		c := d.text()[n]
+		if c == '.' || c|0x20 == 'e' {
+			return 0, -1
+		}
+	} else if !d.whole {
+		return 0, -1
+	}
+	return v, n
+}
+
+// digits8 is the value of the 8 decimal digits in x (as load8 reads them).
+func digits8(x uint64) uint64 {
+	x -= ones8 * '0'
+	x = x*10 + x>>8
+	return ((x&0x000000FF000000FF)*0x000F424000000064 + (x>>16&0x000000FF000000FF)*0x0000271000000001) >> 32
+}
+
+func allDigits8(x uint64) bool {
+	return (x&0xF0F0F0F0F0F0F0F0)|((x+0x0606060606060606)&0xF0F0F0F0F0F0F0F0)>>4 == 0x3333333333333333
+}
+
+// TakeFloat reads a number of at most 19 digits as a float of bitSize bits.
+func (d *Decoder) TakeFloat(bitSize int) (float64, bool) {
+	start := d.peekPos
+	if start <= 0 || !d.st.Tokens.canRead() {
+		return 0, false
+	}
+	n := start
+	neg := false
+	if d.text()[n] == '-' {
+		neg = true
+		n++
+	}
+	first := n
+	var v uint64
+	for n < len(d.text()) {
+		c := d.text()[n] - '0'
+		if c > 9 {
+			break
+		}
+		v = v*10 + uint64(c)
+		n++
+	}
+	digits := n - first
+	if digits == 0 || (digits > 1 && d.text()[first] == '0') {
+		return 0, false
+	}
+	exp := 0
+	if n < len(d.text()) && d.text()[n] == '.' {
+		n++
+		frac := n
+		for n+8 <= len(d.text()) {
+			x := load8(d.text(), n)
+			if !allDigits8(x) {
+				break
+			}
+			v = v*100000000 + digits8(x)
+			n += 8
+		}
+		for n < len(d.text()) {
+			c := d.text()[n] - '0'
+			if c > 9 {
+				break
+			}
+			v = v*10 + uint64(c)
+			n++
+		}
+		exp = frac - n
+		if exp == 0 {
+			return 0, false
+		}
+		digits -= exp
+	}
+	if digits > 19 {
+		// Leading zeros count too: rare enough for the general path.
+		return 0, false
+	}
+	if n < len(d.text()) && d.text()[n]|0x20 == 'e' {
+		n++
+		eneg := false
+		if n < len(d.text()) && (d.text()[n] == '-' || d.text()[n] == '+') {
+			eneg = d.text()[n] == '-'
+			n++
+		}
+		first = n
+		e := 0
+		for n < len(d.text()) && isDigit(d.text()[n]) && n-first < 5 {
+			e = e*10 + int(d.text()[n]-'0')
+			n++
+		}
+		if n == first || (n < len(d.text()) && isDigit(d.text()[n])) {
+			return 0, false
+		}
+		if eneg {
+			e = -e
+		}
+		exp += e
+	}
+	if n >= len(d.text()) && !d.whole {
+		return 0, false
+	}
+	f, ok := strconv.Internal.DecimalFloat(v, exp, neg, bitSize)
+	if !ok {
+		return 0, false
+	}
+	d.took(start, n)
+	return f, true
+}
+
+// Load8 reads b[n:n+8] as one word.
+func (exporter) Load8(b []const byte, n int) uint64 { return load8(b, n) }
+
+// AllDigits8 and Digits8: whether the 8 bytes of a word are decimal digits,
+// and their value.
+// PlainEnd returns the index of the first byte of b that is not plain (an
+// escape, a quote, a control, or not ASCII), or len(b).
+func (exporter) PlainEnd(b []const byte) int { return skipPlain(b, 0) }
+
+// IndexComma returns the index of the first ',' in b, or len(b).
+func (exporter) IndexComma(b []const byte) int {
+	n := 0
+	for n+8 <= len(b) {
+		if m := zero8(load8(b, n)^ones8*',') & highs8; m != 0 {
+			return n + bits.TrailingZeros64(m)>>3
+		}
+		n += 8
+	}
+	for n < len(b) && b[n] != ',' {
+		n++
+	}
+	return n
+}
+
+// ValidText reports whether b is one valid JSON value; false may also mean
+// that only the general path can tell.
+func (exporter) ValidText(b []const byte) bool {
+	n := valueEnd(b, skipSpace(b, 0), 1)
+	return n >= 0 && skipSpace(b, n) == len(b)
+}
+
+// skipFast skips the value that is next when all of it is in the buffer and
+// valid.
+func (d *Decoder) skipFast() bool {
+	n := d.peekPos
+	if n <= 0 || !d.st.Tokens.canRead() || !d.opts.flags.Get(fAllowDuplicateNames) {
+		return false
+	}
+	end := valueEnd(d.text(), n, d.st.Tokens.Depth())
+	if end < 0 || (end == len(d.text()) && !d.whole) {
+		return false
+	}
+	d.took(n, end)
+	return true
+}
