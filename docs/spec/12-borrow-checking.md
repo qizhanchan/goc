@@ -43,6 +43,8 @@ A place expression is formed from variable names, field selections `x.f`, derefe
 - "Using it" includes: reading or writing through it; passing it to a call; using a borrow reborrowed from it; or using a variable, field, or container that stores it (2.9).
 - For a variable storing a borrow whose type has a `drop` declaration, the moment it is destroyed also counts as a use (the body of `drop` can see the borrow).
   For types without a `drop` declaration, destruction does not count as a use.
+  The same holds when the variable only owns a value of such a type (in a field, an element, a payload, a `Box`, or a capture of a `move func`), or when its type is a type parameter that may stand for one (without a `Copy` or `Owned` constraint).
+  The use is at every moment `Spec16.2.2` destroys the value: the end of its scope, an assignment that overwrites it, the end of the statement for a temporary; on every path, a caught panic that unwinds the stack included. A value moved away whole has nothing left to destroy.
 - When a borrow is used again in a later iteration of a loop, it stays alive across the back-edge.
 - A borrow of a temporary value lives until the end of the enclosing full statement (`Spec13.1.5`). Taking the address of a temporary (`&T{…}`, `&mk()`) borrows a temporary slot in the current function that becomes invalid when the function ends, so it cannot be returned or stored somewhere longer-lived (heap-allocated objects are written `Box(T{…})`).
 - **Reborrowing**: obtaining another borrow from a writable borrow `p` (using `p` without `move`: `q := p`, passing `p` to a `*T` parameter; `&p.f`, `p[lo:hi]`) makes `p` unusable while the new borrow is alive, and restores `p` once it ends. Read-only borrows can be copied freely, with all copies usable concurrently.
@@ -101,7 +103,14 @@ Thus `s.Add(s.Count())` and `v.Insert(len(v), move x)` are valid: the writable b
 `s.Count()` and `len(v)` only read and return values without borrows, and then the writable borrow activates. `b.Write(b.Pending())` (where `Pending` returns a view borrowing from `b`) is invalid:
 that read-only view is still alive at activation.
 
-This rule applies only to call operands. A borrow in `p := &x` takes effect immediately.
+The other constructs with several operands (composite literals, multi-assignments, `append`, `return`, operators) follow the same two steps: what an earlier operand borrows is reserved while the later ones are evaluated, and the borrow takes effect once the last one has been.
+`P{p: &v[0], n: grow(&v)}` is an error; `P{p: &v[0], n: len(v)}` is valid. In `x op= y`, a target inside a container or a `Box` is reserved while `y` is evaluated.
+Two operands need no reservation, because evaluating the later ones cannot take their object away; they are borrowed when the call starts, and stay alive until then:
+
+- A variable that holds a pointer or a view: `f(p, p.next())` is valid.
+- The receiver of a `(r *const T)` method, of an interface method or of a built-in method (`push`, `Insert`), unless it is inside a container, a `Box` or a `shared.Ptr`: `t.plus(t.next())` and `t.v.push(t.next())` are valid, `v[0].sum(grow(&v))` is an error.
+
+A single borrow, as in `p := &x`, takes effect immediately.
 
 ### 2.7 Which Parameters a Result Borrows From: Elision Rules and `from`
 

@@ -19,6 +19,9 @@ SUITES = [
     "suite4_semantic.py",
     "suite5_exploits.py",
     "suite6_deep.py",
+    "suite7_drop_borrows.py",
+    "suite8_operands.py",
+    "suite9_moved_parts.py",
 ]
 
 def main():

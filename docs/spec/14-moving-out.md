@@ -25,6 +25,7 @@ When using a place expression as a value (assigning to a variable, passing to a 
 - A variable of an exclusive borrow type (`*T`, `[]T`) is treated as move-only: write `move p` when storing it elsewhere or passing it to a `move` parameter.
   Using `p` without `move` (`q := p`, passing it to an ordinary `*T` parameter) is a reborrow: `p` is usable again once the new borrow ends; `s[:]` is a slice's explicit reborrow (`Spec10.1.9`).
 - After `move x`, `x` is unusable regardless of whether the receiving side actually consumes it; reassigning it restores usability.
+  Assigning to a part of a place that was moved out, or through it (`x.f = e`, `x[i] = e`, `*x = e`), does not restore it and is a compile error: only assigning the place itself, or one that contains it, does.
   A variable `move`d on one branch is considered moved out after the branches join.
 - A `move`d value can be given to any position that takes a value. When given to a value parameter (not a `move` parameter), it becomes a temporary living until the end of the statement and is then destructed.
 
