@@ -357,6 +357,13 @@ type Checker struct {
 	// retSelf: the named result a `return` gives back as itself, or NoNode:
 	// `return move c, nil` leaves it in c for the deferred calls.
 	retSelf        int
+	// returnFn: the function whose return operand is being checked, else
+	// -1: in there a move-only place moves without `move` (14 1.1).
+	returnFn       int
+	// typesOpen: type declarations whose bodies are being filled in; until
+	// it is 0 again, whether a type is copyable is not known (moveIsCopy).
+	typesOpen      int
+	openInsts      Vec[int] // the generic instances among them
 	deferCapNoMove Vec[string] // by-ref captures of active `defer func()` (cannot be moved out before unwind)
 	deferCapBase   int
 	// What each deferred call of the current function needs at a return
@@ -1248,6 +1255,7 @@ func CheckProgram(prog *Program) Checker {
 		calleeExpr:    NoNode,
 		selInner:      NoNode,
 		retSelf:       NoNode,
+		returnFn:      -1,
 		cIntTypes:     map[string]int{},
 		deepReported:  map[string]bool{},
 		TP:            move tp,
@@ -1364,6 +1372,7 @@ func CheckProgram(prog *Program) Checker {
 	for pid := 0; pid < nPkgs; pid++ {
 		c.registerPackageAliases(pid)
 	}
+	c.typesOpen = 1
 	for pid := 0; pid < nPkgs; pid++ {
 		c.resolvePackageTypesAndConsts(pid)
 	}
@@ -1394,6 +1403,8 @@ func CheckProgram(prog *Program) Checker {
 	for tid := 0; tid < len(c.TP.Types); tid++ {
 		c.TP.Types[tid].LayoutDone = false
 	}
+	c.typesOpen = 0
+	c.dropMovesFrom(0)
 	// Pass 3: Collect all top-level functions, methods, and global vars
 	for pid := 0; pid < nPkgs; pid++ {
 		c.collectPackageFuncsAndGlobals(pid)
@@ -2628,6 +2639,111 @@ func (c *Checker) populateInterface(tid int, did int) {
 	c.TP.Types[tid].IfaceComparable = ifComparable
 	c.TP.Types[tid].IfaceCopy = ifCopy
 	c.TP.Types[tid].IfaceZero = ifZero
+	if c.typesOpen == 0 {
+		c.dropMoves(tid)
+	}
+}
+
+// needsMove: a value of type t is moved, not copied, and has something to
+// drop. Its layout may not have been asked for yet.
+func (c *Checker) needsMove(t int) bool {
+	c.TP.ComputeLayout(t)
+	return c.TP.Types[t].NeedsDrop && !c.TP.Types[t].NeedsCopy
+}
+
+// moveIsCopy: `move` on a parameter of type t changes nothing the caller
+// or the callee could tell: t is Copy and Owned (15 2.2, row 1). A function
+// value is not: it is exclusive, and `move` hands it over (19 2.2).
+func (c *const Checker) moveIsCopy(t int) bool {
+	return t > TVoid && t != TAny && c.TP.Copyable(t) && c.isOwnedType(t) && !c.TP.holdsFunc(t, 0)
+}
+
+// typeSettled: whether t is copyable and holds a borrow is known although
+// typesOpen is not 0: no struct, enum or defined type still being filled in
+// is part of it by value.
+func (c *const Checker) typeSettled(t int, depth int) bool {
+	if t <= TInvalid || depth > 32 {
+		return false
+	}
+	var ti *const TypeInfo = &c.TP.Types[t]
+	switch ti.Kind {
+	case TKBuiltin, TKTypeParam:
+		return true
+	case TKArray, TKOpt, TKUnsafePtr:
+		return c.typeSettled(ti.Elem, depth+1)
+	case TKNamed, TKStruct, TKEnum:
+		if c.typesOpen > len(c.openInsts) {
+			return false // declarations: any of them may still be a shell
+		}
+		for i := 0; i < len(c.openInsts); i++ {
+			if c.openInsts[i] == t {
+				return false
+			}
+		}
+		if ti.Kind == TKNamed {
+			return c.typeSettled(ti.Underlying, depth+1)
+		}
+		for i := 0; i < len(ti.Fields); i++ {
+			if !c.typeSettled(ti.Fields[i].Type, depth+1) {
+				return false
+			}
+		}
+		for i := 0; i < len(ti.Variants); i++ {
+			if p := ti.Variants[i].Payload; p > TVoid && !c.typeSettled(p, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// funcTypeOf is the function type of a signature: `func(move int)` is
+// `func(int)` (15 2.5).
+func (c *Checker) funcTypeOf(params []const int, isVars []const int, results []const int, isVariadic bool) int {
+	vars := Vec[int]{}
+	for i := 0; i < len(isVars); i++ {
+		v := isVars[i]
+		if v != 0 && i < len(params) && (c.typesOpen == 0 || c.typeSettled(params[i], 0)) && c.moveIsCopy(params[i]) {
+			v = 0
+		}
+		vars.push(v)
+	}
+	return c.TP.FuncOf(params, vars[:], results, isVariadic)
+}
+
+// dropMovesFrom: dropMoves for the types from id t0 on, made while type
+// declarations were still being filled in.
+func (c *Checker) dropMovesFrom(t0 int) {
+	for t := t0; t < len(c.TP.Types); t++ {
+		c.dropMoves(t)
+	}
+}
+
+// dropMoves takes the `move` that changes nothing out of function type t,
+// or out of the methods of interface t (15 2.5).
+func (c *Checker) dropMoves(t int) {
+	switch c.TP.Types[t].Kind {
+	case TKFunc:
+		changed := false
+		for i := 0; i < len(c.TP.Types[t].ParamIsVar) && i < len(c.TP.Types[t].Params); i++ {
+			if c.TP.Types[t].ParamIsVar[i] != 0 && c.moveIsCopy(c.TP.Types[t].Params[i]) {
+				c.TP.Types[t].ParamIsVar[i] = 0
+				changed = true
+			}
+		}
+		if changed {
+			c.TP.noteFunc(t)
+		}
+	case TKIface, TKTypeParam:
+		for mi := 0; mi < len(c.TP.Types[t].Methods); mi++ {
+			for i := 0; i < len(c.TP.Types[t].Methods[mi].VarParams) && i < len(c.TP.Types[t].Methods[mi].Params); i++ {
+				if c.TP.Types[t].Methods[mi].VarParams[i] != 0 && c.moveIsCopy(c.TP.Types[t].Methods[mi].Params[i]) {
+					c.TP.Types[t].Methods[mi].VarParams[i] = 0
+				}
+			}
+		}
+	}
 }
 
 func appendUniqueInt(move xs Vec[int], v int) Vec[int] {
@@ -3611,7 +3727,7 @@ func (c *Checker) resolveTypeNodeInner(tnID int) int {
 		if msg := c.funcTypeElision(&pTypes, &rTypes); msg != "" {
 			c.errorAt(c.Prog.Tree.Types[tnID].Span, msg)
 		}
-		fid := c.TP.FuncOf(pTypes, pVars, rTypes, isVar)
+		fid := c.funcTypeOf(pTypes, pVars, rTypes, isVar)
 		if c.Prog.Tree.Types[tnID].IsAsync {
 			fid = c.TP.AsyncOf(fid)
 		}
@@ -3988,6 +4104,8 @@ func (c *Checker) instantiateGenericTypeAt(pkgAlias string, name string, args Ve
 		}
 	}
 	c.TP.GenCache[key] = tid
+	c.typesOpen++
+	c.openInsts.push(tid)
 	hasTP := false
 	for _, a := range args {
 		if c.typeContainsTypeParam(a, 0) {
@@ -4053,6 +4171,11 @@ func (c *Checker) instantiateGenericTypeAt(pkgAlias string, name string, args Ve
 		c.populateInterface(tid, did)
 	} else if c.Prog.Tree.Decls[did].TypeID != NoNode {
 		c.TP.Types[tid].Underlying = c.resolveTypeNode(c.Prog.Tree.Decls[did].TypeID)
+	}
+	c.typesOpen--
+	_ = c.openInsts.Pop()
+	if c.typesOpen == 0 {
+		c.dropMovesFrom(tid) // the types made meanwhile come after it
 	}
 	if c.methodsReady {
 		c.instantiateGenericMethods(GenericInst{PkgID: tpkg, Name: name, TID: tid, Args: copyIntVec(args)})
@@ -4405,7 +4528,7 @@ func (c *Checker) populateFuncSig(fi *FuncInfo, did int) {
 	fi.ParamIsVar = move pVars
 	fi.ResultTypes = move rTypes
 	fi.IsVariadic = isVariadic
-	fi.FuncType = c.TP.FuncOf(fi.ParamTypes, fi.ParamIsVar, fi.ResultTypes, isVariadic)
+	fi.FuncType = c.funcTypeOf(fi.ParamTypes, fi.ParamIsVar, fi.ResultTypes, isVariadic)
 	if c.Prog.Tree.Decls[did].IsAsync {
 		fi.IsAsync = true
 		fi.FuncType = c.TP.AsyncOf(fi.FuncType)
@@ -5414,7 +5537,10 @@ func (c *Checker) checkStmt(sid int) {
 			// Single multi-return call: `return f()`; each of its results
 			// must fit the function's (02 P1-6).
 			ex0 := c.Prog.Tree.Stmts[sid].Exprs[0]
+			savedRet := c.returnFn
+			c.returnFn = c.curFunc
 			tt := c.checkExpr(ex0, TInvalid)
+			c.returnFn = savedRet
 			if tt > TInvalid && c.TP.Types[tt].Kind == TKTuple && len(c.TP.Types[tt].Results) == nR {
 				for i := 0; i < nR; i++ {
 					et := c.TP.Types[tt].Results[i]
@@ -5446,8 +5572,10 @@ func (c *Checker) checkStmt(sid int) {
 				if nE == nR && c.returnsItself(sid, i) {
 					c.retSelf = c.unparenExpr(rx)
 				}
+				savedRet := c.returnFn
+				c.returnFn = c.curFunc
 				c.checkExpr(rx, expT)
-				c.checkReturnedField(rx)
+				c.returnFn = savedRet
 				c.retSelf = NoNode
 				c.blankOK = false
 			}
@@ -7033,6 +7161,8 @@ func (c *Checker) checkMoveOperand(at int, eid int) {
 		if e.Op == TokStar {
 			if xt := c.getRes(e.X).Type; xt > TInvalid && c.TP.Types[c.TP.Underlying(xt)].Kind == TKRc {
 				c.errorAt(c.Prog.Tree.Exprs[at].Span, "cannot move out of a shared value (10 1.6): borrow it (&r, or r.f) or copy a copyable value")
+			} else if why := c.notMovedOutWhy(c.curFunc, eid); why != "" {
+				c.errorAt(c.Prog.Tree.Exprs[at].Span, why)
 			}
 			return
 		}
@@ -7043,26 +7173,33 @@ func (c *Checker) checkMoveOperand(at int, eid int) {
 	c.errorAt(c.Prog.Tree.Exprs[at].Span, "the operand of move must be a place the function owns (a variable, a field of one, or *b for a Box): a call's result or a literal is moved without move (12 T1)")
 }
 
-// checkReturnedField: `return d.f` moves f out of d without `move` (14 1.1)
-// and, as `move d.f`, may not where d's type has a drop.
-func (c *Checker) checkReturnedField(rx int) {
-	x := c.unparenExpr(rx)
-	if rx == NoNode || c.Prog.Tree.Exprs[x].Kind != ExSelector || c.Prog.Tree.Exprs[rx].MoveExpr {
-		return
-	}
-	if t := c.getRes(x).Type; t <= TInvalid || !c.TP.OwnsResource(t) || c.TP.Copyable(t) {
-		return
-	}
-	for y := x; y != NoNode && c.Prog.Tree.Exprs[y].Kind == ExSelector; y = c.unparenExpr(c.Prog.Tree.Exprs[y].X) {
-		r := c.getRes(y)
-		if r.Kind != ResField || r.AutoDeref {
-			return // behind a pointer or a Box: the borrow checker's error
+// notMovedOutWhy: why the function cannot move out of place eid although it
+// owns the variable at its root: an element of a container (12 T1), a field
+// of a type with a drop (22 AD5), also inside a Box; "" if neither, or if a
+// pointer is on the way (the borrow checker's error). fid: whose body.
+func (c *const Checker) notMovedOutWhy(fid int, eid int) string {
+	for x := c.unparenExpr(eid); x != NoNode; x = c.unparenExpr(c.Prog.Tree.Exprs[x].X) {
+		var e *const ExprNode = &c.Prog.Tree.Exprs[x]
+		switch e.Kind {
+		case ExIndex:
+			return "cannot move out of a container's element (12 T1): borrow it (&v[i]), or use mem.Take, mem.Replace, or the Vec/map methods Pop, Remove, Take"
+		case ExSelector:
+			r := c.getResIn(fid, x)
+			if r.Kind != ResField || r.AutoDeref && c.TP.Types[c.TP.Underlying(c.getResIn(fid, e.X).Type)].Kind != TKBox {
+				return ""
+			}
+			if r.ExtraID > TInvalid && c.TP.Types[c.TP.Underlying(r.ExtraID)].UserDrop {
+				return "cannot move a field out of " + c.TP.TypeName(r.ExtraID) + ": it has a drop, which sees the whole value (22 AD5); use mem.Take or mem.Replace on the field"
+			}
+		case ExUnary:
+			if e.Op != TokStar || c.TP.Types[c.TP.Underlying(c.getResIn(fid, e.X).Type)].Kind != TKBox {
+				return ""
+			}
+		default:
+			return ""
 		}
-		if r.ExtraID > TInvalid && c.TP.Types[c.TP.Underlying(r.ExtraID)].UserDrop {
-			c.errorAt(c.Prog.Tree.Exprs[x].Span, "cannot move a field out of "+c.TP.TypeName(r.ExtraID)+": it has a drop, which sees the whole value (22 AD5); use mem.Take or mem.Replace on the field")
-			return
-		}
 	}
+	return ""
 }
 
 // exprStartSpan is the span of the leftmost token of expression eid.
@@ -7713,8 +7850,9 @@ func (c *Checker) methodExprType(fid int) (int, string) {
 		pvs.push(v)
 	}
 	rts := copyIntVec(fn.ResultTypes)
-	ft := c.TP.FuncOf(pts, pvs, rts, fn.IsVariadic)
-	if fn.IsAsync {
+	variadic, isAsync := fn.IsVariadic, fn.IsAsync
+	ft := c.funcTypeOf(pts, pvs, rts, variadic)
+	if isAsync {
 		ft = c.TP.AsyncOf(ft) // async func(recv, params…) (27 3.4)
 	}
 	return ft, ""
@@ -7947,12 +8085,12 @@ func (c *Checker) instantiatePackFunc(tmplID int, types Vec[int]) int {
 	for _, n := range tmpl.FromDeref {
 		mfi.FromDeref = append(mfi.FromDeref, n)
 	}
-	mfi.FuncType = c.TP.FuncOf(mfi.ParamTypes, mfi.ParamIsVar, mfi.ResultTypes, false)
-	if tmpl.IsAsync {
-		mfi.IsAsync = true
+	mfi.IsAsync = tmpl.IsAsync
+	mfi.IsBlocking = tmpl.IsBlocking
+	mfi.FuncType = c.funcTypeOf(mfi.ParamTypes, mfi.ParamIsVar, mfi.ResultTypes, false)
+	if mfi.IsAsync {
 		mfi.FuncType = c.TP.AsyncOf(mfi.FuncType)
 	}
-	mfi.IsBlocking = tmpl.IsBlocking
 	mfID := len(c.Funcs)
 	mfi.ID = mfID
 	c.Funcs = append(c.Funcs, move mfi)
@@ -8487,7 +8625,7 @@ func (c *Checker) checkSelectorExpr0(eid int, expected int) int {
 				mResults := append(Vec[int]{}, c.TP.Types[recvBase].Methods[mi].Results...)
 				isAsync := c.TP.Types[recvBase].Methods[mi].IsAsync
 				isMut := c.TP.Types[recvBase].Methods[mi].IsMut
-				ft := c.TP.FuncOf(mParams, pVars, mResults, c.TP.Types[recvBase].Methods[mi].Variadic)
+				ft := c.funcTypeOf(mParams, pVars, mResults, c.TP.Types[recvBase].Methods[mi].Variadic)
 				if isAsync {
 					ft = c.TP.AsyncOf(ft)
 				}
@@ -8518,7 +8656,7 @@ func (c *Checker) checkSelectorExpr0(eid int, expected int) int {
 				// Copies: FuncOf may add types, moving what a view of Types holds.
 				mParams := append(Vec[int]{}, c.TP.Types[recvBase].Methods[mi].Params...)
 				mResults := append(Vec[int]{}, c.TP.Types[recvBase].Methods[mi].Results...)
-				ft := c.TP.FuncOf(mParams, pVars, mResults, c.TP.Types[recvBase].Methods[mi].Variadic)
+				ft := c.funcTypeOf(mParams, pVars, mResults, c.TP.Types[recvBase].Methods[mi].Variadic)
 				c.setRes(eid, ExprResolution{Kind: ResIfaceMethod, Type: ft, TargetID: recvBase, ExtraID: mi, Name: sel, AutoDeref: autoDeref})
 				if c.TP.Types[recvBase].Methods[mi].IsMut && autoDeref {
 					// A `*` method needs *I or a writable Box[I] (02 C6).
@@ -8618,7 +8756,7 @@ func (c *Checker) checkSelectorExpr0(eid int, expected int) int {
 			if !recvIsConst {
 				c.checkMutRecv(eid, baseID, baseT, autoDeref, sel)
 			}
-		} else if c.funcRecvMove(fnID) && autoDeref && c.TP.Types[recvBase].NeedsDrop && !c.TP.Types[recvBase].NeedsCopy {
+		} else if c.funcRecvMove(fnID) && autoDeref && c.needsMove(recvBase) {
 			if c.TP.Types[c.TP.Underlying(baseT)].Kind == TKBox {
 				c.errorAt(c.Prog.Tree.Exprs[eid].Span, "method "+sel+" takes ownership of its receiver: write (move *b)."+sel+"() (15 2.6)")
 			} else {
@@ -9575,7 +9713,7 @@ func (c *Checker) checkBinaryExpr(eid int, expected int) int {
 			}
 			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "the left operand of ?? cannot be nil: "+why+" (08 L5)")
 		}
-		if lt > TInvalid && c.TP.Types[lt].Kind == TKOpt && !c.TP.Copyable(lt) && !c.reborrowable(c.TP.Types[lt].Elem) && !c.Prog.Tree.Exprs[c.unparenExpr(lx)].MoveExpr && c.isPlaceExpr(c.unparenExpr(lx)) {
+		if lt > TInvalid && c.TP.Types[lt].Kind == TKOpt && !c.TP.Copyable(lt) && !c.reborrowable(c.TP.Types[lt].Elem) && !c.Prog.Tree.Exprs[c.unparenExpr(lx)].MoveExpr && c.returnFn != c.curFunc && c.isPlaceExpr(c.unparenExpr(lx)) {
 			// 08 L5: a move-only value is read by moving it out.
 			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "the left operand of ?? holds a move-only value: write move "+c.exprShort(lx)+" ?? … (08 L5)")
 		}
@@ -13626,7 +13764,7 @@ func (c *Checker) checkFuncLitExpr1(eid int, expected int) int {
 	if msg := c.funcTypeElision(&pTypes, &rTypes); msg != "" {
 		c.errorAt(c.Prog.Tree.Exprs[eid].Span, strings.Replace(msg, "this function type's", "this function literal's", 1))
 	}
-	ft := c.TP.FuncOf(pTypes, pVars, rTypes, false)
+	ft := c.funcTypeOf(pTypes, pVars, rTypes, false)
 	litAsync := c.Prog.Tree.Exprs[eid].IsAsync
 	if litAsync {
 		ft = c.TP.AsyncOf(ft)
@@ -14439,7 +14577,7 @@ func (c *Checker) handleMethod(ct int, name string) int {
 	for i := 0; i < len(c.Funcs[inst].ResultTypes); i++ {
 		results.push(c.Funcs[inst].ResultTypes[i])
 	}
-	ft := c.TP.FuncOf(params[:], vars[:], results[:], false)
+	ft := c.funcTypeOf(params[:], vars[:], results[:], false)
 	id := len(c.Funcs)
 	fi := FuncInfo{
 		ID:           id,

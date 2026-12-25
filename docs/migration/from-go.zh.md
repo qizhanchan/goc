@@ -83,7 +83,7 @@ kept := keep(move b) // 此后不能再用 b
 
 Go 里没有 `move`，所以移植时编译器会在三种地方要你补：函数体移走或修改了只能移动的参数（声明处加 `move`）、
 把只能移动的变量交出去（使用处加 `move`）、方法把参数里的借用存进接收者（声明处加 `move`）。
-`return b` 不用写 `move`：函数到此结束。
+`return` 语句里不用写 `move`：`return b`、`return keep(b)`、`return S{f: b}` 都移走 `b`，因为函数到此结束。
 
 → [Spec13](../spec/13-params-and-borrows.zh.md)、[Spec14](../spec/14-moving-out.zh.md)、[Spec15](../spec/15-move-params.zh.md)
 

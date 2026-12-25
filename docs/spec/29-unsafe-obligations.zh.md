@@ -159,7 +159,7 @@ func (v *Vec[T]) Reset() { v.len = 100 }   // 一个 unsafe 都没有，却让 G
 | `p.At(i int) T` | 否 | 等于 `p.Add(i).Load()` |
 | `p.LoadVolatile() T`、`p.StoreVolatile(v T)` | 否 | volatile 访问（2.4） |
 | `p.Raw() *T` | 否 | 换成借用。这个借用没有来源，检查器不跟踪它的期限；写 `unsafe(…)` 的人担保它每次被用到时都有效、不和别的借用冲突 |
-| `unsafe.Cast[U](p) unsafe.Ptr[U]` | 否 | 重新解释类型（1.1 末尾：没有基于类型的别名规则）。依赖结构体布局时，类型应写 `@assert(CLayout)`（`Spec3.1.5`）；`goc vet` 对没写它的结构体作源或目标时提示 |
+| `unsafe.Cast[U](p) unsafe.Ptr[U]` | 否 | 重新解释类型（1.1 末尾：没有基于类型的别名规则）。依赖结构体布局时，类型应写 `@assert(CLayout)`（`Spec3.1.5`）；目前没有工具检查这一点（见 4） |
 | `unsafe.Adopt(p)`、`unsafe.Leak(x)` | 前者否，后者是 | 接管、放弃所有权（`Spec31.1.5`） |
 | `unsafe.Sizeof`、`unsafe.Alignof` | 是 | 布局查询 |
 
@@ -219,6 +219,8 @@ print(x)          // 6：有定义
 - 读未初始化的内存当作字节（得到不确定但稳定的值）
 - 更细的"借用活着"的规则，允许更多裸指针和借用交错的写法
 - 给"逻辑上拥有 `T`"加专门的标记，代替 1.5 里靠字段类型推导
+
+计划中的工具：`unsafe.Cast` 的源或目标是没写 `@assert(CLayout)` 的结构体时，由 `goc vet` 提示。
 - `unsafe` 字段：声明成 `unsafe len int` 的字段，写它（以及可写地借用它）是不安全操作，审计范围从整个包缩回到写了 `unsafe` 的地方
 - `sync/atomic` 的显式内存序（`Relaxed`、`Acquire`、`Release`、`AcqRel`）
 - 更多类型能做 volatile 访问

@@ -34,13 +34,13 @@
 
 ### 2.2 留存方法回调与 `Spec19.2.2` 的边界对齐
 
-- **暴露场景**：`Spec19.2.2` 规定回调参数仅在调用期间借用、不得装入 `Box`。但标准库中仍有若干沿用 Go 习惯写法的方法与函数以 `move f func(…)` 接收回调并在内部直接装箱留存，包括：
-  - `testing.T.Cleanup`
-  - `net/http.ServeMux.HandleFunc`、`net/http.Server.RegisterOnShutdown`
+- **现状**：已收敛。`Spec19.2.2` 规定回调参数是调用期间的借用、不得装入 `Box`，编译器已按此检查：把普通的回调参数装箱是错误；把 `move` 回调参数装箱，要求它的类型是 `Owned`（"a boxed function must be Owned … declare it func(…) & Owned"）。
+- 标准库里沿用 Go 写法、要留存回调的函数和方法，现在都声明成 `move f func(…) & Owned`，回调可能在别的线程上执行的还带 `& Sendable`：
+  - `testing.T.Cleanup`（`B`、`F` 相同）
+  - `net/http.ServeMux.HandleFunc`（`async func`）、`net/http.Server.RegisterOnShutdown`
   - `image/color.ModelFunc`、`image.RegisterFormat`
-  - `expvar.FuncOf`、`text/template.FuncOf`
-- **问题现状**：编译器尚未补全"禁止将回调参数装入 `Box`"的检查，导致上述接口目前仍能通过编译，但与 `Spec19.2.2` 的规范条文存在偏差。
-- **演进反馈**：编译器补全 `Spec19.2.2` 检查时，须同步推动上述接口收敛——要么将公开签名统一调整为 `move f Box[func(…)]`（与 `time.AfterFunc`、`context.AfterFunc`、`sync.OnceFunc` 一致），要么在明确生命期担保的前提下于内部使用 `unsafe.Closure`（`Spec31.1.5`），不再依赖未检查的漏洞。
+  - `expvar.FuncOf`、`text/template.FuncOf`（经具名类型 `template.Func`）
+- **遗留**：同一件事仍有两种写法。`time.AfterFunc`、`context.AfterFunc`、`sync.OnceFunc` 接收 `move f Box[func() & Sendable]`，其余接收带约束、不装箱的回调。两种都有检查，1.0 之前应统一成一种。
 
 ### 2.3 `thread.Both` 与 `thread.Parallel(2, …)` 的接口复查
 
@@ -54,17 +54,16 @@
 
 ## 4. 结构体嵌入与编译期反射补齐（关联 `Spec9`、`Spec25`）
 
-- **规范与实现现状**：结构体嵌入（`Spec9`）与字段反射标记 `f.Embedded`（`Spec9.2.5`）已在规范定稿并完成主体实现，但标准库与编译器层面尚有三项遗留未对齐：
-  1. **标准库类型回迁**：早期在嵌入机制完备前改写为显式命名字段的 `bufio.ReadWriter`、`crypto/ecdsa.PrivateKey`、`compress/gzip.Header`、`net/textproto.Conn` 尚未迁回更贴合 Go 习惯的嵌入写法；
-  2. **泛型嵌入转发方法**：泛型结构体实例嵌入基类型时（如 `Outer[T]` 嵌入 `Base`）尚未生成转发方法，导致其字段提升可用但接口满足不成立；
-  3. **JSON 嵌入摊平**：`encoding/json` 尚未消费 `f.Embedded` 来执行与 Go 一致的嵌入结构体字段摊平编解码。
-- **演进反馈**：补齐泛型嵌入的接口转发后，将上述标准库类型迁回嵌入写法，并在 `encoding/json` 中落地 `f.Embedded` 摊平逻辑，完整闭环 `Spec9` 与 `Spec25` 的协同验证。
+- **现状**：结构体嵌入（`Spec9`）与字段反射标记 `f.Embedded`（`Spec9.2.5`）均已实现。泛型结构体的实例具有嵌入字段带来的方法，接口满足也成立（`tests/goc/embed_generic_iface.goc`）；`encoding/json` 按 Go 的规则摊平嵌入的结构体。
+- **遗留**：早先改写成具名字段的标准库类型里，`crypto/ecdsa.PrivateKey`、`compress/gzip.Reader` 已改回嵌入，`bufio.ReadWriter`、`net/textproto.Conn` 仍是具名字段。
 
 ## 5. `error` 的并发约束检查（关联 `Spec11.1.5`、`Spec5.1`）
 
 - **暴露场景**：`exec.PerCore(n, start)` 在多个核的线程上并行运行执行器，需要将任意执行器返回的 `error` 汇总交还给调用线程。
-- **规则与实现差距**：`Spec11.1.5` 规定具体类型转成 `error` 时必须同时满足 `Owned`、`Sendable` 与 `Shareable`，但当前编译器尚未对后两项强制检查。为避免在检查缺口期间把非线程安全的错误对象直接跨线程传回造成数据竞争，`exec.PerCore` 目前仅将 0 号执行器（调用线程）的错误原样返回，而将其余核的错误降级为提取消息字符串构造的新错误（损失了原始具体类型，`errors.As` 失效）。
-- **演进反馈**：一旦编译器补齐 `Spec11.1.5` 对 `error` 的 `Sendable`/`Shareable` 强制检查，`exec.PerCore` 即可在保持签名完全不变的前提下恢复原样返回任意核的错误对象。
+- **现状**：编译器已按 `Spec11.1.5` 检查。具体类型转成 `error` 必须满足 `Owned`、`Sendable`、`Shareable`，诊断会指出是哪一部分不满足："error type E holds a reference-counted handle (…), and an error may cross threads (D17)"；内部可变、裸指针、不是 `Sendable` 的函数值、装箱的接口同样报告。
+- **遗留**：
+  1. `exec.PerCore` 仍只把 0 号执行器（调用线程）的错误原样返回，其余核的错误只留下消息，`errors.As` 看不穿。原因已经不存在：安全代码里就能经 `sync.Mutex[error]` 把 `error` 交给另一个线程。它可以原样返回任意核的错误，签名不用变；函数体和注释目前还是旧的。
+  2. 这项检查不看错误类型上的 `unsafe @assume(Sendable, Shareable)`（`Spec3` 的实现差距一节）。
 
 ## 6. 网络全双工与流式异步演进（关联 `Spec26`、`Spec27`）
 

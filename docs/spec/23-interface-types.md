@@ -55,7 +55,7 @@ When the type of a `ParameterDecl` is exactly an interface type `I` (not part of
 
 A type `T` satisfies an interface `I` if and only if, for every method `m` of `I` (with embedded interfaces flattened first), `T` has a method with the same name and:
 
-- Matching signature: parameter types, each parameter's `move` marker, variadicity, and result types match one-to-one, and the result's borrow source matches (`Spec15.2.5`, `Spec12.2.7`).
+- Matching signature: parameter types, each parameter's `move` marker (except on copyable, borrow-free types, where it is no part of the signature), variadicity, and result types match one-to-one, and the result's borrow source matches (`Spec15.2.5`, `Spec12.2.7`).
   When an interface method omits `from`, the elision rules make it "borrow from the receiver"; an implementing method that writes `from b` or borrows from another parameter does not satisfy it.
   Exception: the source may be narrower. Where the interface specifies borrowing from a pointer receiver (or parameter `p`), an implementation writing `from *receiver` (or `from *p`) also satisfies it (`Spec12.2.7`).
 - Read-only compatibility: when `m` is a read-only method (without `*`), `T`'s method has receiver `T` or `*const T`;

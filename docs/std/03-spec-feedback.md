@@ -34,13 +34,13 @@ One of the core responsibilities of the standard library is to validate the comp
 
 ### 2.2 Aligning Retained Method Callbacks with `Spec19.2.2`
 
-- **Scenario**: `Spec19.2.2` stipulates that callback parameters are only borrowed for the duration of the call and must not be placed into a `Box`. However, several standard library methods and functions following Go idioms still accept callbacks as `move f func(…)` and box/retain them internally, including:
-  - `testing.T.Cleanup`
-  - `net/http.ServeMux.HandleFunc`, `net/http.Server.RegisterOnShutdown`
+- **State**: converged. `Spec19.2.2` stipulates that a callback parameter is a borrow for the duration of the call and must not be placed into a `Box`, and the compiler enforces it: boxing a plain callback parameter is an error, and boxing a `move` one requires its type to be `Owned` ("a boxed function must be Owned … declare it func(…) & Owned").
+- The standard library functions and methods that follow the Go idiom and keep a callback now declare `move f func(…) & Owned`, and `& Sendable` as well where the callback may run on another thread:
+  - `testing.T.Cleanup` (also `B` and `F`)
+  - `net/http.ServeMux.HandleFunc` (an `async func`), `net/http.Server.RegisterOnShutdown`
   - `image/color.ModelFunc`, `image.RegisterFormat`
-  - `expvar.FuncOf`, `text/template.FuncOf`
-- **Current gap**: The compiler has not yet implemented the check forbidding boxing of callback parameters, allowing these APIs to compile today despite diverging from the text of `Spec19.2.2`.
-- **Evolution feedback**: When the compiler completes the `Spec19.2.2` check, these APIs must be converged in tandem—either by uniformly updating their public signatures to `move f Box[func(…)]` (matching `time.AfterFunc`, `context.AfterFunc`, and `sync.OnceFunc`), or by using `unsafe.Closure` (`Spec31.1.5`) internally under explicit lifetime guarantees rather than relying on an unchecked loophole.
+  - `expvar.FuncOf`, `text/template.FuncOf` (through the named type `template.Func`)
+- **Open**: two styles remain for the same thing. `time.AfterFunc`, `context.AfterFunc` and `sync.OnceFunc` take `move f Box[func() & Sendable]`, the others an unboxed callback with bounds. Both are checked; choose one before 1.0.
 
 ### 2.3 API Review of `thread.Both` vs. `thread.Parallel(2, …)`
 
@@ -54,17 +54,16 @@ One of the core responsibilities of the standard library is to validate the comp
 
 ## 4. Completing Struct Embedding and Compile-Time Reflection (`Spec9`, `Spec25`)
 
-- **Spec and implementation status**: Struct embedding (`Spec9`) and the field reflection flag `f.Embedded` (`Spec9.2.5`) are finalized in the spec and mostly implemented, but three gaps remain across the standard library and compiler:
-  1. **Migrating standard library types back to embedding**: `bufio.ReadWriter`, `crypto/ecdsa.PrivateKey`, `compress/gzip.Header`, and `net/textproto.Conn`—which were rewritten with explicit named fields before embedding was ready—have not yet been migrated back to idiomatic Go-style embedding;
-  2. **Forwarding methods on generic embedding**: When a generic struct instance embeds a base type (e.g., `Outer[T]` embeds `Base`), forwarding methods are not yet generated, so field promotion works while interface satisfaction fails;
-  3. **JSON embedding flattening**: `encoding/json` does not yet consume `f.Embedded` to perform Go-compatible flattened serialization/deserialization of embedded struct fields.
-- **Evolution feedback**: Once interface forwarding for generic embedding is completed, migrate the standard library types above back to embedding and implement `f.Embedded` flattening in `encoding/json`, closing the loop on end-to-end validation of `Spec9` and `Spec25`.
+- **State**: struct embedding (`Spec9`) and the field reflection flag `f.Embedded` (`Spec9.2.5`) are implemented. An instance of a generic struct has the methods its embedded field brings, for interfaces too (`tests/goc/embed_generic_iface.goc`), and `encoding/json` flattens embedded structs as Go does.
+- **Open**: of the standard library types once rewritten with named fields, `crypto/ecdsa.PrivateKey` and `compress/gzip.Reader` embed again; `bufio.ReadWriter` and `net/textproto.Conn` still have named fields.
 
 ## 5. Concurrency Constraint Checks on `error` (`Spec11.1.5`, `Spec5.1`)
 
 - **Scenario**: `exec.PerCore(n, start)` runs executors in parallel across multiple core threads and must aggregate and return any `error` produced by any executor back to the calling thread.
-- **Gap between spec and implementation**: `Spec11.1.5` mandates that converting a concrete type to `error` must satisfy `Owned`, `Sendable`, and `Shareable`, but the compiler does not yet enforce the latter two checks. To avoid data races from passing non-thread-safe error objects across threads while this gap exists, `exec.PerCore` currently returns only executor 0's (the calling thread's) error verbatim, downgrading errors from other cores into newly constructed errors containing only the message string (losing the original concrete type and breaking `errors.As`).
-- **Evolution feedback**: Once the compiler enforces `Sendable`/`Shareable` checks on `error` per `Spec11.1.5`, `exec.PerCore` can resume returning error objects from any core verbatim without any signature change.
+- **State**: the compiler enforces `Spec11.1.5`. Converting a concrete type to `error` requires `Owned`, `Sendable` and `Shareable`, and the diagnostic names the part at fault: "error type E holds a reference-counted handle (…), and an error may cross threads (D17)", likewise for interior mutability, raw pointers, function values that are not `Sendable` and boxed interfaces.
+- **Open**:
+  1. `exec.PerCore` still returns only executor 0's error (the calling thread's) as it is and reduces those of the other cores to their message, so `errors.As` does not see through them. The reason is gone: an `error` may be handed over through a `sync.Mutex[error]` in safe code. It can return any core's error verbatim without a change of signature; its comment and body are still the old ones.
+  2. `unsafe @assume(Sendable, Shareable)` on an error type is not looked at by this check (`Spec3`, Implementation Gaps).
 
 ## 6. Full-Duplex Networking and Streaming Async Evolution (`Spec26`, `Spec27`)
 

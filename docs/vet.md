@@ -79,7 +79,7 @@ func scale(move n int) int { return n * 2 }   // write n int
 t := move s                                   // s string: write t := s
 ```
 
-In a generic function it is reported only when the constraints guarantee both. Not reported: function values and shared handles (`shared.Ptr`, `sync.Mutex`), where a move is not just a copy; the operand of a type switch; a method parameter that some loaded interface declares with `move` (the two must match; the interface's own declaration is reported); a function used as a value, whose type may have to have the `move`; the parameters of function literals and function types.
+A method or a function used as a value is reported too: such a `move` is no part of its type, so an interface or a function type that writes it is met without it (`Spec15.2.5`). In a generic function it is reported only when the constraints guarantee both. Not reported: function values and shared handles (`shared.Ptr`, `sync.Mutex`), where a move is not just a copy; the operand of a type switch; the parameters of function literals and function types.
 
 **`doubleoptional`**: `?error` or `??T` written in a signature, field or variable declaration. `error` is nullable already; a nested optional has two nils that are easily mixed up.
 

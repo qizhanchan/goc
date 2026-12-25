@@ -303,3 +303,7 @@ Fixed upon release:
 - Narrowing unwraps one layer and is established/invalidated by dataflow
 - Precedence, associativity, and lazy evaluation of `??`
 - Single-layer flattening of `?.`
+
+## 6. Implementation Gaps
+
+- **Assigning to a tested optional field that an embedded struct brings** (2.5): after `if o.x != nil`, with `x` a field of the embedded `In`, `o.x = nil` is refused ("cannot use value of type untyped nil as …"). Written with its full path, `o.In.x = nil`, it works. `tests/goc/open/embedded_optional_nil.goc`.

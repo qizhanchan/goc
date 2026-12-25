@@ -33,17 +33,30 @@ There are only four cases where `move` is not written, none of which leaves a na
 | Case | Example |
 |---|---|
 | Temporaries: call results, literals, conversion results | `st.Push(mkItem())`, `b := Vec[int]{1}` |
-| Operand of `return` is a movable place | `return v`, `return v, nil`: the function ends here |
+| Movable places anywhere in the operands of `return` | `return v`, `return keep(v), nil`: the function ends here |
 | Swap assignment (1.3) | `a, b = b, a`: both places are full at the end of the statement |
 | Take-and-write-back (1.4) | `c.items = append(c.items, e)`: same as above |
 
-**`return x`** moves `x` as `return move x` does, and is checked the same way: `x` must be movable, not borrowed at that point, not moved before (`return v, v` is an error), and not used by a deferred call, which runs afterwards (`Spec20.2.5`).
+**In a `return` statement, `move` may be left out wherever `move x` could be written** (the value positions of 1.2 rule 2, and the receiver of a method with a `move` receiver, `Spec15.2.6`), at any depth of its operands, when `x` has a move-only type:
 
-- It is the operand itself that needs no `move`, parentheses aside. A value handed over inside the operand is written as anywhere else: `return keep(move v)`, `return S{f: move v}`.
-- A variable of an enclosing function is not owned by the literal that captures it, so it cannot be returned from there.
-- `return move x` stays valid and means the same; `goc vet` does not report it.
+```go
+return v                       // return move v
+return keep(append(v, 1)), nil // arguments of `move` parameters, append's Vec and elements
+return S{f: v, g: Box(w)}      // elements and keys of literals, Box(x)
+return a ?? b                  // both sides of ??
+return tx.Commit()             // return (move tx).Commit()
+```
 
-The operand of `move` (and the operand in the second row above) must be a movable place:
+The reason is the same for all of them: the function ends here and every local variable with it, so no later line can take `x` for still usable, and the missing word hides nothing. Everything else is as if `move x` were written:
+
+- `x` must be a movable place (the table below): not a container element or a part of one, not a field of a type with a `drop`, not a place behind a borrow, not a package-level variable.
+- `x` must not be borrowed at that point nor moved before. Operands are evaluated left to right: `return v, v` and `return keep(v), len(v)` are errors, `return len(v), keep(v)` is not.
+- `x` must not be used by a deferred call, which runs afterwards (`Spec20.2.5`).
+- It is one `return` statement of one function. A literal does not own the variables it captures, so its `return` cannot move them; the other statements of a literal that is called inside a `return` write `move` as usual.
+- Where leaving `move` out already means something else, it keeps that meaning: a copyable value is copied; a variable of an exclusive borrow type is reborrowed; a callback `f` is lent, and handing it on is still written `Box(move f)` (`Spec19.2.2`). The operand of a type assertion is still written `(move e).(T)`: without `move` it reads `e`.
+- Writing the `move` stays valid and means the same; `goc vet` does not report it.
+
+The operand of `move` (and a place moved under the second row above) must be a movable place:
 
 | Place | Can it be moved out of? |
 |---|---|
@@ -190,7 +203,12 @@ Disallowed in v0.1, can be opened later without breaking existing code:
 - More general indices in place expressions of 1.3 and 1.4 (those the compiler can prove evaluate identically twice).
 - Cross-statement take-and-write-back.
 - Map elements participating in swaps.
-- Omitting `move` at use sites (e.g., when a variable is never used afterward).
+- Omitting `move` at use sites outside `return` (e.g., when a variable is never used afterward).
 - Forms like `(move x).f`: partially moving out and discarding the rest (1.2 rule 3).
 
 Fixed at release: the move-out rules and meaning of `move` in 1.1 (including "`x` is unusable after `move x` regardless of type"); 1.2 rule 1 (`move func` is always a function literal); evaluation order of swap assignments; meanings of the three `mem` functions.
+
+## 4. Implementation Gaps
+
+- **`move` on a copyable value parameter** (1.1): `t := move s` with `s string` a value parameter is refused ("cannot move out of `s`, which is borrowed"); the table in 1.1 excludes only value parameters of move-only types. Write `t := s`. `tests/goc/open/value_param_move.goc`.
+- **A field path through a `Box`** (`move b.f` with `b` a movable `Box[S]`, 1.1): the table in 1.1 excludes it, but the compiler accepts it, inside a `return` and elsewhere, and treats it as a partial move out of `*b`. Nothing unsafe follows from it.

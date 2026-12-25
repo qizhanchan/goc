@@ -128,4 +128,6 @@ Fixed at release: safe code cannot write package-level variables after their ini
 
 ## 7. Implementation Gaps
 
-There are currently no known implementation gaps. Static tables and `Owned` checks in 2.1, dependency sorting (including method dependencies at interface conversions) and cycle diagnostics in 2.2, and read/write safety checks in 2.3 are all implemented. Cross-package initialization order, `init` execution timing, and boundary behavior of spawning threads during initialization remain to be verified by dedicated tests.
+- **Lending a package-level variable to a `*const T` parameter with `T` inferred** (2.3): `read(&Null)` is refused as a change of the variable, while `read[R](&Null)` is accepted. `tests/goc/open/package_var_infer.goc`.
+
+Static tables and `Owned` checks in 2.1, dependency sorting (including method dependencies at interface conversions) and cycle diagnostics in 2.2, and read/write safety checks in 2.3 are all implemented. Cross-package initialization order, `init` execution timing, and boundary behavior of spawning threads during initialization remain to be verified by dedicated tests.

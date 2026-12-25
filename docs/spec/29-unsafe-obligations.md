@@ -159,7 +159,7 @@ The operations on `unsafe.Ptr[T]` are solely the following (`Spec2.1.5` and `Spe
 | `p.At(i int) T` | No | Equivalent to `p.Add(i).Load()` |
 | `p.LoadVolatile() T`, `p.StoreVolatile(v T)` | No | Volatile access (2.4) |
 | `p.Raw() *T` | No | Convert to a borrow. This borrow has no origin and the checker does not track its lifetime; the author of `unsafe(…)` guarantees it is valid whenever used and does not conflict with other borrows |
-| `unsafe.Cast[U](p) unsafe.Ptr[U]` | No | Reinterpret type (end of 1.1: no type-based aliasing rule). When relying on struct layout, the type should carry `@assert(CLayout)` (`Spec3.1.5`); `goc vet` warns if a struct without it is used as source or target |
+| `unsafe.Cast[U](p) unsafe.Ptr[U]` | No | Reinterpret type (end of 1.1: no type-based aliasing rule). When relying on struct layout, the type should carry `@assert(CLayout)` (`Spec3.1.5`); no tool checks this yet (4) |
 | `unsafe.Adopt(p)`, `unsafe.Leak(x)` | No / Yes | Adopt or relinquish ownership (`Spec31.1.5`) |
 | `unsafe.Sizeof`, `unsafe.Alignof` | Yes | Layout queries |
 
@@ -219,6 +219,8 @@ Can be relaxed later (turning undefined behavior into well-defined behavior) wit
 - Reading uninitialized memory as bytes (yielding an unspecified but stable value)
 - Finer-grained "borrow is live" rules, allowing more interleavings of raw pointers and borrows
 - Dedicated annotation for "logically owns `T`," replacing inference from field types in 1.5
+
+Planned tooling: a `goc vet` check that warns when `unsafe.Cast` converts from or to a struct without `@assert(CLayout)`.
 - `unsafe` fields: fields declared `unsafe len int`, where writing (and mutably borrowing) them is an unsafe operation, shrinking audit scope from the whole package back to `unsafe` sites
 - Explicit memory orderings in `sync/atomic` (`Relaxed`, `Acquire`, `Release`, `AcqRel`)
 - Volatile access on more types

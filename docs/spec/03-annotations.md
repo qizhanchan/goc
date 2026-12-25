@@ -179,3 +179,7 @@ See the section for Spec3 in [Spec35](35-rationale.md).
 Not in v0.1, can be added later without breaking existing code: `@bits`, inlining control, user-defined attributes, additional predefined tags and directives, conditional forms of `@assume` (like `Shareable if T Sendable`); compiler-checked `@interrupt` without `unsafe` (handler uses only the core layer, does not allocate, and does not touch `rc` or `cell.Var`), coexisting with `unsafe @interrupt`; raw pointer syntax for reading/writing `@packed` fields (like Rust's `&raw`).
 
 Fixed upon release: the division of labor among the three annotation kinds; obligations must be `unsafe` attributes; `@packed` fields cannot be borrowed; unknown attributes and directives are errors; meanings of filename suffixes `_OS`, `_ARCH`, `_OS_ARCH`, `_test`.
+
+## 7. Implementation Gaps
+
+- **`unsafe @assume(Sendable, Shareable)` on an error type** (1.3) is ignored when the type is converted to `error`: a type that holds a raw pointer is refused ("error type E holds a raw pointer"). `tests/goc/open/assume_error.goc`.

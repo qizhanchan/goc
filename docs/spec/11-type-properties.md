@@ -76,7 +76,7 @@ For a type containing raw pointers to cross threads, use `unsafe @assume(Sendabl
 - Fieldless structs and payloadless enums: bitwise, comparable, and satisfy all three properties; structs have a zero value, and enums have a zero value when a variant is marked `default`.
 - These properties are part of an exported type's public contract: adding a `Vec` field to an exported struct turns it from copyable to move-only,
   causing code that uses it to fail to compile. To pin a property, an author writes `@assert(…)` on the type (`Spec3.1.5`): it does not alter derivation, and only reports an error at the declaration
-  if the derived result fails the assertion. `goc vet` also reports such changes when comparing two versions.
+  if the derived result fails the assertion. The `goc vet` check `unassertedprops`, off by default, lists the exported types that pin none of their properties.
 
 ### 1.3 `==` and `!=`
 
@@ -189,6 +189,7 @@ Disallowed in v0.1, can be opened later without breaking existing code:
 - `==` on `Box[T]` and `shared.Ptr[T]`
 - `==` on slices, `Vec`, and `map`
 - Relaxing "No" cells in the table above (only changing "No" to "Yes")
+- A tool that compares the properties of a package's exported types between two versions (planned)
 - Treating `unsafe.Ptr[T]` and `unsafe.Closure` as `Owned` in more cases; adding a "logically owns `T`" annotation on a type instead of deriving from fields
 - Moving non-relocatable types by value (1.6)
 - In-place construction of calls and composite literals of non-relocatable types at the positions in 1.7 rule 2 (1.7 rule 5)

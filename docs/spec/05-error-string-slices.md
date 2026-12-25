@@ -129,3 +129,7 @@ Prohibited in v0.1, can be relaxed later without breaking existing code:
 - `==` on views
 
 Fixed upon release: `error` is a copyable single-word type with identity `==`; `string` is immutable and substrings share buffers; views have no capacity and cannot be `append`-ed; view literals do not allocate and live until block end; arrays are values.
+
+## 8. Implementation Gaps
+
+- **`errors.As` with an interface as its type argument** (`errors.As[net.Error](err)`, 1.3) passes the checks, but LLVM rejects the generated code. `tests/goc/open/as_interface.goc`.

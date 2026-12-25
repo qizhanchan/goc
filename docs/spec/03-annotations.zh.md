@@ -179,3 +179,7 @@ k := move name //goc:nolint redundantmove 下面不许再用 name
 v0.1 没有、以后可以加而不破坏已有代码：`@bits`、内联控制、用户定义的属性、更多的预定义标记和指令、`@assume` 的条件形式（`Shareable if T Sendable` 一类）；编译器检查的、不带 `unsafe` 的 `@interrupt`（处理函数只用核心层，不分配，不碰 `rc`、`cell.Var`），和 `unsafe @interrupt` 并存；读写 `@packed` 字段的裸指针写法（同 Rust 的 `&raw`）。
 
 发布即固定：三类标注的分工；担保必须是 `unsafe` 属性；`@packed` 的字段不能借用；未知的属性和指令报错；文件名后缀 `_OS`、`_ARCH`、`_OS_ARCH`、`_test` 的含义。
+
+## 7. 实现差距
+
+- **错误类型上的 `unsafe @assume(Sendable, Shareable)`**（1.3）在转成 `error` 时不起作用：含裸指针的类型仍被拒绝（"error type E holds a raw pointer"）。`tests/goc/open/assume_error.goc`。

@@ -232,3 +232,10 @@ Disallowed in v0.1, can be opened later without breaking existing code:
 
 Fixed at release: the exclusivity rules in 2.1; borrows living until last use; call operand borrows taking effect at call start; the meaning of `from` and the elision rules;
 borrow origins being part of signatures; the meaning of `from *p`; transitivity of origins through borrows; merging into the pointed-to place when writing through a borrow.
+
+## 5. Implementation Gaps
+
+Two correct programs are refused (nothing unsound is accepted):
+
+- **A view in a field of a local struct** (2.7): `S{x.B[1:]}` with `x` a local variable is taken for a borrow of `x`, not of what `x.B` views. Read the field into a variable first: `b := x.B`, then `b[1:]`. `tests/goc/open/view_field_slice.goc`.
+- **A defined type whose underlying type is a view** (2.7): with `type Bytes []const byte`, a method with a `*Bytes` receiver cannot return a part of `*s` with `from *s`, while a struct holding the view can. `tests/goc/open/named_view_receiver.goc`.

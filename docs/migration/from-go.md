@@ -89,7 +89,7 @@ kept := keep(move b) // b cannot be used after this
 Go has no `move`, so a port meets it in three places the compiler points at: a body that moves or mutates a
 move-only parameter (add `move` to the declaration), handing a move-only variable over (add `move` at the use),
 and a method storing a borrow from a parameter into its receiver (add `move` to the declaration).
-`return b` needs no `move`: the function ends there.
+A `return` statement needs no `move`: `return b`, `return keep(b)`, `return S{f: b}` move `b`, since the function ends there.
 
 → [Spec13](../spec/13-params-and-borrows.md), [Spec14](../spec/14-moving-out.md), [Spec15](../spec/15-move-params.md)
 

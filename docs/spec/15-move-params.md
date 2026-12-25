@@ -133,7 +133,10 @@ Thus `func Push[T any](v *Vec[T], move x T) { *v = append(*v, move x) }` is a co
 - The result's borrow origins (the set of parameters given by the elision rules or `from`, `Spec12.2.7`) are likewise part of the signature: two function types being identical,
   a method satisfying an interface method, and a named function being used as a callback type all require identical borrow origins. Otherwise the caller would check one set of origins
   while the callee returns another, causing a dangling result. The sole exception is narrower origins: where `from p` is expected, `from *p` may be used (`Spec12.2.7`).
-- After instantiation, when `move` falls on a copyable, borrow-free type, it is dropped from the function type: `func(move int)` is `func(int)`.
+- After instantiation, when `move` falls on a copyable, borrow-free type, it is dropped from the function type: `func(move int)` is `func(int)`, and an interface method `Put(move s string)` is `Put(s string)`.
+  - So a function or method satisfies such a type with the `move` or without. In both cases the argument stays the caller's: a function that writes `move s string` gets its copy when it is called through a function value or an interface.
+  - Inside a generic definition, `move T` is dropped only if `T`'s constraints guarantee both `Copy` and `Owned`; an instance is decided by its type arguments.
+  - The `move` stays on types that carry a borrow (rows 2 and 3 of 2.2: the receiver may keep it), on move-only types, and on function values and the types holding one, even with `& Owned`: handing over a callback is not a copy (`Spec19.2.2`).
 - Method values do not exist in v0.1 (`Spec19.2.6`), so methods with "borrow-carrying `move` parameters" can only be called directly or through an interface.
 
 ### 2.6 `move` Receivers

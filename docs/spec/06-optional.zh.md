@@ -303,3 +303,7 @@ v0.1 禁止、以后放开不破坏已有代码：
 - 收窄去掉一层，按数据流成立和失效
 - `??` 的优先级、结合性和惰性求值
 - `?.` 的结果合并成一层
+
+## 6. 实现差距
+
+- **给已判空的、由嵌入结构体带来的可空字段赋值**（2.5）：`x` 是嵌入的 `In` 的字段时，`if o.x != nil` 之后写 `o.x = nil` 被拒绝（"cannot use value of type untyped nil as …"）。写全路径 `o.In.x = nil` 可以。`tests/goc/open/embedded_optional_nil.goc`。

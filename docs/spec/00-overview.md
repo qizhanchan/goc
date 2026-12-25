@@ -58,7 +58,7 @@ Code written identically to Go either has the same semantics or fails to compile
 
 ### 2.4 Ownership Events Are Visible
 
-When a value is moved away or an object is emptied, a reader sees it directly on the line where it happens (`move`), without having to look up the callee's signature or variable types; when a borrow is retained by a receiver, it is visible in the callee's signature (`move` parameter). Introducing explicit keywords is preferred over hiding ownership semantics. The one place a variable is moved without the word is `return x`: the function ends on that line, so there is no later line on which a reader could take `x` for still usable (`Spec14.1.1`).
+When a value is moved away or an object is emptied, a reader sees it directly on the line where it happens (`move`), without having to look up the callee's signature or variable types; when a borrow is retained by a receiver, it is visible in the callee's signature (`move` parameter). Introducing explicit keywords is preferred over hiding ownership semantics. The one statement in which a variable is moved without the word is `return` (`return x`, `return f(x)`): the function ends there, so there is no later line on which a reader could take `x` for still usable (`Spec14.1.1`).
 
 ### 2.5 Runtime Aligned with C/C++; Language as Foundation Only
 
