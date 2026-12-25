@@ -1,0 +1,1198 @@
+package redis
+
+// Sentinel and Cluster: how a Client finds the server for a command.
+//
+//	// The master that the sentinels name:
+//	rdb := redis.NewFailoverClient(ex, redis.FailoverOptions{MasterName: "mymaster", SentinelAddrs: addrs})
+//	// A cluster:
+//	rdb := redis.NewClusterClient(ex, redis.ClusterOptions{Addrs: addrs})
+//	// Any of the three kinds, by the URL's scheme:
+//	rdb, err := redis.Open(ex, os.Getenv("REDIS_URL"))
+//
+// All three are a Client, with the same commands, pipelines and Conn.
+//
+// The behaviour follows go-redis (github.com/redis/go-redis), except that a
+// command is never sent again after a network error: the server may have run
+// it. What is sent again, up to MaxRedirects times, is only what the server
+// refused to run (MOVED, ASK, TRYAGAIN, CLUSTERDOWN, LOADING, READONLY...) or
+// what found no connection.
+//
+// Sentinel: a new connection asks the sentinels for the master's address and
+// checks with ROLE that the server there is one. When a connection fails, or
+// the server says that it is a replica now, the idle connections to it are
+// dropped too. The client also keeps a connection to a sentinel, subscribed to
+// the change of the master (+switch-master), and looks at it before each
+// command, because an old master goes on taking writes that are lost. (Those
+// between the promotion and the announcement are lost with any client, up to
+// some seconds of them; the server setting min-replicas-to-write limits it.)
+// While in use it asks every 5 seconds as well. The other sentinels of the
+// master are learned from the first that answers.
+//
+// Cluster: commands go to the master that serves their key's slot, by a slot
+// table read with CLUSTER SLOTS, corrected by MOVED replies and read again
+// every minute. All the keys of one command, and of one TxPipeline, must be in
+// one slot (hash tags put them there: "{user1}.name", "{user1}.mail"); a
+// Pipeline may use any. PubSub and WATCH need a Conn (see ConnFor).
+// SCAN, KEYS, DBSIZE, FLUSHALL, SCRIPT, CONFIG and the like are for one node
+// and refused; run them on each of Masters.
+
+import (
+	"errors"
+	"exec"
+	"future"
+	"math/rand/v2"
+	"mem"
+	"net/netip"
+	"net/resp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	clusterSlots       = 16384
+	defaultDialTimeout = 5 * time.Second
+	defaultRedirects   = 3
+	minBackoff         = 10 * time.Millisecond
+	maxBackoff         = time.Second
+	sentinelCheck      = 5 * time.Second
+	clusterCheck       = time.Minute
+	movedCheck         = 200 * time.Millisecond // least time between checks
+)
+
+// ErrCrossSlot reports a TxPipeline on a cluster whose keys are not all in
+// one slot.
+var ErrCrossSlot = errors.New("redis: the keys of a cluster transaction are not in one slot")
+
+var errNoNode = errors.New("redis: no cluster node answered")
+
+// FailoverOptions configures a client of a master watched by sentinels.
+type FailoverOptions struct {
+	MasterName    string
+	SentinelAddrs Vec[netip.AddrPort]
+	// SentinelUsername and SentinelPassword log in to the sentinels;
+	// Username and Password to the master.
+	SentinelUsername string
+	SentinelPassword string
+	Username         string
+	Password         string
+	DB               int
+	MaxIdle          int           // see Options
+	DialTimeout      time.Duration // of one server; 0: 5 seconds
+}
+
+// ClusterOptions configures a client of a cluster.
+type ClusterOptions struct {
+	// Addrs are some of the nodes; the others are learned from them.
+	Addrs        Vec[netip.AddrPort]
+	Username     string
+	Password     string
+	MaxIdle      int           // for each node; see Options
+	DialTimeout  time.Duration // of one node; 0: 5 seconds
+	MaxRedirects int           // 0: 3, negative: none
+}
+
+type topoKind enum {
+	default Single
+	Sentinel
+	Cluster
+}
+
+// topology is what the client of a master with sentinels or of a cluster
+// knows of its servers.
+type topology struct {
+	kind  topoKind
+	seeds Vec[netip.AddrPort] // the sentinels, or the nodes given
+	max   int                 // redirections
+
+	master       string // its name
+	sentinelUser string
+	sentinelPass string
+	more         Vec[netip.AddrPort] // sentinels learned from asked
+	asked        netip.AddrPort      // the sentinel that answered last
+
+	nodes      Vec[netip.AddrPort] // the masters: one, or the cluster's
+	slots      Vec[uint16]         // slot to index in nodes + 1, 0: unknown
+	next       int                 // the node for a command without a key
+	stale      bool                // look again before the next command
+	moved      bool                // look again soon
+	refreshing bool
+	checked    time.Time
+	bad        netip.AddrPort // the node that failed last: asked last
+	watch      ?Conn          // to asked, subscribed to +switch-master
+}
+
+// NewFailoverClient returns a client for the master that opts.SentinelAddrs
+// watch under opts.MasterName. It does not connect: the first command does.
+func NewFailoverClient(ex exec.Rt, move opts FailoverOptions) Client {
+	o := Options{Username: opts.Username, Password: opts.Password, DB: opts.DB, MaxIdle: opts.MaxIdle, DialTimeout: opts.DialTimeout}
+	if o.DialTimeout <= 0 {
+		o.DialTimeout = defaultDialTimeout
+	}
+	t := topology{kind: topoKind.Sentinel, max: defaultRedirects, seeds: move opts.SentinelAddrs, master: opts.MasterName, sentinelUser: opts.SentinelUsername, sentinelPass: opts.SentinelPassword}
+	return newClient(ex, o, move t)
+}
+
+// NewClusterClient returns a client for the cluster opts.Addrs belong to. It
+// does not connect: the first command does.
+func NewClusterClient(ex exec.Rt, move opts ClusterOptions) Client {
+	o := Options{Username: opts.Username, Password: opts.Password, MaxIdle: opts.MaxIdle, DialTimeout: opts.DialTimeout}
+	if o.DialTimeout <= 0 {
+		o.DialTimeout = defaultDialTimeout
+	}
+	max := opts.MaxRedirects
+	if max == 0 {
+		max = defaultRedirects
+	} else if max < 0 {
+		max = 0
+	}
+	return newClient(ex, o, topology{kind: topoKind.Cluster, seeds: move opts.Addrs, max: max})
+}
+
+// Masters returns a client for each master of a cluster, for the commands
+// that work on one node (SCAN, DBSIZE, FLUSHALL). Of another client it
+// returns the client itself.
+async func (cl *const Client) Masters() (Vec[Client], error) {
+	out := Vec[Client]{}
+	if !cl.isCluster() {
+		out.push(Client{s: cl.s})
+		return move out, nil
+	}
+	if err := await cl.refresh(false); err != nil {
+		return _, err
+	}
+	var ex ?exec.Rt
+	var opts Options
+	nodes := Vec[netip.AddrPort]{}
+	cl.s.With(func(s *clientState) {
+		ex = s.ex
+		opts = s.opts
+		t := &s.topo
+		nodes = slices.Clone(t.nodes[:])
+	})
+	if x := ex; x != nil {
+		for _, a := range nodes {
+			opts.Addr = a
+			out.push(NewClient(x, opts))
+		}
+	}
+	return move out, nil
+}
+
+// ConnFor is Conn for commands on key: in a cluster, a connection to the
+// master that serves it (WATCH and MULTI need one). It does not follow
+// redirections.
+async func (cl *const Client) ConnFor(key string) (Conn, error) {
+	return await cl.checkout(KeySlot(key))
+}
+
+func (cl *const Client) isCluster() bool {
+	is := false
+	cl.s.With(func(s *clientState) {
+		t := &s.topo
+		is = t.kind == topoKind.Cluster
+	})
+	return is
+}
+
+// isRouted reports whether the client has to find its server.
+func (cl *const Client) isRouted() bool {
+	is := false
+	cl.s.With(func(s *clientState) { is = s.topo.kind != topoKind.Single })
+	return is
+}
+
+func (cl *const Client) redirects() int {
+	max := 0
+	cl.s.With(func(s *clientState) {
+		t := &s.topo
+		max = t.max
+	})
+	return max
+}
+
+// checkout returns a connection for commands on slot (-1: any node).
+async func (cl *const Client) checkout(slot int) (Conn, error) {
+	var ex ?exec.Rt
+	var opts Options
+	single := false
+	cl.s.With(func(s *clientState) {
+		ex = s.ex
+		opts = s.opts
+		single = s.topo.kind == topoKind.Single
+	})
+	if single {
+		return await cl.connTo(opts.Addr)
+	}
+	most := cl.redirects()
+	for try := 0; ; try++ {
+		addr, err := await cl.nodeFor(slot)
+		if err == nil {
+			c, cerr := await cl.connTo(addr)
+			if cerr == nil {
+				return move c, nil
+			}
+			err = cerr
+		}
+		if try >= most {
+			return _, err
+		}
+		await cl.pause(try)
+	}
+}
+
+// connTo returns an idle connection to addr or a new one. A server that does
+// not answer makes the topology stale.
+async func (cl *const Client) connTo(addr netip.AddrPort) (Conn, error) {
+	for {
+		var got ?Conn
+		cl.s.With(func(s *clientState) {
+			for i := len(s.idle) - 1; i >= 0; i-- {
+				if s.idle[i].addr == addr {
+					got = takeIdle(&s.idle, i)
+					return
+				}
+			}
+		})
+		x := mem.Take(&got)
+		if x == nil {
+			break
+		}
+		if x.alive() {
+			return move x, nil
+		}
+		x.Close()
+	}
+	var ex ?exec.Rt
+	var opts Options
+	cl.s.With(func(s *clientState) {
+		ex = s.ex
+		opts = s.opts
+		opts.checkRole = s.topo.kind == topoKind.Sentinel
+	})
+	if r := ex; r != nil {
+		opts.Addr = addr
+		c, err := await Dial(&r, &opts)
+		if err != nil {
+			cl.lost(addr)
+			return _, err
+		}
+		return move c, nil
+	}
+	return _, errNoExec
+}
+
+// alive reports whether an idle connection is still open. One that was closed
+// (by a timeout, a restart or a failover) or that has something to read is not
+// to be used.
+func (c *const Conn) alive() bool {
+	b := [1]byte{}
+	_, got, err := c.c.TryRead(b[:])
+	return !got && err == nil
+}
+
+// lost notes that a connection to addr failed: the idle ones are closed, and
+// a cluster's slots are read again before the next command.
+func (cl *const Client) lost(addr netip.AddrPort) {
+	cl.s.With(func(s *clientState) {
+		t := &s.topo
+		if t.kind == topoKind.Single {
+			return
+		}
+		t.stale = true
+		t.bad = addr
+		for i := len(s.idle) - 1; i >= 0; i-- {
+			if s.idle[i].addr == addr {
+				if c := takeIdle(&s.idle, i); c != nil {
+					c.Close()
+				}
+			}
+		}
+	})
+}
+
+func hasIdle(idle []const Conn, addr netip.AddrPort) bool {
+	for i := 0; i < len(idle); i++ {
+		if idle[i].addr == addr {
+			return true
+		}
+	}
+	return false
+}
+
+// takeIdle removes connection i.
+func takeIdle(idle *Vec[Conn], i int) ?Conn {
+	last := idle.Pop()
+	if i == len(*idle) {
+		return move last
+	}
+	if c := move last; c != nil {
+		var got Conn = move c
+		got, (*idle)[i] = (*idle)[i], got
+		return move got
+	}
+	return nil
+}
+
+// ask runs one command on a connection of its own, within opts.DialTimeout.
+async func ask(ex *const exec.Rt, opts *const Options, args []const string) (Reply, error) {
+	r := await future.Race(async func() replyResult {
+		c, err := await dial(ex, opts)
+		if err != nil {
+			return replyResult{err: err}
+		}
+		v, err := await c.DoArgs(args)
+		c.Close()
+		return replyResult{r: move v, err: err}
+	}, async func() replyResult {
+		await ex.Sleep(opts.DialTimeout)
+		return replyResult{err: errDialTimeout}
+	})
+	if r.err != nil {
+		return _, r.err
+	}
+	return move r.r, nil
+}
+
+type replyResult struct {
+	r   Reply
+	err error
+}
+
+// ---- sentinels --------------------------------------------------------------
+
+// findMaster asks the sentinels in turn, first the one that answered last. One
+// that is slow to answer is passed over at first.
+async func (cl *const Client) findMaster(ex *const exec.Rt, timeout time.Duration) (netip.AddrPort, error) {
+	from := Vec[netip.AddrPort]{}
+	var asked netip.AddrPort
+	name := ""
+	opts := Options{}
+	cl.s.With(func(s *clientState) {
+		t := &s.topo
+		asked = t.asked
+		if asked.IsValid() {
+			from.push(asked)
+		}
+		for _, list := range [2][]const netip.AddrPort{t.seeds[:], t.more[:]} {
+			for _, a := range list {
+				if !slices.Contains(from[:], a) {
+					from.push(a)
+				}
+			}
+		}
+		name = t.master
+		opts.Username = t.sentinelUser
+		opts.Password = t.sentinelPass
+	})
+	var last error = errors.New("redis: no sentinel address given")
+	for _, limit := range [2]time.Duration{min(time.Second, timeout), timeout} {
+		slow := Vec[netip.AddrPort]{}
+		opts.DialTimeout = limit
+		for _, a := range from {
+			opts.Addr = a
+			r, err := await ask(ex, &opts, []const string{"SENTINEL", "get-master-addr-by-name", name})
+			if err != nil {
+				if errors.Is(err, errDialTimeout) && limit < timeout {
+					slow.push(a)
+				}
+				last = errors.New("redis: sentinel " + a.String() + ": " + strings.TrimPrefix(err.Error(), "redis: "))
+				continue
+			}
+			if r.Kind != KindArray || len(r.Array) < 2 {
+				last = errors.New("redis: sentinel " + a.String() + " does not know master " + strconv.Quote(name))
+				continue
+			}
+			addr, perr := parseHostPort(r.Array[0].String(), r.Array[1].String())
+			if perr != nil {
+				last = perr
+				continue
+			}
+			if a != asked {
+				await cl.learnSentinels(ex, &opts, name)
+			}
+			return addr, nil
+		}
+		from = move slow
+	}
+	return _, last
+}
+
+// learnSentinels asks the sentinel opts.Addr for the others.
+async func (cl *const Client) learnSentinels(ex *const exec.Rt, opts *const Options, name string) {
+	more := Vec[netip.AddrPort]{}
+	r, err := await ask(ex, opts, []const string{"SENTINEL", "sentinels", name})
+	if err == nil {
+		for i := 0; i < len(r.Array); i++ {
+			e := &r.Array[i]
+			ip, port := "", ""
+			for k := 0; k+1 < len(e.Array); k += 2 {
+				switch e.Array[k].String() {
+				case "ip":
+					ip = e.Array[k+1].String()
+				case "port":
+					port = e.Array[k+1].String()
+				}
+			}
+			if a, err := parseHostPort(ip, port); err == nil {
+				more.push(a)
+			}
+		}
+	}
+	cl.s.With(func(s *clientState) {
+		t := &s.topo
+		t.asked = opts.Addr
+		if err == nil {
+			t.more, more = more, t.more
+		}
+	})
+}
+
+func parseHostPort(host string, port string) (netip.AddrPort, error) {
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return _, errors.New("redis: a server is announced by name, not by IP address: " + strconv.Quote(host))
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return _, errors.New("redis: a server is announced with the invalid port " + strconv.Quote(port))
+	}
+	return netip.AddrPortFrom(ip, uint16(n)), nil
+}
+
+// isStale reports whether an error reply means that the server is a replica.
+func isStale(msg string) bool {
+	return strings.HasPrefix(msg, "READONLY ") || strings.HasPrefix(msg, "MASTERDOWN ")
+}
+
+// ---- the masters ------------------------------------------------------------
+
+// nodeFor returns the master that serves slot (-1, or a slot no node is known
+// to serve: any master), or the one the sentinels name.
+async func (cl *const Client) nodeFor(slot int) (netip.AddrPort, error) {
+	need, have, check := false, false, false
+	var ex ?exec.Rt
+	cl.s.With(func(s *clientState) {
+		t := &s.topo
+		have = len(t.nodes) > 0
+		need = !have || (t.stale && !t.refreshing)
+		every := clusterCheck
+		if t.kind == topoKind.Sentinel {
+			// Before a new connection too.
+			need = masterChanged(t) || need || !hasIdle(s.idle[:], t.nodes[0])
+			every = sentinelCheck
+		}
+		if t.moved {
+			every = movedCheck
+		}
+		if !need && !t.refreshing && time.Since(t.checked) > every {
+			check = true
+			t.refreshing = true
+			ex = s.ex
+		}
+	})
+	if need {
+		// With an old table, a node may still redirect.
+		if err := await cl.refresh(false); err != nil && !have {
+			return _, err
+		}
+	}
+	if x := ex; x != nil {
+		x.Spawn(future.New(refreshLater(Client{s: cl.s})))
+	}
+	var addr netip.AddrPort
+	cl.s.With(func(s *clientState) {
+		t := &s.topo
+		if len(t.nodes) == 0 {
+			return
+		}
+		if slot >= 0 && len(t.slots) != 0 && t.slots[slot] != 0 {
+			addr = t.nodes[int(t.slots[slot])-1]
+			return
+		}
+		t.next = (t.next + 1) % len(t.nodes)
+		addr = t.nodes[t.next]
+	})
+	if !addr.IsValid() {
+		return _, errNoNode
+	}
+	return addr, nil
+}
+
+// masterChanged reads what the sentinel sent, without waiting. It reports true
+// if there was something, or the connection to it ended.
+func masterChanged(t *topology) bool {
+	w := mem.Take(&t.watch)
+	if w == nil {
+		return false
+	}
+	changed := false
+	b := [512]byte{}
+	for {
+		n, got, err := w.c.TryRead(b[:])
+		if err != nil || (got && n == 0) {
+			w.Close()
+			return true
+		}
+		if !got {
+			break
+		}
+		changed = true
+	}
+	t.watch = move w
+	return changed
+}
+
+func (cl *const Client) watching() bool {
+	is := false
+	cl.s.With(func(s *clientState) { is = s.topo.watch != nil })
+	return is
+}
+
+// openWatch subscribes to the sentinel that answered last.
+async func (cl *const Client) openWatch(ex *const exec.Rt) {
+	opts := Options{DialTimeout: time.Second}
+	cl.s.With(func(s *clientState) {
+		t := &s.topo
+		opts.Addr = t.asked
+		opts.Username = t.sentinelUser
+		opts.Password = t.sentinelPass
+	})
+	r := await future.Race(async func() dialResult {
+		c, err := await dial(ex, &opts)
+		if err != nil {
+			return dialResult{err: err}
+		}
+		if _, err := await c.Do("SUBSCRIBE", "+switch-master"); err != nil {
+			return dialResult{err: err}
+		}
+		return dialResult{c: move c}
+	}, async func() dialResult {
+		await ex.Sleep(opts.DialTimeout)
+		return dialResult{err: errDialTimeout}
+	})
+	cl.s.With(func(s *clientState) { s.topo.watch, r.c = r.c, s.topo.watch })
+}
+
+async func refreshLater(cl Client) {
+	_ = await cl.refresh(true)
+}
+
+// refresh finds the masters again. If it fails, the next command tries again,
+// unless this was only a check.
+async func (cl *const Client) refresh(check bool) error {
+	var ex ?exec.Rt
+	var opts Options
+	sentinel := false
+	cl.s.With(func(s *clientState) {
+		t := &s.topo
+		ex = s.ex
+		opts = s.opts
+		sentinel = t.kind == topoKind.Sentinel
+		t.stale = false
+		t.moved = false
+		t.refreshing = true
+	})
+	done := false
+	defer func() {
+		cl.s.With(func(s *clientState) {
+			t := &s.topo
+			t.refreshing = false
+			t.checked = time.Now()
+			if !done && !check {
+				t.stale = true
+			}
+		})
+	}()
+	nodes := Vec[netip.AddrPort]{}
+	slots := Vec[uint16]{}
+	if x := ex; x != nil {
+		if sentinel {
+			addr, err := await cl.findMaster(&x, opts.DialTimeout)
+			if err != nil {
+				return err
+			}
+			if !cl.watching() {
+				// The master may have changed before the subscription.
+				await cl.openWatch(&x)
+				if a, err := await cl.findMaster(&x, opts.DialTimeout); err == nil {
+					addr = a
+				}
+			}
+			nodes.push(addr)
+		} else if err := await cl.readSlots(&x, opts, &nodes, &slots); err != nil {
+			return err
+		}
+	} else {
+		return errNoExec
+	}
+	cl.s.With(func(s *clientState) {
+		t := &s.topo
+		t.nodes, nodes = nodes, t.nodes
+		t.slots, slots = slots, t.slots
+		for i := len(s.idle) - 1; i >= 0; i-- {
+			if !slices.Contains(t.nodes[:], s.idle[i].addr) {
+				if c := takeIdle(&s.idle, i); c != nil {
+					c.Close()
+				}
+			}
+		}
+	})
+	done = true
+	return nil
+}
+
+// readSlots reads the slot table from the first node that answers.
+async func (cl *const Client) readSlots(ex *const exec.Rt, opts Options, nodes *Vec[netip.AddrPort], slots *Vec[uint16]) error {
+	from := Vec[netip.AddrPort]{}
+	cl.s.With(func(s *clientState) {
+		t := &s.topo
+		bad := false
+		for _, list := range [2][]const netip.AddrPort{t.nodes[:], t.seeds[:]} {
+			start := 0
+			if len(list) > 0 {
+				start = rand.IntN(len(list)) // not all clients ask the same node
+			}
+			for i := 0; i < len(list); i++ {
+				a := list[(start+i)%len(list)]
+				if a == t.bad {
+					bad = true
+				} else if !slices.Contains(from[:], a) {
+					from.push(a)
+				}
+			}
+		}
+		if bad {
+			from.push(t.bad)
+		}
+	})
+	var last error = errNoNode
+	for _, a := range from {
+		opts.Addr = a
+		r, err := await ask(ex, &opts, []const string{"CLUSTER", "SLOTS"})
+		if err != nil {
+			last = err
+			continue
+		}
+		nodes.Clear()
+		*slots = make(Vec[uint16], clusterSlots)
+		if err := parseSlots(&r, a, nodes, slots); err != nil {
+			last = err
+			continue
+		}
+		if len(*nodes) == 0 {
+			last = errors.New("redis: cluster node " + a.String() + " knows no slots")
+			continue
+		}
+		return nil
+	}
+	return last
+}
+
+// parseSlots reads a CLUSTER SLOTS reply that from sent:
+// [[first, last, [host, port, id, [metadata...]], replicas...]...].
+func parseSlots(r *const Reply, from netip.AddrPort, nodes *Vec[netip.AddrPort], slots *Vec[uint16]) error {
+	if r.Kind != KindArray {
+		return wrongKind("CLUSTER SLOTS", r)
+	}
+	for i := 0; i < len(r.Array); i++ {
+		e := &r.Array[i]
+		if len(e.Array) < 3 || len(e.Array[2].Array) < 2 {
+			return errProto
+		}
+		lo, hi := e.Array[0].Int, e.Array[1].Int
+		if lo < 0 || hi < lo || hi >= clusterSlots {
+			return errProto
+		}
+		n := &e.Array[2]
+		port := strconv.FormatInt(n.Array[1].Int, 10)
+		host := n.Array[0].String()
+		if len(n.Array) > 3 {
+			// Announced by name: the address is in the metadata.
+			if _, err := netip.ParseAddr(host); err != nil {
+				meta := &n.Array[3]
+				for k := 0; k+1 < len(meta.Array); k += 2 {
+					if meta.Array[k].String() == "ip" {
+						host = meta.Array[k+1].String()
+					}
+				}
+			}
+		}
+		if host == "" {
+			// The node does not know its own address: the one it was asked at.
+			host = from.Addr().String()
+		}
+		addr, err := parseHostPort(host, port)
+		if err != nil {
+			return err
+		}
+		if addr.Addr().IsLoopback() && !from.Addr().IsLoopback() {
+			addr = netip.AddrPortFrom(from.Addr(), addr.Port())
+		}
+		k := slices.Index((*nodes)[:], addr)
+		if k < 0 {
+			k = len(*nodes)
+			nodes.push(addr)
+		}
+		for s := lo; s <= hi; s++ {
+			(*slots)[int(s)] = uint16(k + 1)
+		}
+	}
+	return nil
+}
+
+// ---- redirections -----------------------------------------------------------
+
+type redirectKind enum {
+	default None
+	Moved  // the slot is on another node
+	Ask    // this once
+	Again  // not now: a failover, a slot on the move, a server starting
+}
+
+type redirect struct {
+	kind redirectKind
+	slot int
+	addr netip.AddrPort
+}
+
+// redirectOf reads an error reply of the node from.
+func redirectOf(msg string, from netip.AddrPort) redirect {
+	for _, p := range [7]string{"TRYAGAIN ", "CLUSTERDOWN ", "LOADING ", "READONLY ", "MASTERDOWN ", "NOREPLICAS ", "ERR max number of clients"} {
+		if strings.HasPrefix(msg, p) {
+			return redirect{kind: redirectKind.Again}
+		}
+	}
+	moved := strings.HasPrefix(msg, "MOVED ")
+	if !moved && !strings.HasPrefix(msg, "ASK ") {
+		return redirect{}
+	}
+	f := strings.Fields(msg)
+	if len(f) != 3 {
+		return redirect{}
+	}
+	slot, err := strconv.Atoi(f[1])
+	colon := strings.LastIndexByte(f[2], ':')
+	if err != nil || slot < 0 || slot >= clusterSlots || colon < 0 {
+		return redirect{}
+	}
+	host := strings.Trim(f[2][:colon], "[]")
+	if host == "" {
+		host = from.Addr().String()
+	}
+	addr, err := parseHostPort(host, f[2][colon+1:])
+	if err != nil {
+		// A name: only the slot table has the address.
+		return redirect{kind: redirectKind.Again}
+	}
+	if moved {
+		return redirect{kind: redirectKind.Moved, slot: slot, addr: addr}
+	}
+	return redirect{kind: redirectKind.Ask, slot: slot, addr: addr}
+}
+
+func redirectOfErr(err error, from netip.AddrPort) redirect {
+	if e := errors.As[Error](err); e != nil {
+		return redirectOf(e.Message, from)
+	}
+	return redirect{}
+}
+
+// follow notes what r says about the slots. It returns where to send the
+// command again (nil: to the slot's node, after a pause) and whether ASKING
+// goes before it.
+func (cl *const Client) follow(r redirect) (?netip.AddrPort, bool) {
+	switch r.kind {
+	case Moved:
+		cl.s.With(func(s *clientState) {
+			t := &s.topo
+			t.moved = true
+			if len(t.slots) == 0 {
+				return
+			}
+			k := slices.Index(t.nodes[:], r.addr)
+			if k < 0 {
+				k = len(t.nodes)
+				t.nodes.push(r.addr)
+			}
+			t.slots[r.slot] = uint16(k + 1)
+		})
+		return r.addr, false
+	case Ask:
+		return r.addr, true
+	default:
+		cl.s.With(func(s *clientState) { s.topo.stale = true })
+		return nil, false
+	}
+}
+
+// pause waits after try n of a command, longer each time and not for the same
+// time as the others that failed with it.
+async func (cl *const Client) pause(n int) {
+	var ex ?exec.Rt
+	cl.s.With(func(s *clientState) { ex = s.ex })
+	if x := ex; x != nil {
+		d := minBackoff << uint(min(n+1, 7))
+		await x.Sleep(min(minBackoff+time.Duration(rand.Int64N(int64(d))), maxBackoff))
+	}
+}
+
+// routedDo runs a command on the master of its key.
+async func (cl *const Client) routedDo(args []const string) (Reply, error) {
+	slot := -1
+	if cl.isCluster() {
+		n, err := commandSlot(args)
+		if err != nil {
+			return _, err
+		}
+		slot = n
+	}
+	most := cl.redirects()
+	var to ?netip.AddrPort
+	asking := false
+	for try := 0; ; try++ {
+		var addr netip.AddrPort
+		var last error
+		var re redirect
+		if a := to; a != nil {
+			addr = a
+		} else {
+			a, err := await cl.nodeFor(slot)
+			addr = a
+			last = err
+		}
+		if last == nil {
+			r, sent, err := await cl.runOn(addr, asking, args)
+			if err == nil {
+				return move r, nil
+			}
+			last = err
+			if sent {
+				re = redirectOfErr(err, addr)
+				if re.kind == redirectKind.None {
+					return _, err
+				}
+			}
+		}
+		if try >= most {
+			return _, last
+		}
+		to, asking = cl.follow(re)
+		if to == nil {
+			await cl.pause(try)
+		}
+	}
+}
+
+// runOn runs a command on the node addr; sent is false if it could not
+// connect.
+async func (cl *const Client) runOn(addr netip.AddrPort, asking bool, args []const string) (Reply, bool, error) {
+	c0, err := await cl.connTo(addr)
+	if err != nil {
+		return _, false, err
+	}
+	var c ?Conn = move c0
+	ok := false
+	defer func() { cl.finish(&c, ok) }()
+	if c == nil {
+		return _, false, errBroken
+	}
+	if asking {
+		if _, err := await c.Do("ASKING"); err != nil {
+			ok = true
+			return _, true, err
+		}
+	}
+	r, derr := await c.DoArgs(args)
+	ok = true
+	return r, true, derr
+}
+
+// ---- pipelines on a cluster -------------------------------------------------
+
+type nodeBatch struct {
+	addr netip.AddrPort
+	wire Vec[byte]
+	cmds Vec[int]
+	c    ?Conn
+}
+
+// routedPipeline sends the commands of payload (command i ends at ends[i] and
+// is for slots[i]) to their nodes, all before it reads a reply, and sends the
+// refused ones again.
+async func routedPipeline(cl *const Client, payload []const byte, ends []const int, slots []const int) (Vec[resp.Value], error) {
+	n := len(ends)
+	vals := Vec[?resp.Value]{}
+	to := Vec[?netip.AddrPort]{}
+	asking := make(Vec[bool], n)
+	todo := Vec[int]{}
+	for i := 0; i < n; i++ {
+		vals.push(nil)
+		to.push(nil)
+		todo.push(i)
+	}
+	most := cl.redirects()
+	for try := 0; ; try++ {
+		batches := Vec[nodeBatch]{}
+		again := Vec[int]{}
+		wait := false
+		var notSent error
+		for _, i := range todo {
+			var addr netip.AddrPort
+			if a := to[i]; a != nil {
+				addr = a
+			} else {
+				a, err := await cl.nodeFor(slots[i])
+				if err != nil {
+					notSent = err
+					wait = true
+					again.push(i)
+					continue
+				}
+				addr = a
+			}
+			k := 0
+			for k < len(batches) && batches[k].addr != addr {
+				k++
+			}
+			if k == len(batches) {
+				batches.push(nodeBatch{addr: addr})
+			}
+			if asking[i] {
+				resp.AppendCommandSlice(&batches[k].wire, []const string{"ASKING"})
+			}
+			lo := 0
+			if i > 0 {
+				lo = ends[i-1]
+			}
+			batches[k].wire = append(batches[k].wire, payload[lo:ends[i]]...)
+			batches[k].cmds.push(i)
+		}
+		// All connections first: if one cannot be had, its commands wait, and
+		// the others go. One dropped before its replies are read is closed.
+		for k := 0; k < len(batches); k++ {
+			c, err := await cl.connTo(batches[k].addr)
+			if err != nil {
+				notSent = err
+				wait = true
+				for _, i := range batches[k].cmds {
+					to[i] = nil
+					asking[i] = false
+					again.push(i)
+				}
+				continue
+			}
+			batches[k].c = move c
+		}
+		for k := 0; k < len(batches); k++ {
+			if c := mem.Take(&batches[k].c); c != nil {
+				if err := await c.writeRaw(batches[k].wire[:]); err != nil {
+					cl.lost(batches[k].addr)
+					return _, err
+				}
+				batches[k].c = move c
+			}
+		}
+		for k := 0; k < len(batches); k++ {
+			c0 := mem.Take(&batches[k].c)
+			if c0 == nil {
+				continue
+			}
+			var c Conn = move c0
+			addr := batches[k].addr
+			for _, i := range batches[k].cmds {
+				if asking[i] {
+					if _, err := await c.readRESP(); err != nil {
+						cl.lost(addr)
+						return _, err
+					}
+				}
+				v, err := await c.readRESP()
+				if err != nil {
+					cl.lost(addr)
+					return _, err
+				}
+				if v.IsError() {
+					msg, _ := v.AsString()
+					re := redirectOf(msg, addr)
+					if re.kind != redirectKind.None {
+						to[i], asking[i] = cl.follow(re)
+						if to[i] == nil {
+							wait = true
+						}
+						again.push(i)
+					}
+				}
+				vals[i] = move v
+			}
+			cl.Put(move c)
+		}
+		if len(again) == 0 {
+			break
+		}
+		if try >= most {
+			if notSent != nil {
+				return _, notSent
+			}
+			break
+		}
+		slices.Sort(again[:]) // in the order they were queued
+		todo = move again
+		if wait {
+			await cl.pause(try)
+		}
+	}
+	out := make(Vec[resp.Value], 0, n)
+	var first error
+	for i := 0; i < n; i++ {
+		if v := mem.Take(&vals[i]); v != nil {
+			if v.IsError() && first == nil {
+				first = responseError(&v)
+			}
+			out.push(move v)
+		}
+	}
+	return move out, first
+}
+
+// routedTx runs a MULTI/EXEC pipeline on the master of its keys, again if the
+// server refused it before it ran.
+async func routedTx(cl *const Client, payload []const byte, slots []const int) (Vec[resp.Value], error) {
+	slot := -1
+	for _, s := range slots {
+		if s >= 0 && slot >= 0 && s != slot {
+			return _, ErrCrossSlot
+		}
+		slot = max(slot, s)
+	}
+	most := cl.redirects()
+	var to ?netip.AddrPort
+	asking := false
+	for try := 0; ; try++ {
+		var addr netip.AddrPort
+		var last error
+		var re redirect
+		if a := to; a != nil {
+			addr = a
+		} else {
+			a, err := await cl.nodeFor(slot)
+			addr = a
+			last = err
+		}
+		if last == nil {
+			vals, sent, err := await runTxOn(cl, addr, asking, payload, len(slots))
+			if err == nil || len(vals) > 0 { // it ran
+				return move vals, err
+			}
+			last = err
+			if sent {
+				re = redirectOfErr(err, addr)
+				if re.kind == redirectKind.None {
+					return _, err
+				}
+			}
+		}
+		if try >= most {
+			return _, last
+		}
+		to, asking = cl.follow(re)
+		if to == nil {
+			await cl.pause(try)
+		}
+	}
+}
+
+async func runTxOn(cl *const Client, addr netip.AddrPort, asking bool, payload []const byte, n int) (Vec[resp.Value], bool, error) {
+	c0, err := await cl.connTo(addr)
+	if err != nil {
+		return _, false, err
+	}
+	var c ?Conn = move c0
+	ok := false
+	defer func() { cl.finish(&c, ok) }()
+	if c == nil {
+		return _, false, errBroken
+	}
+	vals, perr := await execPipeline(&c, true, payload, n, asking)
+	ok = true
+	return vals, true, perr
+}
+
+// ---- the slot of a command --------------------------------------------------
+
+// KeySlot returns the cluster slot of key: CRC16 of the part between the
+// first "{" and the next "}", if there is one and it is not empty, else of
+// the whole key.
+func KeySlot(key string) int {
+	if i := strings.IndexByte(key, '{'); i >= 0 {
+		if n := strings.IndexByte(key[i+1:], '}'); n > 0 {
+			key = key[i+1 : i+1+n]
+		}
+	}
+	crc := uint16(0) // CRC-16/XMODEM
+	for i := 0; i < len(key); i++ {
+		crc ^= uint16(key[i]) << 8
+		for k := 0; k < 8; k++ {
+			if crc&0x8000 != 0 {
+				crc = crc<<1 ^ 0x1021
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	return int(crc) % clusterSlots
+}
+
+// commandSlot returns the slot of a command's first key, -1 if it has none.
+func commandSlot(args []const string) (int, error) {
+	if len(args) == 0 {
+		return _, errors.New("redis: empty command")
+	}
+	cmd := strings.ToUpper(args[0])
+	at := 1
+	switch cmd {
+	case "SCAN", "KEYS", "DBSIZE", "FLUSHALL", "FLUSHDB", "RANDOMKEY", "SCRIPT", "FUNCTION", "CONFIG", "WAIT", "WAITAOF":
+		return _, errors.New("redis: " + cmd + " is for one node of a cluster: run it on each of Client.Masters")
+	case "SELECT":
+		return _, errors.New("redis: a cluster has only database 0")
+	case "PING", "ECHO", "INFO", "TIME", "PUBLISH", "PUBSUB", "CLUSTER", "COMMAND", "CLIENT", "AUTH", "HELLO", "MULTI", "EXEC",
+		"DISCARD", "UNWATCH", "ASKING", "READONLY", "READWRITE", "ROLE", "ACL", "SLOWLOG", "LATENCY", "MODULE", "SAVE", "BGSAVE",
+		"BGREWRITEAOF", "LASTSAVE", "SHUTDOWN", "MONITOR", "QUIT", "RESET", "SUBSCRIBE", "PSUBSCRIBE", "UNSUBSCRIBE",
+		"PUNSUBSCRIBE", "SWAPDB", "FAILOVER", "REPLICAOF", "SLAVEOF", "DEBUG", "LOLWUT", "SYNC", "PSYNC", "REPLCONF":
+		return -1, nil
+	case "EVAL", "EVALSHA", "EVAL_RO", "EVALSHA_RO", "FCALL", "FCALL_RO":
+		if len(args) < 3 || args[2] == "0" {
+			return -1, nil
+		}
+		at = 3
+	case "MEMORY":
+		if len(args) < 3 || !strings.EqualFold(args[1], "USAGE") {
+			return -1, nil
+		}
+		at = 2
+	case "OBJECT", "XGROUP", "XINFO", "MSETEX", "BITOP", "ZDIFF", "ZINTER", "ZUNION", "ZINTERCARD", "SINTERCARD", "LMPOP", "ZMPOP":
+		at = 2
+	case "BLMPOP", "BZMPOP":
+		at = 3
+	case "MIGRATE": // host port key|"" db timeout ... [KEYS key...]
+		at = 3
+		if len(args) > 3 && args[3] == "" {
+			for at = 6; at < len(args) && !strings.EqualFold(args[at], "KEYS"); at++ {
+			}
+			at++
+		}
+	case "XREAD", "XREADGROUP":
+		if cmd == "XREADGROUP" {
+			at = 4 // GROUP group consumer
+		}
+		for at < len(args) && !strings.EqualFold(args[at], "STREAMS") {
+			at++
+		}
+		at++
+	}
+	if at >= len(args) {
+		return -1, nil
+	}
+	return KeySlot(args[at]), nil
+}

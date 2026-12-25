@@ -2,6 +2,7 @@ package redis
 
 import (
 	"errors"
+	"exec"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -24,11 +25,12 @@ var ErrTLSUnsupported = errors.New("redis: rediss:// needs TLS, which this packa
 // The default port is 6379 and the default database is 0. The host must be
 // an IPv4 literal, an IPv6 literal in brackets, or "localhost" (resolved to
 // 127.0.0.1). Query parameters use go-redis names: db overrides the path's
-// database number, max_idle sets Options.MaxIdle, and the remaining standard
-// go-redis connection parameters (dial_timeout, read_timeout, write_timeout,
+// database number, max_idle and dial_timeout set the Options of those names,
+// username and password override the ones before the host, and the remaining
+// standard go-redis connection parameters (read_timeout, write_timeout,
 // pool_timeout, pool_size, min_idle_conns, max_idle_conns, max_retries,
 // min_retry_backoff, max_retry_backoff, protocol, client_name, skip_verify,
-// username, password, tls_*) are validated where they have a concrete type
+// tls_*) are validated where they have a concrete type
 // but ignored because Options does not carry those fields. Unknown
 // parameters are rejected.
 //
@@ -50,47 +52,211 @@ func ParseURL(rawURL string) (Options, error) {
 // TLS (rediss://). Options itself carries no TLS flag and Dial does not
 // implement TLS.
 func ParseURLWithTLS(rawURL string) (Options, bool, error) {
+	x, err := parseURL(rawURL, topoKind.Single)
+	if err != nil {
+		return _, _, err
+	}
+	return x.opts, x.tls, nil
+}
+
+// ParseFailoverURL turns the URL of a master watched by sentinels into
+// FailoverOptions for NewFailoverClient:
+//
+//	redis+sentinel://[username[:password]@]host[:port][,host[:port]...]/master[/db][?query]
+//	redis+sentinel://127.0.0.1:26379/mymaster/5
+//
+// (redis-sentinel:// is the same.) The hosts are the sentinels, on port 26379
+// by default. The user and password are the master's; those of the sentinels
+// are the query parameters sentinel_username and sentinel_password. Hosts and
+// the other parameters are as for ParseURL.
+//
+// The form of go-redis is accepted too; there the user and password before the
+// host are the sentinels', and the master's are parameters:
+//
+//	redis://[sentinel user:password@]host[:port][/db]?master_name=mymaster[&addr=host:port...][&username=...&password=...]
+func ParseFailoverURL(rawURL string) (FailoverOptions, error) {
+	x, err := parseURL(rawURL, topoKind.Sentinel)
+	if err != nil {
+		return _, err
+	}
+	return FailoverOptions{
+		MasterName: x.master, SentinelAddrs: move x.addrs,
+		SentinelUsername: x.sentinelUser, SentinelPassword: x.sentinelPass,
+		Username: x.opts.Username, Password: x.opts.Password, DB: x.opts.DB,
+		MaxIdle: x.opts.MaxIdle, DialTimeout: x.opts.DialTimeout,
+	}, nil
+}
+
+// ParseClusterURL turns the URL of a cluster into ClusterOptions for
+// NewClusterClient:
+//
+//	redis+cluster://[username[:password]@]host[:port][,host[:port]...][?query]
+//
+// (redis-cluster:// is the same.) The hosts are some of the nodes. The query
+// parameter max_redirects sets MaxRedirects; the others are as for ParseURL.
+//
+// The form of go-redis, redis://host:port?addr=host:port&addr=host:port, is
+// accepted too.
+func ParseClusterURL(rawURL string) (ClusterOptions, error) {
+	x, err := parseURL(rawURL, topoKind.Cluster)
+	if err != nil {
+		return _, err
+	}
+	if x.opts.DB != 0 {
+		return _, errors.New("redis: a cluster has only database 0")
+	}
+	return ClusterOptions{
+		Addrs: move x.addrs, Username: x.opts.Username, Password: x.opts.Password,
+		MaxIdle: x.opts.MaxIdle, DialTimeout: x.opts.DialTimeout, MaxRedirects: x.redirects,
+	}, nil
+}
+
+// Open returns a client for a redis://, redis+sentinel:// or redis+cluster://
+// URL (see ParseURL, ParseFailoverURL and ParseClusterURL). It does not
+// connect: the first command does.
+func Open(ex exec.Rt, rawURL string) (Client, error) {
+	switch schemeKind(rawURL) {
+	case Sentinel:
+		opts, err := ParseFailoverURL(rawURL)
+		if err != nil {
+			return _, err
+		}
+		return NewFailoverClient(ex, move opts), nil
+	case Cluster:
+		opts, err := ParseClusterURL(rawURL)
+		if err != nil {
+			return _, err
+		}
+		return NewClusterClient(ex, move opts), nil
+	default:
+		opts, err := ParseURL(rawURL)
+		if err != nil {
+			return _, err
+		}
+		return NewClient(ex, opts), nil
+	}
+}
+
+func schemeKind(rawURL string) topoKind {
+	scheme := rawURL
+	if i := strings.Index(rawURL, "://"); i >= 0 {
+		scheme = strings.ToLower(rawURL[:i])
+	}
+	switch scheme {
+	case "redis+sentinel", "redis-sentinel":
+		return topoKind.Sentinel
+	case "redis+cluster", "redis-cluster":
+		return topoKind.Cluster
+	default:
+		return topoKind.Single
+	}
+}
+
+type parsedURL struct {
+	opts         Options
+	tls          bool
+	addrs        Vec[netip.AddrPort]
+	master       string
+	sentinelUser string
+	sentinelPass string
+	redirects    int
+}
+
+// splitHosts takes the hosts after the first out of a URL's host list, which
+// url.Parse would refuse.
+func splitHosts(rawURL string) (string, Vec[string]) {
+	more := Vec[string]{}
+	lo := strings.Index(rawURL, "://")
+	if lo < 0 {
+		return rawURL, move more
+	}
+	lo += 3
+	hi := len(rawURL)
+	if i := strings.IndexAny(rawURL[lo:], "/?#"); i >= 0 {
+		hi = lo + i
+	}
+	if i := strings.LastIndexByte(rawURL[lo:hi], '@'); i >= 0 {
+		lo += i + 1
+	}
+	hosts := strings.Split(rawURL[lo:hi], ",")
+	for i := 1; i < len(hosts); i++ {
+		more.push(hosts[i])
+	}
+	return rawURL[:lo] + hosts[0] + rawURL[hi:], move more
+}
+
+func parseAddr(host string, portStr string, defaultPort string) (netip.AddrPort, error) {
+	if host == "" {
+		return _, errors.New("redis: missing host in URL")
+	}
+	if host == "localhost" {
+		host = "127.0.0.1"
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return _, errors.New("redis: cannot resolve host " + strconv.Quote(host))
+	}
+	if portStr == "" {
+		portStr = defaultPort
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return _, errors.New("redis: invalid port " + strconv.Quote(portStr))
+	}
+	return netip.AddrPortFrom(ip, uint16(port)), nil
+}
+
+func parseURL(rawURL string, kind topoKind) (parsedURL, error) {
+	goRedis := kind != topoKind.Single && strings.HasPrefix(strings.ToLower(rawURL), "redis://")
+	if schemeKind(rawURL) != kind && !goRedis {
+		scheme := ""
+		if i := strings.Index(rawURL, "://"); i >= 0 {
+			scheme = rawURL[:i]
+		}
+		return _, errors.New("redis: invalid URL scheme: " + scheme)
+	}
+	var x parsedURL
+	defaultPort := "6379"
+	more := Vec[string]{}
+	if kind != topoKind.Single {
+		rawURL, more = splitHosts(rawURL)
+	}
+	if kind == topoKind.Sentinel {
+		defaultPort = "26379"
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		// url.Error quotes the whole URL, with its password.
 		if e := errors.As[url.Error](err); e != nil {
 			err = errors.New("redis: invalid URL")
 		}
-		return _, _, err
+		return _, err
 	}
 	var opts Options
-	var tls bool
-	switch u.Scheme {
-	case "redis":
-	case "rediss":
-		tls = true
-	default:
-		return _, _, errors.New("redis: invalid URL scheme: " + u.Scheme)
+	if kind == topoKind.Single {
+		switch u.Scheme {
+		case "redis":
+		case "rediss":
+			x.tls = true
+		default:
+			return _, errors.New("redis: invalid URL scheme: " + u.Scheme)
+		}
 	}
-	host := u.Hostname()
-	if host == "" {
-		return _, _, errors.New("redis: missing host in URL")
+	addr, err := parseAddr(u.Hostname(), u.Port(), defaultPort)
+	if err != nil {
+		return _, err
 	}
-	if host == "localhost" {
-		host = "127.0.0.1"
-	}
-	ip, perr := netip.ParseAddr(host)
-	if perr != nil {
-		return _, _, errors.New("redis: cannot resolve host " + strconv.Quote(host))
-	}
-	portStr := u.Port()
-	if portStr == "" {
-		portStr = "6379"
-	}
-	port, perr := strconv.Atoi(portStr)
-	if perr != nil || port < 1 || port > 65535 {
-		return _, _, errors.New("redis: invalid port " + strconv.Quote(portStr))
-	}
-	opts.Addr = netip.AddrPortFrom(ip, uint16(port))
+	opts.Addr = addr
+	x.addrs.push(addr)
 	if u.User != nil {
-		opts.Username = u.User.Username()
+		user, pass := u.User.Username(), ""
 		if pw := u.User.Password(); pw != nil {
-			opts.Password = pw
+			pass = pw
+		}
+		if goRedis && kind == topoKind.Sentinel {
+			x.sentinelUser, x.sentinelPass = user, pass
+		} else {
+			opts.Username, opts.Password = user, pass
 		}
 	}
 	// Path is "/<db>" (or empty or "/"). Ignore empty components like
@@ -102,12 +268,16 @@ func ParseURLWithTLS(rawURL string) (Options, bool, error) {
 		if p == "" {
 			continue
 		}
+		if kind == topoKind.Sentinel && x.master == "" && !goRedis {
+			x.master = p
+			continue
+		}
 		if dbSet {
-			return _, _, errors.New("redis: invalid URL path: " + strconv.Quote(u.Path))
+			return _, errors.New("redis: invalid URL path: " + strconv.Quote(u.Path))
 		}
 		n, derr := strconv.Atoi(p)
 		if derr != nil || n < 0 {
-			return _, _, errors.New("redis: invalid database number: " + strconv.Quote(p))
+			return _, errors.New("redis: invalid database number: " + strconv.Quote(p))
 		}
 		opts.DB = n
 		dbSet = true
@@ -115,7 +285,7 @@ func ParseURLWithTLS(rawURL string) (Options, bool, error) {
 	if u.RawQuery != "" {
 		q, qerr := url.ParseQuery(u.RawQuery)
 		if qerr != nil {
-			return _, _, errors.New("redis: invalid URL query: " + qerr.Error())
+			return _, errors.New("redis: invalid URL query: " + qerr.Error())
 		}
 		for key, vals := range q {
 			val := ""
@@ -126,26 +296,67 @@ func ParseURLWithTLS(rawURL string) (Options, bool, error) {
 			case "db":
 				n, cerr := strconv.Atoi(val)
 				if cerr != nil || n < 0 {
-					return _, _, errors.New("redis: invalid database number: " + strconv.Quote(val))
+					return _, errors.New("redis: invalid database number: " + strconv.Quote(val))
 				}
 				opts.DB = n
 			case "max_idle":
 				n, cerr := strconv.Atoi(val)
 				if cerr != nil {
-					return _, _, errors.New("redis: invalid max_idle: " + strconv.Quote(val))
+					return _, errors.New("redis: invalid max_idle: " + strconv.Quote(val))
 				}
 				opts.MaxIdle = n
+			case "addr", "master_name":
+				if !goRedis || (key == "master_name" && kind != topoKind.Sentinel) {
+					return _, errors.New("redis: unknown URL query parameter " + strconv.Quote(key))
+				}
+				if key == "master_name" {
+					x.master = val
+					continue
+				}
+				for _, v := range vals {
+					more.push(v)
+				}
+			case "sentinel_username", "sentinel_password", "max_redirects":
+				if key == "max_redirects" && kind == topoKind.Cluster {
+					n, cerr := strconv.Atoi(val)
+					if cerr != nil || n < 0 {
+						return _, errors.New("redis: invalid max_redirects: " + strconv.Quote(val))
+					}
+					x.redirects = n
+				} else if key == "sentinel_username" && kind == topoKind.Sentinel {
+					x.sentinelUser = val
+				} else if key == "sentinel_password" && kind == topoKind.Sentinel {
+					x.sentinelPass = val
+				} else {
+					return _, errors.New("redis: unknown URL query parameter " + strconv.Quote(key))
+				}
+			case "dial_timeout":
+				if val != "" {
+					d, cerr := time.ParseDuration(val)
+					if cerr != nil {
+						n, nerr := strconv.Atoi(val)
+						if nerr != nil {
+							return _, errors.New("redis: invalid dial_timeout: " + strconv.Quote(val))
+						}
+						d = time.Duration(n) * time.Second
+					}
+					opts.DialTimeout = max(d, 0)
+				}
+			case "username":
+				opts.Username = val
+			case "password":
+				opts.Password = val
 			case "skip_verify", "pool_fifo":
 				if _, cerr := strconv.ParseBool(val); cerr != nil {
-					return _, _, errors.New("redis: invalid " + key + ": " + strconv.Quote(val))
+					return _, errors.New("redis: invalid " + key + ": " + strconv.Quote(val))
 				}
-			case "dial_timeout", "read_timeout", "write_timeout", "pool_timeout",
+			case "read_timeout", "write_timeout", "pool_timeout",
 				"min_retry_backoff", "max_retry_backoff", "dialer_retry_timeout":
 				if val != "" {
 					if _, cerr := time.ParseDuration(val); cerr != nil {
 						// Plain integers are seconds in go-redis URLs.
 						if _, nerr := strconv.Atoi(val); nerr != nil {
-							return _, _, errors.New("redis: invalid " + key + ": " + strconv.Quote(val))
+							return _, errors.New("redis: invalid " + key + ": " + strconv.Quote(val))
 						}
 					}
 				}
@@ -153,19 +364,34 @@ func ParseURLWithTLS(rawURL string) (Options, bool, error) {
 				"max_retries", "max_retry_backoff_ms":
 				if val != "" {
 					if _, cerr := strconv.Atoi(val); cerr != nil {
-						return _, _, errors.New("redis: invalid " + key + ": " + strconv.Quote(val))
+						return _, errors.New("redis: invalid " + key + ": " + strconv.Quote(val))
 					}
 				}
-			case "client_name", "username", "password", "tls_ca_cert_file",
+			case "client_name", "tls_ca_cert_file",
 				"tls_ca_cert_pem", "tls_cert_file", "tls_cert_pem",
 				"tls_key_file", "tls_key_pem", "tls_server_name":
 				// accepted for compatibility; Options has no matching field
 			default:
-				return _, _, errors.New("redis: unknown URL query parameter " + strconv.Quote(key))
+				return _, errors.New("redis: unknown URL query parameter " + strconv.Quote(key))
 			}
 		}
 	}
-	return opts, tls, nil
+	for _, h := range more {
+		m, err := url.Parse("redis://" + h)
+		if err != nil || m.User != nil {
+			return _, errors.New("redis: invalid host in URL")
+		}
+		a, err := parseAddr(m.Hostname(), m.Port(), defaultPort)
+		if err != nil {
+			return _, err
+		}
+		x.addrs.push(a)
+	}
+	if kind == topoKind.Sentinel && x.master == "" {
+		return _, errors.New("redis: the URL has no master name (redis+sentinel://host:port/master/db)")
+	}
+	x.opts = opts
+	return move x, nil
 }
 
 // ParsedURL is ParseURL's result together with details Options cannot carry.

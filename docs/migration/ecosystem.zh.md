@@ -29,7 +29,7 @@
 | **WebSocket** | `coder/websocket` / `gorilla/websocket` | `net/http/websocket` | ✅ | RFC 6455 + `context` 取消；因 `std/net/http` 异步服务器暂不支持 `http.Hijacker`，服务端用 `AcceptConn(rwc, req, opts)` 接管原始连接，`Accept` 返回 `ErrHijackUnsupported` |
 | **JSON-RPC 2.0** | `creachadair/jrpc2` / 自研（MCP/ACP/LSP） | `net/jsonrpc2` | ✅ | 与 JSON-RPC 1.0 的 `net/rpc/jsonrpc` 独立；双向对等 `Conn`、NDJSON `LineStream` + `Content-Length` `HeaderStream`、Batch、泛型 `Call[P,R]`/`Notify[P]` |
 | **RESP2 / RESP3 协议** | `redis/go-redis` 协议层 | `net/resp` | ✅ | 零 I/O 纯 goc 编解码（全部 RESP2/3 类型、迭代防深嵌套、流式 `Decode`），供客户端/服务端/代理复用 |
-| **Redis 客户端** | `redis/go-redis`（最新） | `database/redis` | ✅ | 复用 `net/resp`；支持 `ParseURL`、Hash/List/Set/ZSet/Key/Scan 全套高频命令、`Pipeline`/`TxPipeline`/`Watch`、`Hello3` RESP3 与 `PubSub`（RESP2 + RESP3 Push） |
+| **Redis 客户端** | `redis/go-redis`（最新） | `database/redis` | ✅ | 复用 `net/resp`；支持 `ParseURL`、Hash/List/Set/ZSet/Key/Scan 全套高频命令、`Pipeline`/`TxPipeline`/`Watch`、Sentinel（`NewFailoverClient`）与 Cluster（`NewClusterClient`，处理 MOVED/ASK、按槽拆分管道）、按 URL 自动选择的 `Open`、`Hello3` RESP3 与 `PubSub`（RESP2 + RESP3 Push） |
 | **JWT** | `golang-jwt/jwt/v5` | `crypto/jwt` | ✅ | HS/RS/ES/EdDSA（复用 `std/crypto/*`），默认拒绝 `alg: "none"`，泛型 `Token[C]` + `WithValidMethods` |
 | **结构体校验** | `go-playground/validator/v10` | `validator` | ✅ | 编译期 `meta` 展开 `validate`/`binding` tag（零运行时反射），支持 `required`/`min`/`max`/`email`/`url`/`uuid`/`dive`/嵌套/`?T` |
 | **CLI 子命令** | `spf13/cobra` + `pflag` | `flag/cli` | ✅ | 显式 `Command` 树与 `FlagSet`（无全局根命令），POSIX 短/长标志、持久标志继承、钩子链、位置参数校验 |

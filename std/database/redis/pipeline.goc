@@ -12,6 +12,7 @@ package redis
 import (
 	"errors"
 	"net/resp"
+	"strings"
 )
 
 // ErrTxFailed reports an EXEC that returned nil because a watched key was
@@ -26,6 +27,11 @@ type Pipeline struct {
 	out   Vec[byte]
 	n     int
 	tx    bool
+	// Of a sentinel or cluster client: where each command ends in out, and its
+	// slot (-1: none).
+	routed bool
+	ends   Vec[int]
+	slots  Vec[int]
 }
 
 // NewPipeline creates a pipeline on a dedicated connection.
@@ -51,13 +57,13 @@ func (c *Conn) TxPipeline() Pipeline {
 // Pipeline creates a pipeline that checks out one connection from the pool
 // when Exec runs.
 func (cl *const Client) Pipeline() Pipeline {
-	return Pipeline{cl: cl}
+	return Pipeline{cl: cl, routed: cl.isRouted()}
 }
 
 // TxPipeline creates a MULTI/EXEC pipeline that checks out one connection
 // from the pool when Exec runs.
 func (cl *const Client) TxPipeline() Pipeline {
-	return Pipeline{cl: cl, tx: true}
+	return Pipeline{cl: cl, tx: true, routed: cl.isRouted()}
 }
 
 // Len returns the number of commands queued but not yet executed.
@@ -68,6 +74,8 @@ func (p *const Pipeline) Len() int {
 // Discard throws away queued commands without sending them.
 func (p *Pipeline) Discard() {
 	p.out.Clear()
+	p.ends.Clear()
+	p.slots.Clear()
 	p.n = 0
 }
 
@@ -77,7 +85,21 @@ func (p *Pipeline) Queue(args ...string) error {
 	if len(args) == 0 {
 		return errors.New("redis: empty command")
 	}
+	if p.routed {
+		slot := -1
+		if cl := p.cl; cl != nil && cl.isCluster() {
+			n, err := commandSlot(args)
+			if err != nil {
+				return err
+			}
+			slot = n
+		}
+		p.slots.push(slot)
+	}
 	resp.AppendCommandSlice(&p.out, args)
+	if p.routed {
+		p.ends.push(len(p.out))
+	}
 	p.n++
 	return nil
 }
@@ -99,7 +121,7 @@ async func (p *Pipeline) Exec() (Vec[resp.Value], error) {
 	n := p.n
 	tx := p.tx
 	if o := p.owner; o != nil {
-		vals, err := await execPipeline(o.c, tx, p.out[:], n)
+		vals, err := await execPipeline(o.c, tx, p.out[:], n, false)
 		p.out.Clear()
 		p.n = 0
 		// EXEC released the keys if it ran; after any other error UNWATCH
@@ -110,12 +132,24 @@ async func (p *Pipeline) Exec() (Vec[resp.Value], error) {
 		return vals, err
 	}
 	if c := p.c; c != nil {
-		vals, err := await execPipeline(c, tx, p.out[:], n)
+		vals, err := await execPipeline(c, tx, p.out[:], n, false)
 		p.out.Clear()
 		p.n = 0
 		return vals, err
 	}
 	if cl := p.cl; cl != nil {
+		if p.routed {
+			var out Vec[byte]
+			var ends, slots Vec[int]
+			out, p.out = p.out, out
+			ends, p.ends = p.ends, ends
+			slots, p.slots = p.slots, slots
+			p.n = 0
+			if tx {
+				return await routedTx(cl, out[:], slots[:])
+			}
+			return await routedPipeline(cl, out[:], ends[:], slots[:])
+		}
 		vals, err := await execPipelineClient(cl, tx, p.out[:], n)
 		p.out.Clear()
 		p.n = 0
@@ -137,7 +171,7 @@ async func execPipelineClient(cl *const Client, tx bool, payload []const byte, n
 	if c == nil {
 		return _, errBroken
 	}
-	vals, perr := await execPipeline(&c, tx, payload, n)
+	vals, perr := await execPipeline(&c, tx, payload, n, false)
 	ok = true
 	return vals, perr
 }
@@ -171,6 +205,11 @@ async func (c *Conn) readRESP() (resp.Value, error) {
 					return resp.Value.Null, c.fail(errProto)
 				}
 				c.lo += n
+				if v.IsError() {
+					if msg, _ := v.AsString(); isStale(msg) {
+						c.stale = true
+					}
+				}
 				return v, nil
 			}
 			if serr != resp.ErrIncomplete {
@@ -194,7 +233,7 @@ func responseError(v *const resp.Value) error {
 // execPipeline sends n encoded commands and reads their replies. Whatever the
 // server answers it reads one reply for each command sent, so that the
 // connection stays usable; cancelled half way it breaks the connection.
-async func execPipeline(c *Conn, tx bool, payload []const byte, n int) (Vec[resp.Value], error) {
+async func execPipeline(c *Conn, tx bool, payload []const byte, n int, asking bool) (Vec[resp.Value], error) {
 	if c.broken {
 		return _, errBroken
 	}
@@ -204,14 +243,19 @@ async func execPipeline(c *Conn, tx bool, payload []const byte, n int) (Vec[resp
 			_ = c.fail(errBroken)
 		}
 	}()
-	vals, err := await runPipeline(c, tx, payload, n)
+	vals, err := await runPipeline(c, tx, payload, n, asking)
 	finished = true
 	return vals, err
 }
 
-async func runPipeline(c *Conn, tx bool, payload []const byte, n int) (Vec[resp.Value], error) {
+// runPipeline: with asking, ASKING goes before MULTI and holds for the whole
+// transaction.
+async func runPipeline(c *Conn, tx bool, payload []const byte, n int, asking bool) (Vec[resp.Value], error) {
 	wire := Vec[byte]{}
 	if tx {
+		if asking {
+			resp.AppendCommandSlice(&wire, []const string{"ASKING"})
+		}
 		resp.AppendCommandSlice(&wire, []const string{"MULTI"})
 		wire = append(wire, payload...)
 		resp.AppendCommandSlice(&wire, []const string{"EXEC"})
@@ -236,6 +280,11 @@ async func runPipeline(c *Conn, tx bool, payload []const byte, n int) (Vec[resp.
 		}
 		return move vals, first
 	}
+	if asking {
+		if _, err := await c.readRESP(); err != nil {
+			return _, err
+		}
+	}
 	multiReply, err := await c.readRESP()
 	if err != nil {
 		return _, err
@@ -246,25 +295,46 @@ async func runPipeline(c *Conn, tx bool, payload []const byte, n int) (Vec[resp.
 	if multiReply.IsError() {
 		multiErr = responseError(&multiReply)
 	}
-	var queueErr error
+	var queueErr, refused error
+	ran := false
 	for i := 0; i < n; i++ {
 		q, qerr := await c.readRESP()
 		if qerr != nil {
 			return _, qerr
 		}
-		if q.IsError() && queueErr == nil {
-			queueErr = responseError(&q)
+		if !q.IsError() {
+			ran = true
+		} else {
+			// A wrong command counts for more than one refused for now.
+			e := responseError(&q)
+			if redirectOfErr(e, c.addr).kind == redirectKind.None {
+				if queueErr == nil {
+					queueErr = e
+				}
+			} else if refused == nil {
+				refused = e
+			}
 		}
 	}
 	execReply, err := await c.readRESP()
 	if err != nil {
 		return _, err
 	}
+	if queueErr == nil {
+		queueErr = refused
+	}
 	if multiErr != nil {
+		if ran {
+			return _, errors.New("redis: commands ran without the transaction, which was refused: " + strings.TrimPrefix(multiErr.Error(), "redis: "))
+		}
 		return _, multiErr
 	}
 	if execReply.IsError() {
-		return _, responseError(&execReply)
+		execErr := responseError(&execReply)
+		if queueErr != nil && strings.HasPrefix(execErr.Error(), "redis: EXECABORT") {
+			return _, queueErr // the reason
+		}
+		return _, execErr
 	}
 	switch arr := (move execReply).(type) {
 	case resp.Value.Null:

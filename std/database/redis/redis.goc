@@ -21,17 +21,25 @@ package redis
 import (
 	"errors"
 	"exec"
+	"future"
 	"mem"
 	"net/netip"
 	"shared"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
 var errProto = errors.New("redis: malformed reply")
 
 var errBroken = errors.New("redis: connection is broken")
+
+var errNoExec = errors.New("redis: client without an executor")
+
+var errDialTimeout = errors.New("redis: no answer within the dial timeout")
+
+var errNotMaster = errors.New("redis: the server the sentinels name is not a master")
 
 var errClosed = errors.New("redis: connection closed")
 
@@ -79,6 +87,10 @@ type Options struct {
 	// MaxIdle is the number of idle connections a Client keeps (default 8;
 	// negative: none).
 	MaxIdle int
+	// DialTimeout, if above zero, limits the time to connect and log in.
+	DialTimeout time.Duration
+
+	checkRole bool // the server must be a master
 }
 
 // A Conn is one connection. It belongs to the thread of the executor it
@@ -91,15 +103,45 @@ type Conn struct {
 	out    Vec[byte]
 	broken bool
 	busy   bool // a command is under way, or was cancelled half way
+	stale  bool // the server said that it is a replica
+	addr   netip.AddrPort
+}
+
+type dialResult struct {
+	c   ?Conn
+	err error
 }
 
 // Dial connects to opts.Addr and authenticates as opts asks.
 async func Dial(ex *const exec.Rt, opts *const Options) (Conn, error) {
+	if opts.DialTimeout <= 0 {
+		return await dial(ex, opts)
+	}
+	r := await future.Race(async func() dialResult {
+		c, err := await dial(ex, opts)
+		if err != nil {
+			return dialResult{err: err}
+		}
+		return dialResult{c: move c}
+	}, async func() dialResult {
+		await ex.Sleep(opts.DialTimeout)
+		return dialResult{err: errDialTimeout}
+	})
+	if r.err != nil {
+		return _, r.err
+	}
+	if c := move r.c; c != nil {
+		return move c, nil
+	}
+	return _, errBroken
+}
+
+async func dial(ex *const exec.Rt, opts *const Options) (Conn, error) {
 	tc, err := await ex.Dial(opts.Addr)
 	if err != nil {
 		return _, err
 	}
-	c := Conn{c: move tc, buf: make(Vec[byte], 4096)}
+	c := Conn{c: move tc, buf: make(Vec[byte], 4096), addr: opts.Addr}
 	if opts.Password != "" {
 		var aerr error
 		if opts.Username != "" {
@@ -118,6 +160,17 @@ async func Dial(ex *const exec.Rt, opts *const Options) (Conn, error) {
 		if _, serr := await c.Do("SELECT", strconv.Itoa(opts.DB)); serr != nil {
 			c.Close()
 			return _, serr
+		}
+	}
+	if opts.checkRole {
+		role, rerr := await c.Do("ROLE")
+		// A user without the right to ask is told so: then trust the sentinel.
+		if rerr != nil && errors.As[Error](rerr) == nil {
+			return _, rerr
+		}
+		if rerr == nil && (len(role.Array) == 0 || role.Array[0].String() != "master") {
+			c.Close()
+			return _, errNotMaster
 		}
 	}
 	return move c, nil
@@ -233,6 +286,9 @@ async func (c *Conn) reply() (Reply, error) {
 			// An error inside an array (EXEC) is kept as a status; at the
 			// top it is the result.
 			if len(stack) == 0 {
+				if isStale(text) {
+					c.stale = true
+				}
 				return _, Box(Error{Message: text})
 			}
 			if firstErr == nil {
@@ -459,10 +515,13 @@ type clientState struct {
 	ex   ?exec.Rt // optional: a Var is made empty, then Set
 	opts Options
 	idle Vec[Conn]
+	topo topology // of a sentinel or cluster client
 }
 
-// A Client is a pool of connections to one server, used by one thread (the
-// executor's). It is a handle: copies share the pool.
+// A Client is a pool of connections of one thread (the executor's), to one
+// server, to the master some sentinels name (NewFailoverClient) or to the
+// nodes of a cluster (NewClusterClient). It is a handle: copies share the
+// pool.
 type Client struct {
 	s shared.Var[clientState]
 }
@@ -470,43 +529,48 @@ type Client struct {
 // NewClient returns a client for the server opts names. It does not
 // connect: the first command does.
 func NewClient(ex exec.Rt, opts Options) Client {
-	return Client{s: shared.NewVar(clientState{ex: ex, opts: opts})}
+	return newClient(ex, opts, topology{})
 }
 
-// Conn returns an idle connection or a new one; give it back with Put.
+func newClient(ex exec.Rt, opts Options, move topo topology) Client {
+	return Client{s: shared.NewVar(clientState{ex: ex, opts: opts, topo: move topo})}
+}
+
+// Conn returns an idle connection or a new one; give it back with Put. In a
+// cluster it is to any master: see ConnFor.
 async func (cl *const Client) Conn() (Conn, error) {
-	var got ?Conn
-	var ex ?exec.Rt
-	var opts Options
-	cl.s.With(func(s *clientState) {
-		got = s.idle.Pop()
-		if got == nil {
-			ex = s.ex
-			opts = s.opts
-		}
-	})
-	if x := mem.Take(&got); x != nil {
-		return move x, nil
-	}
-	if r := ex; r != nil {
-		return await Dial(&r, &opts)
-	}
-	return _, errors.New("redis: client without an executor")
+	return await cl.checkout(-1)
 }
 
 // Put gives c back to the pool; a broken connection is closed instead.
 func (cl *const Client) Put(move c Conn) {
-	if c.broken || c.busy || c.lo != c.hi {
+	if c.broken || c.stale { // a client of one server ignores it
+		cl.lost(c.addr)
+	}
+	if c.broken || c.stale || c.busy || c.lo != c.hi {
 		c.Close()
 		return
 	}
+	addr := c.addr
 	var slot ?Conn = move c
 	cl.s.With(func(s *clientState) {
 		max := s.opts.MaxIdle
 		if max == 0 {
 			max = 8
 		}
-		if len(s.idle) < max {
+		if s.topo.kind != topoKind.Single && !slices.Contains(s.topo.nodes[:], addr) {
+			return // no master any more
+		}
+		n := len(s.idle)
+		if s.topo.kind == topoKind.Cluster {
+			n = 0
+			for i := 0; i < len(s.idle); i++ {
+				if s.idle[i].addr == addr {
+					n++
+				}
+			}
+		}
+		if n < max {
 			if x := mem.Take(&slot); x != nil {
 				s.idle = append(s.idle, move x)
 			}
@@ -521,8 +585,10 @@ func (cl *const Client) Put(move c Conn) {
 // Client closes them too.)
 func (cl *const Client) Close() {
 	idle := Vec[Conn]{}
+	var watch ?Conn
 	cl.s.With(func(s *clientState) {
 		idle, s.idle = s.idle, idle
+		watch, s.topo.watch = s.topo.watch, watch
 	})
 	for i := 0; i < len(idle); i++ {
 		idle[i].Close()
@@ -546,6 +612,9 @@ func (cl *const Client) finish(c *?Conn, ok bool) {
 
 // DoArgs runs a command on a pooled connection.
 async func (cl *const Client) DoArgs(args []const string) (Reply, error) {
+	if cl.isRouted() {
+		return await cl.routedDo(args)
+	}
 	c0, err := await cl.Conn()
 	if err != nil {
 		return _, err
@@ -563,6 +632,15 @@ async func (cl *const Client) DoArgs(args []const string) (Reply, error) {
 
 // setOn runs SET on a pooled connection (the value is bytes).
 async func (cl *const Client) setOn(key string, val []const byte, ttl time.Duration) error {
+	if cl.isRouted() {
+		args := Vec[string]{"SET", key, string(val)}
+		if ttl > 0 {
+			args.push("PX")
+			args.push(ttlMillis(ttl))
+		}
+		_, err := await cl.routedDo(args[:])
+		return err
+	}
 	c0, err := await cl.Conn()
 	if err != nil {
 		return err
@@ -644,23 +722,12 @@ async func (cl *const Client) Expire(key string, ttl time.Duration) (bool, error
 
 // MGet returns the values of keys, nil for those that do not exist.
 async func (cl *const Client) MGet(keys ...string) (Vec[?Vec[byte]], error) {
-	c0, err := await cl.Conn()
-	if err != nil {
-		return _, err
-	}
-	var c ?Conn = move c0
-	ok := false
-	defer func() { cl.finish(&c, ok) }()
-	if c == nil {
-		return _, errBroken
-	}
-	args := Vec[string]{}
+	args := Vec[string]{"MGET"}
 	for _, k := range keys {
 		args.push(k)
 	}
-	out, merr := await c.mget(args[:])
-	ok = true
-	return out, merr
+	r, err := await cl.DoArgs(args[:])
+	return mgetOf(move r, err)
 }
 
 async func (c *Conn) mget(keys []const string) (Vec[?Vec[byte]], error) {
@@ -669,6 +736,10 @@ async func (c *Conn) mget(keys []const string) (Vec[?Vec[byte]], error) {
 		args.push(k)
 	}
 	r, err := await c.DoArgs(args[:])
+	return mgetOf(move r, err)
+}
+
+func mgetOf(move r Reply, err error) (Vec[?Vec[byte]], error) {
 	if err != nil {
 		return _, err
 	}
@@ -680,7 +751,7 @@ async func (c *Conn) mget(keys []const string) (Vec[?Vec[byte]], error) {
 		if r.Array[i].Kind == KindNil {
 			out.push(nil)
 		} else {
-			out.push(slices.Clone(r.Array[i].Str[:]))
+			out.push(mem.Take(&r.Array[i].Str))
 		}
 	}
 	return out, nil
