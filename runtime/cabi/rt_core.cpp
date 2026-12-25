@@ -744,7 +744,14 @@ void goc_vec_make(GocVec* out, goc_int elem_size, goc_int elem_align,
     const char* m = "runtime error: makeslice: len out of range";
     goc_panic(reinterpret_cast<const uint8_t*>(m), static_cast<int64_t>(std::strlen(m)));
   }
-  void* dp = cap > 0 ? goc_zalloc(bytes, elem_align) : nullptr;
+  void* dp = nullptr;
+  if (cap > 0 && len == cap) {
+    dp = goc_zalloc(bytes, elem_align);
+  } else if (cap > 0) {
+    // The rest is written before it is read, as after goc_vec_grow.
+    dp = goc_alloc(bytes, elem_align);
+    if (len > 0) std::memset(dp, 0, static_cast<size_t>(len * esz));
+  }
   out->data = dp;
   out->len = len;
   out->cap = cap;
@@ -1457,23 +1464,34 @@ const void* goc_err_as(GocError e, int64_t type_id) {
 
 // ---- Generic Map -------------------------------------------------------
 
+// (Read by tools/jsonsimd/simd.c and goc_lldb.py too.)
 struct GocMap {
   int64_t len;
   int64_t used;
   int64_t cap;
   int64_t val_offset;
   int64_t slot_stride;
-  uint8_t* states;  // 0 = empty, 1 = occupied, 2 = tombstone
-  uint8_t* slots;
+  uint32_t* tags;  // kTagEmpty, kTagDeleted, or kTagUsed | low bits of the hash
+  uint8_t* slots;  // after the tags, in the same block
 };
+
+// The tag of a slot in use keeps the hash of its key, so a probe compares keys
+// only where the hashes agree, and growing hashes no key again.
+constexpr uint32_t kTagEmpty = 0;
+constexpr uint32_t kTagDeleted = 1;
+constexpr uint32_t kTagUsed = 0x80000000u;
+
+static inline uint32_t map_tag(uint64_t h) { return static_cast<uint32_t>(h) | kTagUsed; }
 
 static int64_t align_up(int64_t v, int64_t a) {
   if (a <= 1) return v;
   return (v + a - 1) & ~(a - 1);
 }
 
-static GocMap* map_alloc(const GocMapDesc* d, int64_t cap) {
-  auto* m = static_cast<GocMap*>(goc_zalloc(sizeof(GocMap), alignof(GocMap)));
+// Gives m empty arrays of cap slots (a power of two).
+static void map_arrays(GocMap* m, const GocMapDesc* d, int64_t cap) {
+  m->len = 0;
+  m->used = 0;
   m->cap = cap;
   int64_t ka = d->key_align > 0 ? d->key_align : 1;
   int64_t va = d->val_align > 0 ? d->val_align : 1;
@@ -1481,9 +1499,11 @@ static GocMap* map_alloc(const GocMapDesc* d, int64_t cap) {
   m->val_offset = align_up(d->key_size, va);
   m->slot_stride = align_up(m->val_offset + d->val_size, ma);
   if (m->slot_stride < 1) m->slot_stride = 1;
-  m->states = static_cast<uint8_t*>(goc_zalloc(cap, 1));
-  m->slots = static_cast<uint8_t*>(goc_zalloc(size_mul(cap, m->slot_stride), ma));
-  return m;
+  if (ma < 16) ma = 16;
+  int64_t head = align_up(size_mul(cap, 4), ma);
+  m->tags = static_cast<uint32_t*>(goc_alloc(size_add(head, size_mul(cap, m->slot_stride)), ma));
+  std::memset(m->tags, 0, static_cast<size_t>(cap) * 4);
+  m->slots = reinterpret_cast<uint8_t*>(m->tags) + head;
 }
 
 // Rebuilds the table at new_cap. The GocMap header itself is kept (only its
@@ -1492,52 +1512,57 @@ static GocMap* map_alloc(const GocMapDesc* d, int64_t cap) {
 // new header used to be allocated and the old one freed under the loop).
 // Entries may then be met again, or not, later in that same loop.
 static void map_rehash(GocMap** mp, const GocMapDesc* d, int64_t new_cap) {
-  GocMap* old = *mp;
-  GocMap* nm = map_alloc(d, new_cap);
-  if (old) {
-    uint64_t mask = static_cast<uint64_t>(new_cap - 1);
-    for (int64_t i = 0; i < old->cap; ++i) {
-      if (old->states[i] != 1) continue;
-      uint8_t* oslot = old->slots + i * old->slot_stride;
-      uint64_t h = d->hash_key(oslot);
-      int64_t idx = static_cast<int64_t>(h & mask);
-      while (nm->states[idx] == 1) {
-        idx = static_cast<int64_t>((static_cast<uint64_t>(idx) + 1) & mask);
-      }
-      nm->states[idx] = 1;
-      uint8_t* nslot = nm->slots + idx * nm->slot_stride;
-      std::memcpy(nslot, oslot, static_cast<size_t>(old->slot_stride));
-      nm->len++;
-      nm->used++;
-    }
-    goc_free(old->states);
-    goc_free(old->slots);
-    *old = *nm;  // same header, new arrays
-    goc_free(nm);
+  if (!*mp) {
+    auto* m = static_cast<GocMap*>(goc_alloc(sizeof(GocMap), alignof(GocMap)));
+    map_arrays(m, d, new_cap);
+    *mp = m;
     return;
   }
-  *mp = nm;
+  GocMap old = **mp;
+  GocMap* m = *mp;
+  map_arrays(m, d, new_cap);
+  uint64_t mask = static_cast<uint64_t>(new_cap - 1);
+  for (int64_t i = 0; i < old.cap; ++i) {
+    uint32_t tag = old.tags[i];
+    if (tag < kTagUsed) continue;
+    uint8_t* oslot = old.slots + i * old.slot_stride;
+    // Up to 2**31 slots, the tag holds all the bits an index takes.
+    uint64_t h = new_cap <= int64_t{1} << 31 ? tag & ~kTagUsed : d->hash_key(oslot);
+    uint64_t idx = h & mask;
+    while (m->tags[idx] != kTagEmpty) idx = (idx + 1) & mask;
+    m->tags[idx] = tag;
+    std::memcpy(m->slots + idx * m->slot_stride, oslot, static_cast<size_t>(old.slot_stride));
+  }
+  m->len = old.len;
+  m->used = old.len;
+  goc_free(old.tags);
+}
+
+// The slot of key in m, whose hash is h, or -1.
+static int64_t map_find(const GocMap* m, const GocMapDesc* desc, const void* key, uint64_t h) {
+  uint64_t mask = static_cast<uint64_t>(m->cap - 1);
+  uint32_t want = map_tag(h);
+  uint64_t idx = h & mask;
+  for (int64_t probes = 0; probes < m->cap; ++probes) {
+    uint32_t tag = m->tags[idx];
+    if (tag == kTagEmpty) return -1;
+    if (tag == want && desc->eq_key(m->slots + idx * m->slot_stride, key)) {
+      return static_cast<int64_t>(idx);
+    }
+    idx = (idx + 1) & mask;
+  }
+  return -1;
 }
 
 void* goc_map_get(GocMap* m, const GocMapDesc* desc, const void* key) {
   if (!m || m->len == 0) return nullptr;
-  uint64_t mask = static_cast<uint64_t>(m->cap - 1);
-  int64_t idx = static_cast<int64_t>(desc->hash_key(key) & mask);
-  for (int64_t probes = 0; probes < m->cap; ++probes) {
-    uint8_t st = m->states[idx];
-    if (st == 0) return nullptr;
-    if (st == 1) {
-      uint8_t* slot = m->slots + idx * m->slot_stride;
-      if (desc->eq_key(slot, key)) {
-        return slot + m->val_offset;
-      }
-    }
-    idx = static_cast<int64_t>((static_cast<uint64_t>(idx) + 1) & mask);
-  }
-  return nullptr;
+  int64_t idx = map_find(m, desc, key, desc->hash_key(key));
+  return idx < 0 ? nullptr : m->slots + idx * m->slot_stride + m->val_offset;
 }
 
-void* goc_map_get_or_insert(GocMap** mp, const GocMapDesc* desc, const void* key) {
+// The value of key in *mp, zero for a new one. moved: key is the map's now.
+static inline __attribute__((always_inline)) void* map_insert(GocMap** mp, const GocMapDesc* desc,
+                                                              void* key, bool moved) {
   if (!*mp) {
     map_rehash(mp, desc, 8);
   } else if (size_mul(size_add((*mp)->used, 1), 10) >= size_mul((*mp)->cap, 7)) {
@@ -1546,59 +1571,112 @@ void* goc_map_get_or_insert(GocMap** mp, const GocMapDesc* desc, const void* key
   }
   GocMap* m = *mp;
   uint64_t mask = static_cast<uint64_t>(m->cap - 1);
-  int64_t idx = static_cast<int64_t>(desc->hash_key(key) & mask);
+  uint64_t h = desc->hash_key(key);
+  uint32_t want = map_tag(h);
+  uint64_t idx = h & mask;
   int64_t first_tomb = -1;
-  for (int64_t probes = 0; probes < m->cap; ++probes) {
-    uint8_t st = m->states[idx];
-    if (st == 0) {
-      int64_t dst_idx = first_tomb >= 0 ? first_tomb : idx;
+  // The table is never full: the probe ends at an empty slot.
+  for (;;) {
+    uint32_t tag = m->tags[idx];
+    if (tag == kTagEmpty) {
+      uint64_t dst_idx = first_tomb >= 0 ? static_cast<uint64_t>(first_tomb) : idx;
       if (first_tomb < 0) m->used++;
-      m->states[dst_idx] = 1;
-      m->len++;
       uint8_t* slot = m->slots + dst_idx * m->slot_stride;
-      if (desc->copy_key) {
+      if (desc->copy_key && !moved) {
         desc->copy_key(slot, key);
       } else if (desc->key_size > 0) {
         std::memcpy(slot, key, static_cast<size_t>(desc->key_size));
       }
+      m->tags[dst_idx] = want;
+      m->len++;
       if (desc->val_size > 0) {
         std::memset(slot + m->val_offset, 0, static_cast<size_t>(desc->val_size));
       }
       return slot + m->val_offset;
     }
-    if (st == 1) {
+    if (tag == want) {
       uint8_t* slot = m->slots + idx * m->slot_stride;
       if (desc->eq_key(slot, key)) {
+        if (moved && desc->drop_key) desc->drop_key(key);
         return slot + m->val_offset;
       }
-    } else if (first_tomb < 0) {
-      first_tomb = idx;
+    } else if (tag == kTagDeleted && first_tomb < 0) {
+      first_tomb = static_cast<int64_t>(idx);
     }
-    idx = static_cast<int64_t>((static_cast<uint64_t>(idx) + 1) & mask);
+    idx = (idx + 1) & mask;
   }
-  map_rehash(mp, desc, size_mul((*mp)->cap, 2));
-  return goc_map_get_or_insert(mp, desc, key);
+}
+
+void* goc_map_get_or_insert(GocMap** mp, const GocMapDesc* desc, const void* key) {
+  return map_insert(mp, desc, const_cast<void*>(key), false);
+}
+
+// goc_map_get_or_insert that takes the key: the caller does not drop it.
+void* goc_map_put(GocMap** mp, const GocMapDesc* desc, void* key) {
+  return map_insert(mp, desc, key, true);
+}
+
+// A new map with string keys of the n entries at slots, which are as in a map's
+// slots: the key and at once the value, of val_size bytes (a multiple of 8). A
+// later entry replaces an earlier one with its key; the result is how many
+// were, which are now at the start of slots. The rest is the map's.
+// (encoding/json builds its objects with it: tools/jsonsimd/simd.c.)
+int64_t goc_map_from_slots(GocMap** out, uint8_t* slots, int64_t n, int64_t val_size) {
+  GocMapDesc d{};
+  d.key_size = sizeof(GocString);
+  d.key_align = 8;
+  d.val_size = val_size;
+  d.val_align = 8;
+  int64_t cap = 8;
+  while (n * 10 >= cap * 7) cap *= 2;
+  auto* m = static_cast<GocMap*>(goc_alloc(sizeof(GocMap), alignof(GocMap)));
+  map_arrays(m, &d, cap);
+  uint64_t mask = static_cast<uint64_t>(cap - 1);
+  int64_t replaced = 0;
+  size_t stride = static_cast<size_t>(m->slot_stride);
+  for (int64_t i = 0; i < n; ++i) {
+    uint8_t* from = slots + i * m->slot_stride;
+    auto* key = reinterpret_cast<const GocString*>(from);
+    uint64_t h = goc_hash_bytes(key->data, key->len);
+    uint32_t want = map_tag(h);
+    uint64_t idx = h & mask;
+    for (;; idx = (idx + 1) & mask) {
+      uint8_t* to = m->slots + idx * stride;
+      if (m->tags[idx] == kTagEmpty) {
+        m->tags[idx] = want;
+        std::memcpy(to, from, stride);
+        m->len++;
+        break;
+      }
+      auto* old = reinterpret_cast<const GocString*>(to);
+      if (m->tags[idx] == want && old->len == key->len &&
+          std::memcmp(old->data, key->data, static_cast<size_t>(key->len)) == 0) {
+        uint8_t* back = slots + replaced++ * m->slot_stride;
+        for (size_t k = 0; k < stride; k += 8) {
+          uint64_t a, b;
+          std::memcpy(&a, to + k, 8);
+          std::memcpy(&b, from + k, 8);
+          std::memcpy(to + k, &b, 8);
+          std::memcpy(back + k, &a, 8);
+        }
+        break;
+      }
+    }
+  }
+  m->used = m->len;
+  *out = m;
+  return replaced;
 }
 
 void goc_map_delete(GocMap* m, const GocMapDesc* desc, const void* key) {
   if (!m || m->len == 0) return;
-  uint64_t mask = static_cast<uint64_t>(m->cap - 1);
-  int64_t idx = static_cast<int64_t>(desc->hash_key(key) & mask);
-  for (int64_t probes = 0; probes < m->cap; ++probes) {
-    uint8_t st = m->states[idx];
-    if (st == 0) return;
-    if (st == 1) {
-      uint8_t* slot = m->slots + idx * m->slot_stride;
-      if (desc->eq_key(slot, key)) {
-        if (desc->drop_key) desc->drop_key(slot);
-        if (desc->drop_val) desc->drop_val(slot + m->val_offset);
-        m->states[idx] = 2;
-        m->len--;
-        return;
-      }
-    }
-    idx = static_cast<int64_t>((static_cast<uint64_t>(idx) + 1) & mask);
-  }
+  int64_t idx = map_find(m, desc, key, desc->hash_key(key));
+  if (idx < 0) return;
+  uint8_t* slot = m->slots + idx * m->slot_stride;
+  if (desc->drop_key) desc->drop_key(slot);
+  if (desc->drop_val) desc->drop_val(slot + m->val_offset);
+  m->tags[idx] = kTagDeleted;
+  m->len--;
 }
 
 goc_int goc_map_len(GocMap* m) { return m ? m->len : 0; }
@@ -1606,36 +1684,26 @@ goc_int goc_map_len(GocMap* m) { return m ? m->len : 0; }
 // 14 W1a: m.Take(k) moves the value out into out and deletes the key.
 int8_t goc_map_take(GocMap* m, const GocMapDesc* desc, const void* key, void* out) {
   if (!m || m->len == 0) return 0;
-  uint64_t mask = static_cast<uint64_t>(m->cap - 1);
-  int64_t idx = static_cast<int64_t>(desc->hash_key(key) & mask);
-  for (int64_t probes = 0; probes < m->cap; ++probes) {
-    uint8_t st = m->states[idx];
-    if (st == 0) return 0;
-    if (st == 1) {
-      uint8_t* slot = m->slots + idx * m->slot_stride;
-      if (desc->eq_key(slot, key)) {
-        if (desc->drop_key) desc->drop_key(slot);
-        if (desc->val_size > 0) std::memcpy(out, slot + m->val_offset, static_cast<size_t>(desc->val_size));
-        m->states[idx] = 2;
-        m->len--;
-        return 1;
-      }
-    }
-    idx = static_cast<int64_t>((static_cast<uint64_t>(idx) + 1) & mask);
-  }
-  return 0;
+  int64_t idx = map_find(m, desc, key, desc->hash_key(key));
+  if (idx < 0) return 0;
+  uint8_t* slot = m->slots + idx * m->slot_stride;
+  if (desc->drop_key) desc->drop_key(slot);
+  if (desc->val_size > 0) std::memcpy(out, slot + m->val_offset, static_cast<size_t>(desc->val_size));
+  m->tags[idx] = kTagDeleted;
+  m->len--;
+  return 1;
 }
 
 // 14 W1a: m.Clear() deletes every key, keeping the table.
 void goc_map_clear(GocMap* m, const GocMapDesc* desc) {
   if (!m) return;
   for (int64_t i = 0; i < m->cap; ++i) {
-    if (m->states[i] == 1) {
+    if (m->tags[i] >= kTagUsed) {
       uint8_t* slot = m->slots + i * m->slot_stride;
       if (desc->drop_key) desc->drop_key(slot);
       if (desc->drop_val) desc->drop_val(slot + m->val_offset);
     }
-    m->states[i] = 0;
+    m->tags[i] = kTagEmpty;
   }
   m->len = 0;
   m->used = 0;
@@ -1645,14 +1713,13 @@ void goc_map_drop(GocMap* m, const GocMapDesc* desc) {
   if (!m) return;
   if (desc->drop_key || desc->drop_val) {
     for (int64_t i = 0; i < m->cap; ++i) {
-      if (m->states[i] != 1) continue;
+      if (m->tags[i] < kTagUsed) continue;
       uint8_t* slot = m->slots + i * m->slot_stride;
       if (desc->drop_key) desc->drop_key(slot);
       if (desc->drop_val) desc->drop_val(slot + m->val_offset);
     }
   }
-  goc_free(m->states);
-  goc_free(m->slots);
+  goc_free(m->tags);
   goc_free(m);
 }
 
@@ -1661,7 +1728,7 @@ bool goc_map_iter_next(GocMap* m, int64_t* cursor, void** out_key,
   if (!m) return false;
   while (*cursor < m->cap) {
     int64_t i = (*cursor)++;
-    if (m->states[i] == 1) {
+    if (m->tags[i] >= kTagUsed) {
       uint8_t* slot = m->slots + i * m->slot_stride;
       if (out_key) *out_key = slot;
       if (out_val) *out_val = slot + m->val_offset;
@@ -1686,13 +1753,47 @@ static uint64_t hash_seed() {
   return seed;
 }
 
-uint64_t goc_hash_bytes(const uint8_t* data, goc_int len) {
-  uint64_t h = 14695981039346656037ULL ^ hash_seed();
-  for (int64_t i = 0; i < len; ++i) {
-    h ^= static_cast<uint64_t>(data[i]);
-    h *= 1099511628211ULL;
+static inline uint64_t hash_mum(uint64_t a, uint64_t b) {
+  __uint128_t r = static_cast<__uint128_t>(a) * b;
+  return static_cast<uint64_t>(r) ^ static_cast<uint64_t>(r >> 64);
+}
+
+static inline uint64_t hash_load4(const uint8_t* p) {
+  uint32_t v;
+  std::memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static inline uint64_t hash_load8(const uint8_t* p) {
+  uint64_t v;
+  std::memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+// wyhash's construction (public domain, Wang Yi): products of the text's
+// words, 16 bytes at a time.
+uint64_t goc_hash_bytes(const uint8_t* p, goc_int len) {
+  const uint64_t k0 = 0xa0761d6478bd642fULL, k1 = 0xe7037ed1a0b428dbULL;
+  uint64_t seed = hash_seed() ^ k0;
+  uint64_t a = 0, b = 0;
+  if (len <= 16) {
+    if (len >= 4) {
+      goc_int mid = (len >> 3) << 2;
+      a = hash_load4(p) << 32 | hash_load4(p + mid);
+      b = hash_load4(p + len - 4) << 32 | hash_load4(p + len - 4 - mid);
+    } else if (len > 0) {
+      a = static_cast<uint64_t>(p[0]) << 16 | static_cast<uint64_t>(p[len >> 1]) << 8 | p[len - 1];
+    }
+  } else {
+    goc_int i = len;
+    const uint8_t* q = p;
+    for (; i > 16; i -= 16, q += 16) {
+      seed = hash_mum(hash_load8(q) ^ k1, hash_load8(q + 8) ^ seed);
+    }
+    a = hash_load8(p + len - 16);
+    b = hash_load8(p + len - 8);
   }
-  return h;
+  return hash_mum(k1 ^ static_cast<uint64_t>(len), hash_mum(a ^ k1, b ^ seed));
 }
 
 static uint64_t mix_u64(uint64_t x) {

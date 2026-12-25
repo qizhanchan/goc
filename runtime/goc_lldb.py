@@ -195,17 +195,18 @@ class MapProvider:
             mptr = _uint(goc_map)
             if mptr != 0:
                 # struct GocMap (runtime/cabi/rt_core.cpp): len, used, cap,
-                # val_offset, slot_stride, states, slots.
+                # val_offset, slot_stride, tags, slots.
                 cap = process.ReadUnsignedFromMemory(mptr + 16, 8, error)
                 val_off = process.ReadUnsignedFromMemory(mptr + 24, 8, error)
                 stride = process.ReadUnsignedFromMemory(mptr + 32, 8, error)
-                states_ptr = process.ReadPointerFromMemory(mptr + 40, error)
+                tags_ptr = process.ReadPointerFromMemory(mptr + 40, error)
                 slots_ptr = process.ReadPointerFromMemory(mptr + 48, error)
-                if error.Success() and states_ptr and slots_ptr and cap <= 100000:
-                    states = process.ReadMemory(states_ptr, cap, error)
+                if error.Success() and tags_ptr and slots_ptr and cap <= 100000:
+                    tags = process.ReadMemory(tags_ptr, cap * 4, error)
                     if error.Success():
-                        for idx, st in enumerate(states):
-                            if st == 1 and len(self.entries) < 10000:
+                        # A tag's high bit: the slot is in use.
+                        for idx in range(cap):
+                            if tags[idx * 4 + 3] >= 0x80 and len(self.entries) < 10000:
                                 slot = slots_ptr + idx * stride
                                 self.entries.append((slot, slot + val_off))
             self.key_type = key_type
