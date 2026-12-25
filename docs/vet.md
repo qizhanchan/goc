@@ -90,15 +90,6 @@ type Job struct{ next ??int }
 
 Not reported: the result of a method `Next()`, where `for range` needs one more `?` around the element type; a type argument in an expression (`future.Ready[?error](nil)`).
 
-**`takenarrowed`**: `mem.Take(&x)` or `mem.Replace(&x, …)` with the type argument inferred, where `x` is an optional known to be non-nil at that point. `&x` is then a pointer to the value inside, so `x` keeps a zero value instead of becoming nil. Not reported when the next statement assigns `x` again.
-
-```go
-if s.v != nil {
-	n := mem.Take(&s.v)         // s.v is now 0, not nil
-	n := mem.Take[?int](&s.v)   // s.v is now nil
-}
-```
-
 **`asyncblocking`** (`Spec27.3.11`): an `async` function that calls a function of the same package which calls, directly or through others of the package, a `@blocking` one. The compiler reports only the direct call. Not followed: calls through other packages, interfaces and function values, and function literals that are not called on the spot.
 
 ```go

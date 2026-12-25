@@ -191,6 +191,7 @@ When `x` is a `Box[T]`, a `shared.Ptr[T]`, a guard, or a `?T` narrowed non-nil, 
   	x := mem.Take[A](&h.a)   // Leaves a zero A: h.a is still not nil
   }
   ```
+  A read-only parameter (`*const T`) is never asked about: nothing is written through it and nothing is left behind, so it takes the value inside.
   A guard has one reading only, the value it guards. Where several such `&x` give one type parameter between them (`mem.Swap(&b1, &b2)`), it is the value inside.
 - In a generic function the types written at its **definition** decide, not the instance: with `x` a `T`, `&x` is a `*T` even where `T` is a `Box[N]`; only with `x` a `Box[T]` does it point to the `T` inside.
   The body of a `const if` or `const for` that depends on a type parameter is not checked at the definition (`Spec24.2.6`); in it, an `&x` with no type wanted always points to `x` itself.

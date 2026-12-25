@@ -90,15 +90,6 @@ type Job struct{ next ??int }
 
 不报的情况：方法 `Next()` 的结果，`for range` 要求在元素类型外再加一层 `?`；表达式里的类型实参（`future.Ready[?error](nil)`）。
 
-**`takenarrowed`**：`mem.Take(&x)` 或 `mem.Replace(&x, …)` 的类型实参靠推断，而 `x` 是此处已知非 nil 的可空值。这时 `&x` 指向里面的值，`x` 里留下的是零值，不会变成 nil。紧接着的下一条语句就给 `x` 重新赋值时不报。
-
-```go
-if s.v != nil {
-	n := mem.Take(&s.v)         // s.v 现在是 0，不是 nil
-	n := mem.Take[?int](&s.v)   // s.v 现在是 nil
-}
-```
-
 **`asyncblocking`**（`Spec27.3.11`）：`async` 函数调用了同包的函数，后者直接或经同包的其他函数调用了 `@blocking` 的函数。编译器只报直接的调用。不跟踪：经其他包、接口、函数值的调用，以及不是当场调用的函数字面量。
 
 ```go

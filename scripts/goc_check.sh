@@ -1045,6 +1045,14 @@ if guarded python3 -I tests/lsp/features.py "$LSP_GOC" tests/lsp/features >"$out
 else
   echo "goc lsp features: FAILED"; diff "$out/lsp_features.out" tests/lsp/features.want | head -10; status=1
 fi
+# A directory with a package, its own tests and its external tests
+# (`package x_test`): three packages to the server, as to `goc test`.
+if guarded python3 -I tests/lsp/mixed.py "$LSP_GOC" >"$out/lsp_mixed.out" 2>&1 &&
+   diff -q "$out/lsp_mixed.out" tests/lsp/mixed.want >/dev/null; then
+  echo "goc lsp mixed: ok"
+else
+  echo "goc lsp mixed: FAILED"; diff "$out/lsp_mixed.out" tests/lsp/mixed.want | head -10; status=1
+fi
 # goc vet's findings on an open file, token and typed ones.
 if guarded python3 -I tests/lsp/vet.py "$LSP_GOC" >"$out/lsp_vet.out" 2>&1 &&
    diff -q "$out/lsp_vet.out" tests/lsp/vet.want >/dev/null; then
@@ -1251,7 +1259,7 @@ printf 'module example.com/tests\n' >"$out/gvet/tests/goc.mod"
  vet() { echo "\$ goc vet $*"; guarded "$GOC" vet "$@" 2>&1; echo "exit $?"; }
  vet typed
  vet -checks=nosuch typed
- vet -json -checks=takenarrowed typed
+ vet -json -checks=doubleoptional typed
  vet -checks=redundantmove -disable=redundantmove typed
  vet props
  vet -checks=unassertedprops props
