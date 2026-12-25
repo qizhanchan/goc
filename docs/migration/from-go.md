@@ -89,6 +89,7 @@ kept := keep(move b) // b cannot be used after this
 Go has no `move`, so a port meets it in three places the compiler points at: a body that moves or mutates a
 move-only parameter (add `move` to the declaration), handing a move-only variable over (add `move` at the use),
 and a method storing a borrow from a parameter into its receiver (add `move` to the declaration).
+`return b` needs no `move`: the function ends there.
 
 → [Spec13](../spec/13-params-and-borrows.md), [Spec14](../spec/14-moving-out.md), [Spec15](../spec/15-move-params.md)
 
@@ -113,9 +114,10 @@ A `Box[T]` moves and does not copy; two boxes do not compare addresses with `==`
 Write what may be absent as an optional: `?Box[Node]`, `?*const T`, `?Vec[int]`.
 
 - **Narrowing**: after `if x != nil { … }`, `x` is a `T` inside the block. Locals, fields of locals
-  (`n.next`) and values read through `*const` pointers narrow.
-- **Behind a writable pointer** (`*?T`, an optional field reached through `*S`) a nil check does not narrow.
-  Take the value out with `mem.Take` and put it back when done:
+  (`n.next`), and what a local pointer points to (`*p`, `p.next`) narrow; package variables and elements do not.
+- **It ends when the place may have changed**: an assignment, or the pointer it is reached through handed to
+  something that may write (`reset(h)`, `h.Close()`), also later in the same loop. Test again, or take the value
+  out with `mem.Take` and put it back when done:
 
   ```go
   func (h *Holder) drain() int {

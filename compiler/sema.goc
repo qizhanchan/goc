@@ -245,6 +245,15 @@ type Scope struct {
 	Parent   int
 }
 
+// narrowUse is a read of place Key as not nil; the test that says so was
+// made in scope Prov.
+type narrowUse struct {
+	Key  string
+	Text string
+	At   Span
+	Prov int
+}
+
 type TypeParamBinding struct {
 	Name string
 	Type int
@@ -362,6 +371,10 @@ type Checker struct {
 	// only under it): a condition's narrowings that its own evaluation
 	// ended do not hold after it (06 2.4).
 	narrowLog    Vec[string]
+	// narrowUses: the places read as narrowed inside a loop (loopDepth > 0),
+	// checked against what the rest of the loop ended (checkBackEdge).
+	narrowUses   Vec[narrowUse]
+	loopDepth    int
 	deferLitConds Vec[int] // conditional results that literal captures unconfirmed
 	scopes       Vec[Scope]
 	curScope     int
@@ -5128,7 +5141,7 @@ func (c *Checker) clearNarrowed(path string) {
 	for sc := c.curScope; sc >= 0; sc = c.scopes[sc].Parent {
 		keys := Vec[string]{}
 		for k, v := range c.scopes[sc].Narrowed {
-			if v && (k == path || strings.HasPrefix(k, path+".")) {
+			if v && (k == path || pathInside(k, path)) {
 				keys = append(keys, k)
 			}
 		}
@@ -5158,8 +5171,9 @@ func (c *const Checker) exprPathKey(eid int) string {
 		return name
 	}
 	if k == ExSelector {
-		base := c.exprPathKey(c.Prog.Tree.Exprs[eid].X)
-		if base != "" {
+		// `(*p).f` is the place `p.f` names: one key for both, or a change
+		// written one way would not end a narrowing written the other.
+		if base := c.exprPathKey(c.stripStars(c.Prog.Tree.Exprs[eid].X)); base != "" {
 			return base + "." + c.Prog.Tree.Exprs[eid].Text
 		}
 	}
@@ -5167,17 +5181,9 @@ func (c *const Checker) exprPathKey(eid int) string {
 		return c.exprPathKey(c.Prog.Tree.Exprs[eid].X)
 	}
 	if k == ExUnary && c.Prog.Tree.Exprs[eid].Op == TokStar {
-		// `*p` of a local `*const` pointer: nothing changes the pointee
-		// while p lives. A writable pointer may be changed by a call.
-		x := c.Prog.Tree.Exprs[eid].X
-		if c.Prog.Tree.Exprs[x].Kind != ExIdent {
-			return ""
-		}
-		pt := c.TP.Underlying(c.getRes(x).Type)
-		if pt <= TInvalid || c.TP.Types[pt].Kind != TKPtr || !c.TP.Types[pt].IsConst {
-			return ""
-		}
-		if base := c.exprPathKey(x); base != "" {
+		// What a pointer (a Box, a handle) points to; narrowKey says which
+		// of these can be narrowed.
+		if base := c.exprPathKey(c.Prog.Tree.Exprs[eid].X); base != "" {
 			return base + ".*"
 		}
 	}
@@ -5261,6 +5267,9 @@ func (c *Checker) checkFuncBody(fnID int) {
 	savedCapBase := c.deferCapBase
 	savedReqBase := c.deferReqBase
 	savedLog := mem.Take(&c.narrowLog)
+	savedUses := mem.Take(&c.narrowUses)
+	savedLoops := c.loopDepth
+	c.loopDepth = 0
 	c.funcTopBlock = c.Funcs[fnID].Body
 	c.deferBase = len(c.deferPaths)
 	c.deferCapBase = len(c.deferCapNoMove)
@@ -5278,6 +5287,8 @@ func (c *Checker) checkFuncBody(fnID int) {
 	c.deferCapBase = savedCapBase
 	c.deferReqBase = savedReqBase
 	c.narrowLog = move savedLog
+	c.narrowUses = move savedUses
+	c.loopDepth = savedLoops
 	c.copyUnchangedParamCaptures(fnID)
 	c.checkMissingReturn(fnID)
 	c.warnBigReadOnlyParams(fnID)
@@ -5436,6 +5447,7 @@ func (c *Checker) checkStmt(sid int) {
 					c.retSelf = c.unparenExpr(rx)
 				}
 				c.checkExpr(rx, expT)
+				c.checkReturnedField(rx)
 				c.retSelf = NoNode
 				c.blankOK = false
 			}
@@ -5495,6 +5507,9 @@ func (c *Checker) checkStmt(sid int) {
 		}
 		narrowed := ""
 		forLog := len(c.narrowLog)
+		forUse := len(c.narrowUses)
+		forSc := c.curScope
+		c.loopDepth++
 		if cond := c.Prog.Tree.Stmts[sid].Cond; cond != NoNode {
 			xt := c.checkExpr(cond, TBool)
 			c.checkCondition(cond, xt, "for statement")
@@ -5504,7 +5519,7 @@ func (c *Checker) checkStmt(sid int) {
 				ry := c.Prog.Tree.Exprs[cond].Y
 				lx := c.Prog.Tree.Exprs[cond].X
 				if c.Prog.Tree.Exprs[ry].Kind == ExIdent && c.Prog.Tree.Exprs[ry].Text == "nil" && c.TP.Types[c.getRes(lx).Type].Kind == TKOpt {
-					narrowed = c.exprPathKey(lx)
+					narrowed = c.narrowKey(lx)
 				}
 			}
 		}
@@ -5524,6 +5539,7 @@ func (c *Checker) checkStmt(sid int) {
 		if c.Prog.Tree.Stmts[sid].Post != NoNode {
 			c.checkStmt(c.Prog.Tree.Stmts[sid].Post)
 		}
+		c.checkBackEdge(forUse, forLog, forSc)
 		c.popScope()
 		c.popScope()
 		c.popBranchTarget()
@@ -5558,6 +5574,9 @@ func (c *Checker) checkStmt(sid int) {
 		c.checkConstSwitchStmt(sid)
 		c.popBranchTarget()
 	case StLabeled:
+		if c.gotoBackTo(c.Funcs[c.curFunc].Body, c.Prog.Tree.Stmts[sid].Label, c.Prog.Tree.Stmts[sid].Span) {
+			c.clearAllNarrowed()
+		}
 		if body := c.Prog.Tree.Stmts[sid].Body; body != NoNode {
 			bk := c.Prog.Tree.Stmts[body].Kind
 			if bk == StFor || bk == StForRange || bk == StSwitch || bk == StConstSwitch || bk == StConstFor {
@@ -5946,7 +5965,7 @@ func (c *Checker) checkIfStmt(sid int) {
 		if (cop == TokNotEq || cop == TokEqEq) && c.Prog.Tree.Exprs[rx].Kind == ExIdent && c.Prog.Tree.Exprs[rx].Text == "nil" {
 			lt := c.getRes(lx).Type
 			if c.TP.Types[lt].Kind == TKOpt {
-				pk := c.exprPathKey(lx)
+				pk := c.narrowKey(lx)
 				if cop == TokNotEq {
 					narrowThen = pk
 				} else {
@@ -6178,7 +6197,7 @@ func (c *Checker) markTypeDepConst(sid int) {
 		}
 	}
 	mentioned := c.collectMentionedOuterLocals(sid)
-	c.clearNarrowedPaths(&mentioned)
+	c.clearNarrowedPaths(&mentioned, false)
 }
 
 func (c *Checker) enterMonoConstRegion(sid int) bool {
@@ -6538,6 +6557,8 @@ func (c *Checker) checkForRangeStmt(sid int) {
 	}
 	keyEx := c.Prog.Tree.Stmts[sid].Key
 	valEx := c.Prog.Tree.Stmts[sid].Val
+	useAt, logAt, loopSc := len(c.narrowUses), len(c.narrowLog), c.curScope
+	c.loopDepth++
 	first := len(c.Funcs[c.curFunc].Locals)
 	if keyEx != NoNode && valEx != NoNode && c.Prog.Tree.Stmts[sid].IsDefine {
 		kk := c.Prog.Tree.Exprs[keyEx].Kind
@@ -6581,6 +6602,7 @@ func (c *Checker) checkForRangeStmt(sid int) {
 	}
 	c.markLoopVars(first)
 	c.checkStmt(c.Prog.Tree.Stmts[sid].Body)
+	c.checkBackEdge(useAt, logAt, loopSc)
 	c.popScope()
 }
 
@@ -6605,6 +6627,9 @@ func (c *Checker) markRangeTarget(ex int) {
 	}
 	c.checkPlaceAssign(ex)
 	c.markWritten(ex)
+	if pk := c.exprPathKey(ex); pk != "" {
+		c.clearNarrowed(pk) // assigned each round (06 2.4 rule 1)
+	}
 }
 
 // checkExprAssign checks ex against the type t it is stored as (a pushed
@@ -7018,6 +7043,28 @@ func (c *Checker) checkMoveOperand(at int, eid int) {
 	c.errorAt(c.Prog.Tree.Exprs[at].Span, "the operand of move must be a place the function owns (a variable, a field of one, or *b for a Box): a call's result or a literal is moved without move (12 T1)")
 }
 
+// checkReturnedField: `return d.f` moves f out of d without `move` (14 1.1)
+// and, as `move d.f`, may not where d's type has a drop.
+func (c *Checker) checkReturnedField(rx int) {
+	x := c.unparenExpr(rx)
+	if rx == NoNode || c.Prog.Tree.Exprs[x].Kind != ExSelector || c.Prog.Tree.Exprs[rx].MoveExpr {
+		return
+	}
+	if t := c.getRes(x).Type; t <= TInvalid || !c.TP.OwnsResource(t) || c.TP.Copyable(t) {
+		return
+	}
+	for y := x; y != NoNode && c.Prog.Tree.Exprs[y].Kind == ExSelector; y = c.unparenExpr(c.Prog.Tree.Exprs[y].X) {
+		r := c.getRes(y)
+		if r.Kind != ResField || r.AutoDeref {
+			return // behind a pointer or a Box: the borrow checker's error
+		}
+		if r.ExtraID > TInvalid && c.TP.Types[c.TP.Underlying(r.ExtraID)].UserDrop {
+			c.errorAt(c.Prog.Tree.Exprs[x].Span, "cannot move a field out of "+c.TP.TypeName(r.ExtraID)+": it has a drop, which sees the whole value (22 AD5); use mem.Take or mem.Replace on the field")
+			return
+		}
+	}
+}
+
 // exprStartSpan is the span of the leftmost token of expression eid.
 // checkLenCapOperand: len takes a string, array, view, Vec, map or
 // channel; cap an array, Vec or channel (31 AK6: a view has no capacity).
@@ -7220,6 +7267,7 @@ func (c *Checker) checkIdentExpr(eid int, expected int) int {
 				// Keep optional if comparing directly against nil (handled in checkBinaryExpr)
 				lt = c.TP.Types[lt].Elem
 				narrowed = true
+				c.noteNarrowUse("L"+strconv.Itoa(lid), eid)
 			}
 			c.setRes(eid, ExprResolution{Kind: ResLocal, Type: lt, TargetID: lid, Narrowed: narrowed})
 			c.Funcs[c.curFunc].Locals[lid].Referenced = true
@@ -8116,6 +8164,10 @@ func (c *Checker) checkSelectorExpr0(eid int, expected int) int {
 		c.Prog.Tree.Exprs[eid].X = c.Prog.Tree.AddExpr(ExprNode{Kind: ExUnary, Op: TokStar, Span: sp, X: baseID, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode})
 		return c.checkSelectorExpr(eid, expected)
 	}
+	if star := c.narrowedDeref(baseID, baseT); star != NoNode {
+		c.Prog.Tree.Exprs[eid].X = star
+		return c.checkSelectorExpr(eid, expected)
+	}
 	autoDeref := false
 	recvBase := baseT
 	if c.TP.Types[recvBase].Kind == TKPtr {
@@ -8491,6 +8543,10 @@ func (c *Checker) checkSelectorExpr0(eid int, expected int) int {
 			if pk := c.exprPathKey(eid); pk != "" && c.TP.Types[ft].Kind == TKOpt && c.isNarrowed(pk) && expected != ft {
 				ft = c.TP.Types[ft].Elem
 				narrowed = true
+				c.noteNarrowUse(pk, eid)
+			}
+			if np := c.narrowedPtrField(eid, ft, expected); np {
+				return c.checkExpr(eid, expected)
 			}
 			c.setRes(eid, ExprResolution{Kind: ResField, Type: ft, TargetID: fIdx, ExtraID: recvBase, AutoDeref: autoDeref, Narrowed: narrowed})
 			return ft
@@ -8953,13 +9009,15 @@ func (c *Checker) checkOptChainExpr(eid int) int {
 	return resT
 }
 
-// narrowedPtrRead applies 10 1.9: a local p of type *const ?T (or *?T)
-// whose `*p` is narrowed non-nil, read as a value, is a pointer to the T:
-// the node eid becomes `&*p` (as the program once wrote it). NoNode when
-// p is not read that way (an assignment's target, `&p`, `*p`, `p.f`,
-// `move p`, or where the *const ?T itself is wanted).
+// narrowedPtrRead applies 10 1.9: a local p of type *const ?T or *?T whose
+// `*p` is narrowed non-nil, read as a value, is a pointer to the T: the
+// node eid becomes `&*p` (as the program once wrote it). NoNode when p is
+// not read that way (an assignment's target, `&p`, `*p`, `p.f`, `move p`,
+// or where the pointer to the ?T itself is wanted). A *?T is one only where
+// a pointer to a T is wanted by type: with nothing to go by (`q := p`,
+// `mem.Take(p)`) it stays the pointer that can set the ?T to nil.
 func (c *Checker) narrowedPtrRead(eid int, lid int, lt int, expected int) int {
-	if c.condLHS || c.selInner == eid || c.Prog.Tree.Exprs[eid].MoveExpr || c.noPtrNarrow[eid] || expected == lt {
+	if c.condLHS || !c.ptrReadable(eid, lt, expected) {
 		return NoNode
 	}
 	lu := c.TP.Underlying(lt)
@@ -8970,29 +9028,84 @@ func (c *Checker) narrowedPtrRead(eid int, lid int, lt int, expected int) int {
 		}
 		lu = c.TP.Underlying(c.TP.Types[lu].Elem)
 	}
-	if c.TP.Types[lu].Kind != TKPtr || c.TP.Types[lu].Elem <= TInvalid || c.TP.Types[c.TP.Types[lu].Elem].Kind != TKOpt {
+	if !c.isPtrToOpt(lu) || !c.isNarrowed("L"+strconv.Itoa(lid)+".*") {
 		return NoNode
 	}
-	if !c.TP.Types[lu].IsConst || !c.isNarrowed("L"+strconv.Itoa(lid)+".*") {
+	if !c.TP.Types[lu].IsConst && !c.wantsPlainPtr(expected) {
 		return NoNode
+	}
+	c.readAsInnerPtr(eid)
+	return eid
+}
+
+// narrowedPtrField is narrowedPtrRead for a field `s.p` of type ft with
+// `*s.p` narrowed: only where a pointer to a T is wanted by type.
+func (c *Checker) narrowedPtrField(eid int, ft int, expected int) bool {
+	if !c.wantsPlainPtr(expected) || !c.ptrReadable(eid, ft, expected) || !c.isPtrToOpt(c.TP.Underlying(ft)) {
+		return false
+	}
+	pk := c.exprPathKey(eid)
+	if pk == "" || !c.isNarrowed(pk+".*") {
+		return false
+	}
+	c.readAsInnerPtr(eid)
+	return true
+}
+
+// ptrReadable: the pointer eid of type t is read as a value here, where
+// something other than a pointer to a ?T is wanted.
+func (c *const Checker) ptrReadable(eid int, t int, expected int) bool {
+	if c.selInner == eid || c.Prog.Tree.Exprs[eid].MoveExpr || c.noPtrNarrow[eid] || expected == t {
+		return false
 	}
 	if expected > TInvalid {
 		eu := c.TP.Underlying(expected)
 		if c.TP.Types[eu].Kind == TKOpt {
 			eu = c.TP.Underlying(c.TP.Types[eu].Elem)
 		}
-		if c.TP.Types[eu].Kind == TKPtr && c.TP.Types[eu].Elem > TInvalid && c.TP.Types[c.TP.Underlying(c.TP.Types[eu].Elem)].Kind == TKOpt {
-			return NoNode // a *const ?T is wanted
-		}
+		return !c.isPtrToOpt(eu)
 	}
+	return true
+}
+
+func (c *const Checker) isPtrToOpt(t int) bool {
+	return t > TInvalid && c.TP.Types[t].Kind == TKPtr && c.TP.Types[t].Elem > TInvalid && c.TP.Types[c.TP.Underlying(c.TP.Types[t].Elem)].Kind == TKOpt
+}
+
+// wantsPlainPtr: the type wanted is a pointer (or a ? of one), not to a ?T.
+func (c *const Checker) wantsPlainPtr(expected int) bool {
+	if expected <= TInvalid {
+		return false
+	}
+	eu := c.TP.Underlying(expected)
+	if c.TP.Types[eu].Kind == TKOpt {
+		eu = c.TP.Underlying(c.TP.Types[eu].Elem)
+	}
+	return c.TP.Types[eu].Kind == TKPtr && !c.isPtrToOpt(eu)
+}
+
+// readAsInnerPtr makes node eid, a variable or field p, `&*p`.
+func (c *Checker) readAsInnerPtr(eid int) {
 	sp := c.Prog.Tree.Exprs[eid].Span
-	name := c.Prog.Tree.Exprs[eid].Text
-	inner := c.Prog.Tree.AddExpr(ExprNode{Kind: ExIdent, Text: name, Span: sp, X: NoNode, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode})
+	inner := c.Prog.Tree.AddExpr(ExprNode{Kind: c.Prog.Tree.Exprs[eid].Kind, Text: c.Prog.Tree.Exprs[eid].Text, Span: sp, X: c.Prog.Tree.Exprs[eid].X, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode})
 	c.noPtrNarrow[inner] = true
 	star := c.Prog.Tree.AddExpr(ExprNode{Kind: ExUnary, Op: TokStar, Span: sp, X: inner, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode})
 	c.noPtrNarrow[star] = true
 	c.Prog.Tree.Exprs[eid] = ExprNode{Kind: ExUnary, Op: TokAmp, Span: sp, X: star, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode}
-	return eid
+}
+
+// narrowedDeref: base, checked with type t, is a pointer to a ?T that is
+// narrowed non-nil: a new node `*base`, read as the T, so `p.f` and `p[i]`
+// go on as `(*p).f` and `(*p)[i]` (06 2.3). NoNode otherwise.
+func (c *Checker) narrowedDeref(base int, t int) int {
+	if t <= TInvalid || !c.isPtrToOpt(c.TP.Underlying(t)) {
+		return NoNode
+	}
+	pk := c.exprPathKey(base)
+	if pk == "" || !c.isNarrowed(pk+".*") {
+		return NoNode
+	}
+	return c.Prog.Tree.AddExpr(ExprNode{Kind: ExUnary, Op: TokStar, Span: c.Prog.Tree.Exprs[base].Span, X: base, Y: NoNode, Z: NoNode, TypeID: NoNode, Body: NoNode})
 }
 
 // sharedType is package shared's Ptr[T], Var[T] or Weak[H] (10 1.5):
@@ -9380,11 +9493,11 @@ func (c *Checker) checkUnaryExpr(eid int, expected int) int {
 		} else if xt > TInvalid {
 			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot dereference a value of type "+c.TP.TypeName(xt)+" (not a pointer or Box)")
 		}
-		// `if *p != nil { use(&*p) }` with p a *const ?T: the pointee is
-		// read-only while p lives, so the test holds in the block.
+		// `if *p != nil { x := *p }` with p a pointer to a ?T (06 2.3).
 		if resT > TInvalid && c.TP.Types[resT].Kind == TKOpt && expected != resT {
 			if pk := c.exprPathKey(eid); pk != "" && c.isNarrowed(pk) {
 				resT = c.TP.Types[resT].Elem
+				c.noteNarrowUse(pk, eid)
 				c.setRes(eid, ExprResolution{Kind: ResNone, Type: resT, Narrowed: true})
 				return resT
 			}
@@ -9642,6 +9755,10 @@ func (c *Checker) checkExprNoNarrow(eid int) int {
 // node, so `p[i]`, `len(p)`, `range p` and `delete(p, k)` are
 // checked and compiled as the same forms on `*p`; otherwise ex itself.
 func (c *Checker) derefContainer(ex int, t int) (int, int) {
+	if star := c.narrowedDeref(ex, t); star != NoNode {
+		st := c.checkExpr(star, TInvalid)
+		return c.derefContainer(star, st)
+	}
 	u := c.TP.Underlying(t)
 	if u <= TInvalid || (c.TP.Types[u].Kind != TKPtr && c.TP.Types[u].Kind != TKBox) {
 		return ex, t
@@ -10033,6 +10150,7 @@ func (c *Checker) checkCallExpr(eid int, expected int) int {
 		if tid, ok := c.lookupTypeParam(c.Prog.Tree.Exprs[funID].Text); ok && nArgs == 1 {
 			ax := c.Prog.Tree.Exprs[eid].Args[0]
 			at := c.checkExpr(ax, TInvalid)
+			c.writablePtrHandedOn(ax, tid)
 			if !c.convertible(ax, at, tid) {
 				c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot convert value of type "+c.TP.TypeName(at)+" to type "+c.TP.TypeName(tid))
 			}
@@ -10444,6 +10562,7 @@ func (c *Checker) checkCallExpr(eid int, expected int) int {
 				// T(constant) must be representable in T (11 S6).
 				c.evalConstExpr(eid, 0)
 			} else if ft > TInvalid && at > TInvalid {
+				c.writablePtrHandedOn(ax, ft) // PU(u)
 				// `[]T(p.vec)`: a mutable view changes what it views (02 P0-8).
 				fu := c.TP.Underlying(ft)
 				au := c.TP.Underlying(at)
@@ -11165,8 +11284,8 @@ func (c *Checker) checkDeferCall(sid int, dx int) {
 	}
 }
 
-// isImplicitBorrow: `&x` that the checker wrote for an argument (04 G5 g)
-// has the same span as x.
+// isImplicitBorrow: `&x` that the checker wrote for an argument (04 G5 g),
+// or `*x` for a narrowed pointer, has the same span as x.
 func (c *const Checker) isImplicitBorrow(eid int) bool {
 	x := c.Prog.Tree.Exprs[eid].X
 	if x == NoNode {
@@ -11200,6 +11319,10 @@ func (c *Checker) noteDeferPlace(sp Span, eid int, what string) {
 			x = c.unparenExpr(e.X)
 			continue
 		}
+		if e.Kind == ExUnary && e.Op == TokStar && c.isImplicitBorrow(x) {
+			x = c.unparenExpr(e.X) // `p.M()` with p a *?T and *p narrowed
+			continue
+		}
 		if e.Kind == ExIdent {
 			if k := c.getRes(x).Kind; k != ResLocal {
 				stable = false
@@ -11228,7 +11351,7 @@ func (c *Checker) checkDeferReplace(eid int, what string) {
 	for di := c.deferBase; di < len(c.deferPaths); di++ {
 		d := c.deferPaths[di]
 		if d == k || strings.HasPrefix(d, k+".") {
-			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot "+what+" "+k+": a deferred call uses "+d+" when the function returns (05 H4)")
+			c.errorAt(c.Prog.Tree.Exprs[eid].Span, "cannot "+what+" "+pathText(k)+": a deferred call uses "+pathText(d)+" when the function returns (05 H4)")
 			return
 		}
 	}
@@ -12144,6 +12267,9 @@ func (c *Checker) instantiateGenericFunc(tmplID int, callEID int) int {
 			// broken type would only add errors inside the generic body.
 			return -1
 		}
+		if c.ampAmbiguous(tmplID, callEID, &rawTypes, &argPats, &inferred) {
+			return -1
+		}
 		// Phase 1: unify typed (non-untyped) arguments. `&b` of a Box or
 		// another handle points to the value inside unless the type wanted
 		// says otherwise (10 1.9), so it is unified last: in
@@ -12207,6 +12333,169 @@ func (c *Checker) instantiateGenericFunc(tmplID int, callEID int) int {
 	}
 
 	return c.instantiateGenericFuncArgsAt(tmplID, typeArgs, c.Prog.Tree.Exprs[callEID].Span)
+}
+
+// ampOuter: argument ax is an `&x` that points to the value inside x (10
+// 1.9: a Box, a shared.Ptr, a ?T narrowed non-nil), of type raw; the type of
+// the pointer to x itself. TInvalid for anything else. A guard has no such
+// second reading: a pointer to the guard cannot be asked for.
+func (c *Checker) ampOuter(ax int, raw int) int {
+	e := c.unparenExpr(ax)
+	if raw <= TInvalid || c.Prog.Tree.Exprs[e].Kind != ExUnary || c.Prog.Tree.Exprs[e].Op != TokAmp {
+		return TInvalid
+	}
+	x := c.unparenExpr(c.Prog.Tree.Exprs[e].X)
+	outer := TInvalid
+	if orig, ok := c.ampStar[c.Prog.Tree.Exprs[e].X]; ok {
+		x = c.unparenExpr(orig)
+		outer = c.getRes(x).Type
+	} else if c.Prog.Tree.Exprs[x].Kind == ExUnary && c.noPtrNarrow[x] {
+		return TInvalid // a pointer variable read as `&*p`, not an `&x`
+	}
+	if c.getRes(x).Narrowed {
+		outer = c.TP.OptOf(c.getRes(x).Type)
+	}
+	if outer <= TInvalid {
+		return TInvalid
+	}
+	return c.TP.Ptr(outer, c.isConstPlace(x))
+}
+
+// ampAmbiguous reports a call with a type argument that only one `&x`, of
+// two readings, gives (10 1.9): with x a ?A narrowed non-nil, mem.Take(&x)
+// could be Take[A], leaving a zero A, or Take[?A], leaving nil. Both must
+// type-check for the call; where only one does, or another argument
+// decides, there is nothing to ask.
+func (c *Checker) ampAmbiguous(tmplID int, callEID int, raw *const Vec[int], pats *const Vec[int], explicit *const map[string]int) bool {
+	key := "call:" + c.spanKey(c.Prog.Tree.Exprs[callEID].Span)
+	if c.inDefCheck {
+		c.ampInner[key] = true
+	} else if c.inInstance && c.ampInner[key] {
+		return false // its definition decided
+	}
+	for i := 0; i < len(raw); i++ {
+		if o := c.ampOuter(c.Prog.Tree.Exprs[callEID].Args[i], raw[i]); o > TInvalid && c.ampTwoWays(tmplID, callEID, raw, pats, explicit, i, o) {
+			return true
+		}
+	}
+	return false
+}
+
+// ampTwoWays is ampAmbiguous for argument at, whose reading as a pointer to
+// x itself has type outer.
+func (c *Checker) ampTwoWays(tmplID int, callEID int, raw *const Vec[int], pats *const Vec[int], explicit *const map[string]int, at int, outer int) bool {
+	in := map[string]int{}
+	out := map[string]int{}
+	for nm, t := range *explicit {
+		in[nm] = t
+		out[nm] = t
+	}
+	// The other arguments first, then this one read each way.
+	for i := 0; i < len(raw); i++ {
+		if i == at {
+			continue
+		}
+		t := raw[i]
+		if c.TP.IsUntyped(t) {
+			t = c.defaultTypeFor(c.Prog.Tree.Exprs[callEID].Args[i], t)
+		}
+		c.unifyTypeArg(pats[i], t, &in)
+		c.unifyTypeArg(pats[i], t, &out)
+	}
+	c.unifyTypeArg(pats[at], raw[at], &in)
+	c.unifyTypeArg(pats[at], outer, &out)
+	c.inferFromConstraints(tmplID, &in)
+	c.inferFromConstraints(tmplID, &out)
+	inArgs := Vec[int]{}
+	outArgs := Vec[int]{}
+	same := true
+	for i := 0; i < len(c.Funcs[tmplID].TypeParams); i++ {
+		nm := c.Funcs[tmplID].TypeParams[i].Name
+		a, okA := in[nm]
+		b, okB := out[nm]
+		if !okA || !okB {
+			return false
+		}
+		if a != b {
+			same = false
+		}
+		inArgs = append(inArgs, a)
+		outArgs = append(outArgs, b)
+	}
+	if same || !c.readingFits(tmplID, &inArgs, pats[at], raw[at]) || !c.readingFits(tmplID, &outArgs, pats[at], outer) {
+		return false
+	}
+	fn := c.exprShort(c.Prog.Tree.Exprs[callEID].X)
+	x := c.Prog.Tree.Exprs[c.unparenExpr(c.Prog.Tree.Exprs[callEID].Args[at])].X
+	if orig, ok := c.ampStar[x]; ok {
+		x = orig
+	}
+	nm := c.exprShort(x)
+	leavesOut, leavesIn := "", ""
+	if pid := c.Funcs[tmplID].PkgID; pid >= 0 && c.Prog.Packages[pid].ImportPath == "mem" && c.Funcs[tmplID].Name == "Take" {
+		leavesOut = " (leaves nil)"
+		leavesIn = " (leaves a zero " + c.TP.TypeName(inArgs[0]) + ")"
+	}
+	rest := "(&" + nm + ")"
+	if len(raw) > 1 {
+		rest = "(…)"
+	}
+	c.errorAt(c.Prog.Tree.Exprs[callEID].Span, "`&"+nm+"` can point to "+nm+" itself or to the value inside it, and nothing else in this call says which: write "+
+		fn+"["+c.typeNames(&outArgs)+"]"+rest+leavesOut+" or "+fn+"["+c.typeNames(&inArgs)+"]"+rest+leavesIn+" (10 1.9)")
+	return true
+}
+
+func (c *const Checker) typeNames(ts *const Vec[int]) string {
+	s := ""
+	for i := 0; i < len(ts); i++ {
+		if i > 0 {
+			s += ", "
+		}
+		s += c.TP.TypeName(ts[i])
+	}
+	return s
+}
+
+// readingFits: with type arguments ta, the constraints of tmplID hold and a
+// pointer of type from can be passed to the parameter written pat.
+func (c *Checker) readingFits(tmplID int, ta *const Vec[int], pat int, from int) bool {
+	nErr := len(c.Errors)
+	seen := mem.Take(&c.errSeen)
+	c.checkTypeArgConstraints(tmplID, copyIntVec(*ta), Span{File: -1})
+	ok := len(c.Errors) == nErr
+	savedPkg, savedFile := c.curPkg, c.curFile
+	savedFrame, savedLen := c.tpFrameStart, len(c.tpBindings)
+	c.curPkg = c.Funcs[tmplID].PkgID
+	c.curFile = c.Funcs[tmplID].FileID
+	c.tpFrameStart = len(c.tpBindings)
+	for i := 0; i < len(c.Funcs[tmplID].RecvTypeParams) && i < len(c.Funcs[tmplID].RecvTypeArgs); i++ {
+		c.tpBindings = append(c.tpBindings, TypeParamBinding{Name: c.Funcs[tmplID].RecvTypeParams[i].Name, Type: c.Funcs[tmplID].RecvTypeArgs[i]})
+	}
+	for i := 0; i < len(ta); i++ {
+		c.tpBindings = append(c.tpBindings, TypeParamBinding{Name: c.Funcs[tmplID].TypeParams[i].Name, Type: ta[i]})
+	}
+	if ok {
+		pt := c.resolveTypeNode(pat)
+		ok = pt > TInvalid && c.ptrFits(from, pt)
+	}
+	c.tpBindings = truncateBindings(c.tpBindings, savedLen)
+	c.tpFrameStart = savedFrame
+	c.curPkg, c.curFile = savedPkg, savedFile
+	if len(c.Errors) > nErr {
+		c.Errors.Truncate(nErr)
+		ok = false
+	}
+	c.errSeen = move seen
+	return ok
+}
+
+// ptrFits: a pointer of type from can be passed where pt is wanted.
+func (c *const Checker) ptrFits(from int, pt int) bool {
+	pu := c.TP.Underlying(pt)
+	if c.TP.Types[pu].Kind == TKOpt {
+		pu = c.TP.Underlying(c.TP.Types[pu].Elem)
+	}
+	return c.TP.Types[pu].Kind == TKPtr && c.sameType(c.TP.Types[from].Elem, c.TP.Types[pu].Elem) && (c.TP.Types[pu].IsConst || !c.TP.Types[from].IsConst)
 }
 
 // checkTypeArgConstraints reports a type argument that does not satisfy its
@@ -13245,12 +13534,14 @@ func (c *const Checker) unifyTypeArg(patNode int, actual int, out *map[string]in
 }
 
 func (c *Checker) checkFuncLitExpr(eid int, expected int) int {
+	logAt := len(c.narrowLog)
 	t := c.checkFuncLitExpr1(eid, expected)
+	c.closureEndsNarrowing(eid, logAt)
 	// What the literal assigns may change when it runs: narrowings of those
 	// variables end here (08 L4).
 	paths := map[string]bool{}
 	c.writtenPathsStmt(c.Prog.Tree.Exprs[eid].Body, &paths)
-	c.clearNarrowedPaths(&paths)
+	c.clearNarrowedPaths(&paths, true)
 	return t
 }
 
@@ -13641,6 +13932,10 @@ func (c *Checker) checkClosureBody(clID int, fnID int, enclFn int, bodyStmt int)
 				c.curScope = capSc
 				capLid := c.addLocal(nm, oty, false, false, false, Span{})
 				if keepNarrow {
+					cur := c.curFunc
+					c.curFunc = enclFn // the use is the enclosing function's
+					c.noteNarrowUse("L"+strconv.Itoa(olid), c.Closures[clID].ExprID)
+					c.curFunc = cur
 					c.setNarrowed("L"+strconv.Itoa(capLid), true)
 				}
 				c.curScope = paramSc
@@ -14620,7 +14915,7 @@ func (c *const Checker) nilNarrows(cond int, when bool) Vec[string] {
 	}
 	if ((op == TokNotEq && when) || (op == TokEqEq && !when)) && c.Prog.Tree.Exprs[rx].Kind == ExIdent && c.Prog.Tree.Exprs[rx].Text == "nil" {
 		if c.TP.Types[c.getRes(lx).Type].Kind == TKOpt {
-			if pk := c.exprPathKey(lx); pk != "" {
+			if pk := c.narrowKey(lx); pk != "" {
 				out = append(out, pk)
 			}
 		}
@@ -15088,7 +15383,7 @@ func (c *Checker) clearLoopWrites(sid int) {
 	c.writtenPathsStmt(c.Prog.Tree.Stmts[sid].Body, &paths)
 	c.writtenPathsStmt(c.Prog.Tree.Stmts[sid].Post, &paths)
 	c.writtenPathsExpr(c.Prog.Tree.Stmts[sid].Cond, &paths)
-	c.clearNarrowedPaths(&paths)
+	c.clearNarrowedPaths(&paths, true)
 }
 
 // attrSpec describes one attribute of v0.1 (15 X2): whether it is written
@@ -15548,8 +15843,14 @@ func (c *Checker) writablePtrHandedOn(eid int, t int) {
 		return
 	}
 	u := c.TP.Underlying(t)
+	for c.TP.Types[u].Kind == TKOpt { // `var q ?*U = u`
+		u = c.TP.Underlying(c.TP.Types[u].Elem)
+	}
 	if c.TP.Types[u].Kind != TKPtr || c.TP.Types[u].IsConst {
 		return
+	}
+	for k := c.Prog.Tree.Exprs[eid].Kind; k == ExParen || k == ExUnsafe; k = c.Prog.Tree.Exprs[eid].Kind {
+		eid = c.Prog.Tree.Exprs[eid].X
 	}
 	if pk := c.exprPathKey(eid); pk != "" {
 		c.clearNarrowedUnder(pk)
@@ -15561,7 +15862,7 @@ func (c *const Checker) endedSince(start int, p string) bool {
 	for i := start; i < len(c.narrowLog); i++ {
 		e := c.narrowLog[i]
 		q := e[1:]
-		if strings.HasPrefix(p, q+".") || (e[0] == '=' && p == q) {
+		if pathInside(p, q) || (e[0] == '=' && p == q) {
 			return true
 		}
 	}
@@ -15629,7 +15930,7 @@ func (c *Checker) applyCaseFacts(sid int, ci int, caseLogs *const Vec[int]) {
 			for i := caseLogs[r]; i < caseLogs[r+1] && i < len(c.narrowLog); i++ {
 				e := c.narrowLog[i]
 				q := e[1:]
-				if strings.HasPrefix(paths[k], q+".") || (e[0] == '=' && paths[k] == q) {
+				if pathInside(paths[k], q) || (e[0] == '=' && paths[k] == q) {
 					ended = true
 				}
 			}

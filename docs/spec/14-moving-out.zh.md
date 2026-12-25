@@ -37,6 +37,12 @@ MoveExpr = "move" UnaryExpr .
 | 置换赋值（1.3） | `a, b = b, a`：语句结束时两个位置都是满的 |
 | 取出再写回（1.4） | `c.items = append(c.items, e)`：同上 |
 
+**`return x`** 和 `return move x` 一样移走 `x`，检查也一样：`x` 必须能移出，此刻没有被借用，之前没有被移走（`return v, v` 是错误），也没有被延迟调用用到，延迟调用在它之后执行（`Spec20.2.5`）。
+
+- 不写 `move` 的只是操作数本身（可以带括号）。操作数里面交出去的值照别处一样写：`return keep(move v)`、`return S{f: move v}`。
+- 外层函数的变量不归捕获它的字面量所有，不能从字面量里返回。
+- `return move x` 仍然合法，含义相同；`goc vet` 不提示它。
+
 `move` 的操作数（以及上表第二行的操作数）必须是可以移出的位置：
 
 | 位置 | 能否移出 |
@@ -154,7 +160,7 @@ func Take[T Zero & Owned](p *T) T {
 
 | 需要 | 写法 |
 |---|---|
-| 取走可空字段里的值，留下 `nil` | `old := mem.Take(&n.Next)` |
+| 取走可空字段里的值，留下 `nil` | `old := mem.Take(&n.Next)`；`n.Next` 已收窄时写 `mem.Take[?Box[Node]](&n.Next)`（`Spec10.1.9`） |
 | 取走 `Vec`、`map`、`string` 字段，留下空的 | `buf := mem.Take(&c.buf)` |
 | 换掉没有零值的字段（`Box[T]`） | `old := mem.Replace(&t.root, move newRoot)` |
 | 取出 enum 的载荷（`Spec8.2.9`） | 拿得走整个 enum 时用拿走的开关 `switch v := (move e).(type)`；在借用后面时对 `*E` 开关后 `mem.Take(v)` 或 `mem.Replace(v, …)` |

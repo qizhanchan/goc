@@ -182,10 +182,19 @@ When `x` is a `Box[T]`, a `shared.Ptr[T]`, a guard, or a `?T` narrowed non-nil, 
 | a narrowed `?T` | `*T`; one step further for a `Box[U]` or `shared.Ptr[U]` inside: `*U`, `*const U` |
 
 - A pointer to the outer value is asked for by type: `var p *Box[T] = &b`, or a parameter declared `*Box[T]` or `*?T`.
-- Type inference looks at such an `&x` last: in `mem.Replace(&b, move v)`, `v` gives `T = Box[N]`, so `&b` is a `*Box[N]`; when there is nothing else to go by, it is the value inside.
+- Type inference looks at such an `&x` last: in `mem.Replace(&b, move v)`, `v` gives `T = Box[N]`, so `&b` is a `*Box[N]`.
+- When a type parameter can be inferred only from one such `&x`, both readings are tried: the pointer to the value inside and the pointer to `x` itself. If only one type-checks for the call, constraints included, it is that one: `mem.Take(&b)` takes what is in the box, since a `Box` has no zero value. **If both do, it is a compile error** and the type argument is written out:
+  ```go
+  if h.a != nil {                  // h.a is a ?A
+  	x := mem.Take(&h.a)      // Error: two readings
+  	x := mem.Take[?A](&h.a)  // Leaves nil
+  	x := mem.Take[A](&h.a)   // Leaves a zero A: h.a is still not nil
+  }
+  ```
+  A guard has one reading only, the value it guards. Where several such `&x` give one type parameter between them (`mem.Swap(&b1, &b2)`), it is the value inside.
 - In a generic function the types written at its **definition** decide, not the instance: with `x` a `T`, `&x` is a `*T` even where `T` is a `Box[N]`; only with `x` a `Box[T]` does it point to the `T` inside.
   The body of a `const if` or `const for` that depends on a type parameter is not checked at the definition (`Spec24.2.6`); in it, an `&x` with no type wanted always points to `x` itself.
-- `&*x` is not a form of the language: write `&x` for a `Box` or `shared.Ptr`; a pointer that is not moved is reborrowed, so write `p` (`Spec14.1.1`); with `p` a `*const ?T` and `*p` narrowed, `p` is the `*const T` (`Spec6.2.5`).
+- `&*x` is not a form of the language: write `&x` for a `Box` or `shared.Ptr`; a pointer that is not moved is reborrowed, so write `p` (`Spec14.1.1`); with `*p` a narrowed `?T`, `p` is the pointer to the `T` where one is wanted (`Spec6.2.5`).
 - Selecting and asserting go through handles and pointers anyway: `b.M()`, `b.(T)`; read-only when a `shared.Ptr` or a `*const` is on the way.
 
 ## 2. Rejected Alternatives

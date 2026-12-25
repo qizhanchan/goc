@@ -42,7 +42,7 @@ Only **stable places** can be narrowed:
 
 - A local variable or parameter;
 - A field path `x.f.g` starting from it (may auto-dereference through pointers and `Box`);
-- `*p`, where `p` is a local pointer variable or parameter.
+- `*p`, where `p` is one of the above and a pointer, `*?T` or `*const ?T`. `p.f` and `(*p).f` are one place, whichever way each use spells it.
 
 Cannot be narrowed: package-level variables, index and map elements (`v[i]`, `m[k]`), call results, and variables assigned inside any function literal. To use them, extract into a local variable first: `if v := m[k]; v != nil { … }`.
 
@@ -69,10 +69,14 @@ At a program point, a place `π` is **narrowed** if and only if on every control
 1. Assigning to `π` or any prefix of `π` (including `op=`, `++`, multiple assignment).
 2. Mutably borrowing any **prefix** of `π` (writing `&x`, `x[:]`, calling a method with `*T` receiver, passing as an argument to a `*T` parameter), or borrowing `π` itself as `*?T` (`2.5`). Borrowing the inner value (`*T`) of `π` does not count.
 3. Moving `π` or any prefix of `π` (appearing in a `move` expression, `Spec14.1.1`).
-4. Reassigning a pointer variable dereferenced along the path.
+4. Reassigning a pointer dereferenced along the path.
 5. Entering a function literal: the body of a function literal does not inherit outer narrowing, except for a local variable `x` narrowed where the literal is and captured as a copy (`move func`), or captured by reference when the enclosing function never changes `x` after its declaration (no assignment, `++`/`--`, `&x`, `x[:]` or `move x` anywhere in its body, function literals included; a later variable of the same name counts as a change): the literal then sees `x` narrowed.
 
 Assigning to a sub-place of `π` (`π.f`) does not invalidate `π`, only `π.f` and its sub-places. Read-only borrowing, reading, and calling read-only methods never invalidate narrowing.
+
+- **Handing on a writable pointer** (an argument, `q := p`, a field or element it is stored in, a conversion, a `?*T`) borrows what it points to: it invalidates everything reached through it (`p.f`, and `*p` where a `*?T` is handed on), as rule 2 does.
+- **A loop's back edge** brings what the body, the condition and the post statement invalidate to the loop's start. A place tested before the loop, read in it and invalidated anywhere in it is a compile error at the read: test it again inside the loop. At a label a later `goto` jumps back to, nothing is narrowed.
+- **A function literal** that captures by reference invalidates, where it is written, what its body would; one that is deferred runs after every use, and only its assignments count.
 
 Deferred calls are type-checked at `defer` using the narrowing active there, and the same types must hold again at every return point (`Spec20.2.5`): invalidating the narrowing of `u.Manager` after `defer u.Manager.Close()` is a compile error.
 
@@ -89,9 +93,12 @@ Deferred calls are type-checked at `defer` using the narrowing active there, and
   | `*const ?T`, `*const T` | Read-only borrow | Preserved |
 
 - Calling a `*T`-receiver method on a narrowed `π`, or passing it to a `*T` parameter, borrows the inner value, so narrowing is preserved.
-- `mem.Take(&n.Next)` therefore takes the nullable place when nothing is narrowed (its type is `*?Box[Node]`). Where `n.Next` is narrowed, say the type to get it: `mem.Take[?Box[Node]](&n.Next)`; `n.Next` is no longer narrowed afterwards.
-- **A narrowed pointer**: when `p` is a local variable or parameter of type `*const ?T` and `*p` is narrowed, reading `p` as a value (an argument, an initializer, a `return`, a type argument to infer) gives a `*const T` to the value inside (`Spec10.1.9`).
-  Where the `*const ?T` itself is wanted (the target type is that), it is `p` itself. `*p`, `p.f`, `&p`, `move p` and assigning `p` are unaffected.
+- `mem.Take(&n.Next)` therefore takes the nullable place when nothing is narrowed (its type is `*?Box[Node]`). Where `n.Next` is narrowed, the call has two readings and is a compile error (`Spec10.1.9`): say the type, `mem.Take[?Box[Node]](&n.Next)`; `n.Next` is no longer narrowed afterwards.
+- **A narrowed pointer**: with `*p` narrowed, `p.f`, `p.M()` and `p[i]` reach the value inside, as `(*p).f` does, and `p` read as a value gives a pointer to it (`Spec10.1.9`):
+  - where a `*T` or `*const T` is wanted by type: `use(p)`, `var q *T = p`. The narrowing is preserved;
+  - with no target type (`q := p`, a type argument to infer), `p` a local variable or parameter: a `*const ?T` gives a `*const T`, but a `*?T` stays a `*?T`, so `mem.Take(p)` leaves `nil` whether or not `*p` was tested. The narrowing is invalidated.
+
+  Where the `*const ?T` or `*?T` itself is wanted, it is `p` itself. `*p`, `&p`, `move p` and assigning `p` are unaffected.
 
 ### 2.6 Null Coalescing `a ?? b`
 
@@ -252,6 +259,14 @@ func describe(u *const User) string {
 		return u.Name
 	}
 	return u.Name + " " + strconv.Itoa(u.Age)   // Only paths with u.Age != nil reach here
+}
+
+func rename(p *?User) {
+	if *p != nil {
+		p.Name = "x"                      // p.Name is (*p).Name; *p stays narrowed
+		promote(p)                        // a *User is wanted: the value inside
+		*p = nil                          // No longer narrowed
+	}
 }
 
 func promote(u *User) {

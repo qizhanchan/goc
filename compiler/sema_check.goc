@@ -2502,7 +2502,7 @@ func (c *const Checker) textPath(eid int) string {
 	case ExParen, ExUnsafe:
 		return c.textPath(e.X)
 	case ExSelector:
-		if b := c.textPath(e.X); b != "" {
+		if b := c.textPath(c.stripStars(e.X)); b != "" { // as exprPathKey
 			return b + "." + e.Text
 		}
 	case ExIndex, ExSlice:
@@ -2632,10 +2632,202 @@ func (c *const Checker) keyText(key string) string {
 	return key
 }
 
+// stripStars is x without the parentheses and `*` around it.
+func (c *const Checker) stripStars(x int) int {
+	for x != NoNode && (c.Prog.Tree.Exprs[x].Kind == ExParen || (c.Prog.Tree.Exprs[x].Kind == ExUnary && c.Prog.Tree.Exprs[x].Op == TokStar)) {
+		x = c.Prog.Tree.Exprs[x].X
+	}
+	return x
+}
+
+// pathText is a path of names as the program writes it: `p.*` is `*p`.
+func pathText(path string) string {
+	stars := ""
+	for strings.HasSuffix(path, ".*") {
+		path = path[:len(path)-2]
+		stars += "*"
+	}
+	return stars + path
+}
+
+// pathInside: place p (a path key) lies inside place q, not at it. A field
+// reached through a pointer is keyed without the star (`(*p).f` as `p.f`),
+// so what is inside `p.*` is every field under p and every deeper `*`.
+func pathInside(p string, q string) bool {
+	base := q
+	n := 0
+	for strings.HasSuffix(base, ".*") {
+		base = base[:len(base)-2]
+		n++
+	}
+	if !strings.HasPrefix(p, base+".") {
+		return false
+	}
+	if n == 0 {
+		return true
+	}
+	rest := p[len(base):]
+	k := 0
+	for strings.HasPrefix(rest, ".*") {
+		rest = rest[2:]
+		k++
+	}
+	return rest != "" || k > n
+}
+
+// narrowKey is the path key of eid where a nil test narrows it (06 2.3): a
+// local variable, field paths from it, and what a pointer among those
+// points to. "" for any other place.
+func (c *const Checker) narrowKey(eid int) string {
+	for x := eid; x != NoNode; x = c.Prog.Tree.Exprs[x].X {
+		k := c.Prog.Tree.Exprs[x].Kind
+		if k == ExIdent {
+			if c.getRes(x).Kind != ResLocal {
+				return "" // a package variable: any call may change it
+			}
+			return c.exprPathKey(eid)
+		}
+		if k == ExUnary && c.Prog.Tree.Exprs[x].Op == TokStar {
+			pt := c.TP.Underlying(c.getRes(c.unparenExpr(c.Prog.Tree.Exprs[x].X)).Type)
+			if pt <= TInvalid || c.TP.Types[pt].Kind != TKPtr {
+				return ""
+			}
+		} else if k != ExSelector && k != ExParen {
+			return ""
+		}
+	}
+	return ""
+}
+
+// noteNarrowUse records that eid, inside a loop, reads place key as not nil.
+func (c *Checker) noteNarrowUse(key string, eid int) {
+	if c.loopDepth == 0 {
+		return
+	}
+	for sc := c.curScope; sc >= 0; sc = c.scopes[sc].Parent {
+		if v, ok := c.scopes[sc].Narrowed[key]; ok {
+			if v {
+				c.narrowUses = append(c.narrowUses, narrowUse{Key: key, Text: c.keyText(key), At: c.Prog.Tree.Exprs[eid].Span, Prov: sc})
+			}
+			return
+		}
+		if c.scopes[sc].Parent == sc {
+			return
+		}
+	}
+}
+
+// checkBackEdge ends a loop entered in scope sc: a place read in it as not
+// nil because of a test before the loop, and ended somewhere in the loop,
+// may be nil when the loop comes around (06 2.4: back edges are paths).
+// clearLoopWrites has ended what the body plainly assigns; this finds what
+// only checking the body shows, a pointer handed on or a method that
+// changes its receiver.
+func (c *Checker) checkBackEdge(useAt int, logAt int, sc int) {
+	c.loopDepth--
+	if logAt < len(c.narrowLog) {
+		done := map[Span]bool{}
+		for i := useAt; i < len(c.narrowUses); i++ {
+			if c.narrowUses[i].Prov > sc || done[c.narrowUses[i].At] || !c.endedSince(logAt, c.narrowUses[i].Key) {
+				continue
+			}
+			at := c.narrowUses[i].At
+			done[at] = true
+			c.errorAt(at, "`"+pathText(c.narrowUses[i].Text)+"` may be nil here when the loop comes around: the loop may change it after this point (06 2.4); test it again inside the loop")
+		}
+	}
+	if c.loopDepth == 0 {
+		c.narrowUses.Clear()
+	}
+}
+
+// closureEndsNarrowing: what checking the literal eid ended about the
+// variables it captures by reference ends for the enclosing function's
+// too. A deferred literal runs after every use.
+func (c *Checker) closureEndsNarrowing(eid int, logAt int) {
+	if logAt >= len(c.narrowLog) {
+		return
+	}
+	ended := Vec[string]{}
+	if r := c.getRes(eid); r.Kind == ResClosure && c.deferLit != eid {
+		cl := r.TargetID
+		for i := logAt; i < len(c.narrowLog); i++ {
+			root := c.narrowLog[i][1:]
+			rest := ""
+			if d := strings.Index(root, "."); d >= 0 {
+				rest = root[d:]
+				root = root[:d]
+			}
+			if len(root) < 2 || root[0] != 'L' {
+				continue
+			}
+			lid, err := strconv.Atoi(root[1:])
+			if err != nil {
+				continue
+			}
+			if k := c.captureOfLocal(cl, lid); k >= 0 && c.Closures[cl].Captures[k].ByRef {
+				ended = append(ended, c.narrowLog[i][:1]+"L"+strconv.Itoa(c.Closures[cl].Captures[k].OuterID)+rest)
+			}
+		}
+	}
+	c.narrowLog.Truncate(logAt) // its own locals' numbers mean nothing here
+	for i := 0; i < len(ended); i++ {
+		if ended[i][0] == '=' {
+			c.clearNarrowed(ended[i][1:])
+		} else {
+			c.clearNarrowedUnder(ended[i][1:])
+		}
+	}
+}
+
+// gotoBackTo: the function body x has a `goto label` after the label at sp.
+func (c *const Checker) gotoBackTo(x int, label string, sp Span) bool {
+	if x == NoNode {
+		return false
+	}
+	var st *const StmtNode = &c.Prog.Tree.Stmts[x]
+	if st.Kind == StBranch {
+		return st.Op == TokGoto && st.Label == label && (st.Span.Line > sp.Line || (st.Span.Line == sp.Line && st.Span.Col > sp.Col))
+	}
+	for _, s := range st.Stmts {
+		if c.gotoBackTo(s, label, sp) {
+			return true
+		}
+	}
+	for _, cc := range st.Cases {
+		for _, s := range cc.Body {
+			if c.gotoBackTo(s, label, sp) {
+				return true
+			}
+		}
+	}
+	return c.gotoBackTo(st.Body, label, sp) || c.gotoBackTo(st.Else, label, sp)
+}
+
+// clearAllNarrowed ends every narrowing of the current function: at a label
+// a goto jumps back to, what the code in between changed is not known yet.
+func (c *Checker) clearAllNarrowed() {
+	paths := Vec[string]{}
+	for sc := c.curScope; sc >= 0; sc = c.scopes[sc].Parent {
+		for k, v := range c.scopes[sc].Narrowed {
+			if v && strings.HasPrefix(k, "L") {
+				paths = append(paths, k)
+			}
+		}
+		if c.scopes[sc].Parent == sc {
+			break
+		}
+	}
+	for i := 0; i < len(paths); i++ {
+		c.clearNarrowed(paths[i])
+	}
+}
+
 // clearNarrowedPaths ends every narrowing of one of paths or a place under
 // it, in every enclosing scope (a loop's back edge, a closure that assigns
-// a captured variable, 08 L4).
-func (c *Checker) clearNarrowedPaths(paths *const map[string]bool) {
+// a captured variable, 08 L4). logged: a change, for the conditions and loops
+// around it (narrowLog), not only something the checker cannot see into.
+func (c *Checker) clearNarrowedPaths(paths *const map[string]bool, logged bool) {
 	if len(*paths) == 0 {
 		return
 	}
@@ -2657,17 +2849,20 @@ func (c *Checker) clearNarrowedPaths(paths *const map[string]bool) {
 			for w, _ := range *paths {
 				if strings.HasPrefix(w, "&") {
 					// Only what is inside the place whose address is taken.
-					if strings.HasPrefix(kt, w[1:]+".") {
+					if pathInside(kt, w[1:]) {
 						keys = append(keys, k)
 						break
 					}
-				} else if kt == w || strings.HasPrefix(kt, w+".") {
+				} else if kt == w || pathInside(kt, w) {
 					keys = append(keys, k)
 					break
 				}
 			}
 		}
 		for i := 0; i < len(keys); i++ {
+			if logged {
+				c.narrowLog = append(c.narrowLog, "="+keys[i])
+			}
 			c.scopes[sc].Narrowed[keys[i]] = false
 		}
 		if c.scopes[sc].Parent == sc {
@@ -2686,7 +2881,7 @@ func (c *Checker) clearNarrowedUnder(path string) {
 	for sc := c.curScope; sc >= 0; sc = c.scopes[sc].Parent {
 		keys := Vec[string]{}
 		for k, v := range c.scopes[sc].Narrowed {
-			if v && strings.HasPrefix(k, path+".") {
+			if v && pathInside(k, path) {
 				keys = append(keys, k)
 			}
 		}
@@ -2753,6 +2948,10 @@ func (c *const Checker) exprShort(eid int) string {
 	case ExSelector:
 		if b := c.Prog.Tree.Exprs[x].X; c.Prog.Tree.Exprs[b].Kind == ExIdent {
 			return c.Prog.Tree.Exprs[b].Text + "." + c.Prog.Tree.Exprs[x].Text
+		}
+	case ExUnary:
+		if c.Prog.Tree.Exprs[x].Op == TokStar && c.isImplicitBorrow(x) {
+			return c.exprShort(c.Prog.Tree.Exprs[x].X) // written `p`
 		}
 	}
 	return "v"

@@ -81,6 +81,8 @@ The alternatives each document considered and did not take, with the reasons, co
 | Auto-propagate `nil` on arithmetic over unnarrowed `?T` (`o + 1` yielding `?int`) | Implicit propagation hides where `nil` can occur; `?.` and `??` already provide explicit forms |
 | Add a force-unwrap operator `x!` | Carries no failure message; `?? panic(…)` can attach a message |
 | Have `a?.b` yield `??B` when `b` is nullable | Chained access only cares whether a value was obtained; two layers of `nil` are useless; Swift, Kotlin, C#, and TypeScript all flatten |
+| Narrow `*p` only through a `*const ?T`, since a call may change what a `*?T` points to | An optional field `u.o` reached through a `*U` has the same exposure and is narrowed; the same events end both. Without it programs keep a `hasX bool` beside the optional |
+| Have a `*?T` with `*p` narrowed become a `*T` everywhere, as a `*const ?T` does | `mem.Take(p)` would leave a zero `T` instead of `nil` after a test, and `q := p` could no longer set it to `nil` |
 | Remove `??` and `?.` from the language in favor of narrowing and library functions `opt.Or(x, d)` / `opt.Must(x, msg)` | Defaulting is very common and multi-level optional structures are ubiquitous in application code; keeping both is worthwhile |
 
 ## Spec7. Expressing Absence, Zero Values, and Map Access
@@ -138,6 +140,7 @@ The alternatives each document considered and did not take, with the reasons, co
 | Only `shared.Var`, without the in-place `cell.Var` | It has no zero value, so a struct literal cannot omit it (`http.Server{Addr: a}`), and bare metal cannot use it |
 | Handle operations as methods (`p.ID()`), found when `T` has no such member | When `T` gains an `ID`, an existing `p.ID()` silently changes meaning |
 | `p := &b` as a `*Box[T]`, with `b.Ptr()` for the value inside | `Box`, `shared.Ptr` and narrowed optionals each had a rule, and `b.Ptr()` could clash with a method of `T` |
+| In inference, silently take the value inside for an `&x` that has two readings | `x := mem.Take(&h.a)` leaves `nil` in a `?A` that was not tested, but after `if h.a != nil` it would leave a zero `A` there, still not `nil`: a test on an earlier line changes what the call does. Taking the outer value instead would make `&x` mean two things (`p := &x` is the value inside) |
 | The types of package `cell` as predeclared identifiers | `Cell` is a very common user type name, and they have no dedicated syntax |
 | Also promote `shared.Ptr` and `sync.Mutex` to predeclared identifiers | The fewer predeclared names the better; not every program uses them |
 | Put `Vec` and `Box` in packages too (e.g., `vec.Vec[T]`) | They have dedicated syntax (`append`, `Box(x)`, literals all point to them); writing a package prefix everywhere would also be too verbose |
@@ -214,7 +217,7 @@ The alternatives each document considered and did not take, with the reasons, co
 | Make writing `move` on a copyable type a compile error | If an upstream package relaxes a type from move-only to copyable, all downstream code would fail to compile; in generics `move x` is already a copy on copyable instantiations, yet the same syntax would be an error on concrete types |
 | Require only "syntactically identical token-for-token" in 1.3 and 1.4 | Side-effecting indices evaluated twice would refer to two different places; overlapping LHS places would let the first write destroy a value already taken |
 | Provide container element removal via library functions or built-in syntax (e.g., `v = v[:n]` for in-place truncation) | Library functions conflict with `Spec15.2.4` (only work for `T Owned`); `v[:n]` is already view slicing |
-| Omit markers on moves: let `b := a` and `f(a)` decide between copy and move by type | Looks identical to copying, forcing readers to know `a`'s type and `f`'s signature to tell whether `a` is still usable; use-after-move errors would be reported on a later line while the cause is on this earlier line. Explicit syntax is a strict subset that can be made optional later, whereas the reverse cannot be tightened |
+| Omit markers on moves: let `b := a` and `f(a)` decide between copy and move by type | Looks identical to copying, forcing readers to know `a`'s type and `f`'s signature to tell whether `a` is still usable; use-after-move errors would be reported on a later line while the cause is on this earlier line. Explicit syntax is a strict subset that can be made optional later, whereas the reverse cannot be tightened. `return x` is the exception, and a safe one: neither objection applies where no later line can use `x`, and what still runs, deferred calls, is checked against the move |
 | Parse `move func(){…}()` greedily as "`move` applied to the call result" | Immediately invoked by-value-capturing literals from `Spec19.2.4` could not be written |
 | Make `MoveExpr` a kind of `UnaryExpr` | `*move b`, `move move x`, and `(move x).f` would all need separate definitions |
 

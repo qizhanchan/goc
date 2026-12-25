@@ -37,6 +37,12 @@ There are only four cases where `move` is not written, none of which leaves a na
 | Swap assignment (1.3) | `a, b = b, a`: both places are full at the end of the statement |
 | Take-and-write-back (1.4) | `c.items = append(c.items, e)`: same as above |
 
+**`return x`** moves `x` as `return move x` does, and is checked the same way: `x` must be movable, not borrowed at that point, not moved before (`return v, v` is an error), and not used by a deferred call, which runs afterwards (`Spec20.2.5`).
+
+- It is the operand itself that needs no `move`, parentheses aside. A value handed over inside the operand is written as anywhere else: `return keep(move v)`, `return S{f: move v}`.
+- A variable of an enclosing function is not owned by the literal that captures it, so it cannot be returned from there.
+- `return move x` stays valid and means the same; `goc vet` does not report it.
+
 The operand of `move` (and the operand in the second row above) must be a movable place:
 
 | Place | Can it be moved out of? |
@@ -154,7 +160,7 @@ Common idioms:
 
 | Need | Idiom |
 |---|---|
-| Take the value from an optional field, leaving `nil` | `old := mem.Take(&n.Next)` |
+| Take the value from an optional field, leaving `nil` | `old := mem.Take(&n.Next)`; where `n.Next` is narrowed, `mem.Take[?Box[Node]](&n.Next)` (`Spec10.1.9`) |
 | Take a `Vec`, `map`, or `string` field, leaving it empty | `buf := mem.Take(&c.buf)` |
 | Replace a field without a zero value (`Box[T]`) | `old := mem.Replace(&t.root, move newRoot)` |
 | Extract an enum payload (`Spec8.2.9`) | When the whole enum is movable, use a consuming switch `switch v := (move e).(type)`; behind a borrow, switch on `*E` and then `mem.Take(v)` or `mem.Replace(v, …)` |
