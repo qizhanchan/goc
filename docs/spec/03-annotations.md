@@ -102,8 +102,8 @@ import Cpp library "x.h"
 ### 2.1 Syntax and Placement
 
 - A single-line comment starting with `//goc:` (no space between `//` and `goc:`), starting at the beginning of the line.
-- May only appear in the file header: before the `package` clause. `//goc:` comments appearing elsewhere are compile errors.
-- The set of directives is closed (`2.2`). Unknown directive names are compile errors.
+- May only appear in the file header: before the `package` clause. `//goc:` comments appearing elsewhere are compile errors, except `//goc:nolint` (`2.4`).
+- The set of directives is closed (`2.2`, `2.4`). Unknown directive names are compile errors.
 - Except for `build`, directives apply to the entire package: directives across all files in a package are merged.
 
 ### 2.2 Directives in v0.1
@@ -143,6 +143,17 @@ A `//goc:build` expression consists of tags combined with `&&`, `||`, `!`, and p
   	return epollWait(fd)
   }
   ```
+
+### 2.4 `//goc:nolint`: a Tool Directive
+
+`//goc:nolint check reason…` silences one finding of `goc vet` (`Spec0.5.4`). It is not a build directive: the compiler accepts it anywhere in a file and ignores it, so it changes neither what compiles nor the compiler's own warnings in `goc build`.
+
+- After code, it applies to its own line; on a line of its own, to the next line that is not only a comment (so several can be stacked).
+- It names exactly one check, and the reason is mandatory. An unknown check, a missing reason, and a comment that silences nothing are themselves findings of `goc vet`.
+
+```go
+k := move name //goc:nolint redundantmove name must not be used below
+```
 
 ## 3. Tags
 

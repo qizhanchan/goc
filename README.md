@@ -71,7 +71,7 @@ bin/goc build -o hello main.goc           # Build binary; -O 0..3, -debug, -sani
 bin/goc test -v std/strings               # Run TestX in *_test.goc, filter with -run
 bin/goc bench std/strings                 # Run benchmarks
 bin/goc fmt ./...                         # Format (-l to list only)
-bin/goc vet ./...                         # Check common mistakes (printf args, self-assignment, duplicate conditions, unreachable code)
+bin/goc vet ./...                         # Check common mistakes (docs/vet.md; -list, -json)
 bin/goc debug examples/15-mathcalc       # Run in lldb with goc-aware variable formatting
 bin/goc lsp                               # Language server
 ```

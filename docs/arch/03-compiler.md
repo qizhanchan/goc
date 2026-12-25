@@ -234,7 +234,7 @@ runs `dsymutil`.
 |---|---|---|
 | `goc test`, `goc bench` (`testmode.goc`) | the full pipeline | Compiles the package as `main` with a generated `main` that registers every `TestX`/`BenchmarkX`/`ExampleX` with `testing.M` |
 | `goc fmt` (`goc_format.goc`) | tokens and lines | gofmt's layout, one style, no options |
-| `goc vet` (`goc_vet.goc`) | tokens | The syntactic checks of `go vet`'s default set (printf, self-assignment, repeated conditions, unreachable code) |
+| `goc vet` (`goc_vet.goc`, `goc_vet_typed.goc`, `goc_vet_driver.goc`) | tokens; the checker | The syntactic checks of `go vet`'s default set, and checks of its own on the type-checked package ([`docs/vet.md`](../vet.md)) |
 | `goc lsp` (`lsp*.goc`) | the checker, through a per-package index | Diagnostics, hover with borrow information, definition, references, rename, completion, semantic tokens, inlay hints, call and type hierarchy |
 | `goc debug` (`debug_cmd.goc`) | `-debug` build | Runs under lldb with `runtime/goc_lldb.py` |
 | `goc audit` | the checker | Lists every `unsafe(...)`, `unsafe func`, `@assume`, `@extern`, `@export`, `@trust` and `@contract` in a package |

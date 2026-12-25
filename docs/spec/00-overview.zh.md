@@ -211,7 +211,7 @@ C/C++ 生态互通优先于与 Go 相像。语言本身不带调度器与强制�
 工具链围绕 `goc` / `goc` 提供统一开发体验：
 
 - **`fmt`**：对齐 `gofmt`（制表符缩进、单一风格、无格式选项，保留人工换行）。
-- **`vet`**：对齐 `go vet`（静态检查 printf 格式串、自赋值、冗余布尔条件、不可达代码、多余 `move` 提示等，只报告不改代码）。
+- **`vet`**：对齐 `go vet`，报告可能的错误，不改代码。检查 printf 格式串、自赋值、冗余布尔条件、不可达代码和 struct tag；对通过类型检查的包，还检查多余的 `move`（Spec14.1.1、Spec15.2.2）、声明里的 `?error` 和 `??T`、对已收窄的可空值调用 `mem.Take`/`mem.Replace`、`async` 函数经同包的其他函数发出的阻塞调用（Spec27.3.11），并转述编译器的警告。检查导出类型有没有写 `@assert`（Spec3.1.5）的一项默认关闭。`//goc:nolint` 压掉一条提示（Spec3.2.4）。全部检查、选项和 JSON 输出见 [`docs/vet.zh.md`](../vet.zh.md)。
 - **`debug`**：无优化构建并生成调试信息（macOS 附带 `.dSYM`），在 `lldb` 中加载 goc 格式化器以可读形式展示 `string`、`Vec`、`map`、`?T`、`enum` 等类型。
 - **`lsp`**：语言服务器提供 Go 风格声明悬停，并附加借用检查推导出的借用来源说明。
 - **`audit`**：列出被审计包自身的 `unsafe(…)`、`unsafe func`、`unsafe @assume`、`unsafe @extern`、`unsafe @export`、`unsafe @trust` 与 `unsafe @contract` 清单（见 Spec28.2.6、Spec29.1.7）。

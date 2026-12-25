@@ -1045,6 +1045,13 @@ if guarded python3 -I tests/lsp/features.py "$LSP_GOC" tests/lsp/features >"$out
 else
   echo "goc lsp features: FAILED"; diff "$out/lsp_features.out" tests/lsp/features.want | head -10; status=1
 fi
+# goc vet's findings on an open file, token and typed ones.
+if guarded python3 -I tests/lsp/vet.py "$LSP_GOC" >"$out/lsp_vet.out" 2>&1 &&
+   diff -q "$out/lsp_vet.out" tests/lsp/vet.want >/dev/null; then
+  echo "goc lsp vet: ok"
+else
+  echo "goc lsp vet: FAILED"; diff "$out/lsp_vet.out" tests/lsp/vet.want | head -10; status=1
+fi
 # Answers while packages are being checked: definitions from the last index
 # after an edit, unsaved edits reaching importers, unreported disk changes,
 # cancelled requests, the order at shutdown; references and rename through
@@ -1230,6 +1237,29 @@ if diff -q "$out/gvet/bad.out" tests/vet/bad.golden >/dev/null; then
   echo "goc vet: ok"
 else
   echo "goc vet: FAILED"; diff "$out/gvet/bad.out" tests/vet/bad.golden | head -10; status=1
+fi
+# The typed checks and //goc:nolint, on a directory (a package): the text,
+# the same findings as JSON, and one check alone.
+mkdir -p "$out/gvet/typed" "$out/gvet/props" "$out/gvet/tests"
+cp tests/vet/typed.in "$out/gvet/typed/typed.goc"
+cp tests/vet/props.in "$out/gvet/props/props.goc"
+cp tests/vet/tests_a.in "$out/gvet/tests/a.goc"
+cp tests/vet/tests_in.in "$out/gvet/tests/a_test.goc"
+cp tests/vet/tests_ext.in "$out/gvet/tests/x_test.goc"
+printf 'module example.com/tests\n' >"$out/gvet/tests/goc.mod"
+(cd "$out/gvet"
+ vet() { echo "\$ goc vet $*"; guarded "$GOC" vet "$@" 2>&1; echo "exit $?"; }
+ vet typed
+ vet -checks=nosuch typed
+ vet -json -checks=takenarrowed typed
+ vet -checks=redundantmove -disable=redundantmove typed
+ vet props
+ vet -checks=unassertedprops props
+ cd tests; vet .) >"$out/gvet/typed.out"
+if diff -q "$out/gvet/typed.out" tests/vet/typed.golden >/dev/null; then
+  echo "goc vet typed: ok"
+else
+  echo "goc vet typed: FAILED"; diff "$out/gvet/typed.out" tests/vet/typed.golden | head -10; status=1
 fi
 # goc vet on a package type- and borrow-checks it; goc build on a library
 # package only checks it (and -S gives its assembly); goc test runs every

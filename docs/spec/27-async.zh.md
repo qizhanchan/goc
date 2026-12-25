@@ -162,7 +162,7 @@ func (x *L) Poll(cx *future.Context) future.Poll[R]
 
 - 属性 `@blocking` 标在会阻塞线程的函数上（`Spec3.1.2`）。标准库里：`time.Sleep`、`net` 的阻塞读写和拨号、`queue` 的阻塞收发、`thread` 的 `Join`、`Parallel`、`sync.WaitGroup.Wait`、`os` 的文件 I/O 等，清单随标准库维护。
 - `async` 函数体里**直接**调用 `@blocking` 的函数是编译错误，诊断提示对应的异步版本，或者经执行器卸载到辅助线程。
-- 这条不传递：同步函数 `g` 里调用了 `@blocking` 的函数，`async` 函数调用 `g` 不报错（编译器不知道 `g` 会阻塞）。`goc vet` 可以做传递的检查。
+- 这条不传递：同步函数 `g` 里调用了 `@blocking` 的函数，`async` 函数调用 `g` 不报错（编译器不知道 `g` 会阻塞）。`goc vet` 在一个包之内做传递的检查（`asyncblocking`）。
 - `sync.Mutex` 的 `With`、`Get` 不标：临界区短，等锁是线程间的事；标了会让最常见的共享状态写不出来。
 
 ### 3.12 和其他规则的关系

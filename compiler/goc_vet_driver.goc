@@ -1,0 +1,527 @@
+// `goc vet`: the registry of its checks, the flags, the packages it loads,
+// `//goc:nolint` and the output. The checks are in goc_vet.goc (on tokens,
+// also valid Go) and goc_vet_typed.goc (on a type-checked package).
+// docs/vet.md describes all of it for users.
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// VetCheck is one check of the registry.
+type VetCheck struct {
+	Name    string
+	Doc     string // one line
+	Default bool   // runs unless -checks or -disable says otherwise
+	Typed   bool   // needs the type-checked package
+}
+
+// Two names are reported besides the registry's, always, and cannot be
+// disabled or silenced: a compile error, and a wrong //goc:nolint.
+const (
+	vetTypecheck = "typecheck"
+	vetNolint    = "nolint"
+	vetCompiler  = "compiler"
+)
+
+// vetRegistry lists the checks, in the order -list prints them.
+func vetRegistry() Vec[VetCheck] {
+	return Vec[VetCheck]{
+		VetCheck{Name: "printf", Doc: "a Printf-like call whose format does not match its arguments", Default: true},
+		VetCheck{Name: "assign", Doc: "an assignment of something to itself", Default: true},
+		VetCheck{Name: "bools", Doc: "a || a, a && a", Default: true},
+		VetCheck{Name: "unreachable", Doc: "a statement after return, panic, break, continue or goto", Default: true},
+		VetCheck{Name: "structtag", Doc: "a tag that is not of the form key:\"value\"", Default: true},
+		VetCheck{Name: vetCompiler, Doc: "the warnings goc build prints", Default: true, Typed: true},
+		VetCheck{Name: "redundantmove", Doc: "move on a value that is copied anyway (Copy and Owned)", Default: true, Typed: true},
+		VetCheck{Name: "doubleoptional", Doc: "a declared type ?error or ??T", Default: true, Typed: true},
+		VetCheck{Name: "takenarrowed", Doc: "mem.Take or mem.Replace of an optional known non-nil, with T inferred: it takes the value inside", Default: true, Typed: true},
+		VetCheck{Name: "asyncblocking", Doc: "an async function calling a function of its package that calls a @blocking one", Default: true, Typed: true},
+		VetCheck{Name: "unassertedprops", Doc: "an exported type whose derived properties no @assert pins", Default: false, Typed: true},
+	}
+}
+
+// VetReport is a finding of a file. Line is 0 for one with no position.
+type VetReport struct {
+	File    string
+	Line    int
+	Col     int
+	Check   string
+	Message string
+}
+
+// vetDefaults is the set of checks that run without flags (`goc lsp`).
+func vetDefaults() map[string]bool {
+	on := map[string]bool{}
+	for _, ck := range vetRegistry() {
+		if ck.Default {
+			on[ck.Name] = true
+		}
+	}
+	return on
+}
+
+// vetKnown: name is a check of the registry.
+func vetKnown(name string) bool {
+	for _, ck := range vetRegistry() {
+		if ck.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// vetSelect is the set of checks -checks and -disable leave on; the string
+// is a usage error, or "".
+func vetSelect(checks string, only bool, disable string) (map[string]bool, string) {
+	on := map[string]bool{}
+	if !only {
+		on = vetDefaults()
+	}
+	bad := ""
+	for _, n := range strings.Split(checks, ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			if !vetKnown(n) {
+				bad = n
+			}
+			on[n] = true
+		}
+	}
+	for _, n := range strings.Split(disable, ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			if !vetKnown(n) {
+				bad = n
+			}
+			delete(on, n)
+		}
+	}
+	if bad != "" {
+		return on, "unknown check " + bad + " (goc vet -list prints them)"
+	}
+	return on, ""
+}
+
+// vetTokenReports runs the checks of goc_vet.goc that are on.
+func vetTokenReports(file string, src string, on *const map[string]bool, out *Vec[VetReport]) {
+	for _, f := range Vet(src) {
+		if (*on)[f.Check] {
+			*out = append(*out, VetReport{File: file, Line: f.Line, Col: f.Col, Check: f.Check, Message: f.Message})
+		}
+	}
+}
+
+// vetWarningReport is one of the checker's warnings as a finding.
+func vetWarningReport(w string) (VetReport, bool) {
+	file, line, col, msg, ok := splitDiag(w)
+	return VetReport{File: file, Line: line, Col: col, Check: vetCompiler, Message: strings.TrimPrefix(msg, "warning: ")}, ok
+}
+
+// --- //goc:nolint ---
+
+const vetNolintPrefix = "//goc:nolint"
+
+// vetSuppression is one `//goc:nolint check reason…`.
+type vetSuppression struct {
+	line   int // of the comment
+	col    int
+	target int // the line it silences
+	check  string
+	used   bool
+}
+
+// vetSuppress drops the findings of one file that its `//goc:nolint`
+// comments silence, and adds those about the comments themselves: an
+// unknown check, no reason, or nothing to silence. The last is reported
+// only for a check in ran, the ones that did look at this file.
+func vetSuppress(file string, src string, in []const VetReport, ran *const map[string]bool) Vec[VetReport] {
+	out := Vec[VetReport]{}
+	if !strings.Contains(src, vetNolintPrefix) {
+		for _, r := range in {
+			out = append(out, r)
+		}
+		return out
+	}
+	sups := vetSuppressions(file, src, &out)
+	for _, r := range in {
+		hit := false
+		for i := 0; i < len(sups); i++ {
+			if sups[i].target == r.Line && sups[i].check == r.Check {
+				sups[i].used = true
+				hit = true
+			}
+		}
+		if !hit {
+			out = append(out, r)
+		}
+	}
+	for _, s := range sups {
+		if !s.used && (*ran)[s.check] {
+			out = append(out, VetReport{File: file, Line: s.line, Col: s.col, Check: vetNolint,
+				Message: "nothing to silence: " + s.check + " reports nothing on line " + strconv.Itoa(s.target) + "; remove the comment"})
+		}
+	}
+	vetSort(&out)
+	return out
+}
+
+// vetSuppressions reads the comments of src. One after code silences its
+// own line; one on a line of its own silences the next line that is not
+// just a comment.
+func vetSuppressions(file string, src string, out *Vec[VetReport]) Vec[vetSuppression] {
+	sups := Vec[vetSuppression]{}
+	lines := strings.Split(src, "\n")
+	lex := Lex(src)
+	for _, c := range lex.Comments {
+		if !strings.HasPrefix(c.Text, vetNolintPrefix) {
+			continue
+		}
+		rest := c.Text[len(vetNolintPrefix):]
+		if rest != "" && rest[0] != ' ' && rest[0] != '\t' && rest[0] != '\r' {
+			continue // another directive, which the parser rejects
+		}
+		col := c.Pos - (strings.LastIndex(src[:c.Pos], "\n") + 1) + 1
+		words := strings.Fields(rest)
+		problem := ""
+		if len(words) == 0 {
+			problem = "write //goc:nolint <check> <reason>"
+		} else if words[0] == vetTypecheck || words[0] == vetNolint {
+			problem = words[0] + " cannot be silenced"
+		} else if !vetKnown(words[0]) {
+			problem = "unknown check " + words[0] + " (goc vet -list prints them)"
+		} else if len(words) == 1 {
+			problem = "give the reason: //goc:nolint " + words[0] + " <reason>"
+		}
+		if problem != "" {
+			*out = append(*out, VetReport{File: file, Line: c.Line, Col: col, Check: vetNolint, Message: problem})
+			continue
+		}
+		target := c.Line
+		if strings.TrimSpace(lines[c.Line-1][:col-1]) == "" {
+			target++
+			for target <= len(lines) && strings.HasPrefix(strings.TrimSpace(lines[target-1]), "//") {
+				target++
+			}
+		}
+		sups = append(sups, vetSuppression{line: c.Line, col: col, target: target, check: words[0]})
+	}
+	return sups
+}
+
+func vetSort(rs *Vec[VetReport]) {
+	slices.SortStableFunc((*rs)[:], func(a VetReport, b VetReport) int {
+		if a.Line != b.Line {
+			return a.Line - b.Line
+		}
+		return a.Col - b.Col
+	})
+}
+
+// --- packages ---
+
+// vetRun is one `goc vet`: what is on and what was found.
+type vetRun struct {
+	on      map[string]bool
+	stdRoot string
+	reports Vec[VetReport]
+	seen    map[string]bool // each finding once: packages share dependencies
+	checked map[string]bool // files whose package type-checked
+	names   map[string]string // absolute path -> as the arguments name it
+}
+
+func (v *vetRun) add(r VetReport) {
+	key := r.File + ":" + strconv.Itoa(r.Line) + ":" + strconv.Itoa(r.Col) + ":" + r.Check + ":" + r.Message
+	if !v.seen[key] {
+		v.seen[key] = true
+		v.reports = append(v.reports, r)
+	}
+}
+
+// packageDir type-checks the package in dir with its _test.goc files and
+// runs the typed checks. An external test package (`package x_test`) in the
+// same directory is another program, checked by itself.
+func (v *vetRun) packageDir(dir string) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		abs = dir
+	}
+	entries, derr := os.ReadDir(dir)
+	if derr != nil {
+		return
+	}
+	nSrc := 0
+	inner := 0
+	hide := map[string]string{}  // the package's program: without the external tests
+	apart := map[string]string{} // the external tests' program
+	quiet := false
+	for _, e := range entries {
+		n := e.Name()
+		if e.IsDir() || !strings.HasSuffix(n, ".goc") {
+			continue
+		}
+		if !strings.HasSuffix(n, "_test.goc") {
+			nSrc++
+			continue
+		}
+		p := filepath.Join(abs, n)
+		text, _ := os.ReadFileString(p)
+		if !isExternalTest(text) {
+			inner++
+			continue
+		}
+		// A file whose build line never holds is not part of a package.
+		hide[p] = "//goc:build !unix && unix\n"
+		apart[filepath.Join(abs, vetExternalDir, n)] = text
+		// What it names by a relative path is not found from there.
+		quiet = quiet || strings.Contains(text, "//go:embed") || strings.Contains(text, "import Cpp")
+	}
+	nExt := len(apart)
+	if nSrc+inner > 0 {
+		v.load(abs, move hide, inner > 0, false)
+	}
+	if nExt > 0 {
+		// Exports of the package's own test files (Go's export_test.go)
+		// are not in the package external tests import here: with such
+		// files about, errors may be ours, and the token checks remain.
+		v.load(filepath.Join(abs, vetExternalDir), move apart, true, quiet || inner > 0)
+	}
+}
+
+// vetExternalDir is the directory, inside the package's, that the loader
+// is told external test files are in: nothing is written there. The files
+// are a package of their own, which imports the one around it.
+const vetExternalDir = ".goc-vet-external"
+
+// load checks the program of directory abs with the files of ov in place
+// of the ones on disk. quiet: its errors are not reported.
+func (v *vetRun) load(abs string, move ov map[string]string, tests bool, quiet bool) {
+	prog := LoadProgramOverlay(abs, v.stdRoot, tests, move ov)
+	if len(prog.Errors) > 0 {
+		if !quiet {
+			v.errors(prog.Errors[:])
+		}
+		return
+	}
+	chk := CheckProgram(&prog)
+	mir := BuildMir(&chk)
+	CheckBorrows(&chk, &mir)
+	if len(chk.Errors) > 0 {
+		if !quiet {
+			v.errors(chk.Errors[:])
+		}
+		return
+	}
+	for _, f := range chk.Prog.Packages[chk.Prog.MainPkg].FileIDs {
+		v.checked[v.shown(chk.Prog.Tree.Files[f].Path)] = true
+	}
+	if v.on[vetCompiler] {
+		for _, w := range chk.Warnings {
+			// A dependency's are shown when it is vetted itself.
+			if r, ok := vetWarningReport(w); ok && filepath.Dir(r.File) == abs {
+				v.add(v.named(r))
+			}
+		}
+	}
+	for _, r := range VetTyped(&chk, &v.on) {
+		v.add(v.named(r))
+	}
+}
+
+// named is r with its file as the arguments name it.
+func (v *const vetRun) named(r VetReport) VetReport {
+	return VetReport{File: v.shown(r.File), Line: r.Line, Col: r.Col, Check: r.Check, Message: r.Message}
+}
+
+func (v *vetRun) errors(errs []const string) {
+	for _, e := range errs {
+		file, line, col, msg, ok := splitDiag(e)
+		if ok {
+			v.add(VetReport{File: v.shown(file), Line: line, Col: col, Check: vetTypecheck, Message: msg})
+		} else {
+			v.add(VetReport{Check: vetTypecheck, Message: e})
+		}
+	}
+}
+
+// shown names a file as the arguments do; one they do not cover, by its
+// absolute path.
+func (v *const vetRun) shown(path string) string {
+	if d := filepath.Dir(path); filepath.Base(d) == vetExternalDir {
+		path = filepath.Join(filepath.Dir(d), filepath.Base(path))
+	}
+	if n, ok := v.names[path]; ok {
+		return n
+	}
+	return path
+}
+
+// vetPackageDirs lists the package directories among the vet arguments:
+// each directory argument, and for dir/... every directory below it holding
+// .goc files (hidden directories, testdata and _-prefixed ones skipped).
+func vetPackageDirs(args []const string) Vec[string] {
+	dirs := Vec[string]{}
+	if len(args) == 0 {
+		addVetDir(".", false, &dirs)
+	}
+	for _, a := range args {
+		if strings.HasSuffix(a, ".goc") {
+			continue
+		}
+		if a == "..." || strings.HasSuffix(a, "/...") {
+			addVetDir(filepath.Dir(a), true, &dirs)
+		} else {
+			addVetDir(a, false, &dirs)
+		}
+	}
+	return dirs
+}
+
+func addVetDir(dir string, recurse bool, dirs *Vec[string]) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	hasSrc := false
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".goc") {
+			hasSrc = true
+		}
+	}
+	if hasSrc {
+		*dirs = append(*dirs, dir)
+	}
+	if !recurse {
+		return
+	}
+	for _, e := range entries {
+		n := e.Name()
+		if e.IsDir() && !strings.HasPrefix(n, ".") && !strings.HasPrefix(n, "_") && n != "testdata" {
+			addVetDir(filepath.Join(dir, n), true, dirs)
+		}
+	}
+}
+
+// --- the command ---
+
+// runVet is `goc vet [flags] [files|dirs|dir/...]`. A package named by its
+// directory is type- and borrow-checked first, as go vet does: one that
+// does not compile is reported, not passed. Files named one by one get the
+// token checks only. The exit status is 1 when anything was found, 2 for
+// wrong flags.
+func runVet(args View[string]) {
+	fs := flag.NewFlagSet("goc vet")
+	fs.Bool("json", false, "print the findings to standard output, one JSON object per line")
+	fs.String("checks", "", "run only these checks, comma-separated")
+	fs.String("disable", "", "do not run these checks, comma-separated")
+	fs.Bool("list", false, "list the checks and exit")
+	fs.String("tags", "", "build tags, comma-separated (15 X6)")
+	if fs.Parse(args) != nil {
+		os.Exit(2)
+	}
+	if fs.GetBool("list") {
+		for _, ck := range vetRegistry() {
+			state := "on "
+			if !ck.Default {
+				state = "off"
+			}
+			needs := "tokens"
+			if ck.Typed {
+				needs = "types "
+			}
+			fmt.Printf("%-16s %s  %s  %s\n", ck.Name, state, needs, ck.Doc)
+		}
+		return
+	}
+	on, bad := vetSelect(fs.GetString("checks"), fs.IsSet("checks"), fs.GetString("disable"))
+	if bad != "" {
+		fmt.Fprintln(&os.Stderr(), "goc vet: "+bad)
+		os.Exit(2)
+	}
+	SetBuildTags(fs.GetString("tags"))
+	v := vetRun{on: move on, stdRoot: findRepoAsset("std"), seen: map[string]bool{}, checked: map[string]bool{}, names: map[string]string{}}
+	files := toolPaths(fs.Args())
+	for _, f := range files {
+		if abs, err := filepath.Abs(f); err == nil {
+			v.names[abs] = filepath.Clean(f)
+		}
+	}
+	for _, dir := range vetPackageDirs(fs.Args()) {
+		v.packageDir(dir)
+	}
+	found := v.finish(&files)
+	asJSON := fs.GetBool("json")
+	for _, r := range found {
+		if asJSON {
+			fmt.Println("{\"file\":" + lspQuote(r.File) + ",\"line\":" + strconv.Itoa(r.Line) + ",\"column\":" + strconv.Itoa(r.Col) +
+				",\"check\":" + lspQuote(r.Check) + ",\"message\":" + lspQuote(r.Message) + "}")
+		} else if r.Line == 0 {
+			fmt.Fprintf(&os.Stderr(), "%s (%s)\n", r.Message, r.Check)
+		} else {
+			fmt.Fprintf(&os.Stderr(), "%s:%d:%d: %s (%s)\n", r.File, r.Line, r.Col, r.Message, r.Check)
+		}
+	}
+	if len(found) > 0 {
+		os.Exit(1)
+	}
+}
+
+// finish adds the token checks of files to what the packages gave, applies
+// the //goc:nolint comments, and returns the findings file by file.
+func (v *const vetRun) finish(files *const Vec[string]) Vec[VetReport] {
+	out := Vec[VetReport]{}
+	byFile := map[string]Vec[int]{}
+	listed := map[string]bool{}
+	for _, f := range *files {
+		listed[filepath.Clean(f)] = true
+	}
+	for i, r := range v.reports {
+		if listed[r.File] {
+			byFile[r.File] = append(byFile[r.File], i)
+		} else {
+			out = append(out, r)
+		}
+	}
+	done := map[string]bool{}
+	for _, file := range *files {
+		name := filepath.Clean(file)
+		if done[name] {
+			continue
+		}
+		done[name] = true
+		src, err := os.ReadFileString(file)
+		if err != nil {
+			fmt.Fprintln(&os.Stderr(), "goc: "+err.Error())
+			os.Exit(1)
+		}
+		rs := Vec[VetReport]{}
+		vetTokenReports(name, src, &v.on, &rs)
+		if at := &byFile[name]; at != nil {
+			for _, i := range *at {
+				rs = append(rs, v.reports[i])
+			}
+		}
+		vetSort(&rs)
+		ran := vetRan(&v.on, v.checked[name])
+		for _, r := range vetSuppress(name, src, rs[:], &ran) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// vetRan is the checks of on that looked at a file; typed: its package was
+// type-checked.
+func vetRan(on *const map[string]bool, typed bool) map[string]bool {
+	ran := map[string]bool{}
+	for _, ck := range vetRegistry() {
+		if (*on)[ck.Name] && (typed || !ck.Typed) {
+			ran[ck.Name] = true
+		}
+	}
+	return ran
+}

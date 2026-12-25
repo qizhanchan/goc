@@ -71,7 +71,7 @@ bin/goc build -o hello main.goc           # 生成二进制；-O 0..3、-debug�
 bin/goc test -v std/strings               # 跑 *_test.goc 里的 TestX，-run 过滤
 bin/goc bench std/strings                 # 跑基准
 bin/goc fmt ./...                         # 格式化（-l 只列出）
-bin/goc vet ./...                         # 检查常见错误（printf 参数、自赋值、重复条件、不可达代码）
+bin/goc vet ./...                         # 检查常见错误（docs/vet.zh.md；-list、-json）
 bin/goc debug examples/15-mathcalc       # 在 lldb 里运行，变量按 goc 的写法显示
 bin/goc lsp                               # 语言服务器
 ```
