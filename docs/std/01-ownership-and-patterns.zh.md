@@ -9,7 +9,7 @@
 依据 `Spec10.1.7` 与 `Spec17.2.3`，具备内部同步能力的类型其状态修改发生在内部原子单元或锁保护的 `unsafe.Cell` 中，对外部调用者不构成独占可写借用。标准库中的同步原语与并发安全状态对象统一采用 `*const` 接收者（区别于 Go 的 `*T`）：
 
 - `sync/atomic` 的全部类型（`Bool`、`Int32`、`Int64`、`Uint32`、`Uint64`、`Uintptr`、`Pointer[T]`、`Value[T]`）的方法均声明在 `*const T` 上（Go 风格的自由函数如 `atomic.AddInt32(addr *int32, …)` 仍接收 `*int32`）。
-- `sync.Mutex[T]` 的加锁方法（`With`、`Get`、`Set`）、`sync.RWMutex`、`sync.Once`、`sync.WaitGroup` 以及 `slog.LevelVar.Set` 均使用 `*const` 接收者。
+- `sync.Mutex[T]` 的加锁方法（`With`、`Lock`、`Get`）、`sync.RWMutex`、`sync.Once`、`sync.WaitGroup` 以及 `slog.LevelVar.Set` 均使用 `*const` 接收者。
 
 这一约定同时解决了两个工程问题：
 1. **包级同步对象免 `unsafe` 使用**：`Spec17.2.3` 规定初始化式之外对包级变量取可写借用或调用 `*T` 方法必须写 `unsafe`；采用 `*const` 接收者后，包级的原子计数器、锁、`Once` 和日志级别变量在任何安全代码中都可直接调用，消除了标准库内部大量将 `*const` 强转为可写指针的 `unsafe` 绕路。

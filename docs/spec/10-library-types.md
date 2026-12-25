@@ -84,13 +84,31 @@ and Go already auto-dereferences pointers to arrays in this way.
 - `shared.NewPtr(x)`, `shared.NewVar(x)`, `cell.NewCell(x)`, `cell.NewVar(x)` and `sync.NewMutex(x)` make one from a value: `T` is the wanted type's, or else `x`'s (a constant takes its default type).
 - Package `cell` does not use the heap; it is in the core layer and usable on bare metal. Package `shared` needs the heap.
 
-**Guards.** A callback of `With` cannot `return` from the outer function; use `Borrow` or `BorrowMut` where that is needed. They give a guard, used like a pointer to the value:
+**Guards.** A callback of `With` cannot `return` from the outer function; use `Borrow` or `BorrowMut` where that is needed, and `Lock()` for a `sync.Mutex`. They give a guard, used like a pointer to the value:
 `g.f`, `g.M()`, `*g` and `&g` all reach the guarded value, read-only through `Borrow`. Every link is borrow-checked (`Spec12`):
 
-- A guard borrows its `Var` read-only: while it lives, the `Var` cannot be assigned, moved or dropped. A guard has a `drop`, so its destruction is a use (`Spec12.2.3`).
+- A guard borrows its `Var` or `Mutex` read-only: while it lives, that cannot be assigned, moved or dropped. A guard has a `drop`, so its destruction is a use (`Spec12.2.3`): it lives to the end of its block, not to the last line that names it. `mem.Drop(move g)` ends it earlier.
 - A pointer obtained through a guard borrows the guard and cannot outlive it.
 - A guard that is a temporary (`v.Borrow().n`) ends with its statement (`Spec12.2.3`): `return v.Borrow().n` leaves `v` free. Keep the guard in a variable to use a pointer or a view it gives in later statements, or to loop over what it guards.
 - A guard cannot be alive across an `await` (`Spec27.3.6`), a temporary one included: `await f(v.Borrow().n)` is an error; read the value in a statement before.
+
+**`m.Lock()`** locks a `sync.Mutex[T]` and gives a guard that writes; the guard's `drop` unlocks it, on every way out of the block, a panic that `runtime.Catch` takes included (`Spec22.1.5`).
+
+```go
+closed := t.mu.Lock().closed   // unlocked at the end of the statement
+t.mu.Lock().n++
+
+g := t.mu.Lock()               // locked to the end of the block
+if g.closed {
+	return ErrClosed           // unlocked here too
+}
+g.items.push(x)
+```
+
+- There is no `Unlock`. A statement that is only `m.Lock()`, and `defer m.Lock()`, are compile errors: they would unlock at once.
+- A guard does not satisfy `Owned`, `Sendable` or `Shareable`: it cannot be handed to another thread, so the thread that locked unlocks. A pointer from it (`&g`) can be lent to one like any `*T` (`Spec26.1.3`).
+- Two guards of one `Mutex` in one statement (`m.Lock().a + m.Lock().b`) relock it on the same thread, which panics (1.5): take one guard. The target of an assignment is evaluated first, so `m.Lock().n = f()` calls `f` with the lock held.
+- `m.Lock` can only be called; it is no method value and satisfies no interface method.
 
 ### 1.5 Library Types Known to the Language
 
@@ -99,10 +117,10 @@ and types used by built-in language syntax. Types that are merely internally mut
 Among these, shared handles (`sync.Mutex[T]`, `shared.Ptr[T]`, `shared.Var[T]`) require `T` to satisfy `Owned` (`Spec11.1.5`); all properties of each type are given in `Spec11.1.1`.
 All `sync/atomic` operations are `seq_cst`, and unlocking a `sync.Mutex` happens-before the next lock acquisition returns: see `Spec29.2.5` for the memory model.
 
-Locking a `sync.Mutex` (`With`, etc.):
+Locking a `sync.Mutex` (`With`, `Lock`, `Get`):
 
 - **Threads wait for the lock.** When the lock is held by another thread, the current thread blocks until the holder releases it. Locking is not a yield point (the only yield point is `await` inside an `async` function, `Spec26.1.2`);
-  the callback to `With` is synchronous and cannot `await`, so holding a lock cannot span a suspension point (`Spec27.3.6`).
+  the callback to `With` is synchronous and cannot `await`, and a guard cannot be alive across one, so holding a lock cannot span a suspension point (`Spec27.3.6`).
 - **Relocking on the same thread panics** ("recursive lock"): the lock records the thread holding it, so this check is deterministic. Deadlock itself is not undefined behavior (`Spec29.1.1`); here it is simply detected when it can be.
   A framework that multiplexes multiple tasks on a single thread therefore must not suspend one piece of code while it holds a lock and let another piece acquire the same lock; when it needs a lock that "waits by task", it provides its own (`Spec26.1.4`).
 - Fairness is unspecified: the order in which waiters are woken is not guaranteed.

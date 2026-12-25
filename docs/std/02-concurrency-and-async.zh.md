@@ -11,6 +11,7 @@
 | 接口 | 签名要点 | 语义与工程考量 |
 |---|---|---|
 | `Spawn` / `SpawnStack` | `move f Box[func() & Sendable]`，返回 `Handle` | 内部将闭包封装后经 `unsafe.Leak` 与 `unsafe.FuncOf` 交给 OS 线程，新线程经 `unsafe.Adopt` 取回执行并销毁。`SpawnStack` 允许显式指定栈大小以应对深递归或 C 栈开销。`Handle` 内部持 `atomic.Uintptr`（只能移动），`Join`/`Detach` 经 `Swap(0)` 保证幂等。 |
+| `SpawnWith` | `SpawnWith[S Owned & Sendable](move state S, move f func(move s S) & Owned & Sendable)`，返回 `Handle` | 线程要拥有可变状态时的 `Spawn`：`thread.SpawnWith(move lp, func(move l loop) { l.run() })`。`move func` 的捕获只读（`Spec19.2.4`），因为装箱的函数可以再次调用；这里 `state` 被移进 `f` 的参数，由 `f` 拥有、修改，并在新线程上销毁。`f` 是具名函数、没有捕获的字面量，或捕获也一起移走的 `move func`。它用安全代码写在 `Spawn` 之上：状态放在 `cell.Var[?S]` 里带过去，只取出一次。不必再用容量为 1 的队列交接。 |
 | `Parallel` | `Parallel(n int, body func(i int) & Shareable)` | fork-join 入口：第 1..n-1 份各在一个其他线程上执行，恰好 `n-1` 个（不按 CPU 核数封顶，方便按角色分工），调用线程执行第 0 份，并在返回前等待全部结束。其他线程取自运行时保留的空闲线程（`goc_os_pool_run`），没有空闲的就新建：不设上限，所以互相等待的回调不会因线程池死锁；把活交给空闲线程只要几微秒，新建要几十微秒（M 系列 Mac 上 `Parallel(8)` 57 → 33 µs）。保留的线程空闲 10 秒后结束，最多 64 个在等。因为回调不会活过本次调用，允许安全借用调用者局部变量。 |
 | `ParallelChunks` | `ParallelChunks[T Sendable](s []T, chunk int, body func(i int, part []T) & Shareable)` | 在一个切片的连续分段上做 `Parallel`：第 `i` 次调用只拿到第 `i` 段的可写视图（每段 `chunk` 个元素，最后一段可能更短）。按行带填充图像、逐行写输出这类工作靠它分到多个线程；单用 `Parallel` 做不到，因为 `& Shareable` 的回调不能捕获可写切片。 |
 | `Both` | `Both(side func() & Sendable, body func())` | 两路 fork-join：`side` 放另一个线程（和 `Parallel` 一样取保留的空闲线程）、`body` 留本线程，返回前汇合。两条回调对同一变量的冲突修改由借用检查器按同次调用别名规则（`Spec12.2.6`）拒绝。 |
@@ -29,7 +30,7 @@
 
 ### 1.3 `sync`、`io.Pipe`、`time` 与 `context`
 
-- **`sync` 原语**：`sync.Mutex[T]` 直接封装平台互斥锁并记录持锁线程，同线程重入加锁确定 panic（`Spec10.1.5`）。`RWMutex`、`Once`、`WaitGroup.Wait`、`Cond.Wait`、`Map`/`Pool` 内部锁以及 `sync/atomic.Value`/`Pointer` 的锁字，统一采用"短自旋 64 轮后转入 `goc_futex_wait` 阻塞线程"的机制（`WaitGroup` 另配 32 位代号字、`Cond` 配序号字，计数与序号读写均用 `seq_cst` 防止丢失唤醒）。`WaitGroup.Go` 因新线程借用 `WaitGroup` 地址，按 `Spec26.1.3` 保持 `unsafe func`。
+- **`sync` 原语**：`sync.Mutex[T]` 直接封装平台互斥锁并记录持锁线程，同线程重入加锁确定 panic（`Spec10.1.5`）。`m.Lock()` 得到用起来像指向值的指针的守卫，守卫结束时解锁（`Spec10.1.4`）：`closed := t.mu.Lock().closed`。Go 的 `RWMutex` 不守着值，它的 `Lock`、`RLock` 没有结果，和 `Unlock`、`RUnlock` 成对使用。`RWMutex`、`Once`、`WaitGroup.Wait`、`Cond.Wait`、`Map`/`Pool` 内部锁以及 `sync/atomic.Value`/`Pointer` 的锁字，统一采用"短自旋 64 轮后转入 `goc_futex_wait` 阻塞线程"的机制（`WaitGroup` 另配 32 位代号字、`Cond` 配序号字，计数与序号读写均用 `seq_cst` 防止丢失唤醒）。`WaitGroup.Go` 因新线程借用 `WaitGroup` 地址，按 `Spec26.1.3` 保持 `unsafe func`。
 - **`io.Pipe`**：重构为跨线程安全句柄（`PipeReader`/`PipeWriter` 满足 `Sendable` 与 `Shareable`），底层同样采用 `sync.Mutex[pipeState]` 加等待字。语义对齐 Go（`Write` 阻塞直至读端取走或管道关闭，多写者排队），唯一差异是 `Write` 将数据拷贝一份至共享状态中，避免借用切片跨线程传递。
 - **`time`**：删除依赖 channel 的 `Timer.C`、`Ticker.C`、`After`、`Tick`，改为 `Timer.Wait() bool`（触发返回 `true`，被 `Stop` 或已消费返回 `false`）与 `Ticker.Next() ?Time`（`Stop` 后返回 `nil`，可直接用于 `for t := range &ticker`）。后台通过两个分离的 OS 线程（定时器服务线程与回调线程）驱动，`AfterFunc` 回调在回调线程顺序执行。
 - **`context`**：删除 `Done()`，不再为取消提供 channel 替身。轮询代码检查 `Err()`；阻塞调用时限取自 `Deadline()`；打断阻塞操作统一使用 `context.AfterFunc`（例如触发 `Stopper.Stop()` 或设置过期 deadline）；需要阻塞等待取消事件时，由 `AfterFunc` 向一个 `queue.Queue` 发送信号。`AfterFunc` 回调与定时取消共享 `time` 的回调线程，文档明确要求回调不得长时间阻塞。

@@ -57,7 +57,7 @@
 - **同步捕获**：`runtime.Catch(f func()) error`。正常运行返回 `nil`；`f` 内发生 panic 时，沿当前线程调用栈展开至 `Catch` 并返回一个非 `nil` 的 `error`（包含 `panic: <消息>` 与现场调用栈；若原 panic 参数为 `error`，新 `error` 包装原值，支持 `errors.Is` / `errors.As`）。
 - **异步捕获**：`future.Catch(f async func()) error` 与 `future.CatchValue[T Owned](f async func() T) (?T, error)`。在每次 `Poll` 边界捕获 `f`（及其 `await` 的嵌套子任务）中发生的 panic，清理所有受中断的协程帧与局部变量，不影响同一执行器（`exec.Rt`）上运行的其他任务。标准库 Web 服务器（`net/http`、`exec/web`）默认在单次请求边界使用 `future.Catch` 兜底。
 - **展开时执行什么**：
-  1. 释放沿途活跃的 `sync.Mutex.With` 锁与 `cell.Var.With` 借用（不做“中毒”标记；锁与 `cell.Var` 恢复可用，业务层面的数据一致性由调用方保证）。
+  1. 释放沿途活跃的 `sync.Mutex.With` 锁与 `cell.Var.With` 借用；守卫（`Spec10.1.4`）作为局部变量和临时值，随它们一起释放（不做“中毒”标记；锁与 `cell.Var` 恢复可用，业务层面的数据一致性由调用方保证）。
   2. 按声明与登记的逆序执行沿途的局部变量析构（`drop`，`Spec16.2.2`）与已登记的延迟调用（`defer`，`Spec20.2.6`），并释放表达式临时值与协程帧。
   3. 异步组合子（`future.Join`、`future.Race`）中某一分支 panic 展开时，其余未完成分支随之被取消并执行各自的清理。
 - **展开期间二次 panic（double panic）**：如果在展开执行 `drop` 或 `defer` 的过程中再次触发未捕获的 panic，运行时不再嵌套展开，直接按 1.2 终止进程（退出码 2），报告中同时列出二次 panic 与原始 panic 的消息。在 `defer` 内自行开启新的 `runtime.Catch` 接住内部 panic 是允许的。

@@ -9,7 +9,7 @@ This document records the reusable engineering patterns and typical trade-offs d
 Per `Spec10.1.7` and `Spec17.2.3`, types with interior synchronization mutate their state inside internal atomic units or lock-protected `unsafe.Cell` values, which does not constitute an exclusive mutable borrow to external callers. Synchronization primitives and concurrency-safe state objects in the standard library uniformly use `*const` receivers (unlike Go's `*T`):
 
 - All types in `sync/atomic` (`Bool`, `Int32`, `Int64`, `Uint32`, `Uint64`, `Uintptr`, `Pointer[T]`, `Value[T]`) declare their methods on `*const T` (Go-style free functions such as `atomic.AddInt32(addr *int32, …)` still take `*int32`).
-- Locking methods on `sync.Mutex[T]` (`With`, `Get`, `Set`), `sync.RWMutex`, `sync.Once`, `sync.WaitGroup`, and `slog.LevelVar.Set` all use `*const` receivers.
+- Locking methods on `sync.Mutex[T]` (`With`, `Lock`, `Get`), `sync.RWMutex`, `sync.Once`, `sync.WaitGroup`, and `slog.LevelVar.Set` all use `*const` receivers.
 
 This convention solves two engineering problems at once:
 1. **`unsafe`-free use of package-level sync objects**: `Spec17.2.3` mandates `unsafe` to take a mutable borrow or call `*T` methods on package-level variables outside their initializers. With `*const` receivers, package-level atomic counters, mutexes, `Once`, and log-level variables can be called directly in any safe code, eliminating large amounts of internal `unsafe` casts from `*const` to mutable pointers across the standard library.

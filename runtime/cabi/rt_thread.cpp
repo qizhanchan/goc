@@ -700,6 +700,8 @@ void* goc_mutex_lock(GocMutex* m) {
   return m->data;
 }
 
+void* goc_mutex_data(GocMutex* m) { return m->data; }
+
 void goc_mutex_unlock(GocMutex* m) {
   if (!m) panic_msg("unlock of nil Mutex");
   m->holder.store(nullptr, std::memory_order_relaxed);

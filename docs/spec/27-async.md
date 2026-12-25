@@ -94,7 +94,7 @@ Appearing anywhere else (expression statement `f(args)`, assigned to a variable,
 ### 3.6 Things That Cannot Stay Alive Across Suspension Points
 
 - Keeping a `cell.Var` borrow guard (result of `Borrow` or `BorrowMut`) alive across a suspension point is a **compile-time error**. If a guard stays alive across a suspension point, another task on the same thread borrowing it would panic, and whether it fails would depend on scheduling order; it is rejected outright here. The diagnostic suggests ending the guard before `await` (per `Spec12.2.3`, guards have `drop` and destruction counts as a use, so they live until the end of their enclosing block; use them as temporaries, place them in an inner block, or take an owned value before `await`).
-- `sync.Mutex` is already impossible to hold across `await`: the callback to `m.With(func(v *T) { … })` is synchronous and cannot contain `await` (3.3).
+- The same goes for the guard of a `sync.Mutex` (result of `Lock`): the lock would stay held while other tasks of the thread run, and one that locks it panics. The callback to `m.With(func(v *T) { … })` is synchronous and cannot contain `await` (3.3), so a `sync.Mutex` is never held across an `await`.
 - If other library types need the same restriction in the future, it will be done via an attribute (like 3.11) rather than extending this list.
 
 ### 3.7 Cancellation
@@ -163,7 +163,7 @@ Calling a thread-blocking function inside an `async` function stalls not only th
 - The `@blocking` attribute marks thread-blocking functions (`Spec3.1.2`). In the standard library: `time.Sleep`, blocking reads/writes/dials in `net`, blocking send/receive in `queue`, `thread.Join`, `Parallel`, `sync.WaitGroup.Wait`, file I/O in `os`, etc., maintained alongside the standard library.
 - **Directly** calling a `@blocking` function inside an `async` function body is a compile-time error, with a diagnostic suggesting the corresponding async version or offloading to a helper thread via an executor.
 - This check is non-transitive: if a synchronous function `g` calls a `@blocking` function, calling `g` from an `async` function does not error (the compiler does not know `g` blocks). `goc vet` checks transitively within a package (`asyncblocking`).
-- `sync.Mutex`'s `With` and `Get` are not marked: critical sections are short and lock contention is between threads; marking them would make the most common shared-state patterns impossible to write.
+- `sync.Mutex`'s `With`, `Lock` and `Get` are not marked: critical sections are short and lock contention is between threads; marking them would make the most common shared-state patterns impossible to write.
 
 ### 3.12 Interaction with Other Rules
 

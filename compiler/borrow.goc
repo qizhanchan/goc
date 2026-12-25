@@ -144,6 +144,7 @@ type BorrowFlow struct {
 	Moved Vec[BorrowMoved]
 	Init  Vec[int] // definitely-assigned locals
 	May   Vec[int] // locals assigned on some path (07 1.10)
+	Gone  Vec[int] // guards moved away whole on every path: nothing is left to drop
 }
 
 // BorrowInfo is what an expression's value borrows.
@@ -242,6 +243,7 @@ type BorrowOut struct {
 	OmitBare      Vec[int]
 	TypeMemo      map[int]int  // Checker.BorrowTypeMemo
 	ROMemo        map[int]bool // isReadOnlyBorrowType
+	GuardMemo     map[int]bool // holdsGuard
 	Lends         map[int]Vec[bool] // closureLends
 	IfaceTempSlot map[int]bool // Checker.IfaceTempSlot
 	Hover         Vec[HoverBorrow]
@@ -609,9 +611,9 @@ func (b *const BorrowFunc) borrowWalk(tid int, visited *map[int]bool) bool {
 	switch ti.Kind {
 	case TKPtr, TKSlice, TKIface:
 		return true
-	case TKRefGuard, TKRefMutGuard:
-		// A RefCell guard borrows its cell: the cell must outlive it, or
-		// the guard's release writes freed memory (10 1.4).
+	case TKRefGuard, TKRefMutGuard, TKMutexGuard:
+		// A guard borrows its cell or Mutex, which must outlive it, or the
+		// guard's release writes freed memory (10 1.4).
 		return true
 	case TKTypeParam:
 		return !ti.TPOwned
@@ -691,9 +693,9 @@ func (b *const BorrowFunc) writableWalk(tid int, visited *map[int]bool) bool {
 	switch ti.Kind {
 	case TKPtr, TKSlice:
 		return !ti.IsConst // read-only is deep (12 2.1)
-	case TKRefGuard, TKRefMutGuard:
-		// Both guards hold the cell through a *const: exclusive use of
-		// what is inside is the cell's run-time check, not the borrow's.
+	case TKRefGuard, TKRefMutGuard, TKMutexGuard:
+		// They hold the cell or Mutex through a *const: exclusive use of
+		// what is inside is a run-time check, not the borrow's.
 		return false
 	case TKIface, TKFunc:
 		return true
@@ -1406,7 +1408,8 @@ func (b *BorrowFunc) checkUse(at Span, entity int, path BorrowPath, kind int, re
 				where = l.Origin
 			}
 			scope := "block"
-			if entity < len(b.locals) && b.locals[entity].ID == -1 && b.isGuardLocal(entity) {
+			if entity < len(b.locals) && b.locals[entity].ID == -1 && b.chk.TP.Types[b.underlying(b.locals[entity].Type)].Kind != TKArray {
+				// (A view literal's array lasts to the end of its block.)
 				scope = "statement"
 			}
 			b.reportOnce(where, "kill:"+strconv.Itoa(l.Holder)+":"+strconv.Itoa(entity), b.localName(entity)+" does not live long enough: it is dropped at the end of its "+scope+" while "+b.localName(l.Holder)+", which borrows it here, is still used")
@@ -1438,7 +1441,11 @@ func (b *BorrowFunc) checkUse(at Span, entity int, path BorrowPath, kind int, re
 					msg += " (13 V4: a map cannot be changed while it is looped over; collect the keys and change it after the loop, or use maps.DeleteFunc)"
 				}
 			} else if l.Origin.Line > 0 && l.Origin.Line != at.Line {
-				msg += " (borrowed on line " + strconv.Itoa(l.Origin.Line) + " and used later)"
+				if b.dropUses(l.Holder) {
+					msg += " (borrowed on line " + strconv.Itoa(l.Origin.Line) + "; a guard borrows it until the guard is dropped)"
+				} else {
+					msg += " (borrowed on line " + strconv.Itoa(l.Origin.Line) + " and used later)"
+				}
 			}
 			b.reportOnce(at, "loan:"+strconv.Itoa(l.Holder)+":"+strconv.Itoa(entity), msg)
 		}
@@ -1587,6 +1594,9 @@ func (b *BorrowFunc) transfer(ev BorrowEvent, st *BorrowFlow) {
 	}
 	if ev.Kind == BvMove {
 		st.Moved = addMoved(st.Moved, BorrowMoved{Place: ev.Local, Path: cloneBorrowPath(ev.Path), Origin: ev.At})
+		if len(ev.Path.Steps) == 0 && !ev.Behind && b.dropUses(ev.Local) {
+			st.Gone = addInt(st.Gone, ev.Local)
+		}
 		return
 	}
 	if ev.Kind == BvDef {
@@ -1600,6 +1610,7 @@ func (b *BorrowFunc) transfer(ev BorrowEvent, st *BorrowFlow) {
 			}
 			st.Moved = move nm
 			if len(ev.Path.Steps) == 0 && !ev.Behind {
+				st.Gone = removeInt(st.Gone, ev.Local)
 				unlinkVia(st, ev.Local)
 				nl := Vec[BorrowLoan]{}
 				for i := 0; i < len(st.Loans); i++ {
@@ -1672,6 +1683,7 @@ func (b *BorrowFunc) transfer(ev BorrowEvent, st *BorrowFlow) {
 		}
 		st.Init = removeInt(st.Init, ev.Local)
 		st.May = removeInt(st.May, ev.Local)
+		st.Gone = removeInt(st.Gone, ev.Local)
 		return
 	}
 	if ev.Kind == BvEscape {
@@ -2168,6 +2180,64 @@ func (b *BorrowFunc) addMove(local int, path BorrowPath, behind bool, at Span) {
 		}
 	}
 	b.addEventAt(b.curBlock, BorrowEvent{Kind: BvMove, Local: local, Path: cloneBorrowPath(path), Behind: behind, AllowMoveOut: allow, At: at})
+	if local < 0 || local >= len(b.locals) || !b.holdsGuard(b.locals[local].Type) {
+		return
+	}
+	t := b.locals[local].Type
+	if len(path.Steps) > 0 {
+		t = b.placeType(t, &path)
+	}
+	if b.holdsGuard(t) {
+		// Moved into a value being made (`f(move () {… g …}, reset(&m))`),
+		// the guard still borrows its Mutex or Var.
+		tl := len(b.locals)
+		b.locals = append(b.locals, BorrowLocal{ID: -1, Name: "the temporary on line " + strconv.Itoa(at.Line), Type: t})
+		info := b.borrowInfoFromLocal(local, false)
+		b.addDef(tl, BorrowPath{}, at, info, true, false)
+		b.stmtGuards = append(b.stmtGuards, tl)
+	}
+}
+
+// makesGuard: evaluating eid calls Lock, Borrow or BorrowMut.
+func (b *const BorrowFunc) makesGuard(eid int) bool {
+	if eid == NoNode {
+		return false
+	}
+	var e *const ExprNode = &b.chk.Prog.Tree.Exprs[eid]
+	switch e.Kind {
+	case ExIdent, ExIntLit, ExFloatLit, ExStringLit, ExRuneLit, ExTypeExpr, ExFuncLit:
+		return false
+	case ExCall:
+		if t := b.resOf(eid).Type; t > TInvalid && isGuardKind(b.chk.TP.Types[b.underlying(t)].Kind) {
+			return true
+		}
+	}
+	if b.makesGuard(e.X) || e.Kind != ExSelector && b.makesGuard(e.Y) {
+		return true
+	}
+	for _, a := range e.Args {
+		if b.makesGuard(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// madeGuard: call eid gives a guard that borrows bi. Until the statement ends
+// it is held by a pseudo-local, wherever it goes (a variable, a field of a
+// literal, an argument): what is evaluated after it (`g, n := m.Lock(),
+// reset(&m)`) must leave its Mutex or Var alone.
+func (b *BorrowFunc) madeGuard(eid int, move bi BorrowInfo, at Span) BorrowInfo {
+	tl := b.tempLocal(eid, b.resOf(eid).Type)
+	// An expression collected twice (a slice's base, an assignment's target)
+	// is evaluated once: the second time replaces nothing, or the guard would
+	// not be alive between the two.
+	again := intInVec(b.stmtGuards, tl)
+	b.addDef(tl, BorrowPath{}, at, bi, !again, false)
+	if !again {
+		b.stmtGuards = append(b.stmtGuards, tl)
+	}
+	return move bi
 }
 
 func (b *BorrowFunc) addDef(local int, path BorrowPath, at Span, info BorrowInfo, replaces bool, behind bool) {
@@ -2312,8 +2382,10 @@ func (b *BorrowFunc) collectTempAddr(eid int, isMut bool, at Span) BorrowInfo {
 		return bi
 	}
 	tl := b.tempLocal(root, b.resOf(root).Type)
-	b.addDef(tl, BorrowPath{}, at, bi, true, false)
-	if b.isGuardLocal(tl) {
+	// (Collected again in one statement, a guard is the same one: madeGuard.)
+	again := intInVec(b.stmtGuards, tl)
+	b.addDef(tl, BorrowPath{}, at, bi, !again, false)
+	if b.isGuardLocal(tl) && !again {
 		// The guard is released at the end of the statement (10 1.4).
 		b.stmtGuards = append(b.stmtGuards, tl)
 	}
@@ -2331,6 +2403,12 @@ func (b *BorrowFunc) collectAddrRoot(eid int) BorrowInfo {
 	case ExParen, ExUnsafe, ExSelector, ExOptChain, ExTypeAssert:
 		return b.collectAddrRoot(e.X)
 	case ExIndex:
+		if b.makesGuard(e.X) {
+			// (A map's key comes after the map.)
+			bi := b.collectAddrRoot(e.X)
+			b.collectValue(e.Y, false)
+			return bi
+		}
 		b.collectValue(e.Y, false)
 		return b.collectAddrRoot(e.X)
 	case ExSlice:
@@ -2438,8 +2516,11 @@ func (b *const BorrowFunc) samePlaceExpr(x int, y int) bool {
 
 // isGuardPtr: eid is the call that gives the pointer a guard holds.
 func (b *const BorrowFunc) isGuardPtr(eid int) bool {
-	n := b.resOf(b.chk.Prog.Tree.Exprs[eid].X).Name
-	return n == "RefGuard.Ptr" || n == "RefMutGuard.Ptr"
+	return isGuardPtrName(b.resOf(b.chk.Prog.Tree.Exprs[eid].X).Name)
+}
+
+func isGuardPtrName(n string) bool {
+	return n == "RefGuard.Ptr" || n == "RefMutGuard.Ptr" || n == "MutexGuard.Ptr"
 }
 
 // behindCall: eid, which has no place of its own here (placeOf), is reached
@@ -2597,7 +2678,7 @@ func (b *BorrowFunc) collectValueKind(eid int, mv bool) BorrowInfo {
 		// await f(x) (34 AO2): the call's borrows, held for the whole await.
 		bi := b.collectValue(e.X, mv)
 		if n := len(b.stmtGuards); n > 0 {
-			b.reportOnce(at, "ao6temp:"+strconv.Itoa(eid), b.localName(b.stmtGuards[n-1])+" is a guard, alive across await until the statement ends: another task on this thread could use the Var meanwhile; read what is needed from it in a statement before (34 AO6)")
+			b.reportOnce(at, "ao6temp:"+strconv.Itoa(eid), b.localName(b.stmtGuards[n-1])+" is a guard, alive across await until the statement ends: "+b.awaitHeld(b.stmtGuards[n-1])+"; read what is needed from it in a statement before (34 AO6)")
 		}
 		return bi
 	case ExParen:
@@ -3282,20 +3363,38 @@ func (b *BorrowFunc) collectCall(eid int) BorrowInfo {
 				return info
 			}
 		}
-		if (name == "RefCell.Borrow" || name == "RefCell.BorrowMut" || name == "RefGuard.Ptr" || name == "RefMutGuard.Ptr") && funID != NoNode && b.chk.Prog.Tree.Exprs[funID].Kind == ExSelector {
-			// The result borrows the receiver: a guard its cell, the
+		if (name == "RefCell.Borrow" || name == "RefCell.BorrowMut" || name == "Mutex.Lock" || name == "RefGuard.Ptr" || name == "RefMutGuard.Ptr" || name == "MutexGuard.Ptr") && funID != NoNode && b.chk.Prog.Tree.Exprs[funID].Kind == ExSelector {
+			// The result borrows the receiver: a guard its cell or Mutex, the
 			// pointer from Ptr the guard or the Box (10 1.4). Without it
 			// the pointer outlived the guard (another BorrowMut, a Set,
 			// the cell moved) or the Box, and wrote freed memory.
 			// A *T from RefMutGuard.Ptr or Box.Ptr borrows its receiver
 			// mutably, so two of them cannot alias.
-			isMut := name == "RefMutGuard.Ptr"
-			if recvEx := b.chk.Prog.Tree.Exprs[funID].X; name == "RefMutGuard.Ptr" || name == "RefGuard.Ptr" {
-				if !b.placeOf(recvEx).Ok && b.addrRootValue(recvEx) != NoNode {
-					return b.collectTempAddr(recvEx, isMut, at)
+			isMut := name == "RefMutGuard.Ptr" || name == "MutexGuard.Ptr"
+			if recvEx := b.chk.Prog.Tree.Exprs[funID].X; !b.placeOf(recvEx).Ok {
+				// (`v.Borrow().mu.Lock()`: the guard borrows the temporary
+				// guard on the way.)
+				if root := b.addrRootValue(recvEx); root != NoNode {
+					temp := b.tempValue(root)
+					if isGuardPtrName(name) || name == "Mutex.Lock" || !temp {
+						bi := b.collectTempAddr(recvEx, isMut, at)
+						if temp && name == "Mutex.Lock" && !b.isGuardLocal(b.tempLocals[root]) {
+							// `mk().Lock()`: the handle, or what holds it,
+							// is dropped at the end of the statement.
+							b.stmtGuards = append(b.stmtGuards, b.tempLocals[root])
+						}
+						if !isGuardPtrName(name) {
+							return b.madeGuard(eid, move bi, at)
+						}
+						return bi
+					}
 				}
 			}
-			return b.builtinRecvBorrow(b.chk.Prog.Tree.Exprs[funID].X, isMut, at)
+			bi := b.builtinRecvBorrow(b.chk.Prog.Tree.Exprs[funID].X, isMut, at)
+			if !isGuardPtrName(name) {
+				return b.madeGuard(eid, move bi, at)
+			}
+			return bi
 		}
 		if name == "errors.As" && nArgs == 1 {
 			// The result points into the error's object, which the error
@@ -4271,6 +4370,10 @@ func (b *BorrowFunc) collectAssign(sid int) {
 	if op == TokAssign {
 		for i := 0; i < nL; i++ {
 			b.collectTargetIndexes(st.LHS[i])
+			if b.makesGuard(st.LHS[i]) {
+				// `m.Lock().n = f()` locks first, then calls f.
+				b.collectAddrRoot(st.LHS[i])
+			}
 		}
 	}
 
@@ -5053,8 +5156,93 @@ func (b *BorrowFunc) buildEvents() {
 }
 
 func (b *const BorrowFunc) isGuardLocal(l int) bool {
-	k := b.chk.TP.Types[b.underlying(b.locals[l].Type)].Kind
-	return k == TKRefGuard || k == TKRefMutGuard
+	return isGuardKind(b.chk.TP.Types[b.underlying(b.locals[l].Type)].Kind)
+}
+
+// dropUses: dropping local l releases a guard, in it or in what it holds: a
+// use of what the guard borrows (12 2.3), so the Var or Mutex is borrowed to
+// the end of l's scope, whatever the last use of l by name.
+func (b *BorrowFunc) dropUses(l int) bool {
+	if l < 0 || l >= len(b.locals) || b.locals[l].IsCaptureByRef {
+		return false
+	}
+	t := b.locals[l].Type
+	if t > TInvalid && t < len(b.chk.TP.Types) && b.chk.TP.Types[b.underlying(t)].Kind == TKFunc {
+		// A function literal kept in a variable: one of this function's that
+		// moved a guard into itself, if there is any.
+		for i := 0; i < len(b.chk.Closures); i++ {
+			c := &b.chk.Closures[i]
+			if !c.IsMove || c.EnclFunc != b.fid {
+				continue
+			}
+			for j := 0; j < len(c.Captures); j++ {
+				if b.holdsGuard(c.Captures[j].Type) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return b.holdsGuard(t)
+}
+
+// holdsGuard: a value of type tid is a guard or owns one.
+func (b *BorrowFunc) holdsGuard(tid int) bool {
+	if tid <= TInvalid || tid >= len(b.chk.TP.Types) || !b.chk.TP.Types[tid].NeedsDrop {
+		return false
+	}
+	if m, ok := b.out.GuardMemo[tid]; ok {
+		return m
+	}
+	visited := map[int]bool{}
+	r := b.guardWalk(tid, &visited)
+	b.out.GuardMemo[tid] = r
+	return r
+}
+
+func (b *const BorrowFunc) guardWalk(tid int, visited *map[int]bool) bool {
+	if tid <= TInvalid || tid >= len(b.chk.TP.Types) || (*visited)[tid] {
+		return false
+	}
+	(*visited)[tid] = true
+	var ti *const TypeInfo = &b.chk.TP.Types[b.underlying(tid)]
+	switch ti.Kind {
+	case TKRefGuard, TKRefMutGuard, TKMutexGuard:
+		return true
+	case TKOpt, TKArray, TKVec, TKBox:
+		return b.guardWalk(ti.Elem, visited)
+	case TKMap:
+		return b.guardWalk(ti.Elem, visited)
+	case TKTuple:
+		for i := 0; i < len(ti.Results); i++ {
+			if b.guardWalk(ti.Results[i], visited) {
+				return true
+			}
+		}
+	case TKStruct:
+		for i := 0; i < len(ti.Fields); i++ {
+			if b.guardWalk(ti.Fields[i].Type, visited) {
+				return true
+			}
+		}
+	case TKEnum:
+		for i := 0; i < len(ti.Variants); i++ {
+			if b.guardWalk(ti.Variants[i].Payload, visited) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isGuardKind(k int) bool { return k == TKRefGuard || k == TKRefMutGuard || k == TKMutexGuard }
+
+// awaitHeld says what goes wrong if guard local l is held across an await.
+func (b *const BorrowFunc) awaitHeld(l int) string {
+	if b.chk.TP.Types[b.underlying(b.locals[l].Type)].Kind == TKMutexGuard {
+		return "the Mutex stays locked meanwhile, and another task on this thread that locks it panics"
+	}
+	return "another task on this thread could use the Var meanwhile"
 }
 
 // endStmtGuards ends the guards the statement made and did not keep.
@@ -5108,7 +5296,7 @@ func cloneMoved(v Vec[BorrowMoved]) Vec[BorrowMoved] {
 }
 
 func cloneFlow(f BorrowFlow) BorrowFlow {
-	return BorrowFlow{Loans: cloneLoans(f.Loans), Moved: cloneMoved(f.Moved), Init: cloneInts(f.Init), May: cloneInts(f.May)}
+	return BorrowFlow{Loans: cloneLoans(f.Loans), Moved: cloneMoved(f.Moved), Init: cloneInts(f.Init), May: cloneInts(f.May), Gone: cloneInts(f.Gone)}
 }
 
 func mergeLoans(a Vec[BorrowLoan], b Vec[BorrowLoan]) Vec[BorrowLoan] {
@@ -5207,7 +5395,7 @@ func sameMoved(a Vec[BorrowMoved], b Vec[BorrowMoved]) bool {
 }
 
 func sameFlow(a BorrowFlow, c BorrowFlow) bool {
-	return sameLoans(a.Loans, c.Loans) && sameMoved(a.Moved, c.Moved) && sameIntSet(a.Init, c.Init) && sameIntSet(a.May, c.May)
+	return sameLoans(a.Loans, c.Loans) && sameMoved(a.Moved, c.Moved) && sameIntSet(a.Init, c.Init) && sameIntSet(a.May, c.May) && sameIntSet(a.Gone, c.Gone)
 }
 
 // The forward pass keeps paths whole for widenAfter rounds, more than a
@@ -5336,12 +5524,14 @@ func (b *BorrowFunc) run() {
 					flow.Moved = cloneMoved(out[p].Moved)
 					flow.Init = cloneInts(out[p].Init)
 					flow.May = cloneInts(out[p].May)
+					flow.Gone = cloneInts(out[p].Gone)
 					first = false
 				} else {
 					flow.Loans = mergeLoans(flow.Loans, out[p].Loans)
 					flow.Moved = mergeMoved(flow.Moved, out[p].Moved)
 					flow.Init = intersectInts(flow.Init, out[p].Init)
 					flow.May = mergeInts(flow.May, out[p].May)
+					flow.Gone = intersectInts(flow.Gone, out[p].Gone)
 				}
 			}
 			if iter >= widenAfter {
@@ -5389,8 +5579,11 @@ func (b *BorrowFunc) run() {
 						live = addInt(live, ev.From[fi])
 					}
 				} else if ev.Kind == BvDef && ev.Replaces && len(ev.Path.Steps) == 0 && !ev.Behind || ev.Kind == BvKill {
-					// (A drop at the end of its scope ends the local: not a use.)
-					if ev.Local >= 0 && ev.Local < borrowPinnedHolder {
+					// A drop at the end of its scope ends the local: not a
+					// use, unless it releases a guard (12 2.3).
+					if ev.Kind == BvKill && b.dropUses(ev.Local) {
+						live = addInt(live, ev.Local)
+					} else if ev.Local >= 0 && ev.Local < borrowPinnedHolder {
 						live = removeInt(live, ev.Local)
 					}
 				} else if ev.Local >= 0 {
@@ -5414,7 +5607,7 @@ func (b *BorrowFunc) run() {
 		return
 	}
 
-	// 34 AO6: a RefCell guard alive across a suspension point. A block
+	// 34 AO6: a guard alive across a suspension point. A block
 	// whose terminator has a cancel edge holds one statement that awaits;
 	// a guard live into that block and still live after it is held while
 	// the task is suspended.
@@ -5428,11 +5621,17 @@ func (b *BorrowFunc) run() {
 			if l < 0 || l >= len(b.locals) {
 				continue
 			}
-			k := b.chk.TP.Types[b.underlying(b.locals[l].Type)].Kind
-			if k != TKRefGuard && k != TKRefMutGuard {
+			if !b.dropUses(l) || intInVec(in[bi].Gone, l) {
 				continue
 			}
+			// Dropped after the await in this block (`return await f()`), or
+			// live in one after it.
 			after := false
+			for ei := 0; ei < len(b.events[bi]); ei++ {
+				if ev := &b.events[bi][ei]; ev.Kind == BvKill && ev.Local == l {
+					after = true
+				}
+			}
 			for si := 0; si < len(b.succs[bi]); si++ {
 				sc := b.succs[bi][si]
 				if sc >= 0 && sc < n && sc != t.Cancel-1 && intInVec(liveIn[sc], l) {
@@ -5446,7 +5645,7 @@ func (b *BorrowFunc) run() {
 			if len(b.body.Blocks[bi].Stmts) > 0 {
 				at = b.body.Blocks[bi].Stmts[0].Span
 			}
-			b.reportOnce(at, "ao6:"+strconv.Itoa(l)+":"+strconv.Itoa(bi), "the guard "+b.localName(l)+" is alive across await: another task on this thread could use the Var meanwhile; end the guard before the await (34 AO6)")
+			b.reportOnce(at, "ao6:"+strconv.Itoa(l)+":"+strconv.Itoa(bi), "the guard "+b.localName(l)+" is alive across await: "+b.awaitHeld(l)+"; end the guard before the await (34 AO6)")
 		}
 	}
 
@@ -5474,8 +5673,9 @@ func (b *BorrowFunc) run() {
 					live = addInt(live, ev.From[fi])
 				}
 			} else if ev.Kind == BvDef && ev.Replaces && len(ev.Path.Steps) == 0 && !ev.Behind || ev.Kind == BvKill {
-				// (A drop at the end of its scope ends the local: not a use.)
-				if ev.Local >= 0 && ev.Local < borrowPinnedHolder {
+				if ev.Kind == BvKill && b.dropUses(ev.Local) {
+					live = addInt(live, ev.Local)
+				} else if ev.Local >= 0 && ev.Local < borrowPinnedHolder {
 					live = removeInt(live, ev.Local)
 				}
 			} else if ev.Local >= 0 {
@@ -5535,7 +5735,11 @@ func (b *BorrowFunc) checkEvent(ev BorrowEvent, flow *BorrowFlow, liveAfter Vec[
 			}
 		}
 	}
-	live := b.liveThrough(flow, liveAfter)
+	held := cloneInts(liveAfter)
+	for _, g := range flow.Gone {
+		held = removeInt(held, g)
+	}
+	live := b.liveThrough(flow, held)
 	b.check(ev, flow, live)
 	b.checkingConstOuter = 0
 }

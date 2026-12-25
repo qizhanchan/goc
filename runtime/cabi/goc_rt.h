@@ -282,6 +282,8 @@ void goc_mutex_retain(GocMutex* m);
 void goc_mutex_release(GocMutex* m);
 void* goc_mutex_lock(GocMutex* m);
 void goc_mutex_unlock(GocMutex* m);
+// The value the Mutex guards; the caller holds the lock (a guard, 10 1.4).
+void* goc_mutex_data(GocMutex* m);
 
 // ---- OS threads and waiting on an address (docs/spec 23) -------------------
 //
