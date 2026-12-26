@@ -104,6 +104,7 @@
 	.byte	1
 	.byte	0
 	.byte	0
+	.text
 	.globl GOC_SYM(jkRefill)
 	.p2align	2
 GOC_SYM(jkRefill):
@@ -993,6 +994,7 @@ GOC_SYM(jkRefill):
 	.word	1
 	.word	10000
 	.word	1
+	.text
 	.globl GOC_SYM(jkNumber)
 	.p2align	2
 GOC_SYM(jkNumber):
@@ -2504,6 +2506,7 @@ GOC_SYM(jkString):
 .LCPI5_4:
 	.xword	1
 	.xword	0
+	.text
 	.globl GOC_SYM(jkTree)
 	.p2align	2
 GOC_SYM(jkTree):
@@ -4346,6 +4349,7 @@ GOC_SYM(jkMarshal):
 	.xword	0x3eb0c6f7a0b5ed8d
 .LCPI9_1:
 	.xword	0x444b1ae4d6e2ef50
+	.text
 	.p2align	2
 put:
 	sub	sp, sp, #112
@@ -5159,6 +5163,7 @@ put:
 	.byte	(.LBB9_92-.LBB9_66)>>2
 	.byte	(.LBB9_75-.LBB9_66)>>2
 	.byte	(.LBB9_70-.LBB9_66)>>2
+	.text
 	.p2align	2
 longNumber:
 	mov	x11, x0
@@ -5540,6 +5545,7 @@ nextBlock:
 	.byte	7
 	.byte	13
 	.byte	19
+	.text
 	.p2align	2
 GOC_SYM(jkUnescape):
 	stp	x28, x27, [sp, #-80]!
@@ -6001,6 +6007,7 @@ GOC_SYM(jkUnescape):
 	.byte	1
 	.byte	1
 	.byte	1
+	.text
 	.p2align	2
 quote:
 	sub	sp, sp, #208
@@ -6456,6 +6463,7 @@ decimalInt:
 	.xword	0x3eb0c6f7a0b5ed8d
 .LCPI16_1:
 	.xword	0x444b1ae4d6e2ef50
+	.text
 	.p2align	2
 putFloat:
 	stp	x30, x19, [sp, #-16]!
