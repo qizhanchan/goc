@@ -1,0 +1,433 @@
+// Entropy coding of the encoder, after libzstd's hist.c, huf_compress.c and
+// zstd_compress_sequences.c (BSD license, see LICENSE).
+
+package zstd
+
+import "math/bits"
+
+// histogram counts the bytes of src, in four tables so that runs of a byte
+// do not wait for each other. It returns the largest count and the number of
+// symbols up to the highest one used.
+func histogram(src []const byte, counts *[256]uint32) (most uint32, symbols int) {
+	var c1, c2, c3 [256]uint32
+	for i := 0; i < 256; i++ {
+		counts[i] = 0
+	}
+	n := len(src)
+	i := 0
+	if n >= 16 {
+		p := unsafe.SliceData(src)
+		t0, t1, t2, t3 := unsafe.Of(&counts[0]), unsafe.Of(&c1[0]), unsafe.Of(&c2[0]), unsafe.Of(&c3[0])
+		for ; i+8 <= n; i += 8 {
+			v := load64(p.Add(i))
+			inc(t0, v)
+			inc(t1, v>>8)
+			inc(t2, v>>16)
+			inc(t3, v>>24)
+			inc(t0, v>>32)
+			inc(t1, v>>40)
+			inc(t2, v>>48)
+			inc(t3, v>>56)
+		}
+	}
+	for ; i < n; i++ {
+		counts[src[i]]++
+	}
+	for s := 0; s < 256; s++ {
+		counts[s] += c1[s] + c2[s] + c3[s]
+		if counts[s] != 0 {
+			symbols = s + 1
+			most = max(most, counts[s])
+		}
+	}
+	return most, symbols
+}
+
+func inc(t unsafe.Ptr[uint32], v uint64) {
+	k := t.Add(int(v & 255))
+	unsafe(k.Store(unsafe(k.Load()) + 1))
+}
+
+// optimalLog is the table size for n symbols of an alphabet: libzstd's
+// FSE_optimalTableLog.
+func optimalLog(most, n, symbols, minus int) int {
+	log := min(most, bits.Len32(uint32(n-1))-1-minus)
+	least := min(bits.Len32(uint32(n)), bits.Len32(uint32(symbols-1))+1)
+	return min(max(log, least, 5), most)
+}
+
+const (
+	huffMaxBits  = 11
+	huffTreeBase = 256 // the first inner node
+)
+
+// huffNode is a leaf (sorted, largest count first) or an inner node.
+type huffNode struct {
+	count  uint32
+	parent uint16
+	sym    uint8
+	nbits  uint8
+}
+
+const huffBuckets = 26 + 127
+
+// huffBucket orders counts, the largest first.
+func huffBucket(c uint32) int {
+	if c < 128 {
+		return huffBuckets - int(c)
+	}
+	return max(32-bits.Len32(c), 0)
+}
+
+// huffLengths gives each used symbol a code of at most maxBits bits, and
+// returns the longest. At least two symbols are used.
+func huffLengths(counts *const [256]uint32, symbols int, maxBits int, lengths *[256]uint8) int {
+	var nodes [2 * huffTreeBase]huffNode
+	// Sort: a bucket for each count below 128, and for the few symbols above
+	// one for each power of two, with insertion.
+	var fill [huffBuckets + 1]uint16 // where the next of a bucket goes
+	for s := 0; s < symbols; s++ {
+		lengths[s] = 0
+		if counts[s] != 0 {
+			fill[huffBucket(counts[s])+1]++
+		}
+	}
+	for i := 1; i <= huffBuckets; i++ {
+		fill[i] += fill[i-1]
+	}
+	n := int(fill[huffBuckets])
+	for s := 0; s < symbols; s++ {
+		c := counts[s]
+		if c == 0 {
+			continue
+		}
+		b := huffBucket(c)
+		k := int(fill[b])
+		fill[b]++
+		if c >= 128 {
+			for k > 0 && nodes[k-1].count < c && huffBucket(nodes[k-1].count) == b {
+				nodes[k] = nodes[k-1]
+				k--
+			}
+		}
+		nodes[k] = huffNode{count: c, sym: uint8(s)}
+	}
+	// Join the two smallest until one is left. Leaves are taken from the
+	// end, inner nodes in the order they were made.
+	leaf := n - 1
+	inner := huffTreeBase
+	next := huffTreeBase
+	root := huffTreeBase + n - 2
+	for next <= root {
+		sum := uint32(0)
+		for k := 0; k < 2; k++ {
+			i := inner
+			if leaf >= 0 && (inner == next || nodes[leaf].count < nodes[inner].count) {
+				i = leaf
+				leaf--
+			} else {
+				inner++
+			}
+			sum += nodes[i].count
+			nodes[i].parent = uint16(next)
+		}
+		nodes[next].count = sum
+		next++
+	}
+	nodes[root].nbits = 0
+	for i := root - 1; i >= huffTreeBase; i-- {
+		nodes[i].nbits = nodes[nodes[i].parent].nbits + 1
+	}
+	for i := 0; i < n; i++ {
+		nodes[i].nbits = nodes[nodes[i].parent].nbits + 1
+	}
+	longest := int(nodes[n-1].nbits)
+	if longest > maxBits {
+		limitLengths(nodes[:n], maxBits)
+		longest = maxBits
+	}
+	for i := 0; i < n; i++ {
+		lengths[nodes[i].sym] = nodes[i].nbits
+	}
+	return longest
+}
+
+// limitLengths shortens codes above maxBits and lengthens others to pay for
+// it, starting with those where it costs least. nodes are sorted, largest
+// count first, so lengths never fall along them.
+func limitLengths(nodes []huffNode, maxBits int) {
+	full := 1 << uint(maxBits)
+	used := 0 // in units of the shortest share, 2^-maxBits
+	for i := 0; i < len(nodes); i++ {
+		if int(nodes[i].nbits) > maxBits {
+			nodes[i].nbits = uint8(maxBits)
+		}
+		used += 1 << uint(maxBits-int(nodes[i].nbits))
+	}
+	// last[l] is the last node, so the one of the smallest count, of length l.
+	var last [huffMaxBits + 2]int
+	for l := 0; l < len(last); l++ {
+		last[l] = -1
+	}
+	for i := 0; i < len(nodes); i++ {
+		last[nodes[i].nbits] = i
+	}
+	for used > full {
+		// Lengthening a code of length l gives back 2^(maxBits-l-1). Take
+		// the largest that is not more than what is owed, unless two of the
+		// next shorter give are cheaper; or the closest there is.
+		owed := used - full
+		l := maxBits - bits.Len32(uint32(owed))
+		l = max(l, 1)
+		for ; l < maxBits-1; l++ {
+			if last[l] < 0 {
+				continue
+			}
+			if last[l+1] < 0 || nodes[last[l]].count <= 2*nodes[last[l+1]].count {
+				break
+			}
+		}
+		for l >= 1 && last[l] < 0 {
+			l--
+		}
+		i := last[l]
+		nodes[i].nbits++
+		used -= 1 << uint(maxBits-l-1)
+		if last[l+1] < 0 {
+			last[l+1] = i
+		}
+		if i > 0 && int(nodes[i-1].nbits) == l {
+			last[l] = i - 1
+		} else {
+			last[l] = -1
+		}
+	}
+	// Paid too much: shorten the most frequent of the longest codes.
+	for used < full {
+		i := last[maxBits-1] + 1
+		if last[maxBits-1] < 0 {
+			for i = len(nodes) - 1; i > 0 && int(nodes[i-1].nbits) == maxBits; {
+				i--
+			}
+		}
+		nodes[i].nbits--
+		last[maxBits-1] = i
+		used++
+	}
+}
+
+// huffCodes makes the table huffStream takes: code<<8 | length.
+func huffCodes(lengths *const [256]uint8, symbols int, longest int, codes *[256]uint32) {
+	var rank [huffMaxBits + 2]uint32
+	for s := 0; s < symbols; s++ {
+		rank[lengths[s]]++
+	}
+	var next [huffMaxBits + 2]uint32
+	v := uint32(0)
+	for l := longest; l > 0; l-- {
+		next[l] = v
+		v = (v + rank[l]) >> 1
+	}
+	for s := 0; s < symbols; s++ {
+		l := lengths[s]
+		codes[s] = 0
+		if l != 0 {
+			codes[s] = next[l]<<8 | uint32(l)
+			next[l]++
+		}
+	}
+}
+
+// huffStream writes src[0:n] as one stream (backwards, as the format has
+// it) and returns its size. dst has room for 11 bits a byte and 16 bytes.
+func huffStream(codes unsafe.Ptr[uint32], src unsafe.Ptr[byte], n int, dst unsafe.Ptr[byte]) int {
+	acc := uint64(0)
+	nb := uint(0)
+	pos := 0
+	i := n
+	for ; i >= 4; i -= 4 {
+		a := uint64(unsafe(codes.At(int(unsafe(src.At(i-1))))))
+		b := uint64(unsafe(codes.At(int(unsafe(src.At(i-2))))))
+		c := uint64(unsafe(codes.At(int(unsafe(src.At(i-3))))))
+		d := uint64(unsafe(codes.At(int(unsafe(src.At(i-4))))))
+		ab := a>>8 | (b>>8)<<(a&63)
+		cd := c>>8 | (d>>8)<<(c&63)
+		nab := uint((a + b) & 255)
+		ncd := uint((c + d) & 255)
+		acc |= (ab | cd<<(nab&63)) << (nb & 63)
+		nb += nab + ncd
+		store64(dst.Add(pos), acc)
+		pos += int(nb >> 3)
+		acc >>= nb & 56
+		nb &= 7
+	}
+	for ; i > 0; i-- {
+		a := uint64(unsafe(codes.At(int(unsafe(src.At(i-1))))))
+		acc |= (a >> 8) << (nb & 63)
+		nb += uint(a & 255)
+	}
+	acc |= 1 << (nb & 63) // end mark
+	nb++
+	store64(dst.Add(pos), acc)
+	return pos + int((nb+7)>>3)
+}
+
+// putHuffTable appends the description of a table: the weights of all
+// symbols but the last, packed by FSE or as 4-bit numbers. It returns false
+// when neither can hold it.
+func putHuffTable(out *Vec[byte], lengths *const [256]uint8, symbols int, longest int) bool {
+	var w [256]uint8
+	n := symbols - 1
+	for s := 0; s < n; s++ {
+		if lengths[s] != 0 {
+			w[s] = uint8(longest+1) - lengths[s]
+		}
+	}
+	at := len(*out)
+	*out = append(*out, 0)
+	if k := packWeights(out, &w, n); k > 1 && k < n/2 {
+		(*out)[at] = byte(k)
+		return true
+	}
+	out.Truncate(at)
+	if n > 128 {
+		return false
+	}
+	*out = append(*out, byte(127+n))
+	for s := 0; s < n; s += 2 {
+		*out = append(*out, w[s]<<4|w[s+1])
+	}
+	return true
+}
+
+// packWeights appends w[0:n] coded with FSE in two interleaved states and
+// returns its size, 0 when that is of no use.
+func packWeights(out *Vec[byte], w *const [256]uint8, n int) int {
+	if n < 3 {
+		return 0
+	}
+	var counts [256]uint32
+	most, symbols := histogram(w[:n], &counts)
+	if most == uint32(n) || most == 1 {
+		return 0
+	}
+	var norm [256]int16
+	log := 0
+	if normalizeCounts(&counts, symbols, n, 6, false, &log, &norm) != nil {
+		return 0
+	}
+	var t fseEncTable
+	if buildFseEncTable(&norm, symbols, log, &t) != nil {
+		return 0
+	}
+	at := len(*out)
+	if writeNCount(out, &norm, symbols, log) != nil {
+		return 0
+	}
+	var buf [256 + 16]byte // at most 6 bits a weight
+	bw := bitWriter{p: unsafe.Of(&buf[0])}
+	var s [2]cState
+	i := n
+	// The last two weights start the states; from then on they take turns.
+	k := i & 1 // which state codes w[i-1]
+	k ^= 1
+	s[k].initFrom(&t, t.symbolTT[w[i-1]])
+	s[k^1].initFrom(&t, t.symbolTT[w[i-2]])
+	for i -= 2; i > 0; i-- {
+		st := &s[k]
+		tt := t.symbolTT[w[i-1]]
+		nb := (uint32(st.state) + tt.deltaNbBits) >> 16
+		bw.add(uint64(st.state), uint(nb))
+		st.state = t.stateTable[int32(st.state>>(nb&15))+tt.deltaFindState]
+		k ^= 1
+		bw.flush()
+	}
+	bw.add(uint64(s[1].state), uint(log))
+	bw.flush()
+	bw.add(uint64(s[0].state), uint(log))
+	*out = append(*out, buf[:bw.close()]...)
+	return len(*out) - at
+}
+
+// bitWriter packs bits from the lowest up. A flush leaves at most 7 in acc.
+type bitWriter struct {
+	acc uint64
+	nb  uint
+	p   unsafe.Ptr[byte]
+	pos int
+}
+
+func (b *bitWriter) add(v uint64, n uint) {
+	b.acc |= (v & (1<<(n&63) - 1)) << (b.nb & 63)
+	b.nb += n
+}
+
+func (b *bitWriter) flush() {
+	store64(b.p.Add(b.pos), b.acc)
+	b.pos += int(b.nb >> 3)
+	b.acc >>= b.nb & 56
+	b.nb &= 7
+}
+
+// close adds the end mark and returns the size.
+func (b *bitWriter) close() int {
+	b.flush()
+	b.add(1, 1)
+	b.flush()
+	if b.nb > 0 {
+		return b.pos + 1
+	}
+	return b.pos
+}
+
+// packSequences writes the bit stream of seqs with tables ll, of and ml.
+// out has room for 16 bytes a sequence and 32 more.
+func packSequences(out []byte, seqs []const encSeq, ll, of, ml *const fseEncTable) int {
+	n := len(seqs)
+	sp := unsafe.SliceData(seqs)
+	llT, llS := unsafe.Of(&ll.symbolTT[0]), unsafe.Of(&ll.stateTable[0])
+	ofT, ofS := unsafe.Of(&of.symbolTT[0]), unsafe.Of(&of.stateTable[0])
+	mlT, mlS := unsafe.Of(&ml.symbolTT[0]), unsafe.Of(&ml.stateTable[0])
+	b := bitWriter{p: unsafe.Of(&out[0])}
+	var l, o, m cState
+	q := unsafe(sp.At(n - 1))
+	lt, ot, mt := unsafe(llT.At(int(q.llCode))), unsafe(ofT.At(int(q.ofCode))), unsafe(mlT.At(int(q.mlCode)))
+	l.initFrom(ll, lt)
+	o.initFrom(of, ot)
+	m.initFrom(ml, mt)
+	b.add(uint64(q.litLen), uint(lt.outBits))
+	b.add(uint64(q.matchLen), uint(mt.outBits))
+	b.flush()
+	b.add(uint64(q.offset), uint(ot.outBits))
+	b.flush()
+	ls, os, ms := uint32(l.state), uint32(o.state), uint32(m.state)
+	for i := n - 2; i >= 0; i-- {
+		q := unsafe(sp.At(i))
+		lt, ot, mt := unsafe(llT.At(int(q.llCode))), unsafe(ofT.At(int(q.ofCode))), unsafe(mlT.At(int(q.mlCode)))
+		nb := (os + ot.deltaNbBits) >> 16
+		b.add(uint64(os), uint(nb))
+		os = uint32(unsafe(ofS.At(int(int32(os>>(nb&31)) + ot.deltaFindState))))
+		nb = (ms + mt.deltaNbBits) >> 16
+		b.add(uint64(ms), uint(nb))
+		ms = uint32(unsafe(mlS.At(int(int32(ms>>(nb&31)) + mt.deltaFindState))))
+		nb = (ls + lt.deltaNbBits) >> 16
+		b.add(uint64(ls), uint(nb))
+		ls = uint32(unsafe(llS.At(int(int32(ls>>(nb&31)) + lt.deltaFindState))))
+		// 7 bits left over and 26 of the states; the extra bits are up to
+		// 16, 16 and 28.
+		if lt.outBits+ot.outBits+mt.outBits >= 31 {
+			b.flush()
+		}
+		b.add(uint64(q.litLen), uint(lt.outBits))
+		b.add(uint64(q.matchLen), uint(mt.outBits))
+		if lt.outBits+ot.outBits+mt.outBits > 56 {
+			b.flush()
+		}
+		b.add(uint64(q.offset), uint(ot.outBits))
+		b.flush()
+	}
+	b.add(uint64(ms), uint(ml.tableLog))
+	b.add(uint64(os), uint(of.tableLog))
+	b.add(uint64(ls), uint(ll.tableLog))
+	return b.close()
+}

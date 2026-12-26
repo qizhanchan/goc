@@ -1,0 +1,642 @@
+// Match finders of the encoder, after libzstd's zstd_fast.c,
+// zstd_double_fast.c and zstd_lazy.c (BSD license, see LICENSE).
+//
+// Hash tables hold indexes: a position in the buffer plus Encoder.base,
+// which grows from frame to frame. An index below Encoder.low belongs to an
+// earlier frame, so the tables are not cleared in between.
+//
+// The loops go through raw pointers. What keeps them inside the buffer:
+// every index in a table was put there by this frame (>= low) for a position
+// already passed, positions stop hashRead bytes before the end of the block,
+// and a repeated offset is only used when it reaches back to low at most.
+
+package zstd
+
+import "math/bits"
+
+const (
+	hashRead = 8
+	// searchStrength: after 2^searchStrength positions without a match the
+	// step grows by one, so that incompressible data is passed over quickly.
+	searchStrength = 8
+	// wildcopy is what storeSeq may write past the literals.
+	wildcopy = 32
+	maxIndex = uint32(3) << 30
+)
+
+// word32 and word64 are a word at any address: one instruction, where bytes
+// put together make a function that is not inlined everywhere. The targets
+// are all little-endian.
+@packed
+type word32 struct{ v uint32 }
+
+@packed
+type word64 struct{ v uint64 }
+
+func load32(p unsafe.Ptr[byte]) uint32 { return unsafe(unsafe.Cast[word32](p).Load()).v }
+func load64(p unsafe.Ptr[byte]) uint64 { return unsafe(unsafe.Cast[word64](p).Load()).v }
+
+func store64(p unsafe.Ptr[byte], v uint64) { unsafe(unsafe.Cast[word64](p).Store(word64{v: v})) }
+
+func copy16(dst, src unsafe.Ptr[byte]) {
+	v := unsafe(unsafe.Cast[[16]byte](src).Load())
+	unsafe(unsafe.Cast[[16]byte](dst).Store(v))
+}
+
+func hash4(v uint64, bits uint) int { return int((uint32(v) * 2654435761) >> ((32 - bits) & 31)) }
+func hash5(v uint64, bits uint) int { return int(((v << 24) * 889523592379) >> ((64 - bits) & 63)) }
+func hash6(v uint64, bits uint) int { return int(((v << 16) * 227718039650203) >> ((64 - bits) & 63)) }
+func hash8(v uint64, bits uint) int { return int((v * 0xcf1bbcdcb7a56463) >> ((64 - bits) & 63)) }
+
+// sameBytes is how many low bytes of the difference x are zero; x is not 0.
+func sameBytes(x uint64) int { return (bits.Len64(x&-x) - 1) >> 3 }
+
+// count is the length of the match of p with q < p; p ends at end.
+func count(p, q, end unsafe.Ptr[byte]) int {
+	n := 0
+	limit := int(end.Addr() - p.Addr())
+	for n+8 <= limit {
+		x := load64(p.Add(n)) ^ load64(q.Add(n))
+		if x != 0 {
+			return n + sameBytes(x)
+		}
+		n += 8
+	}
+	if n+4 <= limit && load32(p.Add(n)) == load32(q.Add(n)) {
+		n += 4
+	}
+	for n < limit && unsafe(p.At(n)) == unsafe(q.At(n)) {
+		n++
+	}
+	return n
+}
+
+// seqOut is where a match finder puts sequences and literals. The buffers
+// have room for a block's worst case (encodeBlock).
+type seqOut struct {
+	seq    unsafe.Ptr[encSeq]
+	lit    unsafe.Ptr[byte]
+	srcEnd unsafe.Ptr[byte] // end of the readable input
+}
+
+// put adds a sequence: n literals from p, then a match of ml bytes. off is
+// the format's offset value: 1 for the last offset, else offset+3.
+func (o *seqOut) put(p unsafe.Ptr[byte], n int, off uint32, ml int) {
+	if int(o.srcEnd.Addr()-p.Addr()) >= n+16 {
+		copy16(o.lit, p)
+		for i := 16; i < n; i += 16 {
+			copy16(o.lit.Add(i), p.Add(i))
+		}
+	} else {
+		for i := 0; i < n; i++ {
+			unsafe(o.lit.Add(i).Store(unsafe(p.At(i))))
+		}
+	}
+	o.lit = o.lit.Add(n)
+	unsafe(o.seq.Store(encSeq{litLen: uint32(n), matchLen: uint32(ml - minMatchLen), offset: off}))
+	o.seq = o.seq.Add(1)
+}
+
+// begin prepares the tables for a new frame of n bytes, or for a stream of
+// about size bytes.
+func (e *Encoder) begin(n int, size int) {
+	e.sizeLog = uint(bits.Len(uint(max(size-1, 1023))))
+	e.base = e.next
+	if e.base == 0 || uint64(e.base)+uint64(n) > uint64(maxIndex) {
+		e.clearTables()
+		e.base = 1
+	}
+	e.low = e.base
+	e.todo = e.base
+	e.next = e.base + uint32(n)
+}
+
+// extend makes room for a stream's buffer of n bytes, whose first one is
+// e.base. After 3 GiB the indexes start again, without the history.
+func (e *Encoder) extend(n int) {
+	if uint64(e.base)+uint64(n) > uint64(maxIndex) {
+		e.clearTables()
+		e.base, e.low, e.todo = 1, 1, 1
+	}
+	e.next = e.base + uint32(n)
+}
+
+func (e *Encoder) clearTables() {
+	for i := 0; i < len(e.short); i++ {
+		e.short[i] = 0
+	}
+	for i := 0; i < len(e.long); i++ {
+		e.long[i] = 0
+	}
+}
+
+func growTable(v *Vec[uint32], bits uint) {
+	if len(*v) < 1<<bits {
+		*v = make(Vec[uint32], 1<<bits)
+	}
+}
+
+// findFast is libzstd's fast strategy: one table, positions in pairs.
+// It returns where the literals after the last match start.
+func (e *Encoder) findFast(buf []const byte, start, end int, out *seqOut, lowest uint32, hlog uint, mls5 bool) int {
+	growTable(&e.short, hlog)
+	if mls5 {
+		return fast(e, buf, start, end, out, lowest, hlog, of5{})
+	}
+	return fast(e, buf, start, end, out, lowest, hlog, of6{})
+}
+
+func fast[H hashShort & Copy](e *Encoder, buf []const byte, start, end int, out *seqOut, lowest uint32, hlog uint, h H) int {
+	tab := unsafe.Of(&e.short[0])
+	base := unsafe.SliceData(buf)
+	delta := e.base // index = position + delta
+	iend := base.Add(end)
+	ilimit := end - hashRead
+	r1, r2 := uint32(e.rep[0]), uint32(e.rep[1])
+	saved1, saved2 := uint32(0), uint32(0)
+	anchor := start
+	ip0 := start
+	if uint32(ip0)+delta == lowest {
+		ip0++
+	}
+	maxRep := uint32(ip0) + delta - lowest
+	if r2 > maxRep {
+		saved2, r2 = r2, 0
+	}
+	if r1 > maxRep {
+		saved1, r1 = r1, 0
+	}
+	const stepIncr = 1 << (searchStrength - 1)
+	for {
+		step := 2
+		nextStep := ip0 + stepIncr
+		ip1 := ip0 + 1
+		ip2 := ip0 + step
+		ip3 := ip2 + 1
+		if ip3 >= ilimit {
+			break
+		}
+		v0 := load64(base.Add(ip0))
+		h0 := h.hash(v0, hlog)
+		h1 := h.hash(load64(base.Add(ip1)), hlog)
+		idx := unsafe(tab.At(h0))
+		found := 0 // 1: a match at ip0 with idx, 2: the last offset at ip2
+		cur := 0
+		for {
+			rval := load32(base.Add(ip2 - int(r1)))
+			cur = ip0
+			unsafe(tab.Add(h0).Store(uint32(ip0) + delta))
+			if r1 > 0 && load32(base.Add(ip2)) == rval {
+				unsafe(tab.Add(h1).Store(uint32(ip1) + delta))
+				found = 2
+				break
+			}
+			safe := max(idx, lowest)
+			if load32(base.Add(int(safe-delta))) == load32(base.Add(ip0)) && safe == idx {
+				unsafe(tab.Add(h1).Store(uint32(ip1) + delta))
+				found = 1
+				break
+			}
+			idx = unsafe(tab.At(h1))
+			h0 = h1
+			h1 = h.hash(load64(base.Add(ip2)), hlog)
+			ip0 = ip1
+			ip1 = ip2
+			ip2 = ip3
+			cur = ip0
+			unsafe(tab.Add(h0).Store(uint32(ip0) + delta))
+			safe = max(idx, lowest)
+			if load32(base.Add(int(safe-delta))) == load32(base.Add(ip0)) && safe == idx {
+				if step <= 4 {
+					unsafe(tab.Add(h1).Store(uint32(ip1) + delta))
+				}
+				found = 1
+				break
+			}
+			idx = unsafe(tab.At(h1))
+			h0 = h1
+			h1 = h.hash(load64(base.Add(ip2)), hlog)
+			ip0 = ip1
+			ip1 = ip2
+			ip2 = ip0 + step
+			ip3 = ip1 + step
+			if ip2 >= nextStep {
+				step++
+				nextStep += stepIncr
+			}
+			if ip3 >= ilimit {
+				break
+			}
+		}
+		if found == 0 {
+			break
+		}
+		off := uint32(1)
+		m := 0
+		ml := 4
+		if found == 2 {
+			ip0 = ip2
+			m = ip0 - int(r1)
+			if unsafe(base.At(ip0-1)) == unsafe(base.At(m-1)) {
+				ip0--
+				m--
+				ml++
+			}
+		} else {
+			m = int(idx - delta)
+			r2 = r1
+			r1 = uint32(ip0 - m)
+			off = r1 + 3
+			floor := int(lowest - delta)
+			for ip0 > anchor && m > floor && unsafe(base.At(ip0-1)) == unsafe(base.At(m-1)) {
+				ip0--
+				m--
+				ml++
+			}
+		}
+		ml += count(base.Add(ip0+ml), base.Add(m+ml), iend)
+		out.put(base.Add(anchor), ip0-anchor, off, ml)
+		ip0 += ml
+		anchor = ip0
+		if ip0 <= ilimit {
+			unsafe(tab.Add(h.hash(load64(base.Add(cur+2)), hlog)).Store(uint32(cur+2) + delta))
+			unsafe(tab.Add(h.hash(load64(base.Add(ip0-2)), hlog)).Store(uint32(ip0-2) + delta))
+			for r2 > 0 && ip0 <= ilimit && load32(base.Add(ip0)) == load32(base.Add(ip0-int(r2))) {
+				rl := count(base.Add(ip0+4), base.Add(ip0+4-int(r2)), iend) + 4
+				r1, r2 = r2, r1
+				unsafe(tab.Add(h.hash(load64(base.Add(ip0)), hlog)).Store(uint32(ip0) + delta))
+				out.put(base.Add(anchor), 0, 1, rl)
+				ip0 += rl
+				anchor = ip0
+			}
+		}
+	}
+	e.keepReps(r1, r2, saved1, saved2)
+	return anchor
+}
+
+// keepReps stores the offsets after a block. One that reached too far back
+// at its start was put aside and comes back.
+func (e *Encoder) keepReps(r1, r2, saved1, saved2 uint32) {
+	if saved1 != 0 && r1 != 0 {
+		saved2 = saved1
+	}
+	if r1 == 0 {
+		r1 = saved1
+	}
+	if r2 == 0 {
+		r2 = saved2
+	}
+	e.rep[0], e.rep[1] = int(r1), int(r2)
+}
+
+// findDouble is libzstd's double fast strategy: a table of 8-byte hashes for
+// long matches and one of 5-byte (4-byte in short buffers) hashes.
+func (e *Encoder) findDouble(buf []const byte, start, end int, out *seqOut, lowest uint32, llog, slog uint, mls4 bool) int {
+	growTable(&e.short, slog)
+	growTable(&e.long, llog)
+	if mls4 {
+		return double(e, buf, start, end, out, lowest, llog, slog, of4{})
+	}
+	return double(e, buf, start, end, out, lowest, llog, slog, of5{})
+}
+
+// hashShort is the hash of a short match: of its first 4, 5 or 6 bytes.
+type hashShort interface{ hash(v uint64, bits uint) int }
+
+type of4 struct{}
+type of5 struct{}
+type of6 struct{}
+
+func (h of4) hash(v uint64, bits uint) int { return hash4(v, bits) }
+func (h of5) hash(v uint64, bits uint) int { return hash5(v, bits) }
+func (h of6) hash(v uint64, bits uint) int { return hash6(v, bits) }
+
+func double[H hashShort & Copy](e *Encoder, buf []const byte, start, end int, out *seqOut, lowest uint32, llog, slog uint, h H) int {
+	small := unsafe.Of(&e.short[0])
+	large := unsafe.Of(&e.long[0])
+	base := unsafe.SliceData(buf)
+	delta := e.base
+	iend := base.Add(end)
+	ilimit := end - hashRead
+	floor := int(lowest - delta)
+	r1, r2 := uint32(e.rep[0]), uint32(e.rep[1])
+	saved1, saved2 := uint32(0), uint32(0)
+	anchor := start
+	ip := start
+	if ip == floor {
+		ip++
+	}
+	maxRep := uint32(ip - floor)
+	if r2 > maxRep {
+		saved2, r2 = r2, 0
+	}
+	if r1 > maxRep {
+		saved1, r1 = r1, 0
+	}
+	const stepIncr = 1 << searchStrength
+	for {
+		step := 1
+		nextStep := ip + stepIncr
+		ip1 := ip + 1
+		if ip1 > ilimit {
+			break
+		}
+		v0 := load64(base.Add(ip))
+		hl0 := hash8(v0, llog)
+		idxl0 := unsafe(large.At(hl0))
+		hl1 := 0
+		cur := 0
+		ml := 0
+		m := 0
+		found := 0 // 1: match m, ml at ip; 2: stored already
+		for {
+			hs := h.hash(v0, slog)
+			idxs := unsafe(small.At(hs))
+			cur = ip
+			unsafe(large.Add(hl0).Store(uint32(ip) + delta))
+			unsafe(small.Add(hs).Store(uint32(ip) + delta))
+			if r1 > 0 && load32(base.Add(ip+1-int(r1))) == uint32(v0>>8) {
+				ml = count(base.Add(ip+5), base.Add(ip+5-int(r1)), iend) + 4
+				ip++
+				out.put(base.Add(anchor), ip-anchor, 1, ml)
+				found = 2
+				break
+			}
+			v1 := load64(base.Add(ip1))
+			hl1 = hash8(v1, llog)
+			safe := max(idxl0, lowest)
+			if load64(base.Add(int(safe-delta))) == v0 && safe == idxl0 {
+				m = int(idxl0 - delta)
+				ml = count(base.Add(ip+8), base.Add(m+8), iend) + 8
+				found = 1
+				break
+			}
+			idxl1 := unsafe(large.At(hl1))
+			safe = max(idxs, lowest)
+			if load32(base.Add(int(safe-delta))) == uint32(v0) && safe == idxs {
+				m = int(idxs - delta)
+				ml = count(base.Add(ip+4), base.Add(m+4), iend) + 4
+				if idxl1 >= lowest && load64(base.Add(int(idxl1-delta))) == v1 {
+					l1 := count(base.Add(ip1+8), base.Add(int(idxl1-delta)+8), iend) + 8
+					if l1 > ml {
+						ip = ip1
+						ml = l1
+						m = int(idxl1 - delta)
+					}
+				}
+				found = 1
+				break
+			}
+			if ip1 >= nextStep {
+				step++
+				nextStep += stepIncr
+			}
+			ip = ip1
+			ip1 += step
+			v0 = v1
+			hl0 = hl1
+			idxl0 = idxl1
+			if ip1 > ilimit {
+				break
+			}
+		}
+		if found == 0 {
+			break
+		}
+		if found == 1 {
+			r2 = r1
+			r1 = uint32(ip - m)
+			for ip > anchor && m > floor && unsafe(base.At(ip-1)) == unsafe(base.At(m-1)) {
+				ip--
+				m--
+				ml++
+			}
+			if step < 4 {
+				unsafe(large.Add(hl1).Store(uint32(ip1) + delta))
+			}
+			out.put(base.Add(anchor), ip-anchor, r1+3, ml)
+		}
+		ip += ml
+		anchor = ip
+		if ip <= ilimit {
+			v := load64(base.Add(cur + 2))
+			unsafe(large.Add(hash8(v, llog)).Store(uint32(cur+2) + delta))
+			unsafe(small.Add(h.hash(v, slog)).Store(uint32(cur+2) + delta))
+			unsafe(large.Add(hash8(load64(base.Add(ip-2)), llog)).Store(uint32(ip-2) + delta))
+			unsafe(small.Add(h.hash(load64(base.Add(ip-1)), slog)).Store(uint32(ip-1) + delta))
+			for r2 > 0 && ip <= ilimit {
+				v := load64(base.Add(ip))
+				if uint32(v) != load32(base.Add(ip-int(r2))) {
+					break
+				}
+				rl := count(base.Add(ip+4), base.Add(ip+4-int(r2)), iend) + 4
+				r1, r2 = r2, r1
+				unsafe(small.Add(h.hash(v, slog)).Store(uint32(ip) + delta))
+				unsafe(large.Add(hash8(v, llog)).Store(uint32(ip) + delta))
+				out.put(base.Add(anchor), 0, 1, rl)
+				ip += rl
+				anchor = ip
+			}
+		}
+	}
+	e.keepReps(r1, r2, saved1, saved2)
+	return anchor
+}
+
+// findLazy is libzstd's lazy strategy: before a match is taken, the next
+// position (depth 1) or two (depth 2) may offer a better one. The table has
+// 1<<hlog positions in rows of 1<<rowLog.
+func (e *Encoder) findLazy(buf []const byte, start, end int, out *seqOut, lowest uint32, hlog, rowLog uint, tries, depth int, mls4 bool) int {
+	growTable(&e.short, hlog)
+	if len(e.tags) < 1<<hlog {
+		e.tags = make(Vec[byte], 1<<hlog)
+		e.heads = make(Vec[byte], 1<<(hlog-4))
+	}
+	if mls4 {
+		return lazy(e, buf, start, end, out, lowest, hlog, rowLog, tries, depth, of4{})
+	}
+	return lazy(e, buf, start, end, out, lowest, hlog, rowLog, tries, depth, of5{})
+}
+
+func lazy[H hashShort & Copy](e *Encoder, buf []const byte, start, end int, out *seqOut, lowest uint32, hlog, rowLog uint, tries, depth int, h H) int {
+	c := rows[H]{
+		pos: unsafe.Of(&e.short[0]), tags: unsafe.Of(&e.tags[0]), heads: unsafe.Of(&e.heads[0]), bits: hlog - rowLog, rowLog: rowLog,
+		base: unsafe.SliceData(buf), delta: e.base, end: end, lowest: lowest, tries: tries, todo: max(e.todo, e.base), h: h,
+	}
+	base := c.base
+	iend := base.Add(end)
+	ilimit := end - hashRead
+	floor := int(lowest - e.base)
+	r1, r2 := uint32(e.rep[0]), uint32(e.rep[1])
+	saved1, saved2 := uint32(0), uint32(0)
+	anchor := start
+	ip := start
+	if ip == floor {
+		ip++
+	}
+	maxRep := uint32(ip - floor)
+	if r2 > maxRep {
+		saved2, r2 = r2, 0
+	}
+	if r1 > maxRep {
+		saved1, r1 = r1, 0
+	}
+	for ip < ilimit {
+		ml := 0
+		off := uint32(1)
+		at := ip + 1
+		if r1 > 0 && load32(base.Add(ip+1)) == load32(base.Add(ip+1-int(r1))) {
+			ml = count(base.Add(ip+5), base.Add(ip+5-int(r1)), iend) + 4
+		}
+		if l, o := c.find(ip); l > ml {
+			ml, off, at = l, o, ip
+		}
+		if ml < 4 {
+			step := (ip-anchor)>>searchStrength + 1
+			ip += step
+			c.skip = step > 8
+			continue
+		}
+		c.skip = false
+		for ip < ilimit {
+			better := false
+			for d := 1; d <= depth && ip < ilimit; d++ {
+				ip++
+				if r1 > 0 && load32(base.Add(ip)) == load32(base.Add(ip-int(r1))) {
+					l := count(base.Add(ip+4), base.Add(ip+4-int(r1)), iend) + 4
+					w := 2 + d // a repeated offset costs little: 3 or 4 to a byte
+					if l*w > ml*w-bits.Len32(off)+2 {
+						ml, off, at = l, 1, ip
+					}
+				}
+				l, o := c.find(ip)
+				if l >= 4 && l*4-bits.Len32(o) > ml*4-bits.Len32(off)+1+3*d {
+					ml, off, at = l, o, ip
+					better = true
+					break
+				}
+			}
+			if !better {
+				break
+			}
+		}
+		if off > 3 {
+			r2 = r1
+			r1 = off - 3
+			for at > anchor && at-int(r1) > floor && unsafe(base.At(at-1)) == unsafe(base.At(at-1-int(r1))) {
+				at--
+				ml++
+			}
+		}
+		out.put(base.Add(anchor), at-anchor, off, ml)
+		ip = at + ml
+		anchor = ip
+		for r2 > 0 && ip <= ilimit && load32(base.Add(ip)) == load32(base.Add(ip-int(r2))) {
+			l := count(base.Add(ip+4), base.Add(ip+4-int(r2)), iend) + 4
+			r1, r2 = r2, r1
+			out.put(base.Add(anchor), 0, 1, l)
+			ip += l
+			anchor = ip
+		}
+	}
+	e.todo = c.todo
+	e.keepReps(r1, r2, saved1, saved2)
+	return anchor
+}
+
+// rows is a hash table of rows of 16, 32 or 64 positions with the same hash,
+// each row a ring with the newest at its head. Beside a position stands a tag,
+// 8 more bits of the hash; comparing the tags of a row, 8 at a time, leaves
+// few positions to look at, each of which may be a cache miss.
+type rows[H hashShort & Copy] struct {
+	pos     unsafe.Ptr[uint32]
+	tags    unsafe.Ptr[byte]
+	heads   unsafe.Ptr[byte]
+	bits    uint // of the hash, without the tag
+	rowLog  uint
+	base    unsafe.Ptr[byte]
+	delta   uint32
+	end     int
+	lowest  uint32
+	tries   int
+	todo    uint32 // the first index not inserted yet
+	h       H
+	skip    bool // no match for long: insert only some positions
+}
+
+func (c *rows[H]) insert(i uint32) {
+	h := c.h.hash(load64(c.base.Add(int(i-c.delta))), c.bits+8)
+	r := h >> 8
+	head := c.heads.Add(r)
+	k := (int(unsafe(head.Load())) - 1) & (1<<c.rowLog - 1)
+	unsafe(head.Store(byte(k)))
+	unsafe(c.tags.Add(r<<c.rowLog + k).Store(byte(h)))
+	unsafe(c.pos.Add(r<<c.rowLog + k).Store(i))
+}
+
+// find inserts everything before ip and returns the longest match at ip and
+// its offset value; a length below 4 is none.
+func (c *rows[H]) find(ip int) (int, uint32) {
+	cur := uint32(ip) + c.delta
+	i := c.todo
+	gap := cur
+	if cur > i+384 {
+		gap = i + 96 // inside a long match only its two ends are worth it
+	}
+	for i < cur {
+		if i == gap {
+			i = cur - 32
+		}
+		c.insert(i)
+		if c.skip {
+			break
+		}
+		i++
+	}
+	c.todo = max(c.todo, cur)
+
+	p := c.base.Add(ip)
+	iend := c.base.Add(c.end)
+	h := c.h.hash(load64(p), c.bits+8)
+	r := h >> 8
+	size := uint(1) << c.rowLog
+	const ones = 0x0101010101010101
+	want := uint64(h&255) * ones
+	tags := c.tags.Add(r << c.rowLog)
+	mask := uint64(0) // a bit for each equal tag
+	for k := uint(0); k < size; k += 8 {
+		x := load64(tags.Add(int(k))) ^ want
+		x = ^(x&(127*ones) + 127*ones | x | 127*ones) // 0x80 where a byte was 0
+		mask |= (x >> 7 * 0x0102040810204080 >> 56) << k
+	}
+	// Turn it so that bit 0 is the newest.
+	head := uint(unsafe(c.heads.At(r)))
+	mask = mask>>(head&63) | mask<<((size-head)&63)
+	if size < 64 {
+		mask &= 1<<(size&63) - 1
+	}
+	pos := c.pos.Add(r << c.rowLog)
+	ml := 3
+	off := uint32(0)
+	for t := c.tries; t > 0 && mask != 0; t-- {
+		k := uint(bits.Len64(mask&-mask) - 1)
+		mask &= mask - 1
+		idx := unsafe(pos.At(int((head + k) & (size - 1))))
+		if idx < c.lowest || idx >= cur {
+			break
+		}
+		q := c.base.Add(int(idx - c.delta))
+		if load32(q.Add(ml-3)) == load32(p.Add(ml-3)) {
+			l := count(p, q, iend)
+			if l > ml {
+				ml = l
+				off = cur - idx + 3
+				if ip+l == c.end {
+					break
+				}
+			}
+		}
+	}
+	return ml, off
+}

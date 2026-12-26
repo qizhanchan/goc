@@ -1,0 +1,369 @@
+// The decoder's inner loops, after libzstd's huf_decompress.c and
+// zstd_decompress_block.c (BSD license, see LICENSE).
+//
+// They go through raw pointers and check once per step, not per access. A
+// bit stream is read backwards: word is the 8 bytes at in+at, of which used
+// bits are spent. Reading past the start of a stream yields bits of no
+// meaning, never memory outside it, and shows in the check at its end.
+
+package zstd
+
+// back is a bit stream at some position.
+type back struct {
+	in   unsafe.Ptr[byte]
+	at   int
+	used uint
+	pad  int // bytes that are not the stream's, below its start
+	word uint64
+}
+
+// open starts reading in. short gives room for a stream below 8 bytes.
+func (b *back) open(in []const byte, short *[8]byte) bool {
+	n := len(in)
+	if n == 0 || in[n-1] == 0 {
+		return false
+	}
+	b.used = uint(8 - highBit32(uint32(in[n-1])))
+	b.pad = 0
+	if n < 8 {
+		b.pad = 8 - n
+		for i := 0; i < b.pad; i++ {
+			short[i] = 0
+		}
+		copy(short[b.pad:], in)
+		b.in = unsafe.Of(&short[0])
+		b.at = 0
+	} else {
+		b.in = unsafe.SliceData(in)
+		b.at = n - 8
+	}
+	b.word = load64(b.in.Add(b.at))
+	return true
+}
+
+// fill makes 57 bits available, or all that are left.
+func (b *back) fill() {
+	k := min(int(b.used>>3), b.at)
+	b.at -= k
+	b.used -= uint(k) << 3
+	b.word = load64(b.in.Add(b.at))
+}
+
+// take returns the next n bits, which fill has made available.
+func (b *back) take(n uint) uint64 {
+	v := (b.word << (b.used & 63)) >> 1 >> ((63 - n) & 63)
+	b.used += n
+	return v
+}
+
+// left is how many bits have not been read; negative after reading too far.
+func (b *const back) left() int { return 8*(b.at-b.pad) + 64 - int(b.used) }
+
+// done reports whether exactly the whole stream has been read.
+func (b *const back) done() bool {
+	return b.left() == 0
+}
+
+// huffRest decodes n symbols, the last ones of b.
+func huffRest(dt unsafe.Ptr[uint16], shift uint, b *back, dst unsafe.Ptr[byte], n int) bool {
+	i := 0
+	for ; i+5 <= n; i += 5 {
+		b.fill()
+		w := b.word << (b.used & 63)
+		sum := uint(0)
+		for k := 0; k < 5; k++ {
+			e := uint(unsafe(dt.At(int(w >> (shift & 63)))))
+			w <<= e & 63
+			sum += e
+			unsafe(dst.Add(i + k).Store(byte(e >> 8)))
+		}
+		b.used += sum & 255
+	}
+	b.fill()
+	for ; i < n; i++ {
+		e := uint(unsafe(dt.At(int((b.word << (b.used & 63)) >> (shift & 63)))))
+		b.used += e & 255
+		unsafe(dst.Add(i).Store(byte(e >> 8)))
+	}
+	return b.done()
+}
+
+// huffDecompress1X decodes one Huffman stream into out[:n].
+func huffDecompress1X(h *huffTable, in []const byte, out []byte, n int) error {
+	if !h.valid || n < 0 || n > len(out) {
+		return ErrCorrupt
+	}
+	var b back
+	var short [8]byte
+	if !b.open(in, &short) || !huffRest(unsafe.Of(&h.dt[0]), uint(64-h.tableLog), &b, unsafe.SliceData(out), n) {
+		return ErrCorrupt
+	}
+	return nil
+}
+
+// huffStep is one symbol of a stream whose unread bits are at the top of w.
+func huffStep(dt unsafe.Ptr[uint16], shift uint, w uint64) uint {
+	return uint(unsafe(dt.At(int(w >> (shift & 63)))))
+}
+
+// huffDecompress4X decodes four Huffman streams, each of a quarter of
+// out[:n], side by side.
+func huffDecompress4X(h *huffTable, in []const byte, out []byte, n int) error {
+	if !h.valid || n < 6 || n > len(out) || len(in) < 10 {
+		return ErrCorrupt
+	}
+	n0, n1, n2 := int(loadLe16(in, 0)), int(loadLe16(in, 2)), int(loadLe16(in, 4))
+	n3 := len(in) - 6 - n0 - n1 - n2
+	if n3 <= 0 {
+		return ErrCorrupt
+	}
+	var b0, b1, b2, b3 back
+	var s0, s1, s2, s3 [8]byte
+	at := 6
+	if !b0.open(in[at:at+n0], &s0) {
+		return ErrCorrupt
+	}
+	at += n0
+	if !b1.open(in[at:at+n1], &s1) {
+		return ErrCorrupt
+	}
+	at += n1
+	if !b2.open(in[at:at+n2], &s2) {
+		return ErrCorrupt
+	}
+	at += n2
+	if !b3.open(in[at:], &s3) {
+		return ErrCorrupt
+	}
+	seg := (n + 3) / 4
+	last := n - 3*seg
+	if last < 0 {
+		return ErrCorrupt
+	}
+	dt := unsafe.Of(&h.dt[0])
+	shift := uint(64 - h.tableLog)
+	d0 := unsafe.SliceData(out)
+	d1, d2, d3 := d0.Add(seg), d0.Add(2*seg), d0.Add(3*seg)
+	i := 0
+	{
+		p0, p1, p2, p3 := b0.in.Add(b0.at), b1.in.Add(b1.at), b2.in.Add(b2.at), b3.in.Add(b3.at)
+		u0, u1, u2, u3 := b0.used, b1.used, b2.used, b3.used
+		for {
+			// A round takes at most 5*11+7 bits, so 7 bytes, of a stream.
+			k := min(int(p0.Addr()-b0.in.Addr()), int(p1.Addr()-b1.in.Addr()), int(p2.Addr()-b2.in.Addr()), int(p3.Addr()-b3.in.Addr()))
+			stop := i + 5*min(k/7, (last-i)/5)
+			if i >= stop {
+				break
+			}
+			for i < stop {
+				p0, p1, p2, p3 = p0.Add(-int(u0>>3)), p1.Add(-int(u1>>3)), p2.Add(-int(u2>>3)), p3.Add(-int(u3>>3))
+				u0, u1, u2, u3 = u0&7, u1&7, u2&7, u3&7
+				w0, w1, w2, w3 := load64(p0)<<u0, load64(p1)<<u1, load64(p2)<<u2, load64(p3)<<u3
+				t0, t1, t2, t3 := uint(0), uint(0), uint(0), uint(0)
+				for j := 0; j < 5; j++ {
+					e0, e1, e2, e3 := huffStep(dt, shift, w0), huffStep(dt, shift, w1), huffStep(dt, shift, w2), huffStep(dt, shift, w3)
+					w0 <<= e0 & 63
+					w1 <<= e1 & 63
+					w2 <<= e2 & 63
+					w3 <<= e3 & 63
+					t0 += e0
+					t1 += e1
+					t2 += e2
+					t3 += e3
+					unsafe(d0.Add(i + j).Store(byte(e0 >> 8)))
+					unsafe(d1.Add(i + j).Store(byte(e1 >> 8)))
+					unsafe(d2.Add(i + j).Store(byte(e2 >> 8)))
+					unsafe(d3.Add(i + j).Store(byte(e3 >> 8)))
+				}
+				u0 += t0 & 255
+				u1 += t1 & 255
+				u2 += t2 & 255
+				u3 += t3 & 255
+				i += 5
+			}
+		}
+		b0.at, b1.at = int(p0.Addr()-b0.in.Addr()), int(p1.Addr()-b1.in.Addr())
+		b2.at, b3.at = int(p2.Addr()-b2.in.Addr()), int(p3.Addr()-b3.in.Addr())
+		b0.used, b1.used, b2.used, b3.used = u0, u1, u2, u3
+	}
+	if !huffRest(dt, shift, &b0, d0.Add(i), seg-i) || !huffRest(dt, shift, &b1, d1.Add(i), seg-i) ||
+		!huffRest(dt, shift, &b2, d2.Add(i), seg-i) || !huffRest(dt, shift, &b3, d3.Add(i), last-i) {
+		return ErrCorrupt
+	}
+	return nil
+}
+
+// seqIn is what runSequences works on.
+type seqIn struct {
+	lit     unsafe.Ptr[byte]
+	nlit    int
+	litRoom int // readable bytes at lit, at least nlit
+	out     unsafe.Ptr[byte]
+	history int // bytes before out that belong to the frame
+	window  int
+	room    int // writable bytes at out
+}
+
+const (
+	seqCorrupt = -1 // the block is broken
+	seqTooLong = -2 // it has more than room bytes
+)
+
+// period[d] is the smallest multiple of d from 16 up.
+var period = [16]uint8{0, 16, 16, 18, 16, 20, 18, 21, 16, 18, 20, 22, 24, 26, 28, 30}
+
+// runSequences decodes n > 0 sequences from b and carries them out. It
+// returns the size of the block, or seqCorrupt or seqTooLong.
+func runSequences(b *back, n int, ll, of, ml *const fseDecTable, rep *[3]int, s *const seqIn) int {
+	llT, ofT, mlT := unsafe.Of(&ll.dt[0]), unsafe.Of(&of.dt[0]), unsafe.Of(&ml.dt[0])
+	in := b.in
+	at, used, word := b.at, b.used, b.word
+	bitsAt := func(word uint64, used uint, n uint) uint { return uint((word << (used & 63)) >> 1 >> ((63 - n) & 63)) }
+	el := unsafe(llT.At(int(bitsAt(word, used, uint(ll.tableLog)))))
+	used += uint(ll.tableLog)
+	eo := unsafe(ofT.At(int(bitsAt(word, used, uint(of.tableLog)))))
+	used += uint(of.tableLog)
+	em := unsafe(mlT.At(int(bitsAt(word, used, uint(ml.tableLog)))))
+	used += uint(ml.tableLog)
+
+	r0, r1, r2 := rep[0], rep[1], rep[2]
+	out := s.out
+	op := 0
+	room := s.room
+	lit := s.lit
+	lp := 0
+	nlit := s.nlit
+	for {
+		k := min(int(used>>3), at)
+		at -= k
+		used -= uint(k) << 3
+		word = load64(in.Add(at))
+
+		// The low byte of the sum is the bits of the next states, at most 26,
+		// the second one the extra bits, at most 62: known at once, so that
+		// the next round need not wait for this one's reads.
+		sum := el + eo + em
+		extra := uint(sum>>8) & 255
+		ob := uint(eo>>8) & 255
+		llen, mlen := int(el>>32), int(em>>32)
+		off := int(eo>>32) + int(bitsAt(word, used, ob))
+		if extra != ob { // the lengths have some too
+			lb, mb := uint(el>>8)&255, uint(em>>8)&255
+			at1 := used + ob
+			mlen += int(bitsAt(word, at1, mb))
+			at1 += mb
+			if extra >= 31 {
+				k := min(int(at1>>3), at)
+				at -= k
+				at1 -= uint(k) << 3
+				word = load64(in.Add(at))
+			}
+			llen += int(bitsAt(word, at1, lb))
+			used = at1 + lb
+		} else {
+			used += ob
+		}
+
+		if ob > 1 {
+			r2 = r1
+			r1 = r0
+			r0 = off
+		} else {
+			if llen == 0 {
+				off++
+			}
+			if off == 0 {
+				off = r0
+			} else {
+				v := r1
+				if off == 2 {
+					v = r2
+				} else if off == 3 {
+					v = r0 - 1
+				}
+				if off != 1 {
+					r2 = r1
+				}
+				r1 = r0
+				r0 = v
+				off = v
+			}
+		}
+
+		start := op + llen // of the match
+		end := start + mlen
+		if llen > nlit-lp {
+			return seqCorrupt
+		}
+		if end > room {
+			return seqTooLong
+		}
+		if off <= 0 || off > min(start+s.history, s.window) {
+			return seqCorrupt
+		}
+		if end+wildcopy <= room && lp+llen+16 <= s.litRoom {
+			copy16(out.Add(op), lit.Add(lp))
+			for i := 16; i < llen; i += 16 {
+				copy16(out.Add(op+i), lit.Add(lp+i))
+			}
+			d := out.Add(start)
+			if off >= 16 {
+				copy16(d, d.Add(-off))
+				for i := 16; i < mlen; i += 16 {
+					copy16(d.Add(i), d.Add(i-off))
+				}
+			} else {
+				if off >= 8 {
+					store64(d, load64(d.Add(-off)))
+					store64(d.Add(8), load64(d.Add(8-off)))
+				} else {
+					for i := 0; i < 16; i++ {
+						unsafe(d.Add(i).Store(unsafe(d.At(i - off))))
+					}
+				}
+				if mlen > 16 {
+					far := int(period[off])
+					for i := 16; i < mlen; i += 16 {
+						copy16(d.Add(i), d.Add(i-far))
+					}
+				}
+			}
+		} else {
+			for i := 0; i < llen; i++ {
+				unsafe(out.Add(op + i).Store(unsafe(lit.At(lp + i))))
+			}
+			for i := start; i < end; i++ {
+				unsafe(out.Add(i).Store(unsafe(out.At(i - off))))
+			}
+		}
+		lp += llen
+		op = end
+
+		n--
+		if n == 0 {
+			break
+		}
+		// All three states in one read: literal length, match length, offset.
+		nb := uint(sum) & 255
+		v := bitsAt(word, used, nb)
+		used += nb
+		no, nm := uint(eo)&63, uint(em)&63
+		el = unsafe(llT.At(int(uint(el>>16)&0xffff + v>>((no+nm)&31))))
+		em = unsafe(mlT.At(int(uint(em>>16)&0xffff + v>>(no&31)&(1<<(nm&31)-1))))
+		eo = unsafe(ofT.At(int(uint(eo>>16)&0xffff + v&(1<<(no&31)-1))))
+	}
+	// The last sequence may have been read without moving on.
+	k := min(int(used>>3), at)
+	b.at = at - k
+	b.used = used - uint(k)<<3
+	if !b.done() {
+		return seqCorrupt
+	}
+	rest := nlit - lp
+	if rest > room-op {
+		return seqTooLong
+	}
+	copyBytes(out.Add(op), lit.Add(lp), rest)
+	rep[0], rep[1], rep[2] = r0, r1, r2
+	return op + rest
+}

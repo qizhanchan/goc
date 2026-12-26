@@ -23,7 +23,7 @@
 | **高精度小数** | `shopspring/decimal` | `math/decimal` | ✅ | 基于 `math/big` 的不可变值语义；`DivWithPrecision` 替代可变全局 `DivisionPrecision`，`?Decimal` 替代 `NullDecimal` |
 | **Snappy 压缩** | `golang/snappy` | `compress/snappy` | ✅ | arm64 `@asm` decode + 纯 goc 回退（`wasm32-wasip1` 通过）；64 KiB 编码 ~1.50 GB/s、解码 **~5.1–7.0 GB/s**（快于 Go arm64 asm ~1.6×） |
 | **LZ4 压缩** | `pierrec/lz4/v4` | `compress/lz4` | ✅ | arm64 `@asm` decode + 纯 goc 回退（零 C 依赖）；含 Block/HC/XXH32/Frame/流式 `Writer`/`Reader` 与可复用 `Compressor`；解压 **~4.6–6.3 GB/s**、压缩 ~750 MB/s（快于 Go `pierrec` 与 C `liblz4`） |
-| **Zstd 压缩** | `klauspost/compress/zstd` | `compress/zstd` | ✅ | RFC 8878 + arm64 `@asm`（零 C 依赖，51 份 golden 帧 + `zstd -t` + WASM 回退全过）；Fastest **715 MB/s**、Default **710 MB/s**、Decode **1629 MB/s**（全路径 0 alloc，全面快于 `klauspost`） |
+| **Zstd 压缩** | `klauspost/compress/zstd` | `compress/zstd` | ✅ | RFC 8878，所有平台同一套纯 goc 代码（零 C 依赖；51 份 golden 帧、`zstd -t`、WASM、与 libzstd 双向互读的模糊测试全过）。各级别对应 `libzstd` 1/3/7/11，体积和速度都接近，见基准表 |
 | **HTTP 路由 / Web 框架** | `gin-gonic/gin` / `go-chi/chi` | `net/http/router` | ✅ | Radix 路由、嵌套路由组、中间件、`Context`、自动 `JSON`/`YAML`/`TOML` 绑定与 `validator` 校验（支持 `binding` 和 `validate` tag）；`Handler()` 返回 `Box[http.HandlerFunc]` 挂载 `http.ServeMux` |
 | **HTTP 客户端** | `go-resty/resty` | `net/http/client` | ✅ | 显式 `Client`、流式 `Request` builder、指数退避重试+`context` 取消、钩子、泛型 `GetJSON`/`PostJSON`/`SetJSONBody`/`SetYAMLBody`（替代 `SetResult(any)`） |
 | **WebSocket** | `coder/websocket` / `gorilla/websocket` | `net/http/websocket` | ✅ | RFC 6455 + `context` 取消；因 `std/net/http` 异步服务器暂不支持 `http.Hijacker`，服务端用 `AcceptConn(rwc, req, opts)` 接管原始连接，`Accept` 返回 `ErrHijackUnsupported` |
@@ -72,7 +72,7 @@
 | `compress/snappy` | `Encode64K` / `Decode64K` | 43.7 µs (**1498 MB/s**) / 12.4 µs (**5124–7000 MB/s**) | 0 B (0) | arm64 `@asm` 较纯 goc (4258 MB/s) 再提 1.64×，全面快于 Go arm64 asm |
 | `compress/lz4` | `CompressBlock64K` / `UncompressBlock64K` | 87.4 µs (**750 MB/s**) / 10.4 µs (**6293 MB/s**) | 0 B (复用) / 0 B (0) | arm64 `@asm` 快于 Go `pierrec/lz4` (3118 MB/s) 2.0×、快于 C `liblz4` (3525 MB/s) 1.8× |
 | `compress/lz4` | `CompressFrame64K` / `DecompressFrame64K` | 117.8 µs (**557 MB/s**) / 37.9 µs (**1727 MB/s**) | 98 KB (2 allocs) / 131 KB (2 allocs) | `XXH32_64K`: **4630 MB/s** / 0 alloc |
-| `compress/zstd` | `Fastest` / `Default` / `DecodeAll64K` | **715 MB/s** / **710 MB/s** / **1629 MB/s** | 17 B (0) / 17 B (0) / 1 B (0) | 全面反超 Go `klauspost` (469 / 511 / 1532 MB/s)，比值 21.87% / 21.54% |
+| `compress/zstd` | `Fastest` / `Default` / `DecodeAll`，源码文本 | `libzstd` 1.5.7 的 0.93× / 0.92× / 1.19× | 0 B (0) | 64 KiB 页，arm64，同机交替测。十类数据上压缩 0.8–1.1×、解压 0.8–1.3×；x86-64 上 `libzstd` 的 Huffman 解码是汇编，解压为 0.5–1.3×。这两级体积相同；更高的两级在个别数据上最多大 9% |
 | `compress/gzip` (`flate`) | `L1` / `L6` / `L9` / `Decompress` | **576** / **382** / **8.4** / **761 MB/s** | — | 全面超越 Go stdlib (475/306/3.9/432 MB/s)，L1/解压超越 `klauspost` (493/682 MB/s)，输出与 Go 逐字节一致 |
 | `net/http/router` | `Static` / `Param` / `MiddlewareJSON` | **65–82 ns** / 187–474 ns / 291–745 ns | 96 B (1) / 531 B (7) / 787 B (7) | 共享负载有波动；`:param` 回溯克隆有优化空间 |
 | `net/http/client` | `RequestBuild` / `LoopbackGETJSON` | ~423 ns / ~119 µs | 1.9 KB (14) / 130 KB (317) | 回环含服务端记录开销 |
@@ -83,4 +83,4 @@
 | `net/resp` | `EncodeCommand` / `DecodeSimple` / `DecodeArray` | **60.4 ns** / **50.9 ns** / 353 ns | 0 B (0) / 19 B (1) / 753 B (5) | 零分配内联整数格式化 |
 | `database/redis` | `PipelineEncode100` / `Pipeline100` vs `Do100` | **4.1 µs** / **1.24 ms** vs 5.32 ms | 0 B (0) / 56 KB (908) vs 40 KB (1400) | Pipeline 较串行快 ~4.3× |
 
-压缩各行只测了一份 64 KiB 的合成数据（16 个单词随机拼接，加递增整数），正好适合 LZ4 的汇编。换成别的数据，先后可能不同：在源码文本上，`liblz4` 和 `libzstd` 的解压都比这两个包快。请用自己的数据实测。
+压缩各行只测了一份 64 KiB 的合成数据（16 个单词随机拼接，加递增整数）（Zstandard 见该行说明），正好适合 LZ4 的汇编。换成别的数据，先后可能不同：在源码文本上，`liblz4` 的解压比 `compress/lz4` 快。请用自己的数据实测。
