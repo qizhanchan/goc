@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds llama-server, starts it on $LLAMA_MODEL (a GGUF chat model) and runs
-# the end-to-end checks (e2e.py). Needs llama.cpp (pkg-config llama) and
+# the end-to-end checks (e2e.py). Needs llama.cpp (pkg-config llama ggml) and
 # python3.
 #
 #   LLAMA_MODEL=qwen3-0.6b.gguf examples/23-llama-server/run.sh

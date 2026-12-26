@@ -13,14 +13,14 @@ OpenAI 官方 SDK 可以直接连上来用。
 
 ## 准备
 
-1. 安装 llama.cpp。需要它的头文件、库和 pkg-config 文件 `llama.pc`：
+1. 安装 llama.cpp。需要它的头文件、库和 pkg-config 文件 `llama.pc`，以及 ggml 的这些文件（`ggml.pc`）。Homebrew 把 ggml 作为单独的包一起装上：
 
    ```bash
    brew install llama.cpp
-   pkg-config --modversion llama
+   pkg-config --modversion llama ggml
    ```
 
-   从源码构建的，`cmake --install` 会装上 `llama.pc`；装在别处时把它所在的目录加进 `PKG_CONFIG_PATH`。
+   从源码构建的，`cmake --install` 会装上 `llama.pc`；装在别处时把它所在的目录加进 `PKG_CONFIG_PATH`。如果 ggml 的头文件和库跟 llama.cpp 装在一起、没有 `ggml.pc`，删掉 `llama.goc` 里的 `//goc:pkg-config ggml` 这一行。
 
 2. 准备一个 GGUF 格式的聊天模型。小模型就够跑通，例如 Hugging Face 上的 Qwen3-0.6B（`Qwen/Qwen3-0.6B-GGUF`，约 0.6 GB）。
    llama.cpp 能加载、带聊天模板的 GGUF 模型都可以。

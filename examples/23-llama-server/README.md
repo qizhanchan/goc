@@ -13,14 +13,14 @@ so the official OpenAI SDK can connect and use it directly.
 
 ## Prerequisites
 
-1. Install llama.cpp. Its headers, libraries, and pkg-config file `llama.pc` are required:
+1. Install llama.cpp. Its headers, libraries, and pkg-config file `llama.pc` are required, and those of ggml (`ggml.pc`), which Homebrew installs with it as a separate package:
 
    ```bash
    brew install llama.cpp
-   pkg-config --modversion llama
+   pkg-config --modversion llama ggml
    ```
 
-   If building from source, `cmake --install` installs `llama.pc`; if installed elsewhere, add its directory to `PKG_CONFIG_PATH`.
+   If building from source, `cmake --install` installs `llama.pc`; if installed elsewhere, add its directory to `PKG_CONFIG_PATH`. If the ggml headers and libraries were installed next to llama.cpp's, without a `ggml.pc`, delete the line `//goc:pkg-config ggml` in `llama.goc`.
 
 2. Prepare a chat model in GGUF format. A small model is sufficient to run end-to-end, such as Qwen3-0.6B on Hugging Face (`Qwen/Qwen3-0.6B-GGUF`, ~0.6 GB).
    Any GGUF model with a chat template that llama.cpp can load will work.

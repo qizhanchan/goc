@@ -123,14 +123,14 @@ fi
 side_cexamples() {
 # examples/23-llama-server needs llama.cpp and a model to run (its run.sh
 # runs it): here it is only built, where llama.cpp is installed.
-if pkg-config --exists llama 2>/dev/null; then
+if pkg-config --exists llama ggml 2>/dev/null; then
   if "$GOC" build -O "$O" -o "$out/llama-server" examples/23-llama-server >"$out/llama.build" 2>&1; then
     echo "goc examples/23-llama-server: builds"
   else
     echo "goc examples/23-llama-server: build FAILED"; grep -v warning "$out/llama.build" | head -10; status=1
   fi
 else
-  echo "goc examples/23-llama-server: skipped (llama.cpp not installed)"
+  echo "goc examples/23-llama-server: skipped (llama.cpp or ggml not installed)"
 fi
 
 # sqlite's C API.
