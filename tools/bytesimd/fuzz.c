@@ -1,7 +1,7 @@
 // Compares the kernels with plain loops, on buffers of exactly the size they
 // may touch, under the sanitizers:
 //
-//	clang -O1 -g -fsanitize=address,undefined fuzz.c -o fuzz && ./fuzz [rounds]
+//	clang -O1 -g -fsanitize=address,undefined fuzz.c -o fuzz && ./fuzz [rounds [seed]]
 #include "simd.c"
 
 #include <stdio.h>
@@ -130,9 +130,85 @@ static void csv(int64_t n) {
   free(src), free(want), free(out);
 }
 
+// The size of the UTF-8 character at p[0:n], or 0.
+static int64_t rune(const uint8_t *p, int64_t n) {
+  uint8_t c = p[0];
+  if (c < 0x80) return 1;
+  int64_t k = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+  if (c < 0xC2 || c > 0xF4 || k > n) return 0;
+  uint8_t lo = c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80, hi = c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF;
+  if (p[1] < lo || p[1] > hi) return 0;
+  for (int64_t j = 2; j < k; j++)
+    if (p[j] < 0x80 || p[j] > 0xBF) return 0;
+  return k;
+}
+
+static void utf8(void) {
+  uint8_t raw[600];
+  int64_t n = 0, end = rnd(500);
+  uint32_t kinds = rnd(16);
+  while (n < end) {
+    uint32_t r = kinds >> rnd(4) & 1 ? rnd(rnd(2) ? 0x110000 : 0x3000) : rnd(0x80);
+    if (r >= 0xD800 && r < 0xE000 && rnd(8)) continue;
+    if (r < 0x80) raw[n++] = (uint8_t)r;
+    else if (r < 0x800) raw[n++] = (uint8_t)(0xC0 | r >> 6), raw[n++] = 0x80 | (r & 63);
+    else if (r < 0x10000) raw[n++] = (uint8_t)(0xE0 | r >> 12), raw[n++] = 0x80 | (r >> 6 & 63), raw[n++] = 0x80 | (r & 63);
+    else raw[n++] = (uint8_t)(0xF0 | r >> 18), raw[n++] = 0x80 | (r >> 12 & 63), raw[n++] = 0x80 | (r >> 6 & 63), raw[n++] = 0x80 | (r & 63);
+  }
+  if (n && !rnd(3)) raw[rnd((uint32_t)n)] = (uint8_t)rnd(256);
+  if (n && !rnd(4)) n = rnd((uint32_t)n);
+  uint8_t *src = copyOf(raw, n);
+  int64_t runes = -1, did = bk_utf8(src, n, &runes), i = 0, count = 0;
+  while (i < did) {
+    int64_t k = rune(src + i, n - i);
+    CHECK(k > 0);
+    i += k, count++;
+  }
+  CHECK(i == did && count == runes);
+  while (i < n && rune(src + i, n - i)) i += rune(src + i, n - i);
+  CHECK(did <= i && i - did < 64 + 4);
+  free(src);
+}
+
+// Searches in few different bytes, which find a lot.
+static void find(void) {
+  uint8_t raw[500], pat[80];
+  int64_t n = rnd(rnd(3) ? 100 : 500), m = 2 + rnd(rnd(3) ? 6 : 70);
+  uint32_t letters = 1 + rnd(rnd(2) ? 3 : 200);
+  for (int64_t i = 0; i < n; i++) raw[i] = (uint8_t)('a' + rnd(letters));
+  for (int64_t i = 0; i < m; i++) pat[i] = (uint8_t)('a' + rnd(letters));
+  if (m <= n && rnd(2)) memcpy(raw + rnd((uint32_t)(n - m + 1)), pat, m);
+  uint8_t *src = copyOf(raw, n), *p = copyOf(pat, m);
+  uint8_t c = pat[0];
+  int64_t last = -1, count = 0;
+  for (int64_t i = 0; i < n; i++)
+    if (src[i] == c) last = i, count++;
+  CHECK(bk_lastIndexByte(src, n, c) == last && bk_countByte(src, n, c) == count);
+  if (m <= n) {
+    int64_t want = 0, got = bk_index(src, n, p, m);
+    while (want + m <= n && memcmp(src + want, p, m)) want++;
+    if (want + m > n) want = -1;
+    CHECK(got == want || (got < -1 && (want < 0 || want >= -2 - got) && -2 - got <= n));
+  }
+  if (n >= 16) {
+    uint8_t *other = copyOf(src, n);
+    CHECK(bk_equal(src, other, n) == 1);
+    other[rnd((uint32_t)n)] ^= (uint8_t)(1 << rnd(8));
+    CHECK(bk_equal(src, other, n) == 0);
+    free(other);
+  }
+  int64_t k = rnd(12), any = 0;
+  uint8_t *set = malloc(k + 1);
+  for (int64_t i = 0; i < k; i++) set[i] = (uint8_t)rnd(128);
+  while (any < n && !memchr(set, src[any], k)) any++;
+  CHECK(bk_indexAny(src, n, set, k) == (any < n ? any : -1));
+  free(src), free(p), free(set);
+}
+
 int main(int argc, char **argv) {
   int rounds = argc > 1 ? atoi(argv[1]) : 300000;
   uint8_t raw[400];
+  if (argc > 2) seed = (uint64_t)atoi(argv[2]);
   for (int r = 0; r < rounds; r++) {
     int64_t n = rnd(rnd(4) ? 80 : 400);
     for (int64_t i = 0; i < n; i++) raw[i] = (uint8_t)rnd(256);
@@ -141,6 +217,8 @@ int main(int argc, char **argv) {
     hex(raw, n);
     search(raw, n);
     csv(n);
+    utf8();
+    find();
   }
   printf("ok, %d rounds\n", rounds);
 }

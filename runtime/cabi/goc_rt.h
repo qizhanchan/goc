@@ -258,7 +258,13 @@ double goc_math_cos(double x);
 double goc_math_exp(double x);
 double goc_math_log(double x);
 double goc_math_pow(double x, double y);
+double goc_math_trunc(double x);
+double goc_math_round(double x);
 double goc_math_fma(double a, double b, double c);
+uint64_t goc_bits_clz64(uint64_t x);
+uint32_t goc_bits_clz32(uint32_t x);
+uint64_t goc_bits_ones64(uint64_t x);
+uint32_t goc_bits_ones32(uint32_t x);
 bool goc_math_isnan(double x);
 bool goc_math_isinf(double x, int64_t sign);
 

@@ -2126,7 +2126,14 @@ double goc_math_cos(double x) { return std::cos(x); }
 double goc_math_exp(double x) { return std::exp(x); }
 double goc_math_log(double x) { return std::log(x); }
 double goc_math_pow(double x, double y) { return std::pow(x, y); }
+double goc_math_trunc(double x) { return std::trunc(x); }
+double goc_math_round(double x) { return std::round(x); }
 double goc_math_fma(double a, double b, double c) { return std::fma(a, b, c); }
+// The compiler has instructions for these; a seed calls them.
+uint64_t goc_bits_clz64(uint64_t x) { return x ? static_cast<uint64_t>(__builtin_clzll(x)) : 64; }
+uint32_t goc_bits_clz32(uint32_t x) { return x ? static_cast<uint32_t>(__builtin_clz(x)) : 32; }
+uint64_t goc_bits_ones64(uint64_t x) { return static_cast<uint64_t>(__builtin_popcountll(x)); }
+uint32_t goc_bits_ones32(uint32_t x) { return static_cast<uint32_t>(__builtin_popcount(x)); }
 bool goc_math_isnan(double x) { return std::isnan(x); }
 bool goc_math_isinf(double x, int64_t sign) {
   if (!std::isinf(x)) return false;

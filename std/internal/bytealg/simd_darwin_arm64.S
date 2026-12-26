@@ -55,6 +55,1797 @@ LBB0_9:
 	sub	x0, x8, #16
 LBB0_10:
 	ret
+	.globl GOC_SYM(bkEqual)
+	.p2align	2
+GOC_SYM(bkEqual):
+	mov	x8, #0
+LBB1_1:
+	add	x9, x8, #64
+	cmp	x9, x2
+	b.gt	LBB1_5
+	add	x10, x0, x8
+	ld1.16b	{ v0, v1, v2, v3 }, [x10]
+	add	x8, x1, x8
+	ld1.16b	{ v4, v5, v6, v7 }, [x8]
+	eor.16b	v16, v4, v0
+	eor.16b	v17, v5, v1
+	eor.16b	v18, v6, v2
+	eor.16b	v0, v7, v3
+	orr.16b	v1, v16, v17
+	orr.16b	v0, v0, v18
+	orr.16b	v0, v1, v0
+	umaxv.4s	s0, v0
+	fmov	w10, s0
+	mov	x8, x9
+	cbz	w10, LBB1_1
+LBB1_3:
+	mov	x0, #0
+	ret
+LBB1_4:
+	ldr	q0, [x0, x8]
+	ldr	q1, [x1, x8]
+	eor.16b	v0, v1, v0
+	umaxv.4s	s0, v0
+	fmov	w10, s0
+	mov	x8, x9
+	cbnz	w10, LBB1_3
+LBB1_5:
+	add	x9, x8, #16
+	cmp	x9, x2
+	b.le	LBB1_4
+	add	x8, x0, x2
+	ldur	q0, [x8, #-16]
+	add	x8, x1, x2
+	ldur	q1, [x8, #-16]
+	eor.16b	v0, v1, v0
+	umaxv.4s	s0, v0
+	fmov	w8, s0
+	cmp	w8, #0
+	cset	w0, eq
+	ret
+	.globl GOC_SYM(bkLastIndexByte)
+	.p2align	2
+GOC_SYM(bkLastIndexByte):
+	dup.16b	v0, w2
+	cmp	x1, #64
+	b.lt	LBB2_5
+	sub	x8, x0, #64
+LBB2_2:
+	add	x9, x8, x1
+	ld1.16b	{ v1, v2, v3, v4 }, [x9]
+	cmeq.16b	v5, v1, v0
+	cmeq.16b	v6, v2, v0
+	orr.16b	v5, v5, v6
+	cmeq.16b	v6, v3, v0
+	cmeq.16b	v1, v4, v0
+	orr.16b	v1, v6, v1
+	orr.16b	v1, v5, v1
+	shrn.8b	v1, v1, #4
+	fmov	x9, d1
+	cbnz	x9, LBB2_6
+	sub	x9, x1, #64
+	cmp	x1, #127
+	mov	x1, x9
+	b.gt	LBB2_2
+	mov	x1, x9
+	cmp	x9, #16
+	b.ge	LBB2_6
+	b	LBB2_9
+LBB2_5:
+	mov	x9, x1
+	cmp	x1, #16
+	b.lt	LBB2_9
+LBB2_6:
+	sub	x8, x0, #16
+LBB2_7:
+	ldr	q1, [x8, x1]
+	cmeq.16b	v1, v1, v0
+	shrn.8b	v1, v1, #4
+	fmov	x9, d1
+	cbnz	x9, LBB2_13
+	sub	x9, x1, #16
+	cmp	x1, #31
+	mov	x1, x9
+	b.gt	LBB2_7
+LBB2_9:
+	subs	x8, x9, #1
+	b.lt	LBB2_12
+LBB2_10:
+	ldrb	w9, [x0, x8]
+	cmp	w9, w2, uxtb
+	b.eq	LBB2_14
+	add	x9, x8, #1
+	sub	x8, x8, #1
+	cmp	x9, #2
+	b.ge	LBB2_10
+LBB2_12:
+	mov	x0, #-1
+	ret
+LBB2_13:
+	clz	x8, x9
+	mov	x9, #-1
+	eor	x8, x9, x8, lsr #2
+	add	x8, x8, x1
+LBB2_14:
+	mov	x0, x8
+	ret
+	.section	__TEXT,__literal16,16byte_literals
+	.p2align	4, 0x0
+lCPI3_0:
+	.byte	1
+	.byte	2
+	.byte	4
+	.byte	8
+	.byte	16
+	.byte	32
+	.byte	64
+	.byte	128
+	.byte	1
+	.byte	2
+	.byte	4
+	.byte	8
+	.byte	16
+	.byte	32
+	.byte	64
+	.byte	128
+	.section	__TEXT,__text,regular,pure_instructions
+	.globl GOC_SYM(bkCountByte)
+	.p2align	2
+GOC_SYM(bkCountByte):
+	dup.16b	v0, w2
+	cmp	x1, #64
+	b.ge	LBB3_4
+	mov	x8, #0
+	mov	x9, #0
+LBB3_2:
+	add	x10, x9, #16
+	cmp	x10, x1
+	b.le	LBB3_10
+	mov	x10, x9
+	b	LBB3_12
+LBB3_4:
+	mov	x9, #0
+	mov	x8, #0
+	mov	w10, #16320
+	b	LBB3_7
+LBB3_5:
+	movi.2d	v1, #0000000000000000
+	movi.2d	v2, #0000000000000000
+	movi.2d	v3, #0000000000000000
+	movi.2d	v4, #0000000000000000
+LBB3_6:
+	uaddlv.16b	h4, v4
+	fmov	w11, s4
+	uaddlv.16b	h3, v3
+	fmov	w12, s3
+	uaddlv.16b	h2, v2
+	fmov	w13, s2
+	add	w11, w12, w11
+	add	w11, w11, w13
+	uaddlv.16b	h1, v1
+	fmov	w12, s1
+	add	w11, w11, w12
+	add	x8, x8, x11
+	add	x11, x9, #64
+	cmp	x11, x1
+	b.gt	LBB3_2
+LBB3_7:
+	sub	x11, x1, x9
+	cmp	x11, x10
+	csel	x11, x11, x10, lt
+	ands	x11, x11, #0x3fc0
+	b.eq	LBB3_5
+	add	x11, x11, x9
+	movi.2d	v4, #0000000000000000
+	movi.2d	v3, #0000000000000000
+	movi.2d	v2, #0000000000000000
+	movi.2d	v1, #0000000000000000
+LBB3_9:
+	add	x12, x0, x9
+	ld1.16b	{ v16, v17, v18, v19 }, [x12]
+	cmeq.16b	v5, v16, v0
+	sub.16b	v4, v4, v5
+	cmeq.16b	v5, v17, v0
+	sub.16b	v3, v3, v5
+	cmeq.16b	v5, v18, v0
+	sub.16b	v2, v2, v5
+	cmeq.16b	v5, v19, v0
+	sub.16b	v1, v1, v5
+	add	x9, x9, #64
+	cmp	x9, x11
+	b.lt	LBB3_9
+	b	LBB3_6
+LBB3_10:
+Lloh0:
+	adrp	x10, lCPI3_0@PAGE
+Lloh1:
+	ldr	q1, [x10, lCPI3_0@PAGEOFF]
+LBB3_11:
+	ldr	q2, [x0, x9]
+	cmeq.16b	v2, v2, v0
+	and.16b	v2, v2, v1
+	ext.16b	v3, v2, v2, #8
+	zip1.16b	v2, v2, v3
+	addv.8h	h2, v2
+	fmov	w10, s2
+	fmov	s2, w10
+	cnt.8b	v2, v2
+	addv.8b	b2, v2
+	fmov	w10, s2
+	add	x8, x8, x10
+	add	x10, x9, #16
+	add	x11, x9, #32
+	mov	x9, x10
+	cmp	x11, x1
+	b.le	LBB3_11
+LBB3_12:
+	subs	x9, x1, x10
+	b.le	LBB3_27
+	cmp	x9, #7
+	b.hi	LBB3_15
+	mov	x12, x10
+	b	LBB3_25
+LBB3_15:
+	cmp	x9, #32
+	b.hs	LBB3_17
+	mov	x11, #0
+	b	LBB3_21
+LBB3_17:
+	movi.2d	v2, #0000000000000000
+	movi.2d	v1, #0000000000000000
+	mov.d	v1[0], x8
+	mov	w8, #1
+	dup.2d	v3, x8
+	and	x11, x9, #0xffffffffffffffe0
+	movi.2d	v4, #0000000000000000
+	add	x8, x10, x0
+	movi.2d	v6, #0000000000000000
+	add	x8, x8, #16
+	movi.2d	v5, #0000000000000000
+	mov	x12, x11
+	movi.2d	v16, #0000000000000000
+	movi.2d	v7, #0000000000000000
+	movi.2d	v19, #0000000000000000
+	movi.2d	v17, #0000000000000000
+	movi.2d	v21, #0000000000000000
+	movi.2d	v20, #0000000000000000
+	movi.2d	v24, #0000000000000000
+	movi.2d	v18, #0000000000000000
+	movi.2d	v23, #0000000000000000
+	movi.2d	v22, #0000000000000000
+	movi.2d	v25, #0000000000000000
+LBB3_18:
+	ldp	q27, q26, [x8, #-16]
+	cmeq.16b	v28, v27, v0
+	ushll.8h	v27, v28, #0
+	ushll2.8h	v28, v28, #0
+	ushll2.4s	v29, v28, #0
+	ushll2.2d	v30, v29, #0
+	and.16b	v30, v30, v3
+	add.2d	v19, v19, v30
+	ushll2.4s	v30, v27, #0
+	ushll.4s	v28, v28, #0
+	ushll.2d	v29, v29, #0
+	and.16b	v29, v29, v3
+	add.2d	v7, v7, v29
+	ushll2.2d	v29, v28, #0
+	and.16b	v29, v29, v3
+	add.2d	v16, v16, v29
+	ushll2.2d	v29, v30, #0
+	and.16b	v29, v29, v3
+	add.2d	v6, v6, v29
+	ushll.4s	v27, v27, #0
+	ushll.2d	v28, v28, #0
+	and.16b	v28, v28, v3
+	add.2d	v5, v5, v28
+	ushll.2d	v28, v27, #0
+	and.16b	v28, v28, v3
+	ushll2.2d	v27, v27, #0
+	and.16b	v27, v27, v3
+	ushll.2d	v29, v30, #0
+	and.16b	v29, v29, v3
+	cmeq.16b	v26, v26, v0
+	add.2d	v4, v4, v29
+	ushll.8h	v29, v26, #0
+	ushll2.8h	v26, v26, #0
+	add.2d	v2, v2, v27
+	ushll2.4s	v27, v26, #0
+	add.2d	v1, v1, v28
+	ushll2.2d	v28, v27, #0
+	and.16b	v28, v28, v3
+	add.2d	v25, v25, v28
+	ushll2.4s	v28, v29, #0
+	ushll.4s	v26, v26, #0
+	ushll.2d	v27, v27, #0
+	and.16b	v27, v27, v3
+	add.2d	v22, v22, v27
+	ushll2.2d	v27, v26, #0
+	and.16b	v27, v27, v3
+	add.2d	v23, v23, v27
+	ushll2.2d	v27, v28, #0
+	and.16b	v27, v27, v3
+	add.2d	v24, v24, v27
+	ushll.2d	v26, v26, #0
+	and.16b	v26, v26, v3
+	add.2d	v18, v18, v26
+	ushll.4s	v26, v29, #0
+	ushll.2d	v27, v28, #0
+	and.16b	v27, v27, v3
+	add.2d	v20, v20, v27
+	ushll2.2d	v27, v26, #0
+	and.16b	v27, v27, v3
+	add.2d	v21, v21, v27
+	ushll.2d	v26, v26, #0
+	and.16b	v26, v26, v3
+	add.2d	v17, v17, v26
+	add	x8, x8, #32
+	subs	x12, x12, #32
+	b.ne	LBB3_18
+	add.2d	v0, v24, v6
+	add.2d	v3, v25, v19
+	add.2d	v2, v21, v2
+	add.2d	v6, v23, v16
+	add.2d	v4, v20, v4
+	add.2d	v7, v22, v7
+	add.2d	v1, v17, v1
+	add.2d	v5, v18, v5
+	add.2d	v1, v1, v5
+	add.2d	v4, v4, v7
+	add.2d	v1, v1, v4
+	add.2d	v2, v2, v6
+	add.2d	v0, v0, v3
+	add.2d	v0, v2, v0
+	add.2d	v0, v1, v0
+	addp.2d	d0, v0
+	fmov	x8, d0
+	cmp	x9, x11
+	b.eq	LBB3_27
+	tst	x9, #0x18
+	b.eq	LBB3_24
+LBB3_21:
+	and	x13, x9, #0xfffffffffffffff8
+	add	x12, x10, x13
+	movi.2d	v0, #0000000000000000
+	movi.2d	v1, #0000000000000000
+	mov.d	v1[0], x8
+	dup.8b	v2, w2
+	add	x8, x0, x11
+	add	x8, x8, x10
+	sub	x10, x11, x13
+	mov	w11, #1
+	dup.2d	v3, x11
+	movi.2d	v4, #0000000000000000
+	movi.2d	v5, #0000000000000000
+LBB3_22:
+	ldr	d6, [x8], #8
+	cmeq.8b	v6, v6, v2
+	ushll.8h	v6, v6, #0
+	ushll.4s	v7, v6, #0
+	ushll.2d	v16, v7, #0
+	and.16b	v16, v16, v3
+	ushll2.2d	v7, v7, #0
+	and.16b	v7, v7, v3
+	ushll2.4s	v6, v6, #0
+	ushll.2d	v17, v6, #0
+	and.16b	v17, v17, v3
+	ushll2.2d	v6, v6, #0
+	and.16b	v6, v6, v3
+	add.2d	v5, v5, v6
+	add.2d	v4, v4, v17
+	add.2d	v0, v0, v7
+	add.2d	v1, v1, v16
+	adds	x10, x10, #8
+	b.ne	LBB3_22
+	add.2d	v1, v1, v4
+	add.2d	v0, v0, v5
+	add.2d	v0, v1, v0
+	addp.2d	d0, v0
+	fmov	x8, d0
+	cmp	x9, x13
+	b.ne	LBB3_25
+	b	LBB3_27
+LBB3_24:
+	add	x12, x10, x11
+LBB3_25:
+	sub	x9, x1, x12
+	add	x10, x0, x12
+LBB3_26:
+	ldrb	w11, [x10], #1
+	cmp	w11, w2, uxtb
+	cinc	x8, x8, eq
+	subs	x9, x9, #1
+	b.ne	LBB3_26
+LBB3_27:
+	mov	x0, x8
+	ret
+	.globl GOC_SYM(bkIndex)
+	.p2align	2
+GOC_SYM(bkIndex):
+	stp	x26, x25, [sp, #-64]!
+	stp	x24, x23, [sp, #16]
+	stp	x22, x21, [sp, #32]
+	stp	x20, x19, [sp, #48]
+	sub	x14, x3, #1
+	sub	x9, x1, x3
+	add	x11, x9, #1
+	ldrb	w4, [x2, x14]
+	sxtb	w1, w4
+	dup.16b	v0, w4
+	ldrb	w17, [x2]
+	dup.16b	v1, w17
+	add	x10, x2, x3
+	asr	x8, x3, #2
+	add	x12, x8, #16
+	cmp	x3, #15
+	b.le	LBB4_39
+	cmp	x11, #16
+	b.lt	LBB4_48
+	ldr	q2, [x0, x14]
+	cmeq.16b	v2, v2, v0
+	ldr	q3, [x0]
+	cmeq.16b	v3, v3, v1
+	and.16b	v2, v2, v3
+	shrn.8b	v2, v2, #4
+	fmov	x8, d2
+	mov	x13, #0
+	mov	x16, x1
+	ands	x15, x8, #0x1111111111111111
+	b.eq	LBB4_10
+LBB4_3:
+	mov	x5, #0
+	rbit	x8, x15
+	clz	x8, x8
+	lsr	x8, x8, #2
+	add	x6, x0, x8
+LBB4_4:
+	add	x7, x5, #16
+	cmp	x7, x3
+	b.gt	LBB4_7
+	ldr	q2, [x6, x5]
+	ldr	q3, [x2, x5]
+	cmeq.16b	v2, v2, v3
+	shrn.8b	v2, v2, #4
+	fmov	x19, d2
+	mov	x5, x7
+	cmn	x19, #1
+	b.eq	LBB4_4
+	add	x13, x12, x13
+	cmp	x13, #512
+	b.le	LBB4_9
+	b	LBB4_146
+LBB4_7:
+	add	x16, x6, x3
+	ldur	q3, [x16, #-16]
+	ldur	q2, [x10, #-16]
+	cmeq.16b	v3, v3, v2
+	shrn.8b	v3, v3, #4
+	fmov	x16, d3
+	cmn	x16, #1
+	b.eq	LBB4_161
+	umov.b	w16, v2[15]
+	add	x13, x12, x13
+	cmp	x13, #512
+	b.gt	LBB4_146
+LBB4_9:
+	sub	x8, x15, #1
+	ands	x15, x8, x15
+	b.ne	LBB4_3
+LBB4_10:
+	cmp	x11, #32
+	b.lt	LBB4_109
+	mov	x8, x0
+	ldr	q2, [x8, #16]!
+	ldr	q3, [x8, x14]
+	cmeq.16b	v3, v3, v0
+	cmeq.16b	v2, v2, v1
+	and.16b	v2, v3, v2
+	shrn.8b	v2, v2, #4
+	fmov	x8, d2
+	ands	x15, x8, #0x1111111111111111
+	b.eq	LBB4_19
+LBB4_12:
+	rbit	x8, x15
+	clz	x8, x8
+	lsr	x6, x8, #2
+	orr	x8, x6, #0x10
+	add	x5, x0, x8
+	add	x6, x0, x6
+	mov	w7, #16
+	mov	x19, x2
+LBB4_13:
+	cmp	x7, x3
+	b.gt	LBB4_15
+	ldr	q2, [x6, x7]
+	ldr	q3, [x19], #16
+	cmeq.16b	v2, v2, v3
+	shrn.8b	v2, v2, #4
+	fmov	x20, d2
+	add	x7, x7, #16
+	cmn	x20, #1
+	b.eq	LBB4_13
+	b	LBB4_17
+LBB4_15:
+	add	x16, x5, x3
+	ldur	q3, [x16, #-16]
+	ldur	q2, [x10, #-16]
+	cmeq.16b	v3, v3, v2
+	shrn.8b	v3, v3, #4
+	fmov	x16, d3
+	cmn	x16, #1
+	b.eq	LBB4_161
+	umov.b	w16, v2[15]
+LBB4_17:
+	add	x13, x12, x13
+	cmp	x13, #576
+	b.gt	LBB4_146
+	sub	x8, x15, #1
+	ands	x15, x8, x15
+	b.ne	LBB4_12
+LBB4_19:
+	cmp	x11, #48
+	b.lt	LBB4_163
+	mov	x8, x0
+	ldr	q2, [x8, #32]!
+	ldr	q3, [x8, x14]
+	cmeq.16b	v3, v3, v0
+	cmeq.16b	v2, v2, v1
+	and.16b	v2, v3, v2
+	shrn.8b	v2, v2, #4
+	fmov	x8, d2
+	ands	x15, x8, #0x1111111111111111
+	b.eq	LBB4_29
+	add	x5, x0, #32
+LBB4_22:
+	mov	x6, #0
+	rbit	x8, x15
+	clz	x8, x8
+	lsr	x19, x8, #2
+	orr	x8, x19, #0x20
+	add	x7, x0, x8
+	add	x19, x5, x19
+LBB4_23:
+	add	x20, x6, #16
+	cmp	x20, x3
+	b.gt	LBB4_25
+	ldr	q2, [x19, x6]
+	ldr	q3, [x2, x6]
+	cmeq.16b	v2, v2, v3
+	shrn.8b	v2, v2, #4
+	fmov	x21, d2
+	mov	x6, x20
+	cmn	x21, #1
+	b.eq	LBB4_23
+	b	LBB4_27
+LBB4_25:
+	add	x16, x7, x3
+	ldur	q3, [x16, #-16]
+	ldur	q2, [x10, #-16]
+	cmeq.16b	v3, v3, v2
+	shrn.8b	v3, v3, #4
+	fmov	x16, d3
+	cmn	x16, #1
+	b.eq	LBB4_161
+	umov.b	w16, v2[15]
+LBB4_27:
+	add	x13, x12, x13
+	cmp	x13, #640
+	b.gt	LBB4_146
+	sub	x8, x15, #1
+	ands	x15, x8, x15
+	b.ne	LBB4_22
+LBB4_29:
+	cmp	x11, #64
+	b.lt	LBB4_169
+	mov	x8, x0
+	ldr	q2, [x8, #48]!
+	ldr	q3, [x8, x14]
+	cmeq.16b	v3, v3, v0
+	cmeq.16b	v2, v2, v1
+	and.16b	v2, v3, v2
+	shrn.8b	v2, v2, #4
+	fmov	x8, d2
+	ands	x5, x8, #0x1111111111111111
+	b.eq	LBB4_171
+	add	x6, x0, #48
+	mov	w15, #64
+LBB4_32:
+	mov	x7, #0
+	rbit	x8, x5
+	clz	x8, x8
+	lsr	x20, x8, #2
+	orr	x8, x20, #0x30
+	add	x19, x0, x8
+	add	x20, x6, x20
+LBB4_33:
+	add	x21, x7, #16
+	cmp	x21, x3
+	b.gt	LBB4_35
+	ldr	q2, [x20, x7]
+	ldr	q3, [x2, x7]
+	cmeq.16b	v2, v2, v3
+	shrn.8b	v2, v2, #4
+	fmov	x22, d2
+	mov	x7, x21
+	cmn	x22, #1
+	b.eq	LBB4_33
+	b	LBB4_37
+LBB4_35:
+	add	x16, x19, x3
+	ldur	q3, [x16, #-16]
+	ldur	q2, [x10, #-16]
+	cmeq.16b	v3, v3, v2
+	shrn.8b	v3, v3, #4
+	fmov	x16, d3
+	cmn	x16, #1
+	b.eq	LBB4_161
+	umov.b	w16, v2[15]
+LBB4_37:
+	add	x13, x12, x13
+	cmp	x13, #704
+	b.gt	LBB4_146
+	sub	x8, x5, #1
+	ands	x5, x8, x5
+	b.ne	LBB4_32
+	b	LBB4_50
+LBB4_39:
+	cmp	x11, #15
+	b.le	LBB4_48
+	ldr	q2, [x0, x14]
+	cmeq.16b	v2, v2, v0
+	ldr	q3, [x0]
+	cmeq.16b	v3, v3, v1
+	and.16b	v2, v2, v3
+	shrn.8b	v2, v2, #4
+	fmov	x8, d2
+	ands	x16, x8, #0x1111111111111111
+	b.eq	LBB4_83
+	cmp	x3, #1
+	b.lt	LBB4_159
+	mov	x13, #0
+LBB4_43:
+	rbit	x8, x16
+	clz	x8, x8
+	lsr	x8, x8, #2
+	add	x15, x0, x8
+	mov	x5, x2
+	mov	x6, x3
+LBB4_44:
+	ldrb	w7, [x15], #1
+	ldrb	w19, [x5], #1
+	cmp	w7, w19
+	b.ne	LBB4_46
+	subs	x6, x6, #1
+	b.ne	LBB4_44
+	b	LBB4_161
+LBB4_46:
+	add	x13, x12, x13
+	cmp	x13, #512
+	b.gt	LBB4_146
+	sub	x8, x16, #1
+	ands	x16, x8, x16
+	b.ne	LBB4_43
+	b	LBB4_84
+LBB4_48:
+	mov	x13, #0
+	mov	x15, #0
+LBB4_49:
+	mov	x16, x1
+LBB4_50:
+	sxtb	w5, w17
+	add	x8, x15, #63
+	cmp	x8, x9
+	b.le	LBB4_52
+	mov	x17, #0
+	add	x8, x15, #15
+	cmp	x8, x9
+	b.gt	LBB4_114
+	b	LBB4_116
+LBB4_52:
+	mov	w16, #-97
+	sub	w8, w1, #97
+	cmp	w8, #25
+	b.hi	LBB4_56
+	add	w8, w4, w16
+Lloh2:
+	adrp	x1, l_.str@PAGE
+Lloh3:
+	add	x1, x1, l_.str@PAGEOFF
+	ldrsb	w1, [x1, w8, uxtw]
+	sub	w8, w5, #97
+	cmp	w8, #25
+	b.hi	LBB4_60
+LBB4_54:
+	add	w8, w17, w16
+Lloh4:
+	adrp	x17, l_.str@PAGE
+Lloh5:
+	add	x17, x17, l_.str@PAGEOFF
+	ldrsb	w5, [x17, w8, uxtw]
+	cmp	w1, w5
+	b.hs	LBB4_64
+LBB4_55:
+	mov	x8, #0
+	mov	x4, x1
+	mov	x1, x5
+	mov	x17, x14
+	mov	w5, #32
+	cmp	x14, #32
+	csel	x14, x14, x5, lt
+	cmp	x3, #3
+	b.ge	LBB4_65
+	b	LBB4_76
+LBB4_56:
+	tst	w1, #0xffffffdf
+	b.eq	LBB4_110
+	cmp	w4, #49
+	b.hi	LBB4_165
+	mov	w8, w4
+	mov	w4, #1
+	lsl	x8, x4, x8
+	mov	x4, #1536
+	movk	x4, #20484, lsl #32
+	movk	x4, #3, lsl #48
+	tst	x8, x4
+	b.eq	LBB4_165
+	mov	w1, #4
+	sub	w8, w5, #97
+	cmp	w8, #25
+	b.ls	LBB4_54
+LBB4_60:
+	tst	w5, #0xffffffdf
+	b.eq	LBB4_111
+	cmp	w17, #49
+	b.hi	LBB4_166
+	mov	w8, w17
+	mov	w17, #1
+	lsl	x8, x17, x8
+	mov	x17, #1536
+	movk	x17, #20484, lsl #32
+	movk	x17, #3, lsl #48
+	tst	x8, x17
+	b.eq	LBB4_166
+	mov	w5, #4
+	cmp	w1, w5
+	b.lo	LBB4_55
+LBB4_64:
+	mov	x17, #0
+	mov	x4, x5
+	mov	x8, x14
+	mov	w5, #32
+	cmp	x14, #32
+	csel	x14, x14, x5, lt
+	cmp	x3, #3
+	b.lt	LBB4_76
+LBB4_65:
+	cmp	w1, #2
+	b.lo	LBB4_76
+	mov	w5, #1
+	mov	x6, #1536
+	movk	x6, #20484, lsl #32
+	movk	x6, #3, lsl #48
+	mov	w7, #3
+	mov	w19, #1
+Lloh6:
+	adrp	x20, l_.str@PAGE
+Lloh7:
+	add	x20, x20, l_.str@PAGEOFF
+LBB4_67:
+	ldrb	w21, [x2, x19]
+	sub	w22, w21, #97
+	cmp	w22, #25
+	b.hi	LBB4_69
+	add	w21, w21, w16
+	ldrsb	w21, [x20, w21, uxtw]
+	b	LBB4_73
+LBB4_69:
+	tst	w21, #0xffffffdf
+	b.eq	LBB4_72
+	cmp	w21, #49
+	lsl	x22, x5, x21
+	and	x22, x22, x6
+	ccmp	x22, #0, #4, ls
+	b.eq	LBB4_75
+	mov	w21, #4
+	b	LBB4_73
+LBB4_72:
+	mov	w21, #7
+LBB4_73:
+	cmp	w21, w4
+	csel	w22, w4, w21, hs
+	csel	w23, w21, w4, hs
+	csel	x24, x17, x19, hs
+	csel	x25, x19, x17, hs
+	cmp	w21, w1
+	csel	w4, w4, w22, hs
+	csel	w1, w1, w23, hs
+	csel	x17, x17, x24, hs
+	csel	x8, x8, x25, hs
+	add	x19, x19, #1
+	cmp	x19, x14
+	b.ge	LBB4_76
+	cmp	w1, #1
+	b.hi	LBB4_67
+	b	LBB4_76
+LBB4_75:
+	sub	w22, w21, #33
+	sxtb	w21, w21
+	cmp	w21, #32
+	cinc	w21, w5, gt
+	cmp	w22, #32
+	csel	w21, w7, w21, lo
+	b	LBB4_73
+LBB4_76:
+	ldrb	w16, [x2, x8]
+	dup.16b	v0, w16
+	ldrb	w5, [x2, x17]
+	dup.16b	v1, w5
+	add	x14, x15, #64
+	cmp	x14, x11
+	b.gt	LBB4_113
+	mov	x14, #0
+	add	x1, x0, x17
+	add	x4, x0, x8
+	b	LBB4_79
+LBB4_78:
+	add	x6, x15, #64
+	add	x7, x15, #128
+	mov	x15, x6
+	cmp	x7, x11
+	b.gt	LBB4_112
+LBB4_79:
+	lsr	x6, x15, #8
+	add	x6, x6, #4
+	cmp	x14, x6
+	b.gt	LBB4_113
+	add	x6, x1, x15
+	ld1.16b	{ v2, v3, v4, v5 }, [x6]
+	cmeq.16b	v6, v2, v1
+	cmeq.16b	v7, v3, v1
+	orr.16b	v6, v6, v7
+	cmeq.16b	v7, v4, v1
+	cmeq.16b	v2, v5, v1
+	orr.16b	v2, v7, v2
+	orr.16b	v2, v6, v2
+	shrn.8b	v2, v2, #4
+	fmov	x7, d2
+	cbz	x7, LBB4_78
+	add	x7, x4, x15
+	ldp	q2, q3, [x7]
+	cmeq.16b	v2, v2, v0
+	ldp	q4, q5, [x6]
+	cmeq.16b	v4, v4, v1
+	and.16b	v2, v2, v4
+	cmeq.16b	v3, v3, v0
+	cmeq.16b	v4, v5, v1
+	and.16b	v3, v3, v4
+	orr.16b	v2, v2, v3
+	ldp	q3, q4, [x7, #32]
+	cmeq.16b	v3, v3, v0
+	ldp	q5, q6, [x6, #32]
+	cmeq.16b	v5, v5, v1
+	and.16b	v3, v3, v5
+	cmeq.16b	v4, v4, v0
+	cmeq.16b	v5, v6, v1
+	and.16b	v4, v4, v5
+	orr.16b	v3, v3, v4
+	orr.16b	v2, v2, v3
+	shrn.8b	v2, v2, #4
+	fmov	x6, d2
+	cbnz	x6, LBB4_113
+	add	x14, x14, #1
+	b	LBB4_78
+LBB4_83:
+	mov	x13, #0
+LBB4_84:
+	cmp	x11, #32
+	b.lt	LBB4_162
+	mov	x8, x0
+	ldr	q2, [x8, #16]!
+	ldr	q3, [x8, x14]
+	cmeq.16b	v3, v3, v0
+	cmeq.16b	v2, v2, v1
+	and.16b	v2, v3, v2
+	shrn.8b	v2, v2, #4
+	fmov	x8, d2
+	ands	x16, x8, #0x1111111111111111
+	b.eq	LBB4_92
+	cmp	x3, #1
+	b.lt	LBB4_167
+LBB4_87:
+	rbit	x8, x16
+	clz	x8, x8
+	lsr	x8, x8, #2
+	orr	x8, x8, #0x10
+	add	x15, x0, x8
+	mov	x5, x2
+	mov	x6, x3
+LBB4_88:
+	ldrb	w7, [x15], #1
+	ldrb	w19, [x5], #1
+	cmp	w7, w19
+	b.ne	LBB4_90
+	subs	x6, x6, #1
+	b.ne	LBB4_88
+	b	LBB4_161
+LBB4_90:
+	add	x13, x12, x13
+	cmp	x13, #576
+	b.gt	LBB4_146
+	sub	x8, x16, #1
+	ands	x16, x8, x16
+	b.ne	LBB4_87
+LBB4_92:
+	cmp	x11, #48
+	b.lt	LBB4_168
+	mov	x8, x0
+	ldr	q2, [x8, #32]!
+	ldr	q3, [x8, x14]
+	cmeq.16b	v3, v3, v0
+	cmeq.16b	v2, v2, v1
+	and.16b	v2, v3, v2
+	shrn.8b	v2, v2, #4
+	fmov	x8, d2
+	ands	x16, x8, #0x1111111111111111
+	b.eq	LBB4_100
+	cmp	x3, #1
+	b.lt	LBB4_172
+LBB4_95:
+	rbit	x8, x16
+	clz	x8, x8
+	lsr	x8, x8, #2
+	orr	x8, x8, #0x20
+	add	x15, x0, x8
+	mov	x5, x2
+	mov	x6, x3
+LBB4_96:
+	ldrb	w7, [x15], #1
+	ldrb	w19, [x5], #1
+	cmp	w7, w19
+	b.ne	LBB4_98
+	subs	x6, x6, #1
+	b.ne	LBB4_96
+	b	LBB4_161
+LBB4_98:
+	add	x13, x12, x13
+	cmp	x13, #640
+	b.gt	LBB4_146
+	sub	x8, x16, #1
+	ands	x16, x8, x16
+	b.ne	LBB4_95
+LBB4_100:
+	cmp	x11, #64
+	b.lt	LBB4_173
+	mov	x8, x0
+	ldr	q2, [x8, #48]!
+	ldr	q3, [x8, x14]
+	cmeq.16b	v3, v3, v0
+	cmeq.16b	v2, v2, v1
+	and.16b	v2, v3, v2
+	shrn.8b	v2, v2, #4
+	fmov	x8, d2
+	ands	x16, x8, #0x1111111111111111
+	b.eq	LBB4_174
+	cmp	x3, #1
+	b.lt	LBB4_175
+	mov	w15, #64
+LBB4_104:
+	rbit	x8, x16
+	clz	x8, x8
+	lsr	x8, x8, #2
+	orr	x8, x8, #0x30
+	add	x5, x0, x8
+	mov	x6, x2
+	mov	x7, x3
+LBB4_105:
+	ldrb	w19, [x5], #1
+	ldrb	w20, [x6], #1
+	cmp	w19, w20
+	b.ne	LBB4_107
+	subs	x7, x7, #1
+	b.ne	LBB4_105
+	b	LBB4_161
+LBB4_107:
+	add	x13, x12, x13
+	cmp	x13, #704
+	b.gt	LBB4_146
+	sub	x8, x16, #1
+	ands	x16, x8, x16
+	b.ne	LBB4_104
+	b	LBB4_49
+LBB4_109:
+	mov	w15, #16
+	b	LBB4_50
+LBB4_110:
+	mov	w1, #7
+	sub	w8, w5, #97
+	cmp	w8, #25
+	b.hi	LBB4_60
+	b	LBB4_54
+LBB4_111:
+	mov	w5, #7
+	cmp	w1, w5
+	b.hs	LBB4_64
+	b	LBB4_55
+LBB4_112:
+	mov	x15, x6
+LBB4_113:
+	mov	x14, x8
+	add	x8, x15, #15
+	cmp	x8, x9
+	b.le	LBB4_116
+LBB4_114:
+	cmp	x15, x9
+	b.le	LBB4_137
+LBB4_115:
+	mov	x8, #-1
+	mov	x0, x8
+	ldp	x20, x19, [sp, #48]
+	ldp	x22, x21, [sp, #32]
+	ldp	x24, x23, [sp, #16]
+	ldp	x26, x25, [sp], #64
+	ret
+LBB4_116:
+	add	x1, x0, x17
+	add	x4, x0, x14
+LBB4_117:
+	add	x8, x15, #64
+	mov	x6, x15
+	cmp	x8, x11
+	b.gt	LBB4_120
+LBB4_118:
+	add	x8, x4, x15
+	ldp	q2, q3, [x8]
+	cmeq.16b	v2, v2, v0
+	add	x6, x1, x15
+	ldp	q4, q5, [x6]
+	cmeq.16b	v4, v4, v1
+	and.16b	v2, v2, v4
+	cmeq.16b	v3, v3, v0
+	cmeq.16b	v4, v5, v1
+	and.16b	v3, v3, v4
+	orr.16b	v2, v2, v3
+	ldp	q3, q4, [x8, #32]
+	cmeq.16b	v3, v3, v0
+	ldp	q5, q6, [x6, #32]
+	cmeq.16b	v5, v5, v1
+	and.16b	v3, v3, v5
+	cmeq.16b	v4, v4, v0
+	cmeq.16b	v5, v6, v1
+	and.16b	v4, v4, v5
+	orr.16b	v3, v3, v4
+	orr.16b	v2, v2, v3
+	shrn.8b	v2, v2, #4
+	fmov	x8, d2
+	cbnz	x8, LBB4_121
+	add	x6, x15, #64
+	add	x8, x15, #128
+	mov	x15, x6
+	cmp	x8, x11
+	b.le	LBB4_118
+LBB4_120:
+	add	x15, x6, #16
+	cmp	x15, x11
+	b.le	LBB4_122
+	b	LBB4_164
+LBB4_121:
+	mov	x6, x15
+	add	x15, x15, #16
+	cmp	x15, x11
+	b.gt	LBB4_164
+LBB4_122:
+	add	x8, x0, x6
+	ldr	q2, [x8, x14]
+	ldr	q3, [x8, x17]
+	cmeq.16b	v2, v2, v0
+	cmeq.16b	v3, v3, v1
+	and.16b	v2, v2, v3
+	shrn.8b	v2, v2, #4
+	fmov	x8, d2
+	ands	x7, x8, #0x1111111111111111
+	b.eq	LBB4_130
+	lsl	x8, x6, #2
+	add	x19, x8, #512
+	cmp	x3, #16
+	b.lt	LBB4_131
+LBB4_124:
+	mov	x21, #0
+	rbit	x8, x7
+	clz	x8, x8
+	add	x8, x6, x8, lsr #2
+	add	x20, x0, x8
+LBB4_125:
+	add	x22, x21, #16
+	cmp	x22, x3
+	b.gt	LBB4_127
+	ldr	q2, [x20, x21]
+	ldr	q3, [x2, x21]
+	cmeq.16b	v2, v2, v3
+	shrn.8b	v2, v2, #4
+	fmov	x23, d2
+	mov	x21, x22
+	cmn	x23, #1
+	b.eq	LBB4_125
+	b	LBB4_128
+LBB4_127:
+	add	x20, x20, x3
+	ldur	q2, [x20, #-16]
+	ldur	q3, [x10, #-16]
+	cmeq.16b	v2, v2, v3
+	shrn.8b	v2, v2, #4
+	fmov	x20, d2
+	cmn	x20, #1
+	b.eq	LBB4_161
+LBB4_128:
+	add	x13, x12, x13
+	cmp	x13, x19
+	b.gt	LBB4_146
+	sub	x8, x7, #1
+	ands	x7, x8, x7
+	b.ne	LBB4_124
+LBB4_130:
+	add	x8, x6, #31
+	cmp	x8, x9
+	b.le	LBB4_117
+	b	LBB4_114
+LBB4_131:
+	cmp	x3, #1
+	b.lt	LBB4_170
+LBB4_132:
+	rbit	x8, x7
+	clz	x8, x8
+	add	x8, x6, x8, lsr #2
+	add	x20, x0, x8
+	mov	x21, x2
+	mov	x22, x3
+LBB4_133:
+	ldrb	w23, [x20], #1
+	ldrb	w24, [x21], #1
+	cmp	w23, w24
+	b.ne	LBB4_135
+	subs	x22, x22, #1
+	b.ne	LBB4_133
+	b	LBB4_161
+LBB4_135:
+	add	x13, x12, x13
+	cmp	x13, x19
+	b.gt	LBB4_146
+	sub	x8, x7, #1
+	ands	x7, x8, x7
+	b.ne	LBB4_132
+	b	LBB4_130
+LBB4_137:
+	cmp	x3, #16
+	b.lt	LBB4_147
+	add	x8, x0, x15
+	b	LBB4_141
+LBB4_139:
+	add	x11, x11, x3
+	ldur	q0, [x11, #-16]
+	ldur	q1, [x10, #-16]
+	cmeq.16b	v0, v0, v1
+	shrn.8b	v0, v0, #4
+	fmov	x11, d0
+	cmn	x11, #1
+	b.eq	LBB4_158
+LBB4_140:
+	add	x8, x8, #1
+	cmp	x15, x9
+	add	x15, x15, #1
+	b.eq	LBB4_115
+LBB4_141:
+	add	x11, x0, x15
+	ldrb	w12, [x11, x14]
+	cmp	w12, w16, uxtb
+	b.ne	LBB4_140
+	ldrb	w12, [x11, x17]
+	cmp	w12, w5, uxtb
+	b.ne	LBB4_140
+	mov	x12, #0
+LBB4_144:
+	add	x13, x12, #16
+	cmp	x13, x3
+	b.gt	LBB4_139
+	ldr	q0, [x8, x12]
+	ldr	q1, [x2, x12]
+	cmeq.16b	v0, v0, v1
+	shrn.8b	v0, v0, #4
+	fmov	x1, d0
+	mov	x12, x13
+	cmn	x1, #1
+	b.eq	LBB4_144
+	b	LBB4_140
+LBB4_146:
+	mov	x9, #-3
+	sub	x8, x9, x8
+	mov	x0, x8
+	ldp	x20, x19, [sp, #48]
+	ldp	x22, x21, [sp, #32]
+	ldp	x24, x23, [sp, #16]
+	ldp	x26, x25, [sp], #64
+	ret
+LBB4_147:
+	cmp	x3, #0
+	b.gt	LBB4_153
+	add	x9, x0, x17
+	add	x10, x0, x14
+	b	LBB4_150
+LBB4_149:
+	add	x15, x15, #1
+	mov	x8, #-1
+	cmp	x11, x15
+	b.eq	LBB4_161
+LBB4_150:
+	ldrb	w8, [x10, x15]
+	cmp	w8, w16, uxtb
+	b.ne	LBB4_149
+	ldrb	w8, [x9, x15]
+	cmp	w8, w5, uxtb
+	b.ne	LBB4_149
+	b	LBB4_158
+LBB4_152:
+	mov	x8, #-1
+	cmp	x15, x9
+	add	x15, x15, #1
+	b.eq	LBB4_161
+LBB4_153:
+	add	x8, x0, x15
+	ldrb	w10, [x8, x14]
+	cmp	w10, w16, uxtb
+	b.ne	LBB4_152
+	ldrb	w8, [x8, x17]
+	cmp	w8, w5, uxtb
+	b.ne	LBB4_152
+	mov	x8, x0
+	mov	x10, x2
+	mov	x11, x3
+LBB4_156:
+	ldrb	w12, [x8, x15]
+	ldrb	w13, [x10], #1
+	cmp	w12, w13
+	b.ne	LBB4_152
+	add	x8, x8, #1
+	subs	x11, x11, #1
+	b.ne	LBB4_156
+LBB4_158:
+	mov	x8, x15
+	mov	x0, x8
+	ldp	x20, x19, [sp, #48]
+	ldp	x22, x21, [sp, #32]
+	ldp	x24, x23, [sp, #16]
+	ldp	x26, x25, [sp], #64
+	ret
+LBB4_159:
+	mov	x8, #0
+LBB4_160:
+	rbit	x9, x16
+	clz	x9, x9
+	orr	x8, x8, x9, lsr #2
+LBB4_161:
+	mov	x0, x8
+	ldp	x20, x19, [sp, #48]
+	ldp	x22, x21, [sp, #32]
+	ldp	x24, x23, [sp, #16]
+	ldp	x26, x25, [sp], #64
+	ret
+LBB4_162:
+	mov	w15, #16
+	b	LBB4_49
+LBB4_163:
+	mov	w15, #32
+	b	LBB4_50
+LBB4_164:
+	mov	x15, x6
+	b	LBB4_114
+LBB4_165:
+	sub	w8, w1, #33
+	and	w8, w8, #0xff
+	mov	w4, #3
+	cmp	w1, #32
+	mov	w1, #1
+	cinc	w1, w1, gt
+	cmp	w8, #32
+	csel	w1, w4, w1, lo
+	sub	w8, w5, #97
+	cmp	w8, #25
+	b.ls	LBB4_54
+	b	LBB4_60
+LBB4_166:
+	sub	w8, w5, #33
+	and	w8, w8, #0xff
+	mov	w17, #3
+	cmp	w5, #32
+	mov	w4, #1
+	cinc	w4, w4, gt
+	cmp	w8, #32
+	csel	w5, w17, w4, lo
+	cmp	w1, w5
+	b.lo	LBB4_55
+	b	LBB4_64
+LBB4_167:
+	mov	w8, #16
+	b	LBB4_160
+LBB4_168:
+	mov	w15, #32
+	b	LBB4_49
+LBB4_169:
+	mov	w15, #48
+	b	LBB4_50
+LBB4_170:
+	rbit	x8, x7
+	clz	x8, x8
+	add	x8, x6, x8, lsr #2
+	mov	x0, x8
+	ldp	x20, x19, [sp, #48]
+	ldp	x22, x21, [sp, #32]
+	ldp	x24, x23, [sp, #16]
+	ldp	x26, x25, [sp], #64
+	ret
+LBB4_171:
+	mov	w15, #64
+	b	LBB4_50
+LBB4_172:
+	mov	w8, #32
+	b	LBB4_160
+LBB4_173:
+	mov	w15, #48
+	b	LBB4_49
+LBB4_174:
+	mov	w15, #64
+	b	LBB4_49
+LBB4_175:
+	mov	w8, #48
+	b	LBB4_160
+	.section	__TEXT,__literal16,16byte_literals
+	.p2align	4, 0x0
+lCPI5_0:
+	.byte	1
+	.byte	2
+	.byte	4
+	.byte	8
+	.byte	16
+	.byte	32
+	.byte	64
+	.byte	128
+	.byte	0
+	.byte	0
+	.byte	0
+	.byte	0
+	.byte	0
+	.byte	0
+	.byte	0
+	.byte	0
+	.section	__TEXT,__text,regular,pure_instructions
+	.globl GOC_SYM(bkIndexAny)
+	.p2align	2
+GOC_SYM(bkIndexAny):
+	stp	xzr, xzr, [sp, #-16]!
+	cmp	x3, #1
+	b.lt	LBB5_4
+	mov	w8, #1
+LBB5_2:
+	ldrb	w9, [x2], #1
+	ubfx	w10, w9, #4, #3
+	lsl	w10, w8, w10
+	mov	x11, sp
+	bfxil	x11, x9, #0, #4
+	ldrb	w9, [x11]
+	orr	w9, w10, w9
+	strb	w9, [x11]
+	subs	x3, x3, #1
+	b.ne	LBB5_2
+	ldr	q0, [sp]
+	b	LBB5_5
+LBB5_4:
+	movi.2d	v0, #0000000000000000
+LBB5_5:
+	mov	x8, #0
+	movi.16b	v1, #15
+Lloh8:
+	adrp	x9, lCPI5_0@PAGE
+Lloh9:
+	ldr	q2, [x9, lCPI5_0@PAGEOFF]
+LBB5_6:
+	add	x9, x8, #16
+	cmp	x9, x1
+	b.gt	LBB5_10
+	ldr	q3, [x0, x8]
+	and.16b	v4, v3, v1
+	tbl.16b	v4, { v0 }, v4
+	ushr.16b	v3, v3, #4
+	tbl.16b	v3, { v2 }, v3
+	cmtst.16b	v3, v3, v4
+	shrn.8b	v3, v3, #4
+	fmov	x10, d3
+	mov	x8, x9
+	cbz	x10, LBB5_6
+	rbit	x8, x10
+	clz	x8, x8
+	add	x8, x9, x8, lsr #2
+	sub	x8, x8, #16
+LBB5_9:
+	mov	x0, x8
+	add	sp, sp, #16
+	ret
+LBB5_10:
+	cmp	x8, x1
+	b.lt	LBB5_13
+LBB5_11:
+	mov	x8, #-1
+	mov	x0, x8
+	add	sp, sp, #16
+	ret
+LBB5_12:
+	add	x8, x8, #1
+	cmp	x1, x8
+	b.eq	LBB5_11
+LBB5_13:
+	ldrsb	w9, [x0, x8]
+	tbnz	w9, #31, LBB5_12
+	and	x10, x9, #0xff
+	mov	x11, sp
+	bfxil	x11, x10, #0, #4
+	ldrb	w10, [x11]
+	lsr	w9, w9, #4
+	lsr	w9, w10, w9
+	tbz	w9, #0, LBB5_12
+	b	LBB5_9
+	.section	__TEXT,__literal16,16byte_literals
+	.p2align	4, 0x0
+lCPI6_0:
+	.byte	2
+	.byte	2
+	.byte	2
+	.byte	2
+	.byte	2
+	.byte	2
+	.byte	2
+	.byte	2
+	.byte	128
+	.byte	128
+	.byte	128
+	.byte	128
+	.byte	33
+	.byte	1
+	.byte	21
+	.byte	73
+lCPI6_1:
+	.byte	231
+	.byte	163
+	.byte	131
+	.byte	131
+	.byte	139
+	.byte	203
+	.byte	203
+	.byte	203
+	.byte	203
+	.byte	203
+	.byte	203
+	.byte	203
+	.byte	203
+	.byte	219
+	.byte	203
+	.byte	203
+lCPI6_2:
+	.byte	1
+	.byte	1
+	.byte	1
+	.byte	1
+	.byte	1
+	.byte	1
+	.byte	1
+	.byte	1
+	.byte	230
+	.byte	174
+	.byte	186
+	.byte	186
+	.byte	1
+	.byte	1
+	.byte	1
+	.byte	1
+	.section	__TEXT,__text,regular,pure_instructions
+	.globl GOC_SYM(bkUtf8)
+	.p2align	2
+GOC_SYM(bkUtf8):
+	cmp	x1, #64
+	b.ge	LBB6_3
+LBB6_1:
+	mov	x9, #0
+	mov	x8, #0
+LBB6_2:
+	str	x9, [x2]
+	mov	x0, x8
+	ret
+LBB6_3:
+	ld1.16b	{ v0, v1, v2, v3 }, [x0]
+	orr.16b	v4, v2, v3
+	orr.16b	v5, v1, v0
+	orr.16b	v4, v4, v5
+	umaxv.16b	b4, v4
+	fmov	w8, s4
+	tbnz	w8, #7, LBB6_6
+	mov	w9, #64
+	cmp	x1, #128
+	b.hs	LBB6_8
+LBB6_5:
+	mov	w8, #64
+	sub	x10, x8, #1
+	ldrsb	w11, [x0, x10]
+	tbz	w11, #31, LBB6_2
+	b	LBB6_17
+LBB6_6:
+	movi.2d	v4, #0000000000000000
+	ext.16b	v5, v4, v0, #15
+	ext.16b	v6, v4, v0, #14
+	ext.16b	v4, v4, v0, #13
+	ushr.16b	v7, v5, #4
+Lloh10:
+	adrp	x8, lCPI6_0@PAGE
+Lloh11:
+	ldr	q16, [x8, lCPI6_0@PAGEOFF]
+	tbl.16b	v7, { v16 }, v7
+	movi.16b	v17, #15
+	and.16b	v5, v5, v17
+Lloh12:
+	adrp	x8, lCPI6_1@PAGE
+Lloh13:
+	ldr	q18, [x8, lCPI6_1@PAGEOFF]
+	tbl.16b	v5, { v18 }, v5
+	and.16b	v5, v5, v7
+	ushr.16b	v7, v0, #4
+Lloh14:
+	adrp	x8, lCPI6_2@PAGE
+Lloh15:
+	ldr	q19, [x8, lCPI6_2@PAGEOFF]
+	tbl.16b	v7, { v19 }, v7
+	and.16b	v5, v5, v7
+	movi.16b	v7, #96
+	uqsub.16b	v6, v6, v7
+	movi.16b	v20, #112
+	uqsub.16b	v4, v4, v20
+	orr.16b	v4, v4, v6
+	movi.16b	v6, #128
+	and.16b	v4, v4, v6
+	eor.16b	v4, v4, v5
+	ext.16b	v5, v0, v1, #15
+	ext.16b	v21, v0, v1, #14
+	ext.16b	v22, v0, v1, #13
+	ushr.16b	v23, v5, #4
+	tbl.16b	v23, { v16 }, v23
+	and.16b	v5, v5, v17
+	tbl.16b	v5, { v18 }, v5
+	and.16b	v5, v5, v23
+	ushr.16b	v23, v1, #4
+	tbl.16b	v23, { v19 }, v23
+	and.16b	v5, v5, v23
+	uqsub.16b	v21, v21, v7
+	uqsub.16b	v22, v22, v20
+	orr.16b	v21, v22, v21
+	and.16b	v21, v21, v6
+	eor.16b	v5, v21, v5
+	orr.16b	v4, v5, v4
+	ext.16b	v5, v1, v2, #15
+	ext.16b	v21, v1, v2, #14
+	ext.16b	v22, v1, v2, #13
+	ushr.16b	v23, v5, #4
+	tbl.16b	v23, { v16 }, v23
+	and.16b	v5, v5, v17
+	tbl.16b	v5, { v18 }, v5
+	and.16b	v5, v5, v23
+	ushr.16b	v23, v2, #4
+	tbl.16b	v23, { v19 }, v23
+	and.16b	v5, v5, v23
+	uqsub.16b	v21, v21, v7
+	uqsub.16b	v22, v22, v20
+	orr.16b	v21, v22, v21
+	and.16b	v21, v21, v6
+	eor.16b	v5, v21, v5
+	ext.16b	v21, v2, v3, #15
+	ext.16b	v22, v2, v3, #14
+	ext.16b	v23, v2, v3, #13
+	ushr.16b	v24, v21, #4
+	tbl.16b	v16, { v16 }, v24
+	and.16b	v17, v21, v17
+	tbl.16b	v17, { v18 }, v17
+	and.16b	v16, v17, v16
+	ushr.16b	v17, v3, #4
+	tbl.16b	v17, { v19 }, v17
+	and.16b	v16, v16, v17
+	uqsub.16b	v7, v22, v7
+	uqsub.16b	v17, v23, v20
+	orr.16b	v7, v17, v7
+	and.16b	v6, v7, v6
+	eor.16b	v6, v6, v16
+	orr.16b	v5, v6, v5
+	orr.16b	v4, v5, v4
+	umaxv.16b	b4, v4
+	fmov	w8, s4
+	cbnz	w8, LBB6_1
+	movi.16b	v4, #191
+	cmgt.16b	v5, v0, v4
+	movi.16b	v6, #1
+	and.16b	v5, v5, v6
+	cmgt.16b	v6, v1, v4
+	sub.16b	v5, v5, v6
+	cmgt.16b	v6, v2, v4
+	sub.16b	v5, v5, v6
+	cmgt.16b	v4, v3, v4
+	sub.16b	v4, v5, v4
+	addv.16b	b4, v4
+	umov.b	w9, v4[0]
+	cmp	x1, #128
+	b.lo	LBB6_5
+LBB6_8:
+	mov	x8, #0
+Lloh16:
+	adrp	x10, lCPI6_0@PAGE
+Lloh17:
+	ldr	q4, [x10, lCPI6_0@PAGEOFF]
+	movi.16b	v5, #15
+Lloh18:
+	adrp	x10, lCPI6_1@PAGE
+Lloh19:
+	ldr	q6, [x10, lCPI6_1@PAGEOFF]
+Lloh20:
+	adrp	x10, lCPI6_2@PAGE
+Lloh21:
+	ldr	q7, [x10, lCPI6_2@PAGEOFF]
+	movi.16b	v16, #96
+	movi.16b	v17, #112
+	movi.16b	v18, #128
+	movi.16b	v19, #191
+	movi.16b	v20, #1
+	b	LBB6_11
+LBB6_9:
+	mov	w10, #64
+LBB6_10:
+	add	x9, x9, x10
+	add	x10, x8, #64
+	add	x11, x8, #192
+	mov	x8, x10
+	mov.16b	v3, v24
+	cmp	x11, x1
+	b.gt	LBB6_15
+LBB6_11:
+	add	x10, x0, x8
+	add	x11, x10, #64
+	ld1.16b	{ v21, v22, v23, v24 }, [x11]
+	orr.16b	v25, v23, v24
+	orr.16b	v26, v22, v21
+	orr.16b	v25, v25, v26
+	umaxv.16b	b25, v25
+	fmov	w11, s25
+	tbnz	w11, #7, LBB6_13
+	ldrsb	w10, [x10, #63]
+	tbz	w10, #31, LBB6_9
+LBB6_13:
+	ext.16b	v25, v3, v21, #15
+	ext.16b	v26, v3, v21, #14
+	ext.16b	v0, v3, v21, #13
+	ushr.16b	v1, v25, #4
+	tbl.16b	v1, { v4 }, v1
+	and.16b	v2, v25, v5
+	tbl.16b	v2, { v6 }, v2
+	and.16b	v1, v2, v1
+	ushr.16b	v2, v21, #4
+	tbl.16b	v2, { v7 }, v2
+	and.16b	v1, v1, v2
+	uqsub.16b	v2, v26, v16
+	uqsub.16b	v0, v0, v17
+	orr.16b	v0, v0, v2
+	and.16b	v0, v0, v18
+	eor.16b	v0, v0, v1
+	ext.16b	v1, v21, v22, #15
+	ext.16b	v2, v21, v22, #14
+	ext.16b	v3, v21, v22, #13
+	ushr.16b	v25, v1, #4
+	tbl.16b	v25, { v4 }, v25
+	and.16b	v1, v1, v5
+	tbl.16b	v1, { v6 }, v1
+	and.16b	v1, v1, v25
+	ushr.16b	v25, v22, #4
+	tbl.16b	v25, { v7 }, v25
+	and.16b	v1, v1, v25
+	uqsub.16b	v2, v2, v16
+	uqsub.16b	v3, v3, v17
+	orr.16b	v2, v3, v2
+	and.16b	v2, v2, v18
+	eor.16b	v1, v2, v1
+	orr.16b	v0, v1, v0
+	ext.16b	v1, v22, v23, #15
+	ext.16b	v2, v22, v23, #14
+	ext.16b	v3, v22, v23, #13
+	ushr.16b	v25, v1, #4
+	tbl.16b	v25, { v4 }, v25
+	and.16b	v1, v1, v5
+	tbl.16b	v1, { v6 }, v1
+	and.16b	v1, v1, v25
+	ushr.16b	v25, v23, #4
+	tbl.16b	v25, { v7 }, v25
+	and.16b	v1, v1, v25
+	uqsub.16b	v2, v2, v16
+	uqsub.16b	v3, v3, v17
+	orr.16b	v2, v3, v2
+	and.16b	v2, v2, v18
+	eor.16b	v1, v2, v1
+	ext.16b	v2, v23, v24, #15
+	ext.16b	v3, v23, v24, #14
+	ext.16b	v25, v23, v24, #13
+	ushr.16b	v26, v2, #4
+	tbl.16b	v26, { v4 }, v26
+	and.16b	v2, v2, v5
+	tbl.16b	v2, { v6 }, v2
+	and.16b	v2, v2, v26
+	ushr.16b	v26, v24, #4
+	tbl.16b	v26, { v7 }, v26
+	and.16b	v2, v2, v26
+	uqsub.16b	v3, v3, v16
+	uqsub.16b	v25, v25, v17
+	orr.16b	v3, v25, v3
+	and.16b	v3, v3, v18
+	eor.16b	v2, v3, v2
+	orr.16b	v1, v2, v1
+	orr.16b	v0, v1, v0
+	umaxv.16b	b0, v0
+	fmov	w10, s0
+	cbnz	w10, LBB6_16
+	cmgt.16b	v0, v21, v19
+	and.16b	v0, v0, v20
+	cmgt.16b	v1, v22, v19
+	sub.16b	v0, v0, v1
+	cmgt.16b	v1, v23, v19
+	sub.16b	v0, v0, v1
+	cmgt.16b	v1, v24, v19
+	sub.16b	v0, v0, v1
+	addv.16b	b0, v0
+	umov.b	w10, v0[0]
+	b	LBB6_10
+LBB6_15:
+	add	x8, x10, #64
+	sub	x10, x8, #1
+	ldrsb	w11, [x0, x10]
+	tbz	w11, #31, LBB6_2
+	b	LBB6_17
+LBB6_16:
+	add	x8, x8, #64
+	sub	x10, x8, #1
+	ldrsb	w11, [x0, x10]
+	tbz	w11, #31, LBB6_2
+LBB6_17:
+	and	w11, w11, #0xff
+	cmp	w11, #192
+	b.lo	LBB6_20
+	mov	w12, #1
+LBB6_19:
+	cmp	w11, #223
+	mov	w13, #2
+	cinc	x13, x13, hi
+	cmp	w11, #239
+	ccmp	x13, x12, #2, ls
+	cset	w11, hi
+	sub	x9, x9, x11
+	cmp	w11, #0
+	csel	x8, x10, x8, ne
+	str	x9, [x2]
+	mov	x0, x8
+	ret
+LBB6_20:
+	sub	x10, x8, #2
+	ldrsb	w11, [x0, x10]
+	tbz	w11, #31, LBB6_2
+	and	w11, w11, #0xff
+	cmp	w11, #191
+	b.ls	LBB6_23
+	mov	w12, #2
+	b	LBB6_19
+LBB6_23:
+	sub	x10, x8, #3
+	ldrsb	w11, [x0, x10]
+	tbz	w11, #31, LBB6_2
+	and	w11, w11, #0xff
+	cmp	w11, #191
+	b.ls	LBB6_2
+	mov	w12, #3
+	b	LBB6_19
 	.globl GOC_SYM(bkIndexClass)
 	.p2align	2
 GOC_SYM(bkIndexClass):
@@ -64,10 +1855,10 @@ GOC_SYM(bkIndexClass):
 	ldr	q1, [x8, #16]!
 	dup.16b	v2, w3
 	movi.16b	v3, #15
-LBB1_1:
+LBB7_1:
 	add	x10, x9, #16
 	cmp	x10, x1
-	b.gt	LBB1_4
+	b.gt	LBB7_4
 	ldr	q4, [x0, x9]
 	and.16b	v5, v4, v3
 	tbl.16b	v5, { v0 }, v5
@@ -80,17 +1871,17 @@ LBB1_1:
 	shrn.8b	v4, v4, #4
 	fmov	x11, d4
 	mov	x9, x10
-	cbz	x11, LBB1_1
+	cbz	x11, LBB7_1
 	rbit	x8, x11
 	clz	x8, x8
 	add	x8, x10, x8, lsr #2
 	sub	x1, x8, #16
 	mov	x0, x1
 	ret
-LBB1_4:
+LBB7_4:
 	cmp	x9, x1
-	b.ge	LBB1_7
-LBB1_5:
+	b.ge	LBB7_7
+LBB7_5:
 	cmp	w3, #0
 	cset	w10, eq
 	ldrb	w11, [x0, x9]
@@ -101,19 +1892,19 @@ LBB1_5:
 	tst	w11, w12
 	cset	w11, ne
 	cmp	w10, w11
-	b.eq	LBB1_8
+	b.eq	LBB7_8
 	add	x9, x9, #1
 	cmp	x1, x9
-	b.ne	LBB1_5
-LBB1_7:
+	b.ne	LBB7_5
+LBB7_7:
 	mov	x0, x1
 	ret
-LBB1_8:
+LBB7_8:
 	mov	x0, x9
 	ret
 	.section	__TEXT,__literal16,16byte_literals
 	.p2align	4, 0x0
-lCPI2_0:
+lCPI8_0:
 	.byte	1
 	.byte	0
 	.byte	2
@@ -130,7 +1921,7 @@ lCPI2_0:
 	.byte	9
 	.byte	11
 	.byte	10
-lCPI2_1:
+lCPI8_1:
 	.short	65526
 	.short	65530
 	.short	65526
@@ -139,7 +1930,7 @@ lCPI2_1:
 	.short	65530
 	.short	65526
 	.short	65530
-lCPI2_2:
+lCPI8_2:
 	.short	65532
 	.short	0
 	.short	65532
@@ -154,10 +1945,10 @@ lCPI2_2:
 GOC_SYM(bkBase64Encode):
 	ld1.16b	{ v0, v1, v2, v3 }, [x3]
 	cmp	x2, #48
-	b.lt	LBB2_4
+	b.lt	LBB8_4
 	movi.16b	v4, #63
 	mov	x8, x1
-LBB2_2:
+LBB8_2:
 	ld3.16b	{ v5, v6, v7 }, [x8], #48
 	ushr.16b	v16, v5, #2
 	ushr.16b	v17, v6, #4
@@ -175,31 +1966,31 @@ LBB2_2:
 	sub	x9, x2, #48
 	cmp	x2, #95
 	mov	x2, x9
-	b.hi	LBB2_2
+	b.hi	LBB8_2
 	cmp	x9, #16
-	b.ge	LBB2_5
-	b	LBB2_7
-LBB2_4:
+	b.ge	LBB8_5
+	b	LBB8_7
+LBB8_4:
 	mov	x8, x1
 	mov	x9, x2
 	cmp	x2, #16
-	b.lt	LBB2_7
-LBB2_5:
+	b.lt	LBB8_7
+LBB8_5:
 	add	x9, x9, #12
-Lloh0:
-	adrp	x10, lCPI2_0@PAGE
-Lloh1:
-	ldr	q4, [x10, lCPI2_0@PAGEOFF]
-Lloh2:
-	adrp	x10, lCPI2_1@PAGE
-Lloh3:
-	ldr	q5, [x10, lCPI2_1@PAGEOFF]
+Lloh22:
+	adrp	x10, lCPI8_0@PAGE
+Lloh23:
+	ldr	q4, [x10, lCPI8_0@PAGEOFF]
+Lloh24:
+	adrp	x10, lCPI8_1@PAGE
+Lloh25:
+	ldr	q5, [x10, lCPI8_1@PAGEOFF]
 	movi.8h	v6, #63
-Lloh4:
-	adrp	x10, lCPI2_2@PAGE
-Lloh5:
-	ldr	q7, [x10, lCPI2_2@PAGEOFF]
-LBB2_6:
+Lloh26:
+	adrp	x10, lCPI8_2@PAGE
+Lloh27:
+	ldr	q7, [x10, lCPI8_2@PAGEOFF]
+LBB8_6:
 	ldr	q16, [x8], #12
 	tbl.16b	v16, { v16 }, v4
 	ushl.8h	v17, v16, v5
@@ -211,13 +2002,13 @@ LBB2_6:
 	str	q16, [x0], #16
 	sub	x9, x9, #12
 	cmp	x9, #27
-	b.hi	LBB2_6
-LBB2_7:
+	b.hi	LBB8_6
+LBB8_7:
 	sub	x0, x8, x1
 	ret
 	.section	__TEXT,__literal16,16byte_literals
 	.p2align	4, 0x0
-lCPI3_0:
+lCPI9_0:
 	.byte	2
 	.byte	1
 	.byte	0
@@ -241,12 +2032,12 @@ GOC_SYM(bkBase64Decode):
 	ld1.16b	{ v0, v1, v2, v3 }, [x3], #64
 	ld1.16b	{ v4, v5, v6, v7 }, [x3]
 	cmp	x2, #64
-	b.lt	LBB3_5
+	b.lt	LBB9_5
 	movi.16b	v16, #64
 	movi.16b	v17, #192
 	movi.16b	v18, #128
 	mov	x8, x1
-LBB3_2:
+LBB9_2:
 	ld4.16b	{ v23, v24, v25, v26 }, [x8]
 	tbl.16b	v19, { v0, v1, v2, v3 }, v23
 	eor.16b	v20, v23, v16
@@ -271,7 +2062,7 @@ LBB3_2:
 	orr.16b	v23, v24, v23
 	umaxv.16b	b23, v23
 	fmov	w9, s23
-	cbnz	w9, LBB3_6
+	cbnz	w9, LBB9_6
 	shl.16b	v19, v19, #2
 	ushr.16b	v23, v20, #4
 	orr.16b	v23, v23, v19
@@ -285,16 +2076,16 @@ LBB3_2:
 	add	x8, x8, #64
 	cmp	x2, #127
 	mov	x2, x9
-	b.gt	LBB3_2
+	b.gt	LBB9_2
 	mov	x2, x9
 	cmp	x9, #16
-	b.ge	LBB3_6
-	b	LBB3_9
-LBB3_5:
+	b.ge	LBB9_6
+	b	LBB9_9
+LBB9_5:
 	mov	x8, x1
 	cmp	x2, #16
-	b.lt	LBB3_9
-LBB3_6:
+	b.lt	LBB9_9
+LBB9_6:
 	add	x9, x2, #16
 	movi.16b	v16, #64
 	movi.16b	v17, #192
@@ -303,11 +2094,11 @@ LBB3_6:
 	movi.16b	v19, #128
 	mov	w10, #4032
 	dup.4s	v20, w10
-Lloh6:
-	adrp	x10, lCPI3_0@PAGE
-Lloh7:
-	ldr	q21, [x10, lCPI3_0@PAGEOFF]
-LBB3_7:
+Lloh28:
+	adrp	x10, lCPI9_0@PAGE
+Lloh29:
+	ldr	q21, [x10, lCPI9_0@PAGEOFF]
+LBB9_7:
 	ldr	q23, [x8]
 	tbl.16b	v22, { v0, v1, v2, v3 }, v23
 	eor.16b	v24, v23, v16
@@ -317,7 +2108,7 @@ LBB3_7:
 	orr.16b	v23, v24, v23
 	umaxv.16b	b23, v23
 	fmov	w10, s23
-	cbnz	w10, LBB3_9
+	cbnz	w10, LBB9_9
 	shl.4s	v23, v22, #18
 	bic.4s	v23, #255, lsl #24
 	shl.4s	v24, v22, #4
@@ -335,13 +2126,13 @@ LBB3_7:
 	add	x0, x0, #12
 	sub	x9, x9, #16
 	cmp	x9, #31
-	b.gt	LBB3_7
-LBB3_9:
+	b.gt	LBB9_7
+LBB9_9:
 	sub	x0, x8, x1
 	ret
 	.section	__TEXT,__literal16,16byte_literals
 	.p2align	4, 0x0
-lCPI4_0:
+lCPI10_0:
 	.byte	48
 	.byte	49
 	.byte	50
@@ -362,16 +2153,16 @@ lCPI4_0:
 	.globl GOC_SYM(bkHexEncode)
 	.p2align	2
 GOC_SYM(bkHexEncode):
-	adrp	x9, lCPI4_0@PAGE
+	adrp	x9, lCPI10_0@PAGE
 	cmp	x2, #16
-	b.ge	LBB4_2
+	b.ge	LBB10_2
 	mov	x8, #0
-	b	LBB4_4
-LBB4_2:
+	b	LBB10_4
+LBB10_2:
 	mov	x10, #0
-	ldr	q0, [x9, lCPI4_0@PAGEOFF]
+	ldr	q0, [x9, lCPI10_0@PAGEOFF]
 	movi.16b	v1, #15
-LBB4_3:
+LBB10_3:
 	ldr	q2, [x1, x10]
 	ushr.16b	v3, v2, #4
 	tbl.16b	v3, { v0 }, v3
@@ -382,31 +2173,31 @@ LBB4_3:
 	add	x11, x10, #32
 	mov	x10, x8
 	cmp	x11, x2
-	b.le	LBB4_3
-LBB4_4:
+	b.le	LBB10_3
+LBB10_4:
 	orr	x10, x8, #0x8
 	cmp	x10, x2
-	b.gt	LBB4_6
+	b.gt	LBB10_6
 	ldr	d0, [x1, x8]
 	ushr.16b	v1, v0, #4
-	ldr	q2, [x9, lCPI4_0@PAGEOFF]
+	ldr	q2, [x9, lCPI10_0@PAGEOFF]
 	tbl.16b	v3, { v2 }, v1
 	movi.16b	v1, #15
 	and.16b	v0, v0, v1
 	tbl.16b	v4, { v2 }, v0
 	st2.8b	{ v3, v4 }, [x0]
 	mov	x8, x10
-LBB4_6:
+LBB10_6:
 	mov	x0, x8
 	ret
 	.globl GOC_SYM(bkHexDecode)
 	.p2align	2
 GOC_SYM(bkHexDecode):
 	cmp	x2, #32
-	b.ge	LBB5_2
+	b.ge	LBB11_2
 	mov	x8, #0
-	b	LBB5_5
-LBB5_2:
+	b	LBB11_5
+LBB11_2:
 	mov	x9, #0
 	movi.16b	v0, #208
 	movi.16b	v1, #32
@@ -414,7 +2205,7 @@ LBB5_2:
 	movi.16b	v3, #153
 	movi.16b	v4, #250
 	movi.16b	v5, #169
-LBB5_3:
+LBB11_3:
 	add	x8, x1, x9
 	ld2.16b	{ v16, v17 }, [x8]
 	add.16b	v6, v16, v0
@@ -437,7 +2228,7 @@ LBB5_3:
 	umaxv.16b	b16, v16
 	fmov	w8, s16
 	cmp	w8, #15
-	b.hi	LBB5_8
+	b.hi	LBB11_8
 	shl.16b	v6, v6, #4
 	orr.16b	v6, v6, v7
 	str	q6, [x0], #16
@@ -445,11 +2236,11 @@ LBB5_3:
 	add	x10, x9, #64
 	mov	x9, x8
 	cmp	x10, x2
-	b.le	LBB5_3
-LBB5_5:
+	b.le	LBB11_3
+LBB11_5:
 	orr	x9, x8, #0x10
 	cmp	x9, x2
-	b.gt	LBB5_9
+	b.gt	LBB11_9
 	ldr	q0, [x1, x8]
 	movi.16b	v1, #208
 	add.16b	v1, v0, v1
@@ -468,20 +2259,20 @@ LBB5_5:
 	umaxv.16b	b1, v0
 	fmov	w10, s1
 	cmp	w10, #15
-	b.hi	LBB5_9
+	b.hi	LBB11_9
 	shl.8h	v1, v0, #4
 	ushr.8h	v0, v0, #8
 	orr.16b	v0, v1, v0
 	xtn.8b	v0, v0
 	str	d0, [x0]
-LBB5_8:
+LBB11_8:
 	mov	x8, x9
-LBB5_9:
+LBB11_9:
 	mov	x0, x8
 	ret
 	.section	__TEXT,__literal16,16byte_literals
 	.p2align	4, 0x0
-lCPI6_0:
+lCPI12_0:
 	.byte	1
 	.byte	0
 	.byte	1
@@ -498,7 +2289,7 @@ lCPI6_0:
 	.byte	3
 	.byte	5
 	.byte	4
-lCPI6_1:
+lCPI12_1:
 	.byte	6
 	.byte	5
 	.byte	6
@@ -515,7 +2306,7 @@ lCPI6_1:
 	.byte	8
 	.byte	10
 	.byte	9
-lCPI6_2:
+lCPI12_2:
 	.short	65525
 	.short	65530
 	.short	65527
@@ -529,27 +2320,27 @@ lCPI6_2:
 	.p2align	2
 GOC_SYM(bkBase32Encode):
 	cmp	x2, #16
-	b.ge	LBB6_2
+	b.ge	LBB12_2
 	mov	x8, #0
 	mov	x0, x8
 	ret
-LBB6_2:
+LBB12_2:
 	mov	x9, #0
-Lloh8:
-	adrp	x8, lCPI6_0@PAGE
-Lloh9:
-	ldr	q0, [x8, lCPI6_0@PAGEOFF]
-Lloh10:
-	adrp	x8, lCPI6_1@PAGE
-Lloh11:
-	ldr	q1, [x8, lCPI6_1@PAGEOFF]
-Lloh12:
-	adrp	x8, lCPI6_2@PAGE
-Lloh13:
-	ldr	q2, [x8, lCPI6_2@PAGEOFF]
+Lloh30:
+	adrp	x8, lCPI12_0@PAGE
+Lloh31:
+	ldr	q0, [x8, lCPI12_0@PAGEOFF]
+Lloh32:
+	adrp	x8, lCPI12_1@PAGE
+Lloh33:
+	ldr	q1, [x8, lCPI12_1@PAGEOFF]
+Lloh34:
+	adrp	x8, lCPI12_2@PAGE
+Lloh35:
+	ldr	q2, [x8, lCPI12_2@PAGEOFF]
 	movi.16b	v3, #31
 	ld1.16b	{ v4, v5 }, [x3]
-LBB6_3:
+LBB12_3:
 	ldr	q6, [x1, x9]
 	tbl.16b	v7, { v6 }, v0
 	tbl.16b	v6, { v6 }, v1
@@ -563,12 +2354,12 @@ LBB6_3:
 	add	x10, x9, #26
 	mov	x9, x8
 	cmp	x10, x2
-	b.le	LBB6_3
+	b.le	LBB12_3
 	mov	x0, x8
 	ret
 	.section	__TEXT,__literal16,16byte_literals
 	.p2align	4, 0x0
-lCPI7_0:
+lCPI13_0:
 	.byte	4
 	.byte	3
 	.byte	2
@@ -591,22 +2382,22 @@ lCPI7_0:
 GOC_SYM(bkBase32Decode):
 	ld1.16b	{ v0, v1, v2, v3 }, [x3], #64
 	cmp	x2, #16
-	b.ge	LBB7_2
+	b.ge	LBB13_2
 	mov	x0, #0
 	ret
-LBB7_2:
+LBB13_2:
 	mov	x9, #0
 	movi.16b	v4, #64
 	movi.16b	v5, #224
 	movi.16b	v6, #128
 	mov	x8, #1099510579200
 	dup.2d	v7, x8
-Lloh14:
-	adrp	x8, lCPI7_0@PAGE
-Lloh15:
-	ldr	q16, [x8, lCPI7_0@PAGEOFF]
+Lloh36:
+	adrp	x8, lCPI13_0@PAGE
+Lloh37:
+	ldr	q16, [x8, lCPI13_0@PAGEOFF]
 	ld1.16b	{ v17, v18, v19, v20 }, [x3]
-LBB7_3:
+LBB13_3:
 	ldr	q22, [x1, x9]
 	tbl.16b	v21, { v0, v1, v2, v3 }, v22
 	eor.16b	v23, v22, v4
@@ -616,7 +2407,7 @@ LBB7_3:
 	orr.16b	v22, v23, v22
 	umaxv.16b	b22, v22
 	fmov	w8, s22
-	cbnz	w8, LBB7_6
+	cbnz	w8, LBB13_6
 	shl.8h	v22, v21, #5
 	bic.8h	v22, #252, lsl #8
 	ushr.8h	v21, v21, #8
@@ -636,15 +2427,15 @@ LBB7_3:
 	add	x10, x9, #32
 	mov	x9, x8
 	cmp	x10, x2
-	b.le	LBB7_3
+	b.le	LBB13_3
 	mov	x0, x8
 	ret
-LBB7_6:
+LBB13_6:
 	mov	x0, x9
 	ret
 	.section	__TEXT,__literal16,16byte_literals
 	.p2align	4, 0x0
-lCPI8_0:
+lCPI14_0:
 	.byte	1
 	.byte	2
 	.byte	4
@@ -667,7 +2458,7 @@ lCPI8_0:
 GOC_SYM(bkCsvRecord):
 	mov	x9, #-1
 	cmp	x1, #1
-	b.lt	LBB8_33
+	b.lt	LBB14_33
 	sub	sp, sp, #96
 	stp	x22, x21, [sp, #64]
 	stp	x20, x19, [sp, #80]
@@ -680,10 +2471,10 @@ GOC_SYM(bkCsvRecord):
 	add	x14, x13, #32
 	add	x15, x0, #32
 	movi.2d	v1, #0000000000000000
-Lloh16:
-	adrp	x16, lCPI8_0@PAGE
-Lloh17:
-	ldr	q2, [x16, lCPI8_0@PAGEOFF]
+Lloh38:
+	adrp	x16, lCPI14_0@PAGE
+Lloh39:
+	ldr	q2, [x16, lCPI14_0@PAGEOFF]
 	add	x16, x3, #4
 	movi.16b	v3, #34
 	movi.16b	v4, #10
@@ -692,66 +2483,66 @@ Lloh17:
 	mov	x17, x0
 	mov	x2, x1
 	movi.2d	v7, #0000000000000000
-LBB8_2:
+LBB14_2:
 	sub	x3, x1, x12
 	cmp	x3, #63
-	b.gt	LBB8_6
+	b.gt	LBB14_6
 	stp	q1, q1, [sp]
 	mov	x6, sp
 	stp	q1, q1, [sp, #32]
 	cmp	x3, #1
-	b.lt	LBB8_18
+	b.lt	LBB14_18
 	cmp	x2, #8
-	b.hs	LBB8_7
+	b.hs	LBB14_7
 	mov	x3, #0
-	b	LBB8_16
-LBB8_6:
+	b	LBB14_16
+LBB14_6:
 	add	x6, x0, x12
-	b	LBB8_18
-LBB8_7:
+	b	LBB14_18
+LBB14_7:
 	cmp	x2, #64
-	b.hs	LBB8_9
+	b.hs	LBB14_9
 	mov	x3, #0
-	b	LBB8_13
-LBB8_9:
+	b	LBB14_13
+LBB14_9:
 	and	x6, x2, #0xffffffffffffffc0
 	and	x3, x2, #0xffffffffffffffc0
 	mov	x7, x14
 	mov	x19, x15
-LBB8_10:
+LBB14_10:
 	ldp	q16, q17, [x19, #-32]
 	ldp	q18, q19, [x19], #64
 	stp	q16, q17, [x7, #-32]
 	stp	q18, q19, [x7], #64
 	subs	x6, x6, #64
-	b.ne	LBB8_10
+	b.ne	LBB14_10
 	mov	x6, sp
 	cmp	x2, x3
-	b.eq	LBB8_18
+	b.eq	LBB14_18
 	tst	x2, #0x38
-	b.eq	LBB8_16
-LBB8_13:
+	b.eq	LBB14_16
+LBB14_13:
 	and	x6, x2, #0xfffffffffffffff8
 	sub	x6, x3, x6
 	add	x7, x13, x3
 	add	x19, x17, x3
 	and	x3, x2, #0xfffffffffffffff8
-LBB8_14:
+LBB14_14:
 	ldr	d16, [x19], #8
 	str	d16, [x7], #8
 	adds	x6, x6, #8
-	b.ne	LBB8_14
+	b.ne	LBB14_14
 	mov	x6, sp
 	cmp	x2, x3
-	b.eq	LBB8_18
-LBB8_16:
+	b.eq	LBB14_18
+LBB14_16:
 	ldrb	w6, [x17, x3]
 	strb	w6, [x13, x3]
 	add	x3, x3, #1
 	cmp	x2, x3
-	b.ne	LBB8_16
+	b.ne	LBB14_16
 	mov	x6, sp
-LBB8_18:
+LBB14_18:
 	ld1.16b	{ v18, v19, v20, v21 }, [x6]
 	cmeq.16b	v16, v18, v0
 	cmeq.16b	v17, v19, v0
@@ -819,25 +2610,25 @@ LBB8_18:
 	fmov	x7, d18
 	bic	x7, x7, x20
 	bics	x3, x3, x20
-	b.eq	LBB8_20
+	b.eq	LBB14_20
 	sub	x19, x3, #1
 	eor	x19, x19, x3
 	and	x7, x19, x7
 	dup.2d	v18, x19
 	and.16b	v16, v18, v16
-LBB8_20:
+LBB14_20:
 	fmov	d18, x7
 	cnt.8b	v18, v18
 	addv.8b	b18, v18
 	fmov	x20, d18
 	add	x19, x20, x8
 	cmp	x19, x4
-	b.gt	LBB8_34
+	b.gt	LBB14_34
 	orr	x21, x6, x11
-	cbz	x21, LBB8_26
-	cbz	x7, LBB8_25
+	cbz	x21, LBB14_26
+	cbz	x7, LBB14_25
 	add	x19, x16, x8, lsl #3
-LBB8_24:
+LBB14_24:
 	rbit	x20, x7
 	clz	x20, x20
 	orr	w21, w20, w12
@@ -853,18 +2644,18 @@ LBB8_24:
 	sub	x20, x7, #1
 	add	x19, x19, #8
 	ands	x7, x20, x7
-	b.ne	LBB8_24
-LBB8_25:
+	b.ne	LBB14_24
+LBB14_25:
 	cnt.8b	v17, v17
 	addv.8b	b17, v17
 	fmov	x6, d17
 	add	x11, x6, x11
-	b	LBB8_30
-LBB8_26:
-	cbz	x7, LBB8_30
+	b	LBB14_30
+LBB14_26:
+	cbz	x7, LBB14_30
 	add	x6, x20, #1
 	add	x8, x16, x8, lsl #3
-LBB8_28:
+LBB14_28:
 	rbit	x20, x7
 	clz	x20, x20
 	orr	w20, w20, w12
@@ -874,37 +2665,37 @@ LBB8_28:
 	sub	x6, x6, #1
 	add	x8, x8, #8
 	cmp	x6, #1
-	b.hi	LBB8_28
+	b.hi	LBB14_28
 	mov	x8, x19
-LBB8_30:
+LBB14_30:
 	cnt.16b	v16, v16
 	movi.2d	v17, #0000000000000000
 	udot.4s	v17, v6, v16
 	uadalp.2d	v7, v17
-	cbnz	x3, LBB8_35
+	cbnz	x3, LBB14_35
 	add	x12, x12, #64
 	sub	x2, x2, #64
 	add	x15, x15, #64
 	add	x17, x17, #64
 	cmp	x12, x1
-	b.lt	LBB8_2
+	b.lt	LBB14_2
 	mov	x8, #-1
 	ldp	x20, x19, [sp, #80]
 	ldp	x22, x21, [sp, #64]
 	add	sp, sp, #96
 	mov	x0, x8
 	ret
-LBB8_33:
+LBB14_33:
 	mov	x0, #-1
 	ret
-LBB8_34:
+LBB14_34:
 	mov	x8, #-2
 	ldp	x20, x19, [sp, #80]
 	ldp	x22, x21, [sp, #64]
 	add	sp, sp, #96
 	mov	x0, x8
 	ret
-LBB8_35:
+LBB14_35:
 	str	q7, [x5]
 	ldp	x20, x19, [sp, #80]
 	ldp	x22, x21, [sp, #64]
@@ -918,3 +2709,6 @@ GOC_SYM(bkNewString):
 	mov	x1, x0
 	mov	x0, #0
 	b	_goc_str_from_bytes
+	.section	__TEXT,__cstring,cstring_literals
+l_.str:
+	.asciz	"\007\003\004\005\007\004\004\005\007\001\002\006\004\007\007\004\001\007\007\007\005\003\003\001\004\001"
