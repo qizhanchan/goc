@@ -1,0 +1,273 @@
+// Session is goc's own: the TLS engine without a connection, for programs with
+// an event loop of their own, which move the bytes themselves.
+
+package tls
+
+import (
+	"context"
+	"errors"
+	"future"
+	"io"
+	"mem"
+	"shared"
+	"sync"
+)
+
+// sessionInput is how much a Session reads at a time during the handshake.
+const sessionInput = 4096
+
+// sessionRecordOverhead bounds what a record adds to its data.
+const sessionRecordOverhead = 64
+
+// A Session is one side of a TLS connection with no connection: the caller
+// reads ciphertext into [Session.Buffer], says how much with
+// [Session.Received], takes the data with [Session.Read], and sends what
+// [Session.Output] holds. Nothing blocks, except a client's verification of the
+// server's certificate by the system, and the Config's callbacks. A Session
+// stays on the thread that made it.
+type Session struct {
+	e  ?Box[engine] // nil while the handshake has the engine
+	w  shared.Var[wire]
+	hs ?future.Frame[finishedRun]
+	// The handshake's input buffer and its flights, which leave before what
+	// the engine makes afterwards.
+	scratch Vec[byte]
+	flights Vec[byte]
+	sent    int // of flights while it holds any, else of the engine's sendBuf
+	done    bool
+	err     error
+}
+
+// NewServerSession returns the server side of a connection that is to be. The
+// Config is as for [Server].
+func NewServerSession(config sync.Ref[Config]) Session {
+	return newSession(config, false)
+}
+
+// NewClientSession returns the client side. [Session.Handshake] makes the
+// first message.
+func NewClientSession(config sync.Ref[Config]) Session {
+	return newSession(config, true)
+}
+
+func newSession(config sync.Ref[Config], isClient bool) Session {
+	return Session{e: Box(newEngine(config, isClient)), w: shared.NewVar(wire{})}
+}
+
+// HandshakeComplete reports whether application data may be read and written.
+func (s *const Session) HandshakeComplete() bool { return s.done }
+
+// Handshake runs the handshake as far as the input so far allows. It returns
+// nil when it has finished and when it needs more input: see
+// [Session.HandshakeComplete]. After an error there may still be output, the
+// alert that tells the peer.
+func (s *Session) Handshake() error {
+	if s.done || s.err != nil {
+		return s.err
+	}
+	if s.hs == nil {
+		e := mem.Take(&s.e)
+		if e == nil {
+			return errInterrupted
+		}
+		s.hs = future.New(runHandshake(move e, context.Background(), s.w)).Start()
+	}
+	cx := future.NewContext(future.NewWaker(Box(func() {})))
+	for {
+		var finished ?Box[engine] = nil
+		var failed error
+		if s.hs != nil {
+			switch run := s.hs.Poll(&cx).(type) {
+			case Ready:
+				finished = move run.e
+				failed = run.err
+			case Pending:
+			}
+		}
+		var job ?Box[func() & Sendable] = nil
+		s.w.With(func(x *wire) {
+			job = mem.Take(&x.job)
+		})
+		var out Vec[byte]
+		s.w.With(func(x *wire) {
+			out = mem.Take(&x.out)
+		})
+		if len(out) > 0 {
+			s.flights = append(s.flights, out[:]...)
+		}
+		if finished != nil {
+			s.e = move finished
+			s.hs = nil
+			s.scratch = Vec[byte]{}
+			s.err = failed
+			s.done = failed == nil
+			return s.err
+		}
+		if job == nil {
+			return nil
+		}
+		job()
+	}
+}
+
+// Buffer returns where to read the next ciphertext into; it is not empty.
+func (s *Session) Buffer() []byte {
+	if s.done {
+		if s.e != nil {
+			return s.e.inputBuf()
+		}
+	}
+	if len(s.scratch) == 0 {
+		s.scratch = make(Vec[byte], sessionInput)
+	}
+	return s.scratch[:]
+}
+
+// Received says that n bytes were read into the Buffer. During the handshake it
+// runs the handshake, and its error is the result; afterwards Read finds the
+// data.
+func (s *Session) Received(n int) error {
+	if n <= 0 {
+		return nil
+	}
+	if s.done {
+		if s.e != nil {
+			s.e.fed(n)
+		}
+		return nil
+	}
+	if s.err != nil {
+		return s.err
+	}
+	s.w.With(func(x *wire) {
+		x.in = append(x.in, s.scratch[:n]...)
+	})
+	if err := s.Handshake(); err != nil {
+		return err
+	}
+	return nil
+}
+
+var errRenegotiation = errors.New("tls: a Session does not renegotiate")
+
+// Read copies application data into b: (0, nil) when it needs more input,
+// io.EOF once the peer has closed the connection. There may be output
+// afterwards. Data may have come with the end of the handshake, so read until
+// (0, nil) after that too.
+func (s *Session) Read(b []byte) (int, error) {
+	if !s.done || len(b) == 0 {
+		return 0, s.err
+	}
+	if s.e == nil {
+		return 0, errInterrupted
+	}
+	n, state, err := s.e.read(b)
+	if err != nil {
+		return n, err
+	}
+	if state == readRenegotiate {
+		return 0, errRenegotiation
+	}
+	return n, nil
+}
+
+// Write makes records of b, or of as much of it as fits before the output must
+// be sent, and returns how much it took.
+func (s *Session) Write(b []const byte) (int, error) {
+	if !s.done {
+		if s.err != nil {
+			return 0, s.err
+		}
+		return 0, errors.New("tls: Session.Write before the handshake is complete")
+	}
+	if s.e == nil {
+		return 0, errInterrupted
+	}
+	if len(b) == 0 {
+		return 0, nil
+	}
+	// Room for all the records at once: growing on the way copies them.
+	if len(s.e.sendBuf) == 0 {
+		n := min(len(b), sendHighWater)
+		want := n + (n/maxPlaintext+2)*sessionRecordOverhead
+		if cap(s.e.sendBuf) < want {
+			s.e.sendBuf = make(Vec[byte], 0, want)
+		}
+	}
+	return s.e.write(b)
+}
+
+// Output returns the ciphertext to send, empty when there is none. After
+// sending some of it, call [Session.Sent].
+func (s *const Session) Output() []const byte {
+	if len(s.flights) > 0 {
+		return s.flights[s.sent:]
+	}
+	if s.e != nil {
+		return s.e.sendBuf[s.sent:]
+	}
+	return s.flights[:]
+}
+
+// Sent says that n bytes of the Output have been sent.
+func (s *Session) Sent(n int) {
+	s.sent += n
+	if len(s.flights) > 0 {
+		if s.sent >= len(s.flights) {
+			s.flights = Vec[byte]{}
+			s.sent = 0
+		}
+		return
+	}
+	if s.e != nil && s.sent >= len(s.e.sendBuf) {
+		s.e.sendBuf.Clear()
+		s.sent = 0
+	}
+}
+
+// Release frees the buffers that hold nothing, for a connection that goes idle.
+func (s *Session) Release() {
+	if s.e == nil || !s.done {
+		return
+	}
+	if s.e.rawStart == s.e.rawEnd {
+		s.e.raw = Vec[byte]{}
+		s.e.rawStart = 0
+		s.e.rawEnd = 0
+		s.e.need = 0
+	}
+	if s.e.plainStart == len(s.e.plain) {
+		s.e.plain = Vec[byte]{}
+		s.e.plainStart = 0
+	}
+	if len(s.e.sendBuf) == 0 {
+		s.e.sendBuf = Vec[byte]{}
+		s.sent = 0
+	}
+}
+
+// CloseNotify puts the closing alert into the Output, once.
+func (s *Session) CloseNotify() {
+	if s.e == nil || !s.done || s.e.closeNotifySent {
+		return
+	}
+	s.e.closeNotifyErr = s.e.sendAlert(alertCloseNotify)
+	s.e.closeNotifySent = true
+}
+
+// EOF says that the connection gave no more input, so that Read reports how the
+// stream ended.
+func (s *Session) EOF() {
+	if s.e != nil {
+		s.e.fail(io.EOF, false)
+	}
+}
+
+// ConnectionState returns basic TLS details about the connection; they are
+// filled in once the handshake is complete.
+func (s *const Session) ConnectionState() ConnectionState {
+	if s.e != nil {
+		return s.e.connectionState()
+	}
+	return ConnectionState{}
+}
