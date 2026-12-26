@@ -83,3 +83,5 @@ differences and migration patterns, and tracks benchmark snapshots measured on t
 | `database/orm` | `BuildSelect` / `Find100Rows` | 2.3 µs / **53 µs** | 4.6 KB (59) / 120 KB (**380**) | One scan plan per query; row values borrowed from the driver |
 | `net/resp` | `EncodeCommand` / `DecodeSimple` / `DecodeArray` | **60.4 ns** / **50.9 ns** / 353 ns | 0 B (0) / 19 B (1) / 753 B (5) | Zero-alloc inline integer formatting |
 | `database/redis` | `PipelineEncode100` / `Pipeline100` vs `Do100` | **4.1 µs** / **1.24 ms** vs 5.32 ms | 0 B (0) / 56 KB (908) vs 40 KB (1400) | Pipeline is ~4.3× faster than sequential `Do` |
+
+The compression rows are for one synthetic 64 KiB page (16 words at random, then increasing integers), which suits the LZ4 assembly. On other data the order can change: on source text `liblz4` and `libzstd` both decode faster than these packages. Measure with your own data.

@@ -200,6 +200,29 @@ GOC_LOCAL(lit_done):
 GOC_LOCAL(m_done):
 	sub	x15, x15, #1
 	cbz	x15, GOC_LOCAL(done)
+	// Fill again: the extra bits may have used up the first 32, and the
+	// state transitions take up to 26 more.
+	cmp	x7, #32
+	b.lo	GOC_LOCAL(fill2_done)
+	cmp	x5, #4
+	b.lo	GOC_LOCAL(fill2_slow)
+	sub	x5, x5, #4
+	ldr	w11, [x4, x5]
+	lsl	x6, x6, #32
+	orr	x6, x6, x11
+	sub	x7, x7, #32
+	b	GOC_LOCAL(fill2_done)
+GOC_LOCAL(fill2_slow):
+	lsl	w11, w5, #3
+	sub	x7, x7, x11
+GOC_LOCAL(fill2_loop):
+	cbz	x5, GOC_LOCAL(fill2_done)
+	sub	x5, x5, #1
+	lsl	x6, x6, #8
+	ldrb	w11, [x4, x5]
+	orr	x6, x6, x11
+	b	GOC_LOCAL(fill2_loop)
+GOC_LOCAL(fill2_done):
 	ubfx	x17, x14, #0, #8
 	ubfx	x19, x13, #0, #8
 	ubfx	x11, x12, #0, #8

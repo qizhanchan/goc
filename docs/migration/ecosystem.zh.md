@@ -82,3 +82,5 @@
 | `database/orm` | `BuildSelect` / `Find100Rows` | 2.3 µs / **53 µs** | 4.6 KB (59) / 120 KB (**380**) | 每次查询只算一次列计划，行值直接从驱动借用 |
 | `net/resp` | `EncodeCommand` / `DecodeSimple` / `DecodeArray` | **60.4 ns** / **50.9 ns** / 353 ns | 0 B (0) / 19 B (1) / 753 B (5) | 零分配内联整数格式化 |
 | `database/redis` | `PipelineEncode100` / `Pipeline100` vs `Do100` | **4.1 µs** / **1.24 ms** vs 5.32 ms | 0 B (0) / 56 KB (908) vs 40 KB (1400) | Pipeline 较串行快 ~4.3× |
+
+压缩各行只测了一份 64 KiB 的合成数据（16 个单词随机拼接，加递增整数），正好适合 LZ4 的汇编。换成别的数据，先后可能不同：在源码文本上，`liblz4` 和 `libzstd` 的解压都比这两个包快。请用自己的数据实测。
