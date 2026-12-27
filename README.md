@@ -15,7 +15,7 @@ To find out whether the language is complete enough for real work, we build real
 
 | Field | Project | What it puts to the test | Source |
 |---|---|---|---|
-| Graphical interfaces | **goc-ui** | A GUI toolkit with two levels: a low-level drawing and widget API, and a high-level one based on HTML and CSS. Its concept project, **goc-browser**, is a web browser that opens everyday sites such as GitHub and YouTube; Chrome is the yardstick for its performance, and some pages already load with less CPU and memory than in Chrome | Coming soon |
+| Graphical interfaces | **goc-ui** | A GUI toolkit with two levels: a low-level drawing and widget API, and a high-level one based on HTML and CSS. Its concept project, **goc-browser**, is a web browser that opens everyday sites such as GitHub and YouTube. By our own estimate it reaches 90+% of desktop Chrome in rendering static pages and in the completeness of its interface; scrolling and video still have some way to go. It is for the desktop only (macOS today), while Chrome's ecosystem covers mobile too | Coming soon |
 | Office | **goc-office** | Documents, spreadsheets and presentations with real-time collaboration: general-purpose, everyday desktop software | Coming soon |
 | Gateways | **goc-gateway** | An API gateway: how far performance goes in a classic network service. It uses less CPU per request than nginx and HAProxy in most of our benchmarks | Coming soon |
 | LLM inference | **goc-infer** | A flexible inference engine for large language models on Apple and NVIDIA GPUs, with an OpenAI-compatible server | [qizhanchan/goc-infer](https://github.com/qizhanchan/goc-infer) |
