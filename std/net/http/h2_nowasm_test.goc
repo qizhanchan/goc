@@ -1,0 +1,575 @@
+//goc:build !wasm
+
+package http_test
+
+import (
+	"context"
+	"exec"
+	"future"
+	"io"
+	"mem"
+	"net/http"
+	"net/http/httptest"
+	"net/http2"
+	"net/netip"
+	"shared"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// HTTP/2 through the API of net/http: the same handlers and requests.
+
+func h2Handler(seen shared.Var[Vec[string]]) ?Box[http.HandlerFunc] {
+	return Box(move async func(w *http.ResponseWriter, r *http.Request) {
+		seen.With(func(v *Vec[string]) { v.push(r.Proto + " " + r.Method + " " + r.URL.Path + " " + r.RemoteAddr) })
+		switch r.URL.Path {
+		case "/echo":
+			b := h2Body(r)
+			w.Header().Set("X-Length", strconv.FormatInt(r.ContentLength, 10))
+			w.Header().Set("X-Cookie", r.Header.Get("Cookie"))
+			w.Header().Set("X-Host", r.Host)
+			w.Write(b[:])
+		case "/trailer":
+			w.Header().Set("Trailer", "X-Sum")
+			b := h2Body(r)
+			io.WriteString(w, "got "+strconv.Itoa(len(b))+" "+r.Trailer.Get("X-Client"))
+			w.Header().Set("X-Sum", "42")
+			w.Header().Set(http.TrailerPrefix+"X-Late", "yes")
+		case "/slow":
+			if rt := await exec.Current(); rt != nil {
+				await rt.Sleep(50 * time.Millisecond)
+			}
+			io.WriteString(w, "slow")
+		case "/hang":
+			if rt := await exec.Current(); rt != nil {
+				_ = await rt.Done(r.Context())
+				seen.With(func(v *Vec[string]) { v.push("canceled") })
+			}
+		case "/panic":
+			panic("boom")
+		case "/none":
+			w.WriteHeader(204)
+		case "/drip":
+			for i := 0; i < 5; i++ {
+				io.WriteString(w, strconv.Itoa(i)+";")
+				rc := http.NewResponseController(w)
+				if err := await rc.Flush(); err != nil {
+					return
+				}
+				if rt := await exec.Current(); rt != nil {
+					await rt.Sleep(2 * time.Millisecond)
+				}
+			}
+		case "/big":
+			n, _ := strconv.Atoi(r.URL.Query().Get("n"))
+			b := Vec[byte](strings.Repeat("0123456789abcdef", 256))
+			for n > 0 {
+				k := min(n, len(b))
+				w.Write(b[:k])
+				n -= k
+			}
+		default:
+			io.WriteString(w, r.Proto)
+		}
+	})
+}
+
+func h2Body(r *http.Request) Vec[byte] {
+	if r.Body != nil {
+		b, err := io.ReadAll(&r.Body)
+		if err == nil {
+			return move b
+		}
+	}
+	return Vec[byte]{}
+}
+
+func h2Only() http.Protocols {
+	var p http.Protocols
+	p.SetUnencryptedHTTP2(true)
+	return p
+}
+
+// h2c runs f with a server that speaks HTTP/1.1 and HTTP/2 without TLS, and a
+// client that speaks HTTP/2 only.
+func h2c(cfg func(ts *httptest.Server), f async func(rt exec.Rt, c *http.Client, u string, seen shared.Var[Vec[string]])) {
+	run(async func(rt exec.Rt) {
+		seen := shared.NewVar(Vec[string]{})
+		ts := httptest.NewUnstartedServer(h2Handler(seen))
+		p := h2Only()
+		p.SetHTTP1(true)
+		ts.Config.Protocols = p
+		ts.Config.ErrorLog = Box(func(s string) {})
+		cfg(&ts)
+		ts.Start()
+		await with(rt, &ts, async func() {
+			tr := http.NewTransport(rt)
+			tr.Protocols = h2Only()
+			c := http.NewTransportClient(rt, move tr)
+			await f(rt, &c, ts.URL, seen)
+		})
+	})
+}
+
+func plain(ts *httptest.Server) {}
+
+func post(u, body string) http.Request {
+	rd := strings.NewReader(body)
+	req, err := http.NewRequest("POST", u, &rd)
+	if err != nil {
+		panic(err.Error())
+	}
+	return req
+}
+
+func distinct(seen shared.Var[Vec[string]]) int {
+	addrs := map[string]bool{}
+	seen.With(func(v *Vec[string]) {
+		for _, s := range *v {
+			if i := strings.LastIndexByte(s, ' '); i >= 0 {
+				addrs[s[i+1:]] = true
+			}
+		}
+	})
+	return len(addrs)
+}
+
+func TestH2TLS(t *testing.T) {
+	ts := httptest.NewUnstartedServer(hello())
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+	run(async func(rt exec.Rt) {
+		await with(rt, &ts, async func() {
+			tr := trusting(&ts)
+			tr.ForceAttemptHTTP2 = true
+			c := http.NewTransportClient(rt, move tr)
+			for i := 0; i < 3; i++ {
+				resp, err := await c.Get(ts.URL)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if got := textOf(&resp); resp.Proto != "HTTP/2.0" || got != "hello over TLS 1.3 h2" {
+					t.Errorf("got %s %q", resp.Proto, got)
+				}
+			}
+			// Without ForceAttemptHTTP2 a TLSClientConfig means HTTP/1.1.
+			c1 := http.NewTransportClient(rt, trusting(&ts))
+			resp, err := await c1.Get(ts.URL)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if got := textOf(&resp); resp.Proto != "HTTP/1.1" || !strings.HasPrefix(got, "hello over TLS 1.3") {
+				t.Errorf("got %s %q", resp.Proto, got)
+			}
+		})
+	})
+}
+
+func TestH2Requests(t *testing.T) {
+	h2c(plain, async func(rt exec.Rt, c *http.Client, u string, seen shared.Var[Vec[string]]) {
+		for _, n := range []int{0, 1, 5000, 100_000, 3 << 20} {
+			body := strings.Repeat("x", n)
+			req := post(u+"/echo", body)
+			req.Header.Set("Cookie", "a=1; b=2; c=3")
+			req.Host = "example.org"
+			resp, err := await c.Do(&req)
+			if err != nil {
+				t.Errorf("%d: %v", n, err)
+				return
+			}
+			if got := textOf(&resp); got != body {
+				t.Errorf("%d: %d bytes back", n, len(got))
+			}
+			h := &resp.Header
+			if resp.Proto != "HTTP/2.0" || resp.Status != "200 OK" || h.Get("X-Length") != strconv.Itoa(n) || h.Get("X-Cookie") != "a=1; b=2; c=3" || h.Get("X-Host") != "example.org" {
+				t.Errorf("%d: %s %s, header %v", n, resp.Proto, resp.Status, *h)
+			}
+		}
+		resp, err := await c.Get(u + "/none")
+		if err != nil || resp.StatusCode != 204 || textOf(&resp) != "" {
+			t.Errorf("204: %v", err)
+		}
+		resp, err = await c.Head(u + "/big?n=100")
+		if err != nil || resp.ContentLength != 100 || textOf(&resp) != "" {
+			t.Errorf("HEAD: %v, length %d", err, resp.ContentLength)
+		}
+		if n := distinct(seen); n != 1 {
+			t.Errorf("%d connections", n)
+		}
+	})
+}
+
+func TestH2Trailers(t *testing.T) {
+	h2c(plain, async func(rt exec.Rt, c *http.Client, u string, seen shared.Var[Vec[string]]) {
+		req := post(u+"/trailer", "abc")
+		req.Trailer = http.Header{"X-Client": Vec[string]{"tee"}}
+		resp, err := await c.Do(&req)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		got := textOf(&resp)
+		if got != "got 3 tee" || resp.Trailer.Get("X-Sum") != "42" || resp.Trailer.Get("X-Late") != "yes" {
+			t.Errorf("got %q, trailer %v", got, resp.Trailer)
+		}
+	})
+}
+
+// Many requests at a time share one connection and do not wait for each other.
+func TestH2Concurrent(t *testing.T) {
+	h2c(plain, async func(rt exec.Rt, c *http.Client, u string, seen shared.Var[Vec[string]]) {
+		_, _ = await c.Get(u) // the connection
+		start := time.Now()
+		done := shared.NewVar(0)
+		sc := unsafe.Of(c).Addr()
+		for i := 0; i < 150; i++ {
+			// SAFETY: this waits for all of them, below.
+			rt.Spawn(future.New(getSlow(sc, u+"/slow", done)))
+		}
+		for done.Get() < 150 {
+			await rt.Sleep(2 * time.Millisecond)
+		}
+		if d := time.Since(start); d > 3*time.Second {
+			t.Errorf("150 requests of 50 ms took %v", d)
+		}
+		if n := distinct(seen); n > 2 {
+			t.Errorf("%d connections", n)
+		}
+	})
+}
+
+async func getSlow(ca uintptr, u string, done shared.Var[int]) {
+	c := unsafe(unsafe.FromAddr[http.Client](ca).Raw())
+	resp, err := await c.Get(u)
+	if err == nil && textOf(&resp) == "slow" {
+		done.Set(done.Get() + 1)
+	} else {
+		panic("request failed")
+	}
+}
+
+func TestH2MaxStreams(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		run(async func(rt exec.Rt) {
+			seen := shared.NewVar(Vec[string]{})
+			ts := httptest.NewUnstartedServer(h2Handler(seen))
+			ts.Config.Protocols = h2Only()
+			ts.Config.HTTP2 = http.HTTP2Config{MaxConcurrentStreams: 3}
+			ts.Start()
+			await with(rt, &ts, async func() {
+				tr := http.NewTransport(rt)
+				tr.Protocols = h2Only()
+				tr.HTTP2 = http.HTTP2Config{StrictMaxConcurrentRequests: strict}
+				c := http.NewTransportClient(rt, move tr)
+				_, _ = await c.Get(ts.URL)
+				done := shared.NewVar(0)
+				ca := unsafe.Of(&c).Addr()
+				for i := 0; i < 12; i++ {
+					rt.Spawn(future.New(getSlow(ca, ts.URL+"/slow", done)))
+				}
+				for done.Get() < 12 {
+					await rt.Sleep(2 * time.Millisecond)
+				}
+				n := distinct(seen)
+				if strict && n != 1 || !strict && n < 4 {
+					t.Errorf("strict %t: %d connections", strict, n)
+				}
+			})
+		})
+	}
+}
+
+func TestH2Stream(t *testing.T) {
+	h2c(plain, async func(rt exec.Rt, c *http.Client, u string, seen shared.Var[Vec[string]]) {
+		req := get(u + "/drip")
+		req.Stream = true
+		resp, err := await c.Do(&req)
+		if err != nil || resp.Stream == nil {
+			t.Errorf("no stream: %v", err)
+			return
+		}
+		got := ""
+		reads := 0
+		buf := make(Vec[byte], 100)
+		for {
+			n, rerr := await resp.Stream.Read(buf[:])
+			got += string(buf[:n])
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				t.Error(rerr)
+				return
+			}
+			reads++
+		}
+		if got != "0;1;2;3;4;" || reads < 3 {
+			t.Errorf("got %q in %d reads", got, reads)
+		}
+		// Larger than all the windows: the sender waits for the reader.
+		big := get(u + "/big?n=20000000")
+		big.Stream = true
+		resp, err = await c.Do(&big)
+		if err != nil || resp.Stream == nil {
+			t.Errorf("no stream: %v", err)
+			return
+		}
+		all, aerr := await resp.Stream.ReadAll(30 << 20)
+		if aerr != nil || len(all) != 20_000_000 {
+			t.Errorf("read %d bytes, %v", len(all), aerr)
+		}
+		// Dropped half way, it does not disturb the connection.
+		{
+			half := get(u + "/big?n=20000000")
+			half.Stream = true
+			r2, _ := await c.Do(&half)
+			if r2.Stream != nil {
+				_, _ = await r2.Stream.Read(buf[:])
+			}
+		}
+		resp, err = await c.Get(u)
+		if err != nil || textOf(&resp) != "HTTP/2.0" {
+			t.Errorf("after: %v", err)
+		}
+		if n := distinct(seen); n != 1 {
+			t.Errorf("%d connections", n)
+		}
+	})
+}
+
+func TestH2Cancel(t *testing.T) {
+	h2c(plain, async func(rt exec.Rt, c *http.Client, u string, seen shared.Var[Vec[string]]) {
+		_, _ = await c.Get(u) // the connection
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		req := get(u + "/hang")
+		r2 := req.WithContext(ctx)
+		_, err := await c.Do(&r2)
+		cancel()
+		if err == nil || !strings.Contains(err.Error(), "deadline") {
+			t.Errorf("got %v", err)
+		}
+		// The handler learns of it.
+		ok := false
+		for i := 0; i < 200 && !ok; i++ {
+			await rt.Sleep(5 * time.Millisecond)
+			seen.With(func(v *Vec[string]) {
+				for _, s := range *v {
+					ok = ok || s == "canceled"
+				}
+			})
+		}
+		if !ok {
+			seen.With(func(v *Vec[string]) { t.Errorf("the handler's context was not canceled: %q", strings.Join((*v)[:], "|")) })
+		}
+		resp, gerr := await c.Get(u)
+		if gerr != nil || textOf(&resp) != "HTTP/2.0" || distinct(seen) > 2 {
+			t.Errorf("after: %v", gerr)
+		}
+	})
+}
+
+func TestH2Refused(t *testing.T) {
+	h2c(func(ts *httptest.Server) {
+		ts.Config.MaxBodyBytes = 1000
+		ts.Config.MaxHeaderBytes = 2000
+		ts.Config.BeforeBody = Box(async func(w *http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-No") != "" {
+				http.Error(w, "no", 403)
+			}
+		})
+	}, async func(rt exec.Rt, c *http.Client, u string, seen shared.Var[Vec[string]]) {
+		status := async func(req *http.Request) int {
+			resp, err := await c.Do(req)
+			if err != nil {
+				return 0
+			}
+			return resp.StatusCode
+		}
+		small := post(u+"/echo", strings.Repeat("x", 1000))
+		if n := await status(&small); n != 200 {
+			t.Errorf("small body: %d", n)
+		}
+		large := post(u+"/echo", strings.Repeat("x", 1001))
+		if n := await status(&large); n != 413 {
+			t.Errorf("large body: %d", n)
+		}
+		no := post(u+"/echo", strings.Repeat("x", 900))
+		no.Header.Set("X-No", "1")
+		if n := await status(&no); n != 403 {
+			t.Errorf("BeforeBody: %d", n)
+		}
+		boom := get(u + "/panic")
+		if n := await status(&boom); n != 500 {
+			t.Errorf("panic: %d", n)
+		}
+		// The server says what header it takes: the client does not send more.
+		head := get(u)
+		head.Header.Set("X-Long", strings.Repeat("y", 10_000))
+		if _, err := await c.Do(&head); err == nil || !strings.Contains(err.Error(), "header list larger") {
+			t.Errorf("long header: %v", err)
+		}
+		if n := distinct(seen); n != 1 {
+			t.Errorf("%d connections", n)
+		}
+	})
+}
+
+func TestH2ExpectContinue(t *testing.T) {
+	h2c(plain, async func(rt exec.Rt, c0 *http.Client, u string, seen shared.Var[Vec[string]]) {
+		tr := http.NewTransport(rt)
+		tr.Protocols = h2Only()
+		tr.ExpectContinueTimeout = 10 * time.Second
+		c := http.NewTransportClient(rt, move tr)
+		req := post(u+"/echo", "body")
+		req.Header.Set("Expect", "100-continue")
+		start := time.Now()
+		resp, err := await c.Do(&req)
+		if err != nil || textOf(&resp) != "body" {
+			t.Errorf("got %v", err)
+		}
+		if time.Since(start) > 5*time.Second {
+			t.Error("the 100 was not seen")
+		}
+	})
+}
+
+// A pooled connection serves the requests of a later Block, though the task
+// that drove it ended with the one before; and it does not keep Block from
+// returning.
+func TestH2Blocks(t *testing.T) {
+	rt, err := exec.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	seen := shared.NewVar(Vec[string]{})
+	ts := httptest.NewUnstartedServer(h2Handler(seen))
+	ts.Config.Protocols = h2Only()
+	ts.Start()
+	tr := http.NewTransport(rt)
+	tr.Protocols = h2Only()
+	c := http.NewTransportClient(rt, move tr)
+	for i := 0; i < 3; i++ {
+		rt.Block(async func() {
+			await with(rt, &ts, async func() {
+				resp, gerr := await c.Get(ts.URL)
+				if gerr != nil || textOf(&resp) != "HTTP/2.0" {
+					t.Errorf("%d: %v", i, gerr)
+				}
+			})
+		})
+	}
+}
+
+// Shutdown lets the requests under way finish, and the client goes on with a
+// new connection where it can.
+func TestH2Shutdown(t *testing.T) {
+	run(async func(rt exec.Rt) {
+		seen := shared.NewVar(Vec[string]{})
+		srv := http.Server{Protocols: h2Only()}
+		srv.Handler = h2Handler(seen)
+		ln, err := rt.ListenTCP(netip.MustParseAddrPort("127.0.0.1:0"))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		u := "http://" + ln.Addr().String()
+		tr := http.NewTransport(rt)
+		tr.Protocols = h2Only()
+		c := http.NewTransportClient(rt, move tr)
+		var slot ?exec.Listener = move ln
+		start := time.Now()
+		var ended error
+		_, _ = await future.Join[bool, bool](async func() bool {
+			if l := mem.Take(&slot); l != nil {
+				ended = await srv.ServeOn(rt, move l)
+			}
+			return true
+		}, async func() bool {
+			_, _ = await future.Join[bool, bool](async func() bool {
+				resp, gerr := await c.Get(u + "/slow")
+				if gerr != nil || textOf(&resp) != "slow" {
+					t.Errorf("under way: %v", gerr)
+				}
+				return true
+			}, async func() bool {
+				await rt.Sleep(20 * time.Millisecond)
+				_ = await srv.Shutdown(context.Background())
+				return true
+			})
+			return true
+		})
+		if ended != http.ErrServerClosed {
+			t.Errorf("ServeOn: %v", ended)
+		}
+		if d := time.Since(start); d > 900*time.Millisecond {
+			t.Errorf("the shutdown took %v", d)
+		}
+	})
+}
+
+// A client that only takes, and never opens its window, is given up.
+func TestH2WriteTimeout(t *testing.T) {
+	h2c(func(ts *httptest.Server) { ts.Config.WriteTimeout = 100 * time.Millisecond }, async func(rt exec.Rt, c *http.Client, u string, seen shared.Var[Vec[string]]) {
+		req := get(u + "/big?n=20000000")
+		req.Stream = true
+		resp, err := await c.Do(&req)
+		if err != nil || resp.Stream == nil {
+			t.Error(err)
+			return
+		}
+		await rt.Sleep(400 * time.Millisecond)
+		if _, err := await resp.Stream.ReadAll(30 << 20); err == nil {
+			t.Error("the whole body arrived")
+		}
+	})
+}
+
+func TestH2IdleTimeout(t *testing.T) {
+	h2c(func(ts *httptest.Server) { ts.Config.IdleTimeout = 50 * time.Millisecond }, async func(rt exec.Rt, c *http.Client, u string, seen shared.Var[Vec[string]]) {
+		for i := 0; i < 50 && distinct(seen) < 2; i++ {
+			if _, err := await c.Get(u); err != nil {
+				t.Error(err)
+				return
+			}
+			await rt.Sleep(100 * time.Millisecond)
+		}
+		if distinct(seen) < 2 {
+			t.Error("the connection was not closed")
+		}
+	})
+}
+
+// HTTP/1.1 is still served on the same port, and what is neither is refused.
+func TestH2BesideHTTP1(t *testing.T) {
+	h2c(plain, async func(rt exec.Rt, c *http.Client, u string, seen shared.Var[Vec[string]]) {
+		c1 := http.NewClient(rt)
+		resp, err := await c1.Get(u)
+		if err != nil || textOf(&resp) != "HTTP/1.1" {
+			t.Errorf("HTTP/1.1: %v", err)
+		}
+		conn, derr := await rt.Dial(netip.MustParseAddrPort(strings.TrimPrefix(u, "http://")))
+		if derr != nil {
+			t.Error(derr)
+			return
+		}
+		_ = await conn.WriteAll([]const byte(http2.ClientPreface + "\x00\x00\x00\x01\x05\x00\x00\x00\x01"))
+		got := Vec[byte]{}
+		buf := make(Vec[byte], 1000)
+		for {
+			n, rerr := await conn.Read(buf[:])
+			if rerr != nil || n == 0 {
+				break
+			}
+			got = append(got, buf[:n]...)
+		}
+		if !strings.Contains(string(got[:]), "the first frame is not SETTINGS") {
+			t.Errorf("got %q", string(got[:]))
+		}
+	})
+}

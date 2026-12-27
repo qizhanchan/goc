@@ -1,5 +1,4 @@
 // Ported from Go's net/http transport.go and clientconn.go (BSD license).
-// HTTP/1.1 only.
 package http
 
 import (
@@ -20,9 +19,11 @@ import (
 	"mem"
 	"net"
 	"net/http/httptrace"
+	"net/http2"
 	"net/textproto"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -41,7 +42,8 @@ var DefaultTransport = Transport{
 
 // Transport is an implementation of [RoundTripper] that supports HTTP,
 // HTTPS, and HTTP proxies (for either HTTP or HTTPS with CONNECT).
-// (goc: not HTTP/2 yet, and no SOCKS proxies.)
+// (goc: no SOCKS proxies.) It uses HTTP/2 with https servers that offer it,
+// as Protocols says.
 //
 // By default, Transport caches connections for future re-use.
 // This may leave many open connections when accessing many hosts.
@@ -170,7 +172,7 @@ type Transport struct {
 	// waiting for the server to approve.
 	ExpectContinueTimeout time.Duration
 
-	// TLSNextProto is not used (reserved for HTTP/2).
+	// TLSNextProto is not used: see Protocols.
 	TLSNextProto map[string]bool
 
 	// ProxyConnectHeader optionally specifies headers to send to
@@ -202,15 +204,23 @@ type Transport struct {
 	// If zero, a default (currently 4KB) is used.
 	ReadBufferSize int
 
-	// ForceAttemptHTTP2 controls whether HTTP/2 is enabled (not
-	// implemented).
+	// ForceAttemptHTTP2 controls whether HTTP/2 is enabled when a non-zero
+	// Dial, DialTLS, or DialContext func or TLSClientConfig is provided.
+	// By default, use of any those fields conservatively disables HTTP/2.
+	// To use a custom dialer or TLS config and still attempt HTTP/2
+	// upgrades, set this to true.
 	ForceAttemptHTTP2 bool
 
-	// HTTP2 configures HTTP/2 connections (not implemented).
+	// HTTP2 configures HTTP/2 connections .
 	HTTP2 ?HTTP2Config
 
 	// Protocols is the set of protocols supported by the transport.
-	// (goc: HTTP/1 only.)
+	//
+	// If Protocols includes UnencryptedHTTP2 and does not include HTTP1,
+	// the transport will use unencrypted HTTP/2 for requests for http:// URLs.
+	//
+	// If Protocols is nil, the default is HTTP/1 and HTTP/2; HTTP/1 only if
+	// custom dialers or a TLSClientConfig are set (see ForceAttemptHTTP2).
 	Protocols ?Protocols
 
 	// MaxResponseBodyBytes is the largest response body RoundTrip reads
@@ -308,8 +318,15 @@ func (t *Transport) RegisterProtocol(scheme string, move rt Box[RoundTripFunc]) 
 func (t *const Transport) CloseIdleConnections() {
 	h := t.pool.get()
 	old := map[string]Vec[persistConn]{}
-	h.With(func(s *poolState) { old = mem.Take(&s.idle) })
+	h2s := Vec[h2Conn]{}
+	h.With(func(s *poolState) {
+		old = mem.Take(&s.idle)
+		h2s = s.takeH2(true)
+	})
 	old.Clear()
+	for i := range h2s {
+		h2s[i].c.Shutdown()
+	}
 }
 
 // maxHeaderResponseSize is the limit on a response header (Go's
@@ -534,7 +551,7 @@ async func (t *const Transport) RoundTrip(req *Request) (Response, error) {
 
 // getConn returns a connection for cm: an idle one, or a new one; with
 // MaxConnsPerHost, when there is one to have.
-async func (t *const Transport) getConn(ctx context.Context, rt exec.Rt, cm *const connectMethod, key string) (persistConn, bool, error) {
+async func (t *const Transport) getConn(ctx context.Context, rt exec.Rt, cm *const connectMethod, key string) (foundConn, error) {
 	h := t.pool.get()
 	h.With(func(s *poolState) {
 		s.maxIdle = t.MaxIdleConns
@@ -542,7 +559,17 @@ async func (t *const Transport) getConn(ctx context.Context, rt exec.Rt, cm *con
 		s.idleTimeout = t.IdleConnTimeout
 	})
 	var slot ?connSlot = nil
+	strict := false
+	if x := t.h2Settings(); x != nil {
+		strict = x.StrictMaxConcurrentRequests
+	}
 	for {
+		if cm.h2 {
+			if hc := findH2(h, key, strict); hc != nil {
+				hc.start(rt, h, key)
+				return foundConn{h2: hc, reused: true}, nil
+			}
+		}
 		if got := takeIdle(h, key, t.IdleConnTimeout); got != nil {
 			// A server that has closed the connection, or sent something
 			// unasked, has made it useless.
@@ -550,7 +577,7 @@ async func (t *const Transport) getConn(ctx context.Context, rt exec.Rt, cm *con
 			if _, bad, _ := got.c.TryRead(b[:]); bad {
 				continue
 			}
-			return move got, true, nil
+			return foundConn{pc: move got, reused: true}, nil
 		}
 		if t.MaxConnsPerHost <= 0 {
 			break
@@ -563,10 +590,35 @@ async func (t *const Transport) getConn(ctx context.Context, rt exec.Rt, cm *con
 	}
 	c, err := await t.dialConn(ctx, rt, cm)
 	if err != nil {
-		return _, false, err
+		return _, err
 	}
 	c.slot = move slot
-	return newPersistConn(move c), false, nil
+	if cm.h2 {
+		is2 := cm.targetScheme == "http"
+		if st := c.tlsState(); st != nil {
+			is2 = st.Get().NegotiatedProtocol == http2.NextProtoTLS
+		}
+		if is2 {
+			// Requests that began together have each made a connection: the
+			// first one is enough for all.
+			if hc := findH2(h, key, strict); hc != nil {
+				hc.start(rt, h, key)
+				return foundConn{h2: hc, reused: true}, nil
+			}
+			hc := t.newH2Conn(move c)
+			ws := Vec[future.Waker]{}
+			if !t.DisableKeepAlives {
+				h.With(func(s *poolState) {
+					s.h2[key] = append(s.h2[key], hc)
+					ws = s.takeWaiting()
+				})
+			}
+			hc.start(rt, h, key)
+			wakeTasks(ws[:])
+			return foundConn{h2: hc}, nil
+		}
+	}
+	return foundConn{pc: newPersistConn(move c)}, nil
 }
 
 async func (t *const Transport) roundTrip(req *Request, rt exec.Rt) (Response, error) {
@@ -595,6 +647,14 @@ async func (t *const Transport) roundTrip(req *Request, rt exec.Rt) (Response, e
 		proxyURL = nil // it is only asked for the tunnel
 	}
 	usingProxy := proxyURL != nil
+	if !isProtocolSwitchHeader(req.Header) {
+		p := t.protocols()
+		if scheme == "https" {
+			cm.h2 = p.HTTP2()
+		} else {
+			cm.h2 = p.UnencryptedHTTP2() && !p.HTTP1() && !usingProxy
+		}
+	}
 
 	// Extra headers.
 	extra := Header{}
@@ -620,7 +680,23 @@ async func (t *const Transport) roundTrip(req *Request, rt exec.Rt) (Response, e
 		}
 	}
 	var wire Vec[byte]
-	if err := req.appendWire(&wire, usingProxy, extra); err != nil {
+	// Which protocol it will be is known with the connection: until then the
+	// body is kept as it is.
+	var data Vec[byte]
+	hadBody := req.Body != nil
+	if cm.h2 {
+		d, berr := readAllBody(take(&req.Body))
+		if berr != nil {
+			return Response{}, berr
+		}
+		if req.ContentLength != 0 && !hadBody {
+			return Response{}, fmt.Errorf("http: Request.ContentLength=%d with nil Body", req.ContentLength)
+		}
+		if req.ContentLength > 0 && req.ContentLength != int64(len(d)) {
+			return Response{}, fmt.Errorf("http: ContentLength=%d with Body length %d", req.ContentLength, len(d))
+		}
+		data = move d
+	} else if err := req.appendWire(&wire, usingProxy, extra); err != nil {
 		return Response{}, err
 	}
 
@@ -634,9 +710,51 @@ async func (t *const Transport) roundTrip(req *Request, rt exec.Rt) (Response, e
 				}
 			})
 		}
-		pc, reused, derr := await t.getConn(ctx, rt, &cm, key)
+		found, derr := await t.getConn(ctx, rt, &cm, key)
 		if derr != nil {
 			return Response{}, derr
+		}
+		reused := found.reused
+		if hc := found.h2; hc != nil {
+			if traced {
+				info := httptrace.GotConnInfo{Conn: hc.w.LocalAddr().String(), RemoteAddr: hc.w.RemoteAddr().String(), Reused: reused}
+				if at, idle := hc.c.IdleSince(); reused && idle {
+					info.WasIdle = true
+					info.IdleTime = time.Since(at)
+				}
+				httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+					if tr.GotConn != nil {
+						tr.GotConn(info)
+					}
+				})
+			}
+			fields, ferr := req.h2Fields(extra, len(data), hadBody && !req.noBody)
+			if ferr != nil {
+				return Response{}, ferr
+			}
+			out := await t.h2RoundTrip(req, rt, hc, reused, fields[:], data[:], requestedGzip)
+			if out.err != nil {
+				if out.again && attempt < maxH2Attempts {
+					continue
+				}
+				return Response{}, out.err
+			}
+			if x := mem.Take(&out.resp); x != nil {
+				return move x, nil
+			}
+			return Response{}, io.ErrUnexpectedEOF
+		}
+		pc := mem.Take(&found.pc)
+		if pc == nil {
+			return Response{}, errServerClosedIdle
+		}
+		if len(wire) == 0 {
+			if hadBody {
+				req.Body = newBody(slices.Clone(data[:]), nil)
+			}
+			if err := req.appendWire(&wire, usingProxy, extra); err != nil {
+				return Response{}, err
+			}
 		}
 		if traced {
 			var idle time.Duration
@@ -748,6 +866,10 @@ async func (t *const Transport) roundTrip(req *Request, rt exec.Rt) (Response, e
 		return resp, nil
 	}
 }
+
+// maxH2Attempts is how often a request is sent again that a server refuses
+// without looking at it, as when it shuts down.
+const maxH2Attempts = 5
 
 var errNoExecutor = errors.New("http: no executor for the request: the calling task is not run by an exec.Rt (use NewClient or NewTransport)")
 

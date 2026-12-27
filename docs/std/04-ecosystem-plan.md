@@ -35,7 +35,7 @@ Candidates were selected from top-starred GitHub Go repositories and `awesome-go
 | B | WebSocket | `coder/websocket` | **Add** | `std/net/http/websocket` | Modeled after `coder/websocket` (`context`-friendly) |
 | B | JSON-RPC 2.0 | JSON-RPC 2.0 spec (MCP/ACP/LSP foundation) | **Add** | `std/net/jsonrpc2` | Separate from JSON-RPC 1.0 `std/net/rpc/jsonrpc`; bidirectional peer `Conn`, NDJSON/`Content-Length`, batching, pluggable `Transport` |
 | B | JWT | `golang-jwt/jwt` | **Add** | `std/crypto/jwt` | Reuses `std/crypto/{hmac,rsa,ecdsa,ed25519,sha*}` |
-| B | gRPC / Protobuf | `grpc/grpc-go` | **Defer** | — | Large scope; revisit later |
+| B | gRPC / Protobuf | `grpc/grpc-go` | **Separate project** | `goc-grpc` | On `std/net/http2` |
 | C | Struct validation | `go-playground/validator` | **Add** | `std/validator` | Compile-time `meta` expansion of `validate:"..."` tags |
 | C | CLI framework | `spf13/cobra` | **Add** | `std/flag/cli` | Paired with POSIX short/long flags in `std/flag`; explicit root `Command` tree |
 | C | Test assertions | `stretchr/testify` | **Fuse** | `std/testing` | Fold `assert`/`require` helpers into `std/testing` (Section 5.2) |

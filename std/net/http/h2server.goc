@@ -1,0 +1,825 @@
+package http
+
+import (
+	"context"
+	"errors"
+	"exec"
+	"fmt"
+	"future"
+	"io"
+	"log"
+	"mem"
+	"net/http2"
+	"net/http2/hpack"
+	"net/url"
+	"shared"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Serving HTTP/2 (goc). A connection that has chosen it, by ALPN or by the
+// client's preface, is run by package net/http2; each of its streams is a task
+// of the connection's taskSet, which reads the whole body as for HTTP/1.1 and
+// runs the same Handler.
+
+// protocols returns the protocols the server speaks.
+func (s *const Server) protocols() Protocols {
+	if p := s.Protocols; p != nil {
+		return p
+	}
+	var p Protocols
+	p.SetHTTP1(true)
+	p.SetHTTP2(true)
+	return p
+}
+
+// adjustNextProtos adds or removes "http/1.1" and "h2" entries from
+// a tls.Config.NextProtos list, according to the set of protocols in protos.
+func adjustNextProtos(nextProtos []const string, protos Protocols) Vec[string] {
+	out := Vec[string]{}
+	has1, has2 := false, false
+	for _, p := range nextProtos {
+		switch p {
+		case "http/1.1":
+			if !protos.HTTP1() {
+				continue
+			}
+			has1 = true
+		case "h2":
+			if !protos.HTTP2() {
+				continue
+			}
+			has2 = true
+		}
+		out.push(p)
+	}
+	if protos.HTTP2() && !has2 {
+		out.push("h2")
+	}
+	if protos.HTTP1() && !has1 {
+		out.push("http/1.1")
+	}
+	return out
+}
+
+func h2Config(c ?*const HTTP2Config, maxHeader int) (http2.Config, http2.Timeouts) {
+	out := http2.Config{MaxHeaderListSize: uint32(max(maxHeader, 0))}
+	var times http2.Timeouts
+	if c != nil {
+		out.MaxConcurrentStreams = uint32(max(c.MaxConcurrentStreams, 0))
+		out.HeaderTableSize = uint32(max(c.MaxDecoderHeaderTableSize, 0))
+		out.MaxFrameSize = uint32(max(c.MaxReadFrameSize, 0))
+		out.ConnWindow = c.MaxReceiveBufferPerConnection
+		out.StreamWindow = c.MaxReceiveBufferPerStream
+		times.PingEvery = c.SendPingTimeout
+		times.PingTimeout = c.PingTimeout
+		times.Write = c.WriteByteTimeout
+	}
+	return out, times
+}
+
+// h2CipherOK reports whether HTTP/2 may be spoken with the cipher suite of a
+// TLS 1.2 connection (RFC 9113, 9.2.2: those with ephemeral keys and AEAD).
+func h2CipherOK(id uint16) bool {
+	switch id {
+	case 0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca8, 0xcca9:
+		return true
+	}
+	return false
+}
+
+// h2Prefix is what an HTTP/2 client's connection begins with.
+const h2Prefix = "PRI * HTTP/2.0\r\n"
+
+// saysH2 reads enough of a connection without TLS to know whether its client
+// speaks HTTP/2 (Server.Protocols with UnencryptedHTTP2). What was read stays
+// in cs.buf.
+async func (s *const Server) saysH2(cs *connCtx) bool {
+	for {
+		n := min(len(cs.buf), len(h2Prefix))
+		if string(cs.buf[:n]) != h2Prefix[:n] {
+			return false
+		}
+		if n == len(h2Prefix) {
+			return true
+		}
+		if !await cs.fill() {
+			return false
+		}
+	}
+}
+
+// h2ServerConn is what the tasks of an HTTP/2 connection share.
+type h2ServerConn struct {
+	conn   http2.Conn
+	rt     exec.Rt
+	active int // requests under way
+}
+
+// serveH2 serves an HTTP/2 connection until it ends.
+async func (s *const Server) serveH2(cs *connCtx) {
+	cfg, times := h2Config(s.h2Settings(), int(s.initialReadLimitSize()))
+	times.Idle = s.IdleTimeout
+	if times.Idle <= 0 {
+		times.Idle = s.ReadTimeout
+	}
+	conn := http2.NewServerConn(cfg, times)
+	s.setConn(cs.fd, false, 0) // the timeouts are per request from here on
+	if cs.tls != nil {
+		st := cs.tls.Get()
+		permit := false
+		if x := s.h2Settings(); x != nil {
+			permit = x.PermitProhibitedCipherSuites
+		}
+		if st.Version < 0x0303 || st.Version == 0x0303 && !permit && !h2CipherOK(st.CipherSuite) {
+			conn.GoAway(http2.ErrCodeInadequateSecurity, "TLS version or cipher suite not allowed for HTTP/2")
+		}
+	}
+	if len(cs.buf) > cs.off {
+		conn.Feed(cs.buf[cs.off:])
+	}
+	cs.buf = Vec[byte]{}
+	cs.off = 0
+	cs.rbuf = Vec[byte]{}
+	h := h2ServerConn{conn: conn, rt: cs.rt}
+	ts := newTaskSet()
+	defer ts.cancel()
+	sa, csa, ha, tsa := unsafe.Of(s).Addr(), unsafe.Of(cs).Addr(), unsafe.Of(&h).Addr(), unsafe.Of(&ts).Addr()
+	ts.spawn(future.New(h2Accept(sa, csa, ha, tsa)))
+	ts.spawn(future.New(h2Stop(sa, conn)))
+	c := cs.c
+	_, _ = await future.Join[bool, bool](async func() bool {
+		_ = await conn.Drive(c)
+		c.shut()
+		return true
+	}, async func() bool {
+		await ts.run()
+		return true
+	})
+}
+
+func (s *const Server) h2Settings() ?*const HTTP2Config {
+	if s.HTTP2 != nil {
+		return &s.HTTP2
+	}
+	return nil
+}
+
+// h2Stop shuts the connection down with the server. SAFETY: as acceptLoop's.
+async func h2Stop(sa uintptr, conn http2.Conn) {
+	s := unsafe(unsafe.FromAddr[Server](sa).Raw())
+	stopped := await future.Race[bool](async func() bool {
+		await s.untilStopped()
+		return true
+	}, async func() bool {
+		await conn.Ended()
+		return false
+	})
+	if stopped {
+		conn.Shutdown()
+	}
+}
+
+// h2Accept starts a task for each request. SAFETY: what it is given by
+// address is in the frame of serveH2, whose taskSet destroys it before.
+async func h2Accept(sa, csa, ha, tsa uintptr) {
+	ts := unsafe(unsafe.FromAddr[taskSet](tsa).Raw())
+	h := unsafe(unsafe.FromAddr[h2ServerConn](ha).Raw())
+	conn := h.conn
+	for {
+		st, head, err := await conn.Accept()
+		if err != nil {
+			return
+		}
+		ts.spawn(future.New(h2Request(sa, csa, ha, move st, move head)))
+	}
+}
+
+// h2Active counts a request; dropped, it is over.
+type h2Active struct{ sa, csa, ha uintptr }
+
+drop (a *h2Active) {
+	h := unsafe(unsafe.FromAddr[h2ServerConn](a.ha).Raw())
+	h.active--
+	if h.active == 0 {
+		s := unsafe(unsafe.FromAddr[Server](a.sa).Raw())
+		cs := unsafe(unsafe.FromAddr[connCtx](a.csa).Raw())
+		s.setState(cs.c.tcp(), StateIdle)
+	}
+}
+
+// h2Request serves one stream. SAFETY: as h2Accept's.
+async func h2Request(sa, csa, ha uintptr, move st http2.Stream, move head http2.Head) {
+	s := unsafe(unsafe.FromAddr[Server](sa).Raw())
+	cs := unsafe(unsafe.FromAddr[connCtx](csa).Raw())
+	h := unsafe(unsafe.FromAddr[h2ServerConn](ha).Raw())
+	h.active++
+	if h.active == 1 {
+		s.setState(cs.c.tcp(), StateActive)
+	}
+	active := h2Active{sa: sa, csa: csa, ha: ha}
+	_ = &active
+	await s.serveH2Stream(cs, &st, &head)
+	// What the client has not let through yet stays with this task, so that
+	// WriteTimeout bounds it.
+	if st.Unsent() > 0 {
+		if s.WriteTimeout > 0 {
+			rt := h.rt
+			sent := await future.Race[bool](async func() bool {
+				_ = await st.Flush()
+				return true
+			}, async func() bool {
+				await rt.Sleep(s.WriteTimeout)
+				return false
+			})
+			if !sent {
+				st.Reset(http2.ErrCodeCancel)
+			}
+		} else {
+			_ = await st.Flush()
+		}
+	}
+}
+
+func statusFields(code int) Vec[hpack.HeaderField] {
+	return Vec[hpack.HeaderField]{hpack.HeaderField{Name: ":status", Value: strconv.Itoa(code)}}
+}
+
+// h2Reply answers a request that the handler does not get to see.
+func h2Reply(st *const http2.Stream, code int, text string) {
+	fields := statusFields(code)
+	fields.push(hpack.HeaderField{Name: "content-type", Value: "text/plain; charset=utf-8"})
+	fields.push(hpack.HeaderField{Name: "content-length", Value: strconv.Itoa(len(text))})
+	_ = st.SendHead(fields[:], false)
+	_ = st.Send([]const byte(text), true)
+}
+
+// h2NewRequest makes the Request of a stream's header.
+func h2NewRequest(head *http2.Head) (Request, error) {
+	var req Request
+	req.Method = head.Method
+	req.Proto = "HTTP/2.0"
+	req.ProtoMajor = 2
+	req.Header = Header{}
+	cookies := 0
+	cookie := ""
+	for i := range head.Fields {
+		f := &head.Fields[i]
+		if f.Name == "cookie" {
+			// "If there are multiple Cookie header fields after
+			// decompression, these MUST be concatenated".
+			if cookies == 0 {
+				cookie = f.Value
+			} else {
+				cookie += "; " + f.Value
+			}
+			cookies++
+			continue
+		}
+		req.Header.Add(CanonicalHeaderKey(f.Name), f.Value)
+	}
+	if cookies > 0 {
+		req.Header.Set("Cookie", cookie)
+	}
+	req.Host = head.Authority
+	if req.Host == "" {
+		req.Host = req.Header.Get("Host")
+	}
+	req.Header.Del("Host")
+	if !validMethod(req.Method) {
+		return _, badRequestError("invalid method")
+	}
+	if !validHostHeader(req.Host) {
+		return _, badRequestError("malformed Host header")
+	}
+	if req.Method == "CONNECT" {
+		req.URL = url.URL{Host: head.Authority}
+		req.RequestURI = head.Authority // mimic HTTP/1 server behavior
+	} else {
+		u, err := url.ParseRequestURI(head.Path)
+		if err != nil {
+			return _, badRequestError("invalid path")
+		}
+		req.URL = u
+		req.RequestURI = head.Path
+	}
+	req.ContentLength = head.ContentLength
+	if head.End {
+		req.ContentLength = 0
+	}
+	for _, v := range req.Header.Values("Trailer") {
+		for _, k := range headerElements(v) {
+			key := CanonicalHeaderKey(k)
+			switch key {
+			case "Transfer-Encoding", "Trailer", "Content-Length":
+				// Bogus. (copy of http1 rules) Ignore.
+			default:
+				req.Trailer[key] = Vec[string]{}
+			}
+		}
+	}
+	req.Header.Del("Trailer")
+	return req, nil
+}
+
+type h2Body struct {
+	data     Vec[byte]
+	tooLarge bool
+	err      error
+}
+
+// h2ReadBody reads the whole body, up to limit bytes.
+async func h2ReadBody(st *const http2.Stream, limit int64) h2Body {
+	data := Vec[byte]{}
+	for {
+		more, err := await st.ReadVec()
+		if err == io.EOF {
+			return h2Body{data: move data}
+		}
+		if err != nil {
+			return h2Body{err: err}
+		}
+		if int64(len(data)+len(more)) > limit {
+			return h2Body{tooLarge: true}
+		}
+		if len(data) == 0 {
+			data = move more
+		} else {
+			data = append(data, more[:]...)
+		}
+	}
+}
+
+async func (s *const Server) serveH2Stream(cs *connCtx, st *const http2.Stream, head *http2.Head) {
+	if head.TooLarge {
+		h2Reply(st, StatusRequestHeaderFieldsTooLarge, "431 Request Header Fields Too Large")
+		return
+	}
+	req, rerr := h2NewRequest(head)
+	if rerr != nil {
+		h2Reply(st, StatusBadRequest, "400 "+rerr.Error())
+		return
+	}
+	req.ctx = cs.ctx
+	req.RemoteAddr = cs.remoteAddr
+	req.TLS = cs.tls
+	req.rt = cs.rt
+	req.Body = emptyBody()
+	if expect := req.Header.get("Expect"); expect != "" && !req.expectsContinue() {
+		h2Reply(st, StatusExpectationFailed, "")
+		return
+	}
+	if s.BeforeBody != nil {
+		w := newH2Response(st, req.Method)
+		await s.BeforeBody(&w, &req)
+		if w.wroteHeader {
+			w.finishRequest()
+			return
+		}
+	}
+	if !head.End {
+		limit := s.maxBodyBytes()
+		if req.ContentLength > limit {
+			h2Reply(st, StatusRequestEntityTooLarge, "413 Request Entity Too Large")
+			return
+		}
+		if req.expectsContinue() {
+			_ = st.SendHead(statusFields(StatusContinue)[:], false)
+		}
+		var body h2Body
+		if s.ReadTimeout > 0 {
+			rt := cs.rt
+			body = await future.Race[h2Body](async func() h2Body {
+				return await h2ReadBody(st, limit)
+			}, async func() h2Body {
+				await rt.Sleep(s.ReadTimeout)
+				return h2Body{err: context.DeadlineExceeded}
+			})
+		} else {
+			body = await h2ReadBody(st, limit)
+		}
+		if body.err != nil {
+			st.Reset(http2.ErrCodeCancel)
+			return
+		}
+		if body.tooLarge {
+			h2Reply(st, StatusRequestEntityTooLarge, "413 Request Entity Too Large")
+			return
+		}
+		req.Body = newBody(move body.data, nil)
+		if t := st.Trailer(); t != nil {
+			for i := range t.Fields {
+				k := CanonicalHeaderKey(t.Fields[i].Name)
+				// Only those that were announced, as Go.
+				if req.Trailer.has(k) {
+					req.Trailer.Add(k, t.Fields[i].Value)
+				}
+			}
+		}
+	}
+
+	reqCtx, cancel := context.WithCancel(req.ctx)
+	req.ctx = reqCtx
+	w := newH2Response(st, req.Method)
+	// A client that gives up cancels the request's context; the handler goes
+	// on until it looks, as Go's does.
+	perr := await future.Race[error](async func() error {
+		return await future.Catch(async func() { await s.serveRequest(&w, &req) })
+	}, async func() error {
+		_ = await st.Broken()
+		cancel()
+		await h2Never()
+		return nil
+	})
+	if perr != nil {
+		msg := fmt.Sprintf("http: panic serving %s: %v", cs.remoteAddr, perr)
+		if s.ErrorLog != nil {
+			s.ErrorLog(msg)
+		} else {
+			log.Println(msg)
+		}
+		if w.wroteHeader {
+			st.Reset(http2.ErrCodeInternal)
+		} else {
+			Error(&w, "Internal Server Error", StatusInternalServerError)
+			w.finishRequest()
+		}
+	} else {
+		w.finishRequest()
+	}
+	cancel()
+}
+
+type h2NeverLeaf struct{}
+
+func (l *h2NeverLeaf) Poll(cx *future.Context) future.Poll[bool] { return future.Pending[bool]() }
+
+func h2Never() h2NeverLeaf { return h2NeverLeaf{} }
+
+// ---- The ResponseWriter -----------------------------------------------------------
+
+// h2BufferSize is how much of a body is gathered before it is sent (Go's
+// handlerChunkWriteSize). A response that fits gets a Content-Length.
+const h2BufferSize = 4 << 10
+
+// h2Response is the ResponseWriter of an HTTP/2 stream.
+type h2Response struct {
+	st     *const http2.Stream
+	method string
+
+	handlerHeader Header
+	header        Header // as of WriteHeader
+	wroteHeader   bool
+	sentHeader    bool
+	handlerDone   bool
+	status        int
+	contentLength int64 // declared by the handler, or -1
+	written       int64
+	buf           Vec[byte]
+	trailers      Vec[string]
+	err           error
+}
+
+func newH2Response(st *const http2.Stream, method string) h2Response {
+	return h2Response{st: st, method: method, handlerHeader: Header{}, contentLength: -1}
+}
+
+func (w *h2Response) Header() *Header { return &w.handlerHeader }
+
+func (w *h2Response) WriteHeader(code int) {
+	if w.wroteHeader {
+		log.Print("http: superfluous response.WriteHeader call")
+		return
+	}
+	checkWriteHeaderCode(code)
+	if code >= 100 && code <= 199 {
+		// 101 has no meaning in HTTP/2: it is dropped, as an informational
+		// response may be.
+		if code != StatusSwitchingProtocols {
+			fields := statusFields(code)
+			appendH2Fields(&fields, w.handlerHeader, h2SkipInformational)
+			w.fail(w.st.SendHead(fields[:], false))
+		}
+		return
+	}
+	w.wroteHeader = true
+	w.status = code
+	w.header = w.handlerHeader.Clone()
+	if cl := w.header.get("Content-Length"); cl != "" {
+		v, err := strconv.ParseInt(cl, 10, 64)
+		if err == nil && v >= 0 {
+			w.contentLength = v
+		} else {
+			log.Print(fmt.Sprintf("http: invalid Content-Length of %q", cl))
+			w.header.Del("Content-Length")
+		}
+	}
+}
+
+func (w *h2Response) fail(err error) {
+	if w.err == nil {
+		w.err = err
+	}
+}
+
+func (w *h2Response) Write(data []const byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(StatusOK)
+	}
+	if len(data) == 0 {
+		w.Flush()
+		return 0, nil
+	}
+	if !bodyAllowedForStatus(w.status) {
+		return 0, ErrBodyNotAllowed
+	}
+	w.written += int64(len(data)) // ignoring errors, for errorKludge
+	if w.contentLength != -1 && w.written > w.contentLength {
+		return 0, ErrContentLength
+	}
+	if len(w.buf)+len(data) > h2BufferSize && w.sentHeader && len(w.buf) == 0 {
+		if w.method != "HEAD" {
+			w.fail(w.st.Send(data, false))
+		}
+	} else {
+		w.buf = append(w.buf, data...)
+		if len(w.buf) > h2BufferSize {
+			w.flushBuf(false)
+		}
+	}
+	if w.err != nil {
+		return 0, w.err
+	}
+	return len(data), nil
+}
+
+// WriteString writes s as body data.
+func (w *h2Response) WriteString(s string) (int, error) { return w.Write([]const byte(s)) }
+
+// Flush sends any buffered data to the client.
+func (w *h2Response) Flush() { w.FlushError() }
+
+// FlushError is like Flush but returns the error.
+func (w *h2Response) FlushError() error {
+	if !w.wroteHeader {
+		w.WriteHeader(StatusOK)
+	}
+	w.flushBuf(false)
+	return w.err
+}
+
+func (w *h2Response) flushBuf(last bool) {
+	if w.err != nil {
+		return
+	}
+	hasBody := w.method != "HEAD" && len(w.buf) > 0
+	if !w.sentHeader {
+		w.sentHeader = true
+		w.sendHeader(last && !hasBody && len(w.trailers) == 0)
+	}
+	if hasBody {
+		data := mem.Take(&w.buf)
+		w.fail(w.st.SendVec(move data, last && len(w.trailers) == 0))
+	} else {
+		w.buf.Clear()
+	}
+}
+
+func (w *h2Response) finishRequest() {
+	w.handlerDone = true
+	if !w.wroteHeader {
+		w.WriteHeader(StatusOK)
+	}
+	w.declareTrailers()
+	if w.method != "HEAD" && w.contentLength != -1 && bodyAllowedForStatus(w.status) && w.contentLength != w.written {
+		// The client is not to take the part for the whole.
+		w.flushBuf(false)
+		if w.written > 0 || w.contentLength > 0 {
+			w.st.Reset(http2.ErrCodeInternal)
+			return
+		}
+	}
+	ended := w.sentHeader
+	hadBody := w.method != "HEAD" && len(w.buf) > 0
+	w.flushBuf(true)
+	if w.err != nil {
+		return
+	}
+	if len(w.trailers) > 0 {
+		fields := Vec[hpack.HeaderField]{}
+		for _, k := range w.trailers {
+			name := h2FieldName(strings.TrimPrefix(k, TrailerPrefix))
+			if name == "" {
+				continue
+			}
+			for _, v := range w.handlerHeader.Values(k) {
+				if http2.ValidFieldValue(v) {
+					fields.push(hpack.HeaderField{Name: name, Value: v})
+				}
+			}
+		}
+		if len(fields) > 0 {
+			w.fail(w.st.SendTrailer(move fields))
+		} else {
+			w.fail(w.st.CloseWrite())
+		}
+		return
+	}
+	if ended && !hadBody {
+		// The header went before, and no data ended the stream.
+		if err := w.st.CloseWrite(); err != http2.ErrSendClosed {
+			w.fail(err)
+		}
+	}
+}
+
+// declareTrailers finds the trailers that the handler has announced, in the
+// Trailer field or with TrailerPrefix.
+func (w *h2Response) declareTrailers() {
+	add := func(out *Vec[string], k string) {
+		for _, x := range *out {
+			if x == k {
+				return
+			}
+		}
+		out.push(k)
+	}
+	for _, v := range w.header.Values("Trailer") {
+		for _, k := range headerElements(v) {
+			key := CanonicalHeaderKey(k)
+			switch key {
+			case "Transfer-Encoding", "Content-Length", "Trailer":
+			default:
+				if w.handlerHeader.has(key) {
+					add(&w.trailers, key)
+				}
+			}
+		}
+	}
+	for k, _ := range w.handlerHeader {
+		if strings.HasPrefix(k, TrailerPrefix) {
+			add(&w.trailers, k)
+		}
+	}
+	sortStrings(w.trailers[:])
+}
+
+func (w *h2Response) sendHeader(end bool) {
+	fields := statusFields(w.status)
+	allowed := bodyAllowedForStatus(w.status)
+	if !allowed {
+		if w.status == 304 {
+			w.header.Del("Content-Type")
+		}
+		w.header.Del("Content-Length")
+	}
+	appendH2Fields(&fields, w.header, h2SkipResponse)
+	isHEAD := w.method == "HEAD"
+	if allowed && !w.header.has("Content-Length") && w.handlerDone && len(w.trailers) == 0 && (!isHEAD || len(w.buf) > 0) {
+		fields.push(hpack.HeaderField{Name: "content-length", Value: strconv.Itoa(len(w.buf))})
+	}
+	if allowed && len(w.buf) > 0 && !w.header.has("Content-Type") && w.header.Get("Content-Encoding") == "" {
+		fields.push(hpack.HeaderField{Name: "content-type", Value: DetectContentType(w.buf[:])})
+	}
+	if !w.header.has("Date") {
+		fields.push(hpack.HeaderField{Name: "date", Value: time.Now().UTC().Format(TimeFormat)})
+	}
+	if w.header.get("Connection") == "close" {
+		// As Go: the connection takes no more requests.
+		w.st.Conn().Shutdown()
+	}
+	w.fail(w.st.SendHead(fields[:], end))
+}
+
+// drain waits until the client has let everything through.
+async func (w *h2Response) drain() error {
+	if err := await w.st.Flush(); err != nil {
+		w.fail(err)
+	}
+	return w.err
+}
+
+// ---- Header fields ----------------------------------------------------------------
+
+const (
+	h2SkipResponse      = 0
+	h2SkipInformational = 1
+	h2SkipRequest       = 2
+)
+
+// h2FieldName is the name of a header field as HTTP/2 writes it, "" for one
+// that it does not have or that is not valid.
+func h2FieldName(k string) string {
+	name := h2CommonName(k)
+	if name == "" {
+		name = strings.ToLower(k)
+	}
+	switch name {
+	case "connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade":
+		return ""
+	}
+	if !http2.ValidFieldName(name) {
+		return ""
+	}
+	return name
+}
+
+// h2CommonName spares the usual names an allocation.
+func h2CommonName(k string) string {
+	switch k {
+	case "Accept":
+		return "accept"
+	case "Accept-Encoding":
+		return "accept-encoding"
+	case "Accept-Language":
+		return "accept-language"
+	case "Authorization":
+		return "authorization"
+	case "Cache-Control":
+		return "cache-control"
+	case "Content-Encoding":
+		return "content-encoding"
+	case "Content-Length":
+		return "content-length"
+	case "Content-Type":
+		return "content-type"
+	case "Cookie":
+		return "cookie"
+	case "Date":
+		return "date"
+	case "Etag":
+		return "etag"
+	case "Last-Modified":
+		return "last-modified"
+	case "Location":
+		return "location"
+	case "Server":
+		return "server"
+	case "Set-Cookie":
+		return "set-cookie"
+	case "User-Agent":
+		return "user-agent"
+	case "Vary":
+		return "vary"
+	case "X-Forwarded-For":
+		return "x-forwarded-for"
+	case "X-Request-Id":
+		return "x-request-id"
+	}
+	return ""
+}
+
+// appendH2Fields appends the fields of a header, by name.
+func appendH2Fields(out *Vec[hpack.HeaderField], h Header, skip int) {
+	keys := Vec[string]{}
+	for k, _ := range h {
+		keys.push(k)
+	}
+	sortStrings(keys[:])
+	for _, k := range keys {
+		if strings.HasPrefix(k, TrailerPrefix) {
+			continue
+		}
+		name := h2FieldName(k)
+		if name == "" {
+			continue
+		}
+		switch skip {
+		case h2SkipInformational:
+			if name == "content-length" {
+				continue
+			}
+		case h2SkipRequest:
+			switch name {
+			case "host", "content-length", "trailer":
+				continue
+			}
+		}
+		for _, v0 := range h.Values(k) {
+			v := strings.Trim(headerNewlineToSpace(v0), " \t")
+			if !http2.ValidFieldValue(v) {
+				continue
+			}
+			if name == "te" && v != "trailers" {
+				continue
+			}
+			if name == "cookie" && skip == h2SkipRequest {
+				// "To allow for better compression efficiency, the Cookie
+				// header field MAY be split into separate header fields".
+				rest := v
+				for rest != "" {
+					part, more, _ := strings.Cut(rest, ";")
+					rest = strings.TrimLeft(more, " ")
+					if part != "" {
+						out.push(hpack.HeaderField{Name: name, Value: part, Sensitive: len(part) < 20})
+					}
+				}
+				continue
+			}
+			// Short secrets could be guessed from the size of a compressed
+			// header (RFC 7541, 7.1.3).
+			out.push(hpack.HeaderField{Name: name, Value: v, Sensitive: name == "authorization" && len(v) < 20 || name == "set-cookie"})
+		}
+	}
+}

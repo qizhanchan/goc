@@ -1,0 +1,477 @@
+package http
+
+import (
+	"cell"
+	"context"
+	"crypto/tls"
+	"errors"
+	"exec"
+	"fmt"
+	"future"
+	"io"
+	"mem"
+	"net/http/httptrace"
+	"net/http2"
+	"net/http2/hpack"
+	"shared"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Requests over HTTP/2 (goc). A Transport keeps the HTTP/2 connections it has
+// in its pool, beside the idle ones of HTTP/1.1, and sends requests over one
+// until its server allows no more at a time. Each is read and written by a
+// background task of the executor.
+
+// protocols returns the protocols the Transport speaks.
+func (t *const Transport) protocols() Protocols {
+	if p := t.Protocols; p != nil {
+		return p
+	}
+	var p Protocols
+	p.SetHTTP1(true)
+	if !t.ForceAttemptHTTP2 && (t.TLSClientConfig != nil || t.Dial != nil || t.DialContext != nil || t.DialTLS != nil || t.DialTLSContext != nil) {
+		// Be conservative and don't automatically enable
+		// http2 if they've specified a custom TLS config or
+		// custom dialers. Let them opt-in themselves via
+		// Transport.Protocols.SetHTTP2(true) so we don't surprise them
+		// by modifying their tls.Config. Issue 14275.
+		// However, if ForceAttemptHTTP2 is true, it overrides the above checks.
+		return p
+	}
+	p.SetHTTP2(true)
+	return p
+}
+
+// h2Conn is an HTTP/2 connection to a server; copies are the same one.
+type h2Conn struct {
+	c   http2.Conn
+	w   shared.Ptr[wireConn]
+	tls ?sync.Ref[tls.ConnectionState]
+}
+
+// foundConn is the connection for a request: one of the two.
+type foundConn struct {
+	pc     ?persistConn
+	h2     ?h2Conn
+	reused bool
+}
+
+func (t *const Transport) newH2Conn(move w wireConn) h2Conn {
+	cfg, times := h2Config(t.h2Settings(), int(min(t.maxHeaderResponseSize(), 1<<30)))
+	times.Idle = t.IdleConnTimeout
+	st := w.tlsState()
+	return h2Conn{c: http2.NewClientConn(cfg, times), w: shared.NewPtr(move w), tls: st}
+}
+
+func (t *const Transport) h2Settings() ?*const HTTP2Config {
+	if t.HTTP2 != nil {
+		return &t.HTTP2
+	}
+	return nil
+}
+
+// start runs the connection as a background task, if none does: the one before
+// ended with the executor's Run.
+func (h *const h2Conn) start(rt exec.Rt, pool shared.Var[poolState], key string) {
+	if h.c.Driven() || h.c.Err() != nil {
+		return
+	}
+	w := h.w
+	h.c.Start(rt, h.w, Box(move func() {
+		w.shut()
+		ws := Vec[future.Waker]{}
+		gone := Vec[h2Conn]{} // dropped after With: that may free slots
+		pool.With(func(s *poolState) {
+			s.sweepH2(key, &gone)
+			ws = s.takeWaiting()
+		})
+		wakeTasks(ws[:])
+	}))
+}
+
+// sweepH2 takes out the connections of key that take no more requests.
+func (s *poolState) sweepH2(key string, gone *Vec[h2Conn]) {
+	if p := &s.h2[key]; p != nil {
+		for i := len(*p) - 1; i >= 0; i-- {
+			if err := p[i].c.CanOpen(); err != nil && err != http2.ErrNoStreams {
+				gone.push(p.Remove(i))
+			}
+		}
+		if len(*p) > 0 {
+			return
+		}
+	}
+	delete(s.h2, key)
+}
+
+// findH2 returns a connection of key that a request can be sent on now, or, if
+// strict, one on which it has to wait for others to end.
+func findH2(h shared.Var[poolState], key string, strict bool) ?h2Conn {
+	var out ?h2Conn = nil
+	gone := Vec[h2Conn]{}
+	h.With(func(s *poolState) {
+		s.sweepH2(key, &gone)
+		if p := &s.h2[key]; p != nil {
+			for i := range *p {
+				if p[i].c.Room() > 0 || strict {
+					out = p[i]
+					return
+				}
+			}
+		}
+	})
+	return out
+}
+
+// takeH2 empties the pool of its HTTP/2 connections, or only of those that are
+// idle.
+func (s *poolState) takeH2(idleOnly bool) Vec[h2Conn] {
+	out := Vec[h2Conn]{}
+	old := mem.Take(&s.h2)
+	for k, all := range old {
+		for i := range all {
+			if idleOnly && all[i].c.OpenStreams() > 0 {
+				s.h2[k] = append(s.h2[k], all[i])
+			} else {
+				out.push(all[i])
+			}
+		}
+	}
+	return out
+}
+
+// h2Fields makes the header of req as HTTP/2 sends it.
+func (r *const Request) h2Fields(extra Header, bodyLen int, hadBody bool) (Vec[hpack.HeaderField], error) {
+	host := r.Host
+	if host == "" {
+		host = r.URL.Host
+	}
+	if !isASCII(host) {
+		return _, errors.New("http: non-ASCII host " + strconv.Quote(host) + " not supported")
+	}
+	host = removeZone(host)
+	if !validHostHeader(host) {
+		return _, errors.New("http2: invalid Host header")
+	}
+	method := valueOrDefault(r.Method, "GET")
+	out := Vec[hpack.HeaderField]{}
+	out.push(hpack.HeaderField{Name: ":authority", Value: host})
+	out.push(hpack.HeaderField{Name: ":method", Value: method})
+	if method != "CONNECT" {
+		path := r.URL.RequestURI()
+		if path == "" || path[0] != '/' && !(path == "*" && method == "OPTIONS") {
+			path = strings.TrimPrefix(path, r.URL.Scheme+"://"+host)
+			if path == "" || path[0] != '/' {
+				return _, fmt.Errorf("invalid request :path %q", r.URL.RequestURI())
+			}
+		}
+		if stringContainsCTLByte(path) {
+			return _, errors.New("net/http: can't write control character in Request.URL")
+		}
+		out.push(hpack.HeaderField{Name: ":path", Value: path})
+		out.push(hpack.HeaderField{Name: ":scheme", Value: r.URL.Scheme})
+	}
+	names := Vec[string]{}
+	for k, _ := range r.Trailer {
+		key := CanonicalHeaderKey(k)
+		switch key {
+		case "Transfer-Encoding", "Trailer", "Content-Length":
+			return _, fmt.Errorf("invalid Trailer key %q", key)
+		}
+		names.push(h2FieldName(key))
+	}
+	if len(names) > 0 {
+		sortStrings(names[:])
+		out.push(hpack.HeaderField{Name: "trailer", Value: strings.Join(names[:], ",")})
+	}
+	appendH2Fields(&out, r.Header, h2SkipRequest)
+	appendH2Fields(&out, extra, h2SkipRequest)
+	if bodyLen > 0 || hadBody || method == "POST" || method == "PUT" || method == "PATCH" {
+		out.push(hpack.HeaderField{Name: "content-length", Value: strconv.Itoa(bodyLen)})
+	}
+	if !r.Header.has("User-Agent") {
+		out.push(hpack.HeaderField{Name: "user-agent", Value: defaultUserAgent})
+	}
+	return out, nil
+}
+
+// h2Outcome is what came of sending a request on a connection.
+type h2Outcome struct {
+	resp ?Response
+	err  error
+	// again reports that the server has not acted on the request, or cannot
+	// have, or that acting twice does no harm.
+	again bool
+}
+
+func unprocessed(err error) bool {
+	if e := errors.As[http2.StreamError](err); e != nil {
+		return e.Unprocessed
+	}
+	return err == http2.ErrGoingAway
+}
+
+type h2Head struct {
+	head ?http2.Head
+	err  error
+}
+
+// h2RoundTrip sends the request with the body data on hc, and reads the
+// response: all of it, or its header with req.Stream.
+async func (t *const Transport) h2RoundTrip(req *Request, rt exec.Rt, hc h2Conn, reused bool, fields []const hpack.HeaderField, data []const byte, gzip bool) h2Outcome {
+	ctx := req.ctx
+	hasTrailer := len(req.Trailer) > 0
+	st, oerr := await hc.c.Open(fields, len(data) == 0 && !hasTrailer)
+	if oerr != nil {
+		// Nothing was sent; but a header that is too large stays so.
+		return h2Outcome{err: oerr, again: oerr != http2.ErrHeaderTooLarge}
+	}
+	if t.DisableKeepAlives || req.wantsClose() {
+		hc.c.Shutdown() // when this request is over
+	}
+	if isTraced(ctx) {
+		for i := range fields {
+			name, value := fields[i].Name, fields[i].Value
+			httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+				if tr.WroteHeaderField != nil {
+					tr.WroteHeaderField(name, []const string{value})
+				}
+			})
+		}
+		httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+			if tr.WroteHeaders != nil {
+				tr.WroteHeaders()
+			}
+		})
+	}
+	var got ?http2.Head = nil
+	send := len(data) > 0 || hasTrailer
+	informational := 0
+	if send && t.ExpectContinueTimeout > 0 && hasToken(req.Header.Get("Expect"), "100-continue") {
+		if isTraced(ctx) {
+			httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+				if tr.Wait100Continue != nil {
+					tr.Wait100Continue()
+				}
+			})
+		}
+		limit := t.ExpectContinueTimeout
+		first := await future.Race[?h2Head](async func() ?h2Head {
+			h, err := await st.Head()
+			if err != nil {
+				return h2Head{err: err}
+			}
+			return h2Head{head: move h}
+		}, async func() ?h2Head {
+			await rt.Sleep(limit)
+			return nil
+		})
+		if first != nil {
+			if first.err != nil {
+				return h2Outcome{err: first.err, again: unprocessed(first.err)}
+			}
+			got = mem.Take(&first.head)
+			if h := &got; *h != nil {
+				send = h.Status < 200 // an answer: the server does not want the body
+			}
+		}
+	}
+	if send {
+		var serr error
+		if len(data) > 0 {
+			serr = st.Send(data, !hasTrailer)
+		}
+		if serr == nil && hasTrailer {
+			trailer := Vec[hpack.HeaderField]{}
+			appendH2Fields(&trailer, req.Trailer, h2SkipResponse)
+			if len(trailer) > 0 {
+				serr = st.SendTrailer(move trailer)
+			} else {
+				serr = st.CloseWrite()
+			}
+		}
+		// An error is one of the stream: Head reports it.
+	}
+	if isTraced(ctx) {
+		httptrace.Walk(ctx, func(tr *httptrace.ClientTrace) {
+			if tr.WroteRequest != nil {
+				tr.WroteRequest(httptrace.WroteRequestInfo{})
+			}
+		})
+	}
+	var deadline time.Time
+	if t.ResponseHeaderTimeout > 0 {
+		deadline = time.Now().Add(t.ResponseHeaderTimeout)
+	}
+	traced := false
+	for {
+		if got == nil {
+			r := await h2NextHead(&st, rt, deadline)
+			if r.err != nil {
+				again := unprocessed(r.err)
+				if errors.As[http2.StreamError](r.err) == nil && r.err != errHeaderTimeout {
+					// The connection broke. As for HTTP/1.1, a request that
+					// can be repeated is, if the connection was an old one.
+					again = reused && informational == 0 && req.isReplayable()
+				}
+				return h2Outcome{err: r.err, again: again}
+			}
+			got = mem.Take(&r.head)
+		}
+		if !traced {
+			traced = true
+			traceFirstByte(ctx)
+		}
+		status := 0
+		if h := &got; *h != nil {
+			status = h.Status
+		}
+		if status >= 200 {
+			break
+		}
+		h := mem.Take(&got)
+		informational++
+		if informational > max1xxResponses {
+			return h2Outcome{err: errors.New("net/http: too many 1xx informational responses")}
+		}
+		if h != nil {
+			if err := trace1xx(ctx, status, h2Header(h.Fields[:])); err != nil {
+				return h2Outcome{err: err}
+			}
+		}
+	}
+	head := move got
+	if head == nil {
+		return h2Outcome{err: io.ErrUnexpectedEOF}
+	}
+	resp := Response{
+		Status:        strings.TrimSpace(strconv.Itoa(head.Status) + " " + StatusText(head.Status)),
+		StatusCode:    head.Status,
+		Proto:         "HTTP/2.0",
+		ProtoMajor:    2,
+		Header:        h2Header(head.Fields[:]),
+		ContentLength: head.ContentLength,
+		Request:       Box(req.shallow()),
+		TLS:           hc.tls,
+	}
+	if head.End && head.ContentLength < 0 && req.Method != "HEAD" {
+		resp.ContentLength = 0
+	}
+	fixPragmaCacheControl(&resp.Header)
+	for _, v := range resp.Header.Values("Trailer") {
+		for _, k := range headerElements(v) {
+			resp.Trailer[CanonicalHeaderKey(k)] = Vec[string]{}
+		}
+	}
+	resp.Header.Del("Trailer")
+	if req.Stream {
+		resp.Body = Box(streamedBody{})
+		resp.gzipped = gzip && strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip")
+		resp.Stream = BodyStream{
+			h2:  cell.NewVar[?shared.Ptr[http2.Stream]](shared.NewPtr(move st)),
+			st:  shared.NewVar(streamState{}),
+			rt:  rt,
+			ctx: ctx,
+		}
+		return h2Outcome{resp: move resp}
+	}
+	body := await h2ReadBody(&st, t.maxResponseBodySize())
+	if body.tooLarge {
+		return h2Outcome{err: errBodyTooLarge}
+	}
+	if body.err != nil {
+		return h2Outcome{err: body.err}
+	}
+	if h := st.Trailer(); h != nil {
+		for i := range h.Fields {
+			resp.Trailer.Add(h.Fields[i].Name, h.Fields[i].Value)
+		}
+	}
+	resp.Body = newBody(move body.data, nil)
+	if gzip {
+		ungzipResponse(&resp)
+	}
+	return h2Outcome{resp: move resp}
+}
+
+async func h2NextHead(st *const http2.Stream, rt exec.Rt, deadline time.Time) h2Head {
+	if deadline.IsZero() {
+		h, err := await st.Head()
+		if err != nil {
+			return h2Head{err: err}
+		}
+		return h2Head{head: move h}
+	}
+	d := max(time.Until(deadline), 0)
+	return await future.Race[h2Head](async func() h2Head {
+		h, err := await st.Head()
+		if err != nil {
+			return h2Head{err: err}
+		}
+		return h2Head{head: move h}
+	}, async func() h2Head {
+		await rt.Sleep(d)
+		return h2Head{err: errHeaderTimeout}
+	})
+}
+
+func h2Header(fields []const hpack.HeaderField) Header {
+	h := Header{}
+	for i := range fields {
+		h.Add(fields[i].Name, fields[i].Value)
+	}
+	return h
+}
+
+// ---- A streamed body --------------------------------------------------------------
+
+func (b *const BodyStream) h2Stream() ?shared.Ptr[http2.Stream] {
+	var out ?shared.Ptr[http2.Stream] = nil
+	b.h2.With(func(p *?shared.Ptr[http2.Stream]) { out = *p })
+	return out
+}
+
+async func (b *const BodyStream) readH2(st shared.Ptr[http2.Stream], p []byte) (int, error) {
+	r := await h2Recv(st, b.rt, b.ctx, p)
+	if r.err == nil {
+		return r.n, nil
+	}
+	trailer := Header{}
+	if r.err == io.EOF {
+		if h := st.Trailer(); h != nil {
+			trailer = h2Header(h.Fields[:])
+		}
+	}
+	b.st.With(func(s *streamState) {
+		if !s.done {
+			s.done = true
+			s.err = r.err
+			s.trailer = trailer.Clone()
+		}
+	})
+	b.finish(r.err == io.EOF)
+	return 0, r.err
+}
+
+async func h2Recv(st shared.Ptr[http2.Stream], rt ?exec.Rt, ctx context.Context, p []byte) ioResult {
+	if ctx.Err() != nil {
+		return ioResult{err: context.Cause(ctx)}
+	}
+	var ex exec.Rt
+	if r := rt; r != nil && ctx.CanBeCanceled() {
+		ex = r
+	} else {
+		n, err := await st.Read(p)
+		return ioResult{n: n, err: err}
+	}
+	return await future.Race[ioResult](async func() ioResult {
+		n, err := await st.Read(p)
+		return ioResult{n: n, err: err}
+	}, async func() ioResult {
+		_ = await ex.Done(ctx)
+		return ioResult{err: context.Cause(ctx)}
+	})
+}

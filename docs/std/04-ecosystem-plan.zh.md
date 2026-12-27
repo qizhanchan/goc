@@ -35,7 +35,7 @@
 | B | WebSocket | `coder/websocket` | **新增** | `std/net/http/websocket` | 参考 `coder/websocket`（`context` 友好） |
 | B | JSON-RPC 2.0 | JSON-RPC 2.0 规范（MCP/ACP/LSP 基础） | **新增** | `std/net/jsonrpc2` | 独立于 1.0 `std/net/rpc/jsonrpc`；支持双向互调、NDJSON/`Content-Length`、批量与可插拔 `Transport` |
 | B | JWT | `golang-jwt/jwt` | **新增** | `std/crypto/jwt` | 复用 `std/crypto/{hmac,rsa,ecdsa,ed25519,sha*}` |
-| B | gRPC / Protobuf | `grpc/grpc-go` | **暂缓** | — | 体量大，后期再评估 |
+| B | gRPC / Protobuf | `grpc/grpc-go` | **独立项目** | `goc-grpc` | 建立在 `std/net/http2` 之上 |
 | C | 结构体校验 | `go-playground/validator` | **新增** | `std/validator` | 编译期 `meta` 展开 `validate:"..."` tag，无反射开销 |
 | C | CLI 框架 | `spf13/cobra` | **新增** | `std/flag/cli` | 配合 `std/flag` POSIX 短/长标志增强，显式根 `Command` 与子命令树 |
 | C | 测试断言 | `stretchr/testify` | **融合** | `std/testing` | 将 `assert`/`require` 能力融入标准 `std/testing`（见第 5.2 节） |

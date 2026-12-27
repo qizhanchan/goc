@@ -124,7 +124,7 @@ For high-concurrency network and database services, goc's primary model is **one
 - **Shared configurations**: Go shares a `*tls.Config` and says not to change it; here it is a `sync.Ref[tls.Config]`, which cannot be changed. `tls.CloneConfig` makes a variant; the callbacks it does not replace are those of the original.
 - **Verification** is on by default, against the system's roots (`crypto/x509`; on macOS the Security framework). It may block, so an `AsyncConn` runs it on a worker thread. The errors are Go's: `tls.CertificateVerificationError` with the chain, around `x509.UnknownAuthorityError`, `x509.HostnameError` or `x509.CertificateInvalidError` (`errors.As`).
 - **Servers**: `Server.ServeTLS` and `ListenAndServeTLS` block, as `Serve` does; `Server.ServeTLSOn(rt, ln, config)` is the async form. `Request.TLS` and `Response.TLS` hold the connection's state.
-- **Not there yet**: HTTP/2, Encrypted Client Hello, QUIC, and an `https://` proxy for an `https://` URL.
+- **Not there yet**: Encrypted Client Hello, QUIC, and an `https://` proxy for an `https://` URL.
 
 ### 4.7 `http.SharedClient`: One Client for Many Threads
 
@@ -132,6 +132,18 @@ For high-concurrency network and database services, goc's primary model is **one
 - **How it works**: the client has one thread of its own with an executor and an ordinary `Client` on it. The thread starts with the first request, and ends on `Close` or when the last handle is gone and the responses still being read have ended. After `Close`, everything in progress fails with `http.ErrClientClosed`.
 - **Settings**: `NewSharedClient(mk)` runs `mk` on that thread to make the `Client`, so `Transport` hooks, a `Jar` or `CheckRedirect` need not be `Sendable`; `NewTransportClient(rt, transport)` makes one from a `Transport`. The hooks must not use the `SharedClient` itself.
 - **Bodies**: a response is returned with its header. Reading blocks; at most `http.SharedBodyBuffer` (256 KiB) is held per response, then the sender waits. `Response.SharedBody()` is a handle for reading it on another thread, also after the client's handles are gone, and for writing after a `101`. Dropping a response half-read closes its connection; canceling the request's context does too, whether or not anybody reads.
+
+### 4.8 HTTP/2
+
+- **Three layers.** `net/http2/hpack` compresses headers. `http2.Session` is one end of a connection without I/O, as `tls.Session` is for TLS: it is given the bytes that arrive (`Feed`) and gives those to send (`Take`), so any event loop can run it, a proxy's too. `http2.Conn` runs a session on an executor, with `async` methods to open, accept, read and write a `Stream`; protocols of their own on HTTP/2, such as gRPC, use it directly. `net/http` maps requests and responses onto it, with the same `Handler`, `Request` and `Response`.
+- **When it is used.** Servers offer it by ALPN with every `ServeTLS`, and clients ask for it with `https://`, unless a custom dialer or `TLSClientConfig` is set without `ForceAttemptHTTP2`: Go's rules. `Protocols` changes that; `SetUnencryptedHTTP2` adds HTTP/2 without TLS, on the same port as HTTP/1.1 for a server that has both.
+- **Flow control.** The connection's window is given back as data arrives and a stream's as it is read, so a stream that nobody reads costs at most its own window (`MaxReceiveBufferPerStream`) and does not stop the others. A server that wants less memory per connection lowers that and `MaxConcurrentStreams`.
+- **Bodies** follow 4.3: a server reads a request's body whole, up to `MaxBodyBytes`, for each stream. A client reads a response as it arrives with `Request.Stream`.
+- **Cancellation.** A client that gives a request up resets its stream; the handler's context is canceled, and the handler goes on until it looks, as in Go. Dropping a `Stream` tells the peer that the rest is not wanted.
+- **Limits on hostile peers**: streams that are reset too often ("rapid reset", 1000 at once and 33 per second), header blocks that do not end or that grow when they are decoded, frames that only want an answer, and peers that do not take what they asked for (`Server.WriteTimeout`, per request).
+- **The task behind a client's connection** is a background task (`exec.Rt.SpawnBackground`): it does not keep `Run` or `Block` from returning, which ends it; the next request on the connection starts another.
+- **Left out**: server push (optional in RFC 9113, and given up by browsers), priorities (streams with data take turns), and extended CONNECT (WebSocket over HTTP/2).
+- **Checked with** h2spec (all 146 tests; in strict mode all but the one that sends a wrong preface to a port that also speaks HTTP/1.1, which gets an HTTP/1.1 answer), and against Go's client and server, curl, and public servers.
 
 ## 5. Async Generic `database/sql` and Driver Ecosystem
 

@@ -124,7 +124,7 @@
 - **共享的配置**：Go 共享 `*tls.Config` 并约定不得修改；这里是 `sync.Ref[tls.Config]`，本来就改不了。要变体用 `tls.CloneConfig`，没有替换的回调沿用原配置的。
 - **证书验证**默认开启，按系统信任的根证书进行（`crypto/x509`；macOS 上用 Security 框架）。验证可能阻塞，所以 `AsyncConn` 把它放到辅助线程上。错误类型同 Go：带证书链的 `tls.CertificateVerificationError`，里面是 `x509.UnknownAuthorityError`、`x509.HostnameError` 或 `x509.CertificateInvalidError`（用 `errors.As` 取）。
 - **服务端**：`Server.ServeTLS` 与 `ListenAndServeTLS` 同 `Serve` 一样阻塞；异步形式是 `Server.ServeTLSOn(rt, ln, config)`。`Request.TLS` 与 `Response.TLS` 是连接的状态。
-- **尚未提供**：HTTP/2、Encrypted Client Hello、QUIC，以及用 `https://` 代理访问 `https://` 地址。
+- **尚未提供**：Encrypted Client Hello、QUIC，以及用 `https://` 代理访问 `https://` 地址。
 
 ### 4.7 `http.SharedClient`：多线程共用的客户端
 
@@ -132,6 +132,18 @@
 - **实现**：客户端有一个自己的线程，上面跑一个执行器和一个普通的 `Client`。线程随第一个请求启动；调用 `Close`，或者最后一个句柄消失且仍在读取的响应都已结束时，线程退出。`Close` 之后，进行中的一切都以 `http.ErrClientClosed` 失败。
 - **设置**：`NewSharedClient(mk)` 在该线程上运行 `mk` 来创建 `Client`，所以 `Transport` 的回调、`Jar`、`CheckRedirect` 都不必是 `Sendable`；`NewTransportClient(rt, transport)` 由一个 `Transport` 创建 `Client`。这些回调里不能再使用这个 `SharedClient`。
 - **响应体**：收到响应头就返回响应。读取是阻塞的；每个响应最多缓存 `http.SharedBodyBuffer`（256 KiB），之后发送方必须等待。`Response.SharedBody()` 是一个句柄，可以在别的线程上读取（客户端的句柄都消失后也可以），`101` 之后还可以写。没读完就丢弃的响应会关闭其连接；取消请求的 context 也会，不论有没有人在读。
+
+### 4.8 HTTP/2
+
+- **分三层。** `net/http2/hpack` 压缩头部。`http2.Session` 是连接的一端，不做 I/O，和 `tls.Session` 之于 TLS 一样：把收到的字节交给它（`Feed`），再从它取要发送的字节（`Take`），任何事件循环都能驱动它，代理也可以。`http2.Conn` 在执行器上运行一个 session，用 `async` 方法打开、接受、读写 `Stream`；gRPC 这类建在 HTTP/2 上的协议直接用它。`net/http` 把请求和响应映射上去，`Handler`、`Request`、`Response` 都不变。
+- **何时启用。** 服务端每次 `ServeTLS` 都通过 ALPN 提供；客户端访问 `https://` 时会请求它，但设置了自定义拨号函数或 `TLSClientConfig`、又没有设 `ForceAttemptHTTP2` 时除外。规则与 Go 相同。可以用 `Protocols` 更改；`SetUnencryptedHTTP2` 打开不带 TLS 的 HTTP/2，服务端可以与 HTTP/1.1 共用一个端口。
+- **流量控制。** 连接的窗口在数据到达时就归还，流的窗口在数据被读取时才归还。所以没人读的流最多占用自己的窗口（`MaxReceiveBufferPerStream`），也不会挡住其他流。要减少每个连接的内存，就调低它和 `MaxConcurrentStreams`。
+- **消息体**遵循 4.3：服务端为每个流读完整个请求体，以 `MaxBodyBytes` 为限。客户端用 `Request.Stream` 可以边到边读响应。
+- **取消。** 客户端放弃请求时会重置它的流；处理函数的 context 随之取消，处理函数继续运行，直到它自己去检查，与 Go 相同。丢弃一个 `Stream` 就是告诉对端不再需要剩下的内容。
+- **对恶意对端的限制**：过于频繁地重置流（“rapid reset”，一次最多 1000 个，每秒 33 个）、没有结尾或解码后膨胀的头部块、只为索取应答的帧，以及不接收自己所要数据的对端（`Server.WriteTimeout`，按请求计）。
+- **客户端连接背后的任务**是后台任务（`exec.Rt.SpawnBackground`）：它不会阻止 `Run` 或 `Block` 返回，返回时它随之结束；连接上的下一个请求会再启动一个。
+- **没有实现**：服务端推送（RFC 9113 中为可选，浏览器已放弃）、优先级（有数据的流轮流发送）和扩展 CONNECT（HTTP/2 上的 WebSocket）。
+- **验证方式**：h2spec（146 项全过；严格模式下只有一项例外，它向同时支持 HTTP/1.1 的端口发送错误前言，得到的是 HTTP/1.1 应答），并与 Go 的客户端和服务端、curl 及公网服务器互通。
 
 ## 5. 异步泛型 `database/sql` 与驱动体系
 

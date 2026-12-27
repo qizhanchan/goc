@@ -1,0 +1,460 @@
+package http2
+
+import (
+	"errors"
+	"math/rand"
+	"net/http2/hpack"
+	"strings"
+	"testing"
+)
+
+// Two sessions joined without a connection, and one that is given frames made
+// by hand.
+
+func pump(a, b *Session) {
+	buf := Vec[byte]{}
+	for i := 0; i < 10000; i++ {
+		a.Take(&buf)
+		n := len(buf)
+		_ = b.Feed(buf[:])
+		b.Take(&buf)
+		_ = a.Feed(buf[:])
+		if n+len(buf) == 0 {
+			return
+		}
+	}
+	panic("the sessions do not come to rest")
+}
+
+func pair(cc, sc Config) (Session, Session) {
+	c, s := NewClient(cc), NewServer(sc)
+	pump(&c, &s)
+	return c, s
+}
+
+func get(path string) Vec[hpack.HeaderField] {
+	return Vec[hpack.HeaderField]{
+		hpack.HeaderField{Name: ":method", Value: "POST"},
+		hpack.HeaderField{Name: ":scheme", Value: "http"},
+		hpack.HeaderField{Name: ":path", Value: path},
+		hpack.HeaderField{Name: ":authority", Value: "a"},
+	}
+}
+
+func ok() Vec[hpack.HeaderField] {
+	return Vec[hpack.HeaderField]{hpack.HeaderField{Name: ":status", Value: "200"}}
+}
+
+func open(t *testing.T, c *Session, end bool) uint32 {
+	id, err := c.Open(get("/")[:], end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func codeOf(err error) string {
+	if e := errors.As[ConnError](err); e != nil {
+		return e.Code.String()
+	}
+	if err == nil {
+		return "nil"
+	}
+	return err.Error()
+}
+
+func TestExchange(t *testing.T) {
+	c, s := pair(Config{}, Config{})
+	id := open(t, &c, false)
+	_ = c.Send(id, []const byte("ping"), true)
+	pump(&c, &s)
+	h := s.TakeHead(id)
+	if h == nil {
+		t.Fatal("no request")
+	}
+	if h.Method != "POST" || h.Path != "/" || h.Authority != "a" || h.End {
+		t.Errorf("got %s %s", h.Method, h.Path)
+	}
+	data, end := s.TakeData(id)
+	if string(data[:]) != "ping" || !end {
+		t.Errorf("got %q, %t", string(data[:]), end)
+	}
+	_ = s.SendHead(id, ok()[:], false)
+	_ = s.Send(id, []const byte("pong"), false)
+	_ = s.SendTrailer(id, Vec[hpack.HeaderField]{hpack.HeaderField{Name: "x-sum", Value: "1"}})
+	s.Release(id) // what is buffered still goes out
+	pump(&c, &s)
+	if h := c.TakeHead(id); h == nil || h.Status != 200 {
+		t.Error("no response")
+	}
+	data, end = c.TakeData(id)
+	if string(data[:]) != "pong" || !end {
+		t.Errorf("got %q, %t", string(data[:]), end)
+	}
+	if h := c.TakeHead(id); h == nil || !h.Trailer || h.Get("x-sum") != "1" {
+		t.Error("no trailer")
+	}
+	c.Release(id)
+	if len(c.streams)+len(s.streams)+c.open+s.open+s.lingering != 0 {
+		t.Errorf("left: %d and %d streams, open %d and %d", len(c.streams), len(s.streams), c.open, s.open)
+	}
+}
+
+// Nothing over the window is sent, what is read opens it again, and one stream
+// that is not read does not stop another.
+func TestFlowControl(t *testing.T) {
+	c, s := pair(Config{}, Config{StreamWindow: 100_000, ConnWindow: 150_000})
+	big := make(Vec[byte], 1_000_000)
+	for i := range big {
+		big[i] = byte(i * 7)
+	}
+	a, b := open(t, &c, false), open(t, &c, false)
+	_ = c.Send(a, big[:], true)
+	pump(&c, &s)
+	if n, _ := s.Readable(a); n != 100_000 {
+		t.Errorf("%d bytes arrived in a window of 100000", n)
+	}
+	if n := c.Unsent(a); n != 900_000 {
+		t.Errorf("%d bytes unsent", n)
+	}
+	for _, id := range [2]uint32{b, a} {
+		if id == b {
+			_ = c.Send(b, big[:], true)
+		}
+		got := Vec[byte]{}
+		p := make(Vec[byte], 7777)
+		for i := 0; i < 10000; i++ {
+			n, end := s.Read(id, p[:])
+			got = append(got, p[:n]...)
+			if end {
+				break
+			}
+			if n == 0 {
+				pump(&c, &s)
+			}
+		}
+		if len(got) != len(big) || string(got[:]) != string(big[:]) {
+			t.Errorf("stream %d: %d bytes", id, len(got))
+		}
+	}
+}
+
+func TestStreamLimit(t *testing.T) {
+	c, s := pair(Config{}, Config{MaxConcurrentStreams: 2})
+	a, b := open(t, &c, true), open(t, &c, true)
+	if _, err := c.Open(get("/")[:], true); err != ErrNoStreams {
+		t.Errorf("third stream: %v", err)
+	}
+	pump(&c, &s)
+	_ = s.SendHead(a, ok()[:], true)
+	pump(&c, &s)
+	if c.Room() != 1 {
+		t.Errorf("room for %d", c.Room())
+	}
+	// A client that does not keep to it is refused, and its data ignored.
+	c.peerMaxStreams = 10
+	d, e := open(t, &c, true), open(t, &c, false)
+	_ = c.Send(e, []const byte("data"), true)
+	pump(&c, &s)
+	err := errors.As[StreamError](c.StreamErr(e))
+	if err == nil || !err.Unprocessed || !err.Remote || c.StreamErr(d) != nil || c.StreamErr(b) != nil || s.Err() != nil {
+		t.Errorf("got %v", c.StreamErr(e))
+	}
+}
+
+func TestReleaseUnfinished(t *testing.T) {
+	c, s := pair(Config{}, Config{})
+	// A server that has answered before the whole request came: the answer
+	// stands.
+	a := open(t, &c, false)
+	pump(&c, &s)
+	_ = s.SendHead(a, ok()[:], false)
+	_ = s.Send(a, []const byte("enough"), true)
+	s.Release(a)
+	pump(&c, &s)
+	data, end := c.TakeData(a)
+	e := errors.As[StreamError](c.StreamErr(a))
+	if string(data[:]) != "enough" || !end || e == nil || e.Code != ErrCodeNo {
+		t.Errorf("got %q %t %v", string(data[:]), end, c.StreamErr(a))
+	}
+	// A client that wants no more.
+	b := open(t, &c, false)
+	pump(&c, &s)
+	c.Release(b)
+	pump(&c, &s)
+	e = errors.As[StreamError](s.StreamErr(b))
+	if e == nil || e.Code != ErrCodeCancel || !e.Remote {
+		t.Errorf("got %v", s.StreamErr(b))
+	}
+	if err := s.Send(b, []const byte("x"), true); err == nil {
+		t.Error("sent on a stream that was reset")
+	}
+	if s.open != 0 || s.lingering != 1 {
+		t.Errorf("open %d, lingering %d", s.open, s.lingering)
+	}
+	s.Release(b)
+	if len(s.streams) != 0 || s.lingering != 0 {
+		t.Errorf("%d streams, %d lingering", len(s.streams), s.lingering)
+	}
+}
+
+func TestGoingAway(t *testing.T) {
+	c, s := pair(Config{}, Config{})
+	a := open(t, &c, true)
+	pump(&c, &s)
+	s.Shutdown()
+	buf := Vec[byte]{}
+	s.Take(&buf) // GOAWAY and PING under way, when the client opens one more
+	b := open(t, &c, true)
+	_ = c.Feed(buf[:])
+	if _, err := c.Open(get("/")[:], true); err != ErrGoingAway {
+		t.Errorf("after GOAWAY: %v", err)
+	}
+	pump(&c, &s)
+	if s.TakeHead(b) == nil || s.Drained() {
+		t.Error("the stream that was under way was not taken")
+	}
+	for _, id := range [2]uint32{a, b} {
+		_ = s.SendHead(id, ok()[:], true)
+		s.Release(id)
+	}
+	pump(&c, &s)
+	if !s.Drained() || c.StreamErr(a) != nil || c.StreamErr(b) != nil {
+		t.Errorf("drained %t, %v, %v", s.Drained(), c.StreamErr(a), c.StreamErr(b))
+	}
+	// Streams that the peer says it has not seen can be sent again.
+	c2, s2 := pair(Config{}, Config{})
+	x, y := open(t, &c2, true), open(t, &c2, true)
+	var f Vec[byte]
+	putGoAway(&f, x, ErrCodeNo, "bye")
+	_ = c2.Feed(f[:])
+	ey := errors.As[StreamError](c2.StreamErr(y))
+	if c2.StreamErr(x) != nil || ey == nil || !ey.Unprocessed {
+		t.Errorf("got %v and %v", c2.StreamErr(x), c2.StreamErr(y))
+	}
+	_ = s2.Err()
+}
+
+// A raw peer of a server: frames made by hand.
+type raw struct {
+	s   Session
+	enc hpack.Encoder
+	b   Vec[byte]
+	out Vec[byte]
+}
+
+func newRaw(cfg Config) raw {
+	r := raw{s: NewServer(cfg), enc: hpack.NewEncoder()}
+	r.b = append(r.b, ClientPreface...)
+	putFrameHeader(&r.b, 0, frameSettings, 0, 0)
+	_ = r.send()
+	return r
+}
+
+func (r *raw) send() error {
+	err := r.s.Feed(r.b[:])
+	r.b.Clear()
+	r.s.Take(&r.out)
+	return err
+}
+
+func (r *raw) head(id uint32, end bool) {
+	var block Vec[byte]
+	for _, f := range get("/") {
+		r.enc.AppendField(&block, f)
+	}
+	putHeaders(&r.b, id, block[:], end, 16384)
+}
+
+func TestRapidReset(t *testing.T) {
+	r := newRaw(Config{ResetBurst: 200})
+	n := 0
+	for id := uint32(1); id < 5000; id += 2 {
+		r.head(id, true)
+		putRST(&r.b, id, ErrCodeCancel)
+		if err := r.send(); err != nil {
+			break
+		}
+		r.s.Release(id)
+		n++
+	}
+	if n != 200 || codeOf(r.s.Err()) != "ENHANCE_YOUR_CALM" {
+		t.Errorf("after %d resets: %v", n, r.s.Err())
+	}
+	// The other way: errors that make the server reset ("MadeYouReset").
+	r = newRaw(Config{ResetBurst: 200})
+	n = 0
+	for id := uint32(1); id < 5000; id += 2 {
+		r.head(id, false)
+		putWindowUpdate(&r.b, id, 0)
+		if err := r.send(); err != nil {
+			break
+		}
+		n++
+	}
+	if n != 200 || codeOf(r.s.Err()) != "ENHANCE_YOUR_CALM" {
+		t.Errorf("after %d errors: %v", n, r.s.Err())
+	}
+}
+
+func TestFloods(t *testing.T) {
+	r := newRaw(Config{})
+	putFrameHeader(&r.b, 0, frameHeaders, 0, 1)
+	for i := 0; i < 3000; i++ {
+		putFrameHeader(&r.b, 0, frameContinuation, 0, 1)
+	}
+	if err := r.send(); codeOf(err) != "ENHANCE_YOUR_CALM" {
+		t.Errorf("empty CONTINUATION frames: %v", err)
+	}
+	r = newRaw(Config{MaxHeaderListSize: 10_000})
+	putFrameHeader(&r.b, 0, frameHeaders, 0, 1)
+	for i := 0; i < 3; i++ {
+		putFrameHeader(&r.b, 10_000, frameContinuation, 0, 1)
+		r.b = append(r.b, make(Vec[byte], 10_000)[:]...)
+	}
+	if err := r.send(); codeOf(err) != "ENHANCE_YOUR_CALM" {
+		t.Errorf("a header block without end: %v", err)
+	}
+	r = newRaw(Config{})
+	for i := 0; i < 11_000; i++ {
+		putPing(&r.b, false, [8]byte{})
+	}
+	if err := r.send(); codeOf(err) != "ENHANCE_YOUR_CALM" {
+		t.Errorf("PING frames: %v", err)
+	}
+	r = newRaw(Config{})
+	r.head(1, false)
+	for i := 0; i < 11_000; i++ {
+		putFrameHeader(&r.b, 0, frameData, 0, 1)
+	}
+	if err := r.send(); codeOf(err) != "ENHANCE_YOUR_CALM" {
+		t.Errorf("empty DATA frames: %v", err)
+	}
+	// A small block that stands for a large header.
+	r = newRaw(Config{MaxHeaderListSize: 20_000})
+	var block Vec[byte]
+	for _, f := range get("/") {
+		r.enc.AppendField(&block, f)
+	}
+	for i := 0; i < 100; i++ {
+		r.enc.Append(&block, "x-bomb", strings.Repeat("b", 3000), false)
+	}
+	putHeaders(&r.b, 1, block[:], true, 16384)
+	if err := r.send(); err != nil {
+		t.Errorf("a header that grows: %v", err)
+	}
+	if h := r.s.TakeHead(1); h == nil || !h.TooLarge || len(h.Fields) > 7 {
+		t.Error("a header that grows: not marked")
+	}
+}
+
+func TestMalformedRequests(t *testing.T) {
+	type fields = Vec[hpack.HeaderField]
+	field := func(k, v string) hpack.HeaderField { return hpack.HeaderField{Name: k, Value: v} }
+	try := func(name string, want bool, move extra fields) {
+		r := newRaw(Config{})
+		var block Vec[byte]
+		for _, f := range get("/") {
+			r.enc.AppendField(&block, f)
+		}
+		for _, f := range extra {
+			r.enc.AppendField(&block, f)
+		}
+		putHeaders(&r.b, 1, block[:], true, 16384)
+		_ = r.send()
+		if got := r.s.TakeHead(1) != nil; got != want {
+			t.Errorf("%s: accepted %t", name, got)
+		}
+	}
+	try("plain", true, fields{field("a", "b c\td")})
+	try("te trailers", true, fields{field("te", "trailers")})
+	try("upper case", false, fields{field("A", "b")})
+	try("empty name", false, fields{field("", "b")})
+	try("space in name", false, fields{field("a b", "b")})
+	try("LF in value", false, fields{field("a", "b\nc: d")})
+	try("CR in value", false, fields{field("a", "b\r")})
+	try("NUL in value", false, fields{field("a", "b\x00")})
+	try("connection", false, fields{field("connection", "close")})
+	try("transfer-encoding", false, fields{field("transfer-encoding", "chunked")})
+	try("te gzip", false, fields{field("te", "gzip")})
+	try("pseudo after regular", false, fields{field("a", "b"), field(":path", "/")})
+	try("pseudo twice", false, fields{field(":path", "/b")})
+	try("pseudo of a response", false, fields{field(":status", "200")})
+	try("unknown pseudo", false, fields{field(":x", "1")})
+	try("two lengths", false, fields{field("content-length", "0"), field("content-length", "1")})
+	try("a length without a body", false, fields{field("content-length", "5")})
+	try("a signed length", false, fields{field("content-length", "+0")})
+}
+
+// mutate moves what from has to send to to, perhaps changed, and does something
+// with each event.
+func mutate(rnd *rand.Rand, chance int, from, to *Session, buf *Vec[byte], toServer bool) {
+	from.Take(buf)
+	if len(*buf) > 0 && rnd.Intn(chance) == 0 {
+		for i := rnd.Intn(4); i >= 0; i-- {
+			buf[rnd.Intn(len(*buf))] = byte(rnd.Intn(256))
+		}
+	}
+	at := 0
+	for at < len(*buf) { // in pieces of any size
+		n := 1 + rnd.Intn(len(*buf)-at)
+		_ = to.Feed(buf[at : at+n])
+		at += n
+	}
+	for {
+		ev := to.Next()
+		if ev == nil {
+			return
+		}
+		id := ev.Stream
+		switch rnd.Intn(5) {
+		case 0:
+			to.Release(id)
+		case 1:
+			_, _ = to.TakeData(id)
+		case 2:
+			to.Reset(id, ErrCodeCancel)
+		default:
+			_ = to.TakeHead(id)
+			if toServer {
+				_ = to.SendHead(id, ok()[:], false)
+				_ = to.Send(id, make(Vec[byte], 1000)[:], true)
+			}
+		}
+	}
+}
+
+// Traffic with bytes changed at random: errors, but nothing else, and no
+// stream is left when all are released.
+func TestMutated(t *testing.T) {
+	rnd := rand.New(rand.NewSource(1))
+	for round := 0; round < 400; round++ {
+		c := NewClient(Config{StreamWindow: 70_000})
+		s := NewServer(Config{StreamWindow: 70_000, MaxConcurrentStreams: 5})
+		buf := Vec[byte]{}
+		for step := 0; step < 30; step++ {
+			if id, err := c.Open(get("/x")[:], rnd.Intn(3) == 0); err == nil {
+				_ = c.Send(id, make(Vec[byte], rnd.Intn(40_000))[:], rnd.Intn(2) == 0)
+			}
+			mutate(&rnd, 6+round, &c, &s, &buf, true)
+			mutate(&rnd, 6+round, &s, &c, &buf, false)
+		}
+		check := func(x *Session) {
+			ids := Vec[uint32]{}
+			for id := range x.streams {
+				ids.push(id)
+			}
+			for _, id := range ids {
+				x.Release(id)
+			}
+			for i := 0; i < 50; i++ {
+				x.Take(&buf)
+			}
+			if x.err == nil && x.lingering != 0 {
+				t.Fatalf("round %d: %d lingering", round, x.lingering)
+			}
+		}
+		check(&c)
+		check(&s)
+	}
+}

@@ -53,6 +53,7 @@ const (
 	waitOpen                    // a stream that may be opened
 	waitOutput                  // the driver: something to send
 	waitDrained                 // no stream left, after a shutdown
+	waitShut                    // a shutdown
 	waitEnd                     // the driver has stopped
 )
 
@@ -86,6 +87,8 @@ type connState struct {
 	lastWrite time.Time // when something was last sent, or nothing had to be
 	idleSince time.Time
 	pinged    bool
+
+	drainSince ?time.Time
 }
 
 func (st *const connState) unsent() bool { return st.outOff < len(st.out) || st.s.Pending() }
@@ -117,6 +120,8 @@ func (st *const connState) is(kind waitKind, id uint32) bool {
 		return st.unsent() || st.s.Err() != nil || st.s.Drained()
 	case waitDrained:
 		return st.s.Drained()
+	case waitShut:
+		return st.s.draining
 	case waitEnd:
 		return st.ended
 	}
@@ -320,6 +325,10 @@ const (
 	// goodbyeTimeout is how long the peer has to read a GOAWAY frame that
 	// tells it of an error, before the connection is closed on it.
 	goodbyeTimeout = 500 * time.Millisecond
+
+	// drainGrace is how long a connection that shuts down stays open without
+	// a stream, for one that is under way.
+	drainGrace = time.Second
 )
 
 // Drive reads and writes the connection over t until it ends, and returns why:
@@ -337,6 +346,30 @@ async func (c *const Conn) Drive[T Transport](t *const T) error {
 	}
 	d := driving{c: *c}
 	_ = &d
+	return await c.drive(t)
+}
+
+// Start runs Drive as a background task of rt (exec.Rt.SpawnBackground), and
+// after, with the connection over, when it has returned. The task ends without
+// that when Run does, and can then be started again: see [Conn.Driven].
+func (c *const Conn) Start[T Transport & Owned](rt *const exec.Rt, t shared.Ptr[T], move after Box[func()]) {
+	twice := false
+	c.h.With(func(st *connState) {
+		twice = st.driving
+		st.driving = true
+	})
+	if twice {
+		panic("http2: Start while another task drives the connection")
+	}
+	rt.SpawnBackground(future.New(driveTask(driving{c: *c}, t, move after)))
+}
+
+async func driveTask[T Transport & Owned](move d driving, t shared.Ptr[T], move after Box[func()]) {
+	_ = await d.c.drive(&t)
+	after()
+}
+
+async func (c *const Conn) drive[T Transport](t *const T) error {
 	var rt ?exec.Rt = await exec.Current()
 	_ = await future.Race3[bool](async func() bool {
 		await c.readLoop(t, rt)
@@ -508,6 +541,7 @@ async func (c *const Conn) watch(rt0 ?exec.Rt) {
 	for {
 		var next time.Duration // until the next time to look; 0: never
 		over := false
+		draining := false
 		c.with(func(st *connState) {
 			now := time.Now()
 			t := st.times
@@ -524,12 +558,22 @@ async func (c *const Conn) watch(rt0 ?exec.Rt) {
 					sooner(left)
 				} else {
 					st.s.Shutdown()
-					// A client that does not answer is not waited for.
-					if left := t.Idle + time.Second - now.Sub(st.idleSince); left > 0 {
-						sooner(left)
-					} else {
-						over = true
-					}
+				}
+			}
+			if st.s.draining {
+				// A client that does not answer the PING is not waited for.
+				draining = true
+				since := st.idleSince
+				if d := st.drainSince; d == nil {
+					st.drainSince = now
+					since = now
+				} else if d.After(since) {
+					since = d
+				}
+				if left := drainGrace - now.Sub(since); left > 0 {
+					sooner(left)
+				} else {
+					over = true
 				}
 			}
 			if t.Write > 0 {
@@ -562,10 +606,16 @@ async func (c *const Conn) watch(rt0 ?exec.Rt) {
 		if over {
 			return
 		}
-		if next == 0 {
-			await forever()
+		if draining {
+			await rt.Sleep(next)
+		} else if next == 0 {
+			_ = await c.until(waitShut, 0)
+		} else {
+			_ = await future.Race[bool](async func() bool {
+				await rt.Sleep(next)
+				return true
+			}, async func() bool { return await c.until(waitShut, 0) })
 		}
-		await rt.Sleep(next)
 	}
 }
 
@@ -616,6 +666,10 @@ func (c *const Conn) IdleSince() (time.Time, bool) {
 	})
 	return at, idle
 }
+
+// Feed gives the connection bytes that were read from it before Drive runs, such
+// as those that told what protocol it speaks.
+func (c *const Conn) Feed(p []const byte) { c.with(func(st *connState) { _ = st.s.Feed(p) }) }
 
 // Shutdown ends the connection gracefully: no stream is opened or accepted any
 // more, and Drive returns when those that are open are over.
@@ -814,12 +868,17 @@ async func (s *const Stream) Write(p []const byte) error {
 // WriteVec is Write that takes the data over, which saves a copy.
 async func (s *const Stream) WriteVec(move p Vec[byte]) error {
 	_ = await s.c.until(waitRoom, s.id)
+	return s.SendVec(move p, false)
+}
+
+// SendVec is Send that takes the data over: see [Session.SendVec].
+func (s *const Stream) SendVec(move p Vec[byte], end bool) error {
 	var err error
 	id := s.id
 	var slot ?Vec[byte] = move p
 	s.c.with(func(st *connState) {
 		if x := mem.Take(&slot); x != nil {
-			err = st.s.SendVec(id, move x, false)
+			err = st.s.SendVec(id, move x, end)
 		}
 	})
 	return err
