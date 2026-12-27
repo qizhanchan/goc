@@ -274,6 +274,7 @@ fresh
 mkdir -p "$T/new/src/example.com/me/tool" && cd "$T/new/src/example.com/me/tool" || exit 1
 ok "goc mod init" "$GOC" mod init
 has goc.mod "module example.com/me/tool"
+has goc.mod "goc $("$GOC" version | sed 's/^goc \([0-9.]*\).*/\1/')"
 no "goc mod init twice" "exists already" "$GOC" mod init example.com/x
 mkdir -p "$T/new/plain" && cd "$T/new/plain" || exit 1
 no "goc mod init without a path" "give it" "$GOC" mod init
@@ -427,6 +428,61 @@ echo 'require example.com/acme/geom v1.1.0' >>goc.mod
 ok "goc lsp session" env GOCMODCACHE="$T/cache3" python3 -I "$root/tests/lsp/nofetch.py" "$GOC" "$PWD"
 has "$T/out" "example.com/acme/geom@v1.1.0 is not in the module cache"
 n=$((n + 1)); { [ ! -e "$T/cache3" ] && [ ! -e goc.sum ]; } || bad "goc lsp wrote something"
+
+# --- the goc line ---
+rel=$("$GOC" version | sed 's/^goc \([0-9.]*\).*/\1/')
+newer=${rel%.*}.$((${rel##*.} + 1))
+app old example.com/acme/geom 'geom.Version()'
+for v in "$rel" "${rel%.*}"; do
+  printf 'module example.org/old\n\ngoc %s\n\nrequire example.com/acme/geom v1.0.0\n' "$v" >goc.mod
+  ok "goc $v is enough" "$GOC" build -O 0 -o "$T/a.out" .
+done
+# A newer goc: only that is said, whatever else is wrong, and how to update.
+printf 'newdirective x\ngoc %s\nmodule example.org/old\n' "$newer" >goc.mod
+printf 'package main\nimport "nosuchpkg"\nfunc main() { nosuchpkg.F( }\n' >bad.goc
+mkdir -p sub && printf 'package sub\n\nfunc F() int { return 1 }\n' >sub/sub.goc; printf 'package sub\n\nimport "testing"\n\nfunc TestF(t *testing.T) { F() }\n' >sub/sub_test.goc
+cp goc.mod "$T/mod.1"
+for c in "build ." "run ." "test ." "bench ." "test ./..." "vet ." "vet ./..." "audit ." "-check ." "get" "get example.com/acme/geom" "mod tidy" "mod graph" "mod download"; do
+  # shellcheck disable=SC2086
+  no "goc $c with a goc too old" "goc.mod:2: module example.org/old needs goc $newer or later, this is goc $rel" "$GOC" $c
+  is "goc $c with a goc too old: lines" "$(wc -l <"$T/out" | tr -d ' ')" 2
+done
+n=$((n + 1)); cmp -s goc.mod "$T/mod.1" || bad "a refused command changed goc.mod"
+# The way to update, for each way to install: the same goc at other places.
+real=$GOC; while [ -L "$real" ]; do real=$(cd "$(dirname "$real")" && cd "$(dirname "$(readlink "$real")")" && pwd -P)/$(basename "$(readlink "$real")"); done
+for at in Cellar/goc/1/libexec "checkout a" archive; do
+  mkdir -p "$T/$at/bin" && cp "$real" "$T/$at/bin/goc"
+done
+mkdir -p "$T/checkout a/compiler" "$T/checkout a/scripts"
+: >"$T/checkout a/compiler/modfile.goc"; : >"$T/checkout a/scripts/build_goc.sh"
+ln -s "$T/Cellar/goc/1/libexec/bin/goc" "$T/linked"
+no "update with Homebrew" "to update: brew update && brew upgrade goc" env GOC_ROOT="$root" "$T/linked" -check .
+no "update a checkout" "to update: cd '$T/checkout a' && git pull && scripts/build_goc.sh" env GOC_ROOT="$root" "$T/checkout a/bin/goc" -check .
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64) how="unpack the darwin-arm64 archive of https://github.com/qizhanchan/goc/releases/latest in place of $T/archive" ;;
+  Linux-x86_64) how="unpack the linux-amd64 archive of https://github.com/qizhanchan/goc/releases/latest in place of $T/archive" ;;
+  *) how="build the newest release of https://github.com/qizhanchan/goc" ;;
+esac
+no "update an archive" "to update: $how" env GOC_ROOT="$root" "$T/archive/bin/goc" -check .
+# A dependency that needs a newer goc.
+repo future
+printf 'module example.com/acme/future\n\ngoc %s\n' "$newer" >goc.mod
+printf 'package future\n\nfunc F() int { return 1 }\n' >f.goc
+commit one; git tag v1.0.0; push
+app dep example.com/acme/future 'future.F()'
+printf 'module example.org/dep\n\ngoc %s\n\nrequire example.com/acme/future v1.0.0\n' "$rel" >goc.mod
+no "a dependency needs a newer goc" "module example.com/acme/future needs goc $newer or later" "$GOC" build -o "$T/a.out" .
+has "$T/out" "to update: "
+# The editor says it too.
+"$root"/scripts/guard.sh python3 -I "$root/tests/lsp/nofetch.py" "$GOC" "$PWD" >"$T/lsp.out" 2>&1
+has "$T/lsp.out" "module example.com/acme/future needs goc $newer or later"
+# tidy adds the line, once, and leaves one that is there.
+app line example.com/acme/geom 'geom.Version()'
+printf 'module example.org/line // mine\n' >goc.mod
+ok "tidy without a goc line" "$GOC" mod tidy
+is "the goc line tidy adds" "$(sed -n 1,3p goc.mod | tr '\n' '|')" "module example.org/line // mine||goc $rel|"
+ok "tidy again" "$GOC" mod tidy
+is "one goc line" "$(grep -c '^goc ' goc.mod)" 1
 
 # --- clean ---
 mkdir -p "$T/precious/cache/download"; echo x >"$T/precious/file"

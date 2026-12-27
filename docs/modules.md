@@ -27,7 +27,7 @@ files too.
 ```
 module example.com/app
 
-goc 0.1
+goc 0.1.4
 
 require (
 	example.com/geom v1.2.0
@@ -40,9 +40,30 @@ replace example.com/geom => ../geom
 | Directive | Meaning |
 |---|---|
 | `module path` | The module's path: the prefix of its packages' import paths. Required, once |
-| `goc MAJOR.MINOR` | The language version the module needs. Optional, once. An error if it is newer than the compiler (`goc version`) |
+| `goc MAJOR.MINOR[.PATCH]` | The oldest goc that can build the module; `0.1` is `0.1.0`. Optional, once ([below](#the-goc-line)) |
 | `require path version` | A module this one uses, at this version or a higher one |
 | `replace path => dir` | Use the directory `dir` for that module, whatever version is required. `dir` starts with `./` or `../` (relative to this file) or is absolute. This is the only form: no versions, no other module's path |
+
+<a id="the-goc-line"></a>**The `goc` line.** If the module, or any module it depends on, needs a newer
+goc than the one that runs (`goc version`), every command that reads the file
+stops and says so, with the command that updates goc: it depends on whether
+goc came from Homebrew, from a release archive or from a checkout.
+
+```
+goc.mod:3: module example.com/app needs goc 0.2.0 or later, this is goc 0.1.4
+	to update: brew update && brew upgrade goc
+```
+
+- Nothing else in that file is reported, since it may be what the newer goc
+  understands, and nothing is compiled.
+- `goc mod init` writes the version of the goc that runs. `goc mod tidy` adds
+  the line where it is missing, and never changes one. Raise it when you start
+  to use something newer.
+- A compiler between releases, such as `0.1.4-dev`, counts as the release it
+  leads to.
+- goc 0.1.2 and older know only `MAJOR.MINOR` and call a line with a patch
+  version invalid. So write `0.1.4` or higher.
+- The line is a lower bound. Until 1.0 a newer goc may refuse older code.
 
 **Versions** are semantic versions: `vMAJOR.MINOR.PATCH`, then optionally
 `-PRERELEASE` and `+BUILD`. Pre-releases order as in semver 2.0.0:
@@ -226,7 +247,7 @@ A workspace builds several modules together from their directories, without
 `replace` lines in each of them:
 
 ```
-goc 0.1
+goc 0.1.4
 
 use (
 	.
@@ -239,7 +260,7 @@ replace example.com/geom => ../geom
 
 | Directive | Meaning |
 |---|---|
-| `goc MAJOR.MINOR` | As in `goc.mod` |
+| `goc MAJOR.MINOR[.PATCH]` | As in `goc.mod` |
 | `use dir` | The module in `dir`, relative to this file. It must have a `goc.mod`. A directory or a module path listed twice is an error |
 | `replace path => dir` | As in `goc.mod` |
 

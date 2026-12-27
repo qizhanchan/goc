@@ -23,7 +23,7 @@ goc mod tidy                     # 按实际导入整理 require
 ```
 module example.com/app
 
-goc 0.1
+goc 0.1.4
 
 require (
 	example.com/geom v1.2.0
@@ -36,9 +36,25 @@ replace example.com/geom => ../geom
 | 指令 | 含义 |
 |---|---|
 | `module 路径` | 模块路径，也就是模块内各包导入路径的前缀。必须有，且只有一条 |
-| `goc 主.次` | 模块需要的语言版本。可省略，最多一条；比编译器（`goc version`）新则报错 |
+| `goc 主.次[.修订]` | 能编译本模块的最低 goc 版本，`0.1` 等于 `0.1.0`。可省略，最多一条（见[下文](#the-goc-line)） |
 | `require 路径 版本` | 用到的模块，取这个版本或更高的版本 |
 | `replace 路径 => 目录` | 不论要求哪个版本，该模块都用这个目录。目录以 `./` 或 `../` 开头（相对本文件），或是绝对路径。只有这一种写法：不能带版本，也不能换成另一个模块路径 |
+
+<a id="the-goc-line"></a>**`goc` 行。**模块自己或它的任何依赖要求的版本比正在运行的 goc
+（`goc version`）新时，凡是读取这个文件的命令都会停下来说明，并给出更新命令。
+命令按 goc 的安装方式而定：Homebrew、发布包或源码目录。
+
+```
+goc.mod:3: module example.com/app needs goc 0.2.0 or later, this is goc 0.1.4
+	to update: brew update && brew upgrade goc
+```
+
+- 这个文件里的其他问题不再报告，因为那可能正是新版 goc 才认识的写法；也不会开始编译。
+- `goc mod init` 写入当前 goc 的版本。`goc mod tidy` 在缺少这一行时补上，已有的不改。
+  开始使用新版本才有的功能时，自己把它调高。
+- 两个发布版之间的编译器（如 `0.1.4-dev`）按它将要发布的版本算。
+- goc 0.1.2 及更早的版本只认识 `主.次`，会说带修订号的写法无效。所以请写 `0.1.4` 或更高。
+- 这一行是下限。1.0 之前，新版 goc 可能不再接受旧代码。
 
 **版本**是语义化版本：`v主.次.修订`，后面可以有 `-预发布` 和 `+构建信息`。
 预发布版本按 semver 2.0.0 排序：`v1.0.0-rc.2` < `v1.0.0-rc.10` < `v1.0.0`。
@@ -197,7 +213,7 @@ example.com/geom v1.2.0/goc.mod h1:365DkDEeB6d9ogTzzK1d9LW4n7dPkaAYqm456QN9cGs=
 工作区把几个模块按各自的目录一起构建，不必在每个模块里写 `replace`：
 
 ```
-goc 0.1
+goc 0.1.4
 
 use (
 	.
@@ -210,7 +226,7 @@ replace example.com/geom => ../geom
 
 | 指令 | 含义 |
 |---|---|
-| `goc 主.次` | 同 `goc.mod` |
+| `goc 主.次[.修订]` | 同 `goc.mod` |
 | `use 目录` | 该目录里的模块，相对本文件。目录里必须有 `goc.mod`；目录或模块路径重复则报错 |
 | `replace 路径 => 目录` | 同 `goc.mod` |
 
