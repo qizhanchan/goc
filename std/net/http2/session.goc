@@ -1,0 +1,1776 @@
+package http2
+
+import (
+	"errors"
+	"mem"
+	"net/http2/hpack"
+	"strconv"
+	"time"
+)
+
+// Config are the settings of one end of a connection. In the zero value each
+// has its default.
+type Config struct {
+	// MaxConcurrentStreams is how many streams a client may have open at a
+	// time (a server's; default 250).
+	MaxConcurrentStreams uint32
+
+	// MaxHeaderListSize is the largest header, as RFC 9113 counts it (each
+	// field with 32 bytes more than its name and value), that is taken from
+	// the peer (default 1 MiB). A longer request reaches the server with
+	// Head.TooLarge set; a longer response is an error.
+	MaxHeaderListSize uint32
+
+	// MaxFrameSize is the largest frame that is taken from the peer: 16 KiB
+	// (the default) to 16 MiB - 1.
+	MaxFrameSize uint32
+
+	// StreamWindow is how much the peer may send on a stream before it is
+	// read here (default 1 MiB for a server, 4 MiB for a client). It is what
+	// a stream that nobody reads can take up in memory.
+	StreamWindow int
+
+	// ConnWindow is how much the peer may have under way on all streams
+	// together (default 16 MiB for a server, 1 GiB for a client). What has
+	// arrived does not count, read or not, so that a stream that nobody
+	// reads does not stop the others.
+	ConnWindow int
+
+	// HeaderTableSize is the size of the tables for the compression of
+	// headers, at most, in each direction (default 4096).
+	HeaderTableSize uint32
+
+	// ResetBurst and ResetsPerSecond bound how often streams may end with an
+	// error of the peer's making before the connection is given up
+	// (defaults 1000 and 33; a negative ResetBurst is no bound). A client
+	// that opens streams only to reset them ("rapid reset") makes a server
+	// work without the limit on concurrent streams holding it back. Only a
+	// server counts.
+	ResetBurst      int
+	ResetsPerSecond int
+}
+
+func (c Config) withDefaults(client bool) Config {
+	if c.MaxConcurrentStreams == 0 {
+		c.MaxConcurrentStreams = 250
+	}
+	if c.MaxHeaderListSize == 0 {
+		c.MaxHeaderListSize = 1 << 20
+	}
+	c.MaxFrameSize = min(max(c.MaxFrameSize, minMaxFrameSize), maxMaxFrameSize)
+	if c.StreamWindow <= 0 {
+		c.StreamWindow = 1 << 20
+		if client {
+			c.StreamWindow = 4 << 20
+		}
+	}
+	c.StreamWindow = min(c.StreamWindow, maxWindow)
+	if c.ConnWindow <= 0 {
+		c.ConnWindow = 16 << 20
+		if client {
+			c.ConnWindow = 1 << 30
+		}
+	}
+	c.ConnWindow = min(max(c.ConnWindow, initialWindowSize), maxWindow)
+	if c.HeaderTableSize == 0 {
+		c.HeaderTableSize = hpack.DefaultTableSize
+	}
+	if c.ResetBurst == 0 {
+		c.ResetBurst = 1000
+	}
+	if c.ResetsPerSecond <= 0 {
+		c.ResetsPerSecond = 33
+	}
+	return c
+}
+
+// A Head is a header block that has arrived: of a request, of a response, or
+// the trailer of either.
+type Head struct {
+	// Of a request.
+	Method, Scheme, Authority, Path string
+
+	// Status is the status code of a response.
+	Status int
+
+	// Fields are the fields without the pseudo-header fields (":method").
+	// Their names are in lower case.
+	Fields Vec[hpack.HeaderField]
+
+	// ContentLength is the value of the content-length field, or -1.
+	ContentLength int64
+
+	// Trailer reports that the block came after the body.
+	Trailer bool
+
+	// End reports that nothing comes after it: there is no body.
+	End bool
+
+	// TooLarge reports that the header is over Config.MaxHeaderListSize:
+	// Fields holds only the part of it before that. Only a request can be;
+	// the server is expected to answer 431.
+	TooLarge bool
+}
+
+// Get returns the value of the first field with the name, which must be in
+// lower case, or "".
+func (h *const Head) Get(name string) string {
+	for i := range h.Fields {
+		if h.Fields[i].Name == name {
+			return h.Fields[i].Value
+		}
+	}
+	return ""
+}
+
+// An EventKind says what has happened on a stream, or on the connection.
+type EventKind uint8
+
+const (
+	// EventHead: a header block can be taken with TakeHead. The first one of
+	// a stream tells a server of a new request.
+	EventHead EventKind = iota
+
+	// EventData: there is more data to read, or the end of it.
+	EventData
+
+	// EventReset: the stream has ended with an error (StreamErr).
+	EventReset
+
+	// EventWritable: what Send has buffered for the stream has fallen to
+	// LowWater.
+	EventWritable
+
+	// EventStreams (Stream is 0): the client may be able to open more
+	// streams than before.
+	EventStreams
+
+	// EventGoAway (Stream is 0): the peer takes no more streams.
+	EventGoAway
+
+	// EventPong (Stream is 0): a Ping has been answered.
+	EventPong
+)
+
+type Event struct {
+	Kind   EventKind
+	Stream uint32
+}
+
+// LowWater is what must be left of a stream's buffered data for an
+// EventWritable.
+const LowWater = 32 << 10
+
+const (
+	// outTarget is how much Take gives at a time, about.
+	outTarget = 64 << 10
+
+	// maxQueuedControl is how many frames may be waiting to be sent that the
+	// peer has caused: one that does not read the answers does not get to
+	// ask for ever (Go's maxQueuedControlFrames).
+	maxQueuedControl = 10000
+
+	// maxHeadFrames bounds the CONTINUATION frames of a header block, which
+	// need not carry anything.
+	maxHeadFrames = 1024
+
+	// max1xx is how many informational responses a request may get.
+	max1xx = 32
+
+	// recentResets is how many of the streams that this end has reset it
+	// remembers: frames that the peer sent before it knew are no error.
+	recentResets = 256
+)
+
+// stream is one stream that is not over, or that its user holds yet.
+type stream struct {
+	id uint32
+
+	recvEnd   bool // END_STREAM has arrived
+	sendEnd   bool // END_STREAM has been written into a frame
+	reset     bool // RST_STREAM was sent or received
+	counted   bool // among open or lingering
+	released  bool // its user has let go of it
+	headSent  bool
+	gotHead   bool // the final response, or the request
+	noBody    bool // a response whose content-length says nothing (HEAD)
+	err       error
+
+	heads      Vec[Head]
+	infos      int   // informational responses seen
+	declared   int64 // content-length, or -1
+	received   int64
+	recvWindow int64 // what the peer may still send
+	unacked    int64 // read, and the peer not yet told
+	recv       Vec[byte]
+	recvOff    int
+	dataEvent  bool // an EventData is queued
+
+	sendWindow int64
+	send       Vec[byte]
+	sendOff    int
+	endAfter   bool // END_STREAM follows what is in send
+	trailer    ?Vec[hpack.HeaderField]
+	queued     bool // in ready
+	above      bool // more than LowWater has been buffered
+}
+
+func (st *const stream) pending() int { return len(st.send) - st.sendOff }
+
+// sendable reports whether the stream has a frame to send, its window (not the
+// connection's) allowing.
+func (st *const stream) sendable() bool {
+	if st.sendEnd || st.reset {
+		return false
+	}
+	if st.pending() > 0 {
+		return st.sendWindow > 0
+	}
+	return st.endAfter
+}
+
+// A Session is one end of an HTTP/2 connection without I/O: it is given the
+// bytes that arrive (Feed) and gives those to send (Take), and says what
+// happened in between (Next). It keeps the state of the streams, both flow
+// controls, the compression of the headers and the limits on a hostile peer.
+// [Conn] runs one over a connection.
+type Session struct {
+	client bool
+	cfg    Config
+	err    error // what ended the connection
+	in     Vec[byte]
+	out    Vec[byte]
+	events Vec[Event]
+	evHead int
+
+	preface  int  // bytes of the client's preface seen (a server's)
+	settled  bool // the peer's SETTINGS have arrived
+	control  int  // frames in out that the peer caused
+	streams  map[uint32]Box[stream]
+	ready    Vec[uint32] // streams with something to send, from readyOff on
+	readyOff int
+
+	nextID     uint32 // of the next stream this end opens
+	lastPeer   uint32 // the last stream the peer has opened
+	open       int    // streams the peer has opened, or this end as client
+	lingering  int    // of a server: reset by the peer, not yet released
+	resets     Vec[uint32]
+	resetAt    int
+	resetQuota int
+	resetTime  time.Time
+
+	enc     hpack.Encoder
+	dec     hpack.Decoder
+	scratch Vec[byte]
+
+	// The header block that is arriving.
+	headStream uint32 // 0: none
+	headBlock  Vec[byte]
+	headFlags  uint8
+	headFrames int
+	headSelf   bool // its priority depends on itself
+
+	recvWindow int64
+	unacked    int64
+	sendWindow int64
+
+	peerMaxFrame   int
+	peerMaxStreams uint32
+	peerMaxHeader  uint32
+	peerWindow     int64
+
+	goAwaySent  bool // and no stream is taken any more
+	draining    bool // GOAWAY with the last possible stream has been sent
+	goAway      ?GoAwayError
+	drainPing   [8]byte
+}
+
+// NewClient returns the client's end of a connection. The preface and the
+// settings are ready to be taken.
+func NewClient(cfg Config) Session { return newSession(cfg, true) }
+
+// NewServer returns the server's end of a connection, which expects the
+// client's preface first.
+func NewServer(cfg Config) Session { return newSession(cfg, false) }
+
+func newSession(cfg0 Config, client bool) Session {
+	cfg := cfg0.withDefaults(client)
+	s := Session{
+		client:         client,
+		cfg:            cfg,
+		enc:            hpack.NewEncoder(),
+		dec:            hpack.NewDecoder(hpack.DefaultTableSize),
+		nextID:         1,
+		recvWindow:     int64(cfg.ConnWindow),
+		sendWindow:     initialWindowSize,
+		peerMaxFrame:   minMaxFrameSize,
+		peerMaxStreams: 100, // until the settings arrive, as Go
+		peerMaxHeader:  ^uint32(0),
+		peerWindow:     initialWindowSize,
+		resetQuota:     cfg.ResetBurst,
+	}
+	// The peer may use the larger table once it has seen the setting, and
+	// says so itself.
+	s.dec.SetAllowedMaxDynamicTableSize(max(cfg.HeaderTableSize, hpack.DefaultTableSize))
+	s.enc.SetMaxDynamicTableSizeLimit(cfg.HeaderTableSize)
+	if client {
+		s.out = append(s.out, ClientPreface...)
+	}
+	var set Vec[byte]
+	if client {
+		putSetting(&set, settingEnablePush, 0)
+	} else {
+		putSetting(&set, settingMaxConcurrentStreams, cfg.MaxConcurrentStreams)
+	}
+	putSetting(&set, settingInitialWindowSize, uint32(cfg.StreamWindow))
+	putSetting(&set, settingMaxHeaderListSize, cfg.MaxHeaderListSize)
+	if cfg.MaxFrameSize != minMaxFrameSize {
+		putSetting(&set, settingMaxFrameSize, cfg.MaxFrameSize)
+	}
+	if cfg.HeaderTableSize != hpack.DefaultTableSize {
+		putSetting(&set, settingHeaderTableSize, cfg.HeaderTableSize)
+	}
+	putFrameHeader(&s.out, len(set), frameSettings, 0, 0)
+	s.out = append(s.out, set[:]...)
+	if n := cfg.ConnWindow - initialWindowSize; n > 0 {
+		putWindowUpdate(&s.out, 0, int64(n))
+	}
+	return s
+}
+
+// Err returns what ended the connection, or nil: nothing more can be sent on
+// it but what Take still gives.
+func (s *const Session) Err() error { return s.err }
+
+// Next returns the next event, nil if there is none.
+func (s *Session) Next() ?Event {
+	if s.evHead == len(s.events) {
+		return nil
+	}
+	ev := s.events[s.evHead]
+	s.evHead++
+	if s.evHead == len(s.events) {
+		s.events.Clear()
+		s.evHead = 0
+	}
+	if ev.Kind == EventData {
+		if p := &s.streams[ev.Stream]; p != nil {
+			p.dataEvent = false
+		}
+	}
+	return ev
+}
+
+func (s *Session) event(kind EventKind, id uint32) { s.events.push(Event{kind, id}) }
+
+// ---- Input ------------------------------------------------------------------------
+
+// Feed takes bytes that have arrived. An error is the end of the connection:
+// Take still gives the GOAWAY frame that tells the peer.
+func (s *Session) Feed(p []const byte) error {
+	if s.err != nil {
+		return s.err
+	}
+	if len(s.in) == 0 {
+		used := s.frames(p)
+		if s.err == nil {
+			s.in = append(s.in, p[used:]...)
+		}
+		return s.err
+	}
+	in := mem.Take(&s.in)
+	in = append(in, p...)
+	used := s.frames(in[:])
+	if s.err == nil {
+		if used == len(in) {
+			in.Clear()
+			s.in = move in // the storage serves again
+		} else {
+			s.in = append(s.in, in[used:]...)
+		}
+	}
+	return s.err
+}
+
+// Buffered is how many bytes of an incomplete frame Feed holds.
+func (s *const Session) Buffered() int { return len(s.in) }
+
+// fail ends the connection with a GOAWAY frame.
+func (s *Session) fail(code ErrCode, reason string) {
+	if s.err != nil {
+		return
+	}
+	s.err = connError(code, reason)
+	putGoAway(&s.out, s.lastPeer, code, reason)
+	s.goAwaySent = true
+}
+
+// Close ends the connection because of what happened outside it, such as an
+// error reading or writing. err is what the streams give from now on.
+func (s *Session) Close(err error) {
+	if s.err != nil {
+		return
+	}
+	if g := s.goAway; g != nil && g.Code != ErrCodeNo {
+		s.err = Box(g)
+		return
+	}
+	s.err = err
+}
+
+// frames handles the whole frames at the start of p and returns their length.
+func (s *Session) frames(p []const byte) int {
+	i := 0
+	if !s.client && s.preface < len(ClientPreface) {
+		for i < len(p) && s.preface < len(ClientPreface) {
+			if p[i] != ClientPreface[s.preface] {
+				s.fail(ErrCodeProtocol, "not the preface of an HTTP/2 client")
+				return i
+			}
+			i++
+			s.preface++
+		}
+	}
+	for s.err == nil && len(p)-i >= frameHeaderLen {
+		n := int(p[i])<<16 | int(p[i+1])<<8 | int(p[i+2])
+		typ, flags := p[i+3], p[i+4]
+		id := getUint32(p[i+5:i+9]) & maxStream
+		if n > int(s.cfg.MaxFrameSize) {
+			s.fail(ErrCodeFrameSize, "frame too large")
+			return i
+		}
+		if len(p)-i-frameHeaderLen < n {
+			break
+		}
+		s.frame(typ, flags, id, p[i+frameHeaderLen:i+frameHeaderLen+n])
+		if s.control > maxQueuedControl {
+			s.fail(ErrCodeEnhanceYourCalm, "too many frames to answer")
+		}
+		i += frameHeaderLen + n
+	}
+	return i
+}
+
+func (s *Session) frame(typ, flags uint8, id uint32, p []const byte) {
+	if !s.settled {
+		if typ != frameSettings || flags&flagAck != 0 {
+			s.fail(ErrCodeProtocol, "the first frame is not SETTINGS")
+			return
+		}
+	}
+	if s.headStream != 0 && (typ != frameContinuation || id != s.headStream) {
+		s.fail(ErrCodeProtocol, "a header block was interrupted")
+		return
+	}
+	switch typ {
+	case frameData:
+		s.onData(flags, id, p)
+	case frameHeaders:
+		s.onHeaders(flags, id, p)
+	case framePriority:
+		if id == 0 {
+			s.fail(ErrCodeProtocol, "PRIORITY on stream 0")
+		} else if len(p) != 5 {
+			s.streamError(id, ErrCodeFrameSize)
+		} else if getUint32(p)&maxStream == id {
+			s.streamError(id, ErrCodeProtocol)
+		}
+	case frameRSTStream:
+		s.onRST(id, p)
+	case frameSettings:
+		s.onSettings(flags, id, p)
+	case framePushPromise:
+		s.fail(ErrCodeProtocol, "PUSH_PROMISE was not allowed")
+	case framePing:
+		s.onPing(flags, id, p)
+	case frameGoAway:
+		s.onGoAway(id, p)
+	case frameWindowUpdate:
+		s.onWindowUpdate(id, p)
+	case frameContinuation:
+		if s.headStream == 0 {
+			s.fail(ErrCodeProtocol, "CONTINUATION without HEADERS")
+			return
+		}
+		s.headPart(flags, p)
+	default:
+		// "Implementations MUST ignore and discard frames of unknown types."
+	}
+}
+
+// idle reports whether no end has opened the stream yet.
+func (s *const Session) idle(id uint32) bool {
+	if s.client == (id&1 == 1) {
+		return id >= s.nextID
+	}
+	return id > s.lastPeer
+}
+
+func (s *const Session) resetRecently(id uint32) bool {
+	for i := range s.resets {
+		if s.resets[i] == id {
+			return true
+		}
+	}
+	return false
+}
+
+// unpad returns the payload of a padded frame without its padding, and
+// whether it is well formed.
+func unpad(flags uint8, p []const byte) ([]const byte, bool) {
+	if flags&flagPadded == 0 {
+		return p, true
+	}
+	if len(p) == 0 || int(p[0]) >= len(p) {
+		return p[:0], false
+	}
+	return p[1 : len(p)-int(p[0])], true
+}
+
+func (s *Session) onData(flags uint8, id uint32, p []const byte) {
+	if id == 0 {
+		s.fail(ErrCodeProtocol, "DATA on stream 0")
+		return
+	}
+	if s.idle(id) {
+		s.fail(ErrCodeProtocol, "DATA on an idle stream")
+		return
+	}
+	data, ok := unpad(flags, p)
+	if !ok {
+		s.fail(ErrCodeProtocol, "too much padding")
+		return
+	}
+	n := int64(len(p))
+	s.recvWindow -= n
+	if s.recvWindow < 0 {
+		s.fail(ErrCodeFlowControl, "more data than the window of the connection allows")
+		return
+	}
+	// The peer gets the connection's window back at once: what a stream does
+	// not read is bounded by the window of the stream.
+	s.unacked += n
+	if s.unacked >= int64(s.cfg.ConnWindow)/4 {
+		putWindowUpdate(&s.out, 0, s.unacked)
+		s.recvWindow += s.unacked
+		s.unacked = 0
+	}
+	bad := ErrCodeNo
+	ended := false
+	tell := false
+	{
+		st := &s.streams[id]
+		if st == nil {
+			bad = ErrCodeStreamClosed
+		} else if st.reset {
+			return
+		} else if st.recvEnd {
+			bad = ErrCodeStreamClosed
+		} else if !st.gotHead {
+			bad = ErrCodeProtocol // a body before the response
+		} else if st.recvWindow < n {
+			bad = ErrCodeFlowControl
+		} else {
+			st.recvWindow -= n
+			st.unacked += n - int64(len(data)) // the padding is read
+			st.received += int64(len(data))
+			ended = flags&flagEndStream != 0
+			if st.declared >= 0 && (st.received > st.declared || ended && st.received != st.declared) {
+				bad = ErrCodeProtocol
+			} else if len(data) > 0 || ended {
+				if st.released {
+					// Nobody reads it.
+				} else {
+					st.recv = append(st.recv, data...)
+				}
+				tell = !st.dataEvent
+				st.dataEvent = true
+			}
+		}
+	}
+	if bad != ErrCodeNo {
+		if bad == ErrCodeStreamClosed && s.resetRecently(id) {
+			return
+		}
+		s.streamError(id, bad)
+		return
+	}
+	if len(data) == 0 && !ended {
+		// Frames that carry nothing cost the sender nothing either.
+		s.control++
+	}
+	if tell {
+		s.event(EventData, id)
+	}
+	if ended {
+		s.recvEnded(id)
+	}
+}
+
+func (s *Session) onHeaders(flags uint8, id uint32, p0 []const byte) {
+	if id == 0 {
+		s.fail(ErrCodeProtocol, "HEADERS on stream 0")
+		return
+	}
+	p, ok := unpad(flags, p0)
+	if !ok {
+		s.fail(ErrCodeProtocol, "too much padding")
+		return
+	}
+	s.headSelf = false
+	if flags&flagPriority != 0 {
+		if len(p) < 5 {
+			s.fail(ErrCodeFrameSize, "HEADERS frame too short")
+			return
+		}
+		s.headSelf = getUint32(p)&maxStream == id
+		p = p[5:]
+	}
+	s.headStream = id
+	s.headFlags = flags
+	s.headFrames = 0
+	s.headBlock.Clear()
+	if flags&flagEndHeaders != 0 {
+		s.headDone(p) // the usual case needs no copy
+		return
+	}
+	s.headPart(flags, p)
+}
+
+func (s *Session) headPart(flags uint8, p []const byte) {
+	s.headFrames++
+	// Go too gives up on a block over twice the size that would be taken.
+	if len(s.headBlock)+len(p) > 2*int(s.cfg.MaxHeaderListSize) || s.headFrames > maxHeadFrames {
+		s.fail(ErrCodeEnhanceYourCalm, "header block too large")
+		return
+	}
+	s.headBlock = append(s.headBlock, p...)
+	if flags&flagEndHeaders != 0 {
+		block := mem.Take(&s.headBlock)
+		s.headDone(block[:])
+		s.headBlock = move block
+	}
+}
+
+// headDone handles a whole header block. It is always decoded, also if the
+// stream is not wanted: the tables of the two ends have to stay the same.
+func (s *Session) headDone(block []const byte) {
+	id := s.headStream
+	s.headStream = 0
+	end := s.headFlags&flagEndStream != 0
+	h := Head{ContentLength: -1, End: end}
+	list := headList{h: &h, left: int64(s.cfg.MaxHeaderListSize), client: s.client}
+	if err := s.dec.Decode(block, func(f hpack.HeaderField) { list.add(f) }); err != nil {
+		s.fail(ErrCodeCompression, err.Error())
+		return
+	}
+	malformed := list.bad
+	pseudo := list.pseudo
+
+	known := false
+	isNew := false
+	bad := ErrCodeNo
+	{
+		st := &s.streams[id]
+		if st != nil {
+			known = true
+			if st.reset {
+				return
+			}
+			if st.recvEnd {
+				bad = ErrCodeStreamClosed
+			} else if st.gotHead {
+				h.Trailer = true
+			}
+		}
+	}
+	if !known {
+		if s.client {
+			if s.idle(id) {
+				s.fail(ErrCodeProtocol, "HEADERS on an idle stream")
+				return
+			}
+			return // a response that nobody waits for any more
+		}
+		if id&1 == 0 {
+			s.fail(ErrCodeProtocol, "a stream of the client with an even number")
+			return
+		}
+		if id <= s.lastPeer {
+			if !s.resetRecently(id) {
+				s.fail(ErrCodeStreamClosed, "HEADERS on a closed stream")
+			}
+			return
+		}
+		if s.goAwaySent {
+			return // the client has been told that it is not looked at
+		}
+		s.lastPeer = id
+		isNew = true
+	}
+	if bad == ErrCodeNo && (malformed || s.headSelf || !validHead(&h, pseudo, s.client)) {
+		bad = ErrCodeProtocol
+	}
+	if bad == ErrCodeNo && h.Trailer && !end {
+		bad = ErrCodeProtocol // no body follows a trailer
+	}
+	if bad == ErrCodeNo && h.TooLarge && (s.client || h.Trailer) {
+		bad = ErrCodeEnhanceYourCalm
+	}
+	if bad == ErrCodeNo && isNew {
+		if s.open >= int(s.cfg.MaxConcurrentStreams) || s.lingering >= 4*int(s.cfg.MaxConcurrentStreams) {
+			bad = ErrCodeRefusedStream
+		}
+	}
+	if bad != ErrCodeNo {
+		s.streamError(id, bad)
+		return
+	}
+	if isNew {
+		s.addStream(id)
+		s.open++
+	}
+	final := true
+	tooMany := false
+	short := false
+	if st := &s.streams[id]; st != nil {
+		if h.Trailer {
+			short = st.declared >= 0 && st.received != st.declared
+		} else if s.client && h.Status < 200 {
+			final = false
+			st.infos++
+			tooMany = st.infos > max1xx || end
+		} else {
+			st.gotHead = true
+			if s.client && (st.noBody || h.Status == 204 || h.Status == 304) {
+				st.declared = -1
+			} else {
+				st.declared = h.ContentLength
+				short = end && h.ContentLength > 0
+			}
+		}
+		if !short && !tooMany && !st.released {
+			st.heads.push(move h)
+		}
+	}
+	if short || tooMany {
+		s.streamError(id, ErrCodeProtocol)
+		return
+	}
+	s.event(EventHead, id)
+	if end && final {
+		s.recvEnded(id)
+	}
+}
+
+func (s *Session) onRST(id uint32, p []const byte) {
+	if id == 0 {
+		s.fail(ErrCodeProtocol, "RST_STREAM on stream 0")
+		return
+	}
+	if len(p) != 4 {
+		s.fail(ErrCodeFrameSize, "RST_STREAM of the wrong size")
+		return
+	}
+	if s.idle(id) {
+		s.fail(ErrCodeProtocol, "RST_STREAM on an idle stream")
+		return
+	}
+	code := ErrCode(getUint32(p))
+	{
+		st := &s.streams[id]
+		if st == nil || st.reset {
+			return
+		}
+		st.reset = true
+		st.err = Box(StreamError{StreamID: id, Code: code, Remote: true, Unprocessed: code == ErrCodeRefusedStream})
+		st.dropSend()
+	}
+	s.event(EventReset, id)
+	s.closed(id, true)
+	s.countReset()
+}
+
+// countReset counts a stream that the client has made end early.
+func (s *Session) countReset() {
+	if s.client || s.cfg.ResetBurst < 0 {
+		return
+	}
+	now := time.Now()
+	if s.resetTime.IsZero() {
+		s.resetTime = now
+	}
+	if sec := int(now.Sub(s.resetTime) / time.Second); sec > 0 {
+		s.resetTime = now
+		s.resetQuota = min(s.cfg.ResetBurst, s.resetQuota+min(sec, 1<<20)*s.cfg.ResetsPerSecond)
+	}
+	s.resetQuota--
+	if s.resetQuota < 0 {
+		s.fail(ErrCodeEnhanceYourCalm, "too many streams were reset")
+	}
+}
+
+func (s *Session) onSettings(flags uint8, id uint32, p []const byte) {
+	if id != 0 {
+		s.fail(ErrCodeProtocol, "SETTINGS on a stream")
+		return
+	}
+	if flags&flagAck != 0 {
+		if len(p) != 0 {
+			s.fail(ErrCodeFrameSize, "SETTINGS with ACK and a payload")
+		}
+		return
+	}
+	if len(p)%6 != 0 {
+		s.fail(ErrCodeFrameSize, "SETTINGS of the wrong size")
+		return
+	}
+	first := !s.settled
+	s.settled = true
+	more := first
+	if first {
+		s.peerMaxStreams = ^uint32(0)
+	}
+	for i := 0; i < len(p); i += 6 {
+		v := getUint32(p[i+2 : i+6])
+		switch int(p[i])<<8 | int(p[i+1]) {
+		case settingHeaderTableSize:
+			s.enc.SetMaxDynamicTableSize(v)
+		case settingEnablePush:
+			if v > 1 || v == 1 && s.client {
+				s.fail(ErrCodeProtocol, "invalid value of SETTINGS_ENABLE_PUSH")
+				return
+			}
+		case settingMaxConcurrentStreams:
+			s.peerMaxStreams = v
+			more = true
+		case settingInitialWindowSize:
+			if v > maxWindow {
+				s.fail(ErrCodeFlowControl, "invalid value of SETTINGS_INITIAL_WINDOW_SIZE")
+				return
+			}
+			delta := int64(v) - s.peerWindow
+			s.peerWindow = int64(v)
+			grown := Vec[uint32]{}
+			over := false
+			ids := Vec[uint32]{}
+			for sid := range s.streams {
+				ids.push(sid)
+			}
+			for _, sid := range ids {
+				if st := &s.streams[sid]; st != nil {
+					st.sendWindow += delta
+					over = over || st.sendWindow > maxWindow
+					if delta > 0 && !st.queued && st.sendable() {
+						grown.push(sid)
+					}
+				}
+			}
+			if over {
+				s.fail(ErrCodeFlowControl, "SETTINGS_INITIAL_WINDOW_SIZE makes a window too large")
+				return
+			}
+			for _, sid := range grown {
+				s.enqueue(sid)
+			}
+		case settingMaxFrameSize:
+			if v < minMaxFrameSize || v > maxMaxFrameSize {
+				s.fail(ErrCodeProtocol, "invalid value of SETTINGS_MAX_FRAME_SIZE")
+				return
+			}
+			s.peerMaxFrame = int(v)
+		case settingMaxHeaderListSize:
+			s.peerMaxHeader = v
+		}
+	}
+	putFrameHeader(&s.out, 0, frameSettings, flagAck, 0)
+	s.control++
+	if more && s.client {
+		s.event(EventStreams, 0)
+	}
+}
+
+func (s *Session) onPing(flags uint8, id uint32, p []const byte) {
+	if id != 0 {
+		s.fail(ErrCodeProtocol, "PING on a stream")
+		return
+	}
+	if len(p) != 8 {
+		s.fail(ErrCodeFrameSize, "PING of the wrong size")
+		return
+	}
+	var data [8]byte
+	copy(data[:], p)
+	if flags&flagAck == 0 {
+		putPing(&s.out, true, data)
+		s.control++
+		return
+	}
+	if s.draining && data == s.drainPing {
+		s.finishDrain()
+		return
+	}
+	s.event(EventPong, 0)
+}
+
+func (s *Session) onGoAway(id uint32, p []const byte) {
+	if id != 0 {
+		s.fail(ErrCodeProtocol, "GOAWAY on a stream")
+		return
+	}
+	if len(p) < 8 {
+		s.fail(ErrCodeFrameSize, "GOAWAY of the wrong size")
+		return
+	}
+	last := getUint32(p) & maxStream
+	debug := p[8:]
+	if len(debug) > 1024 {
+		debug = debug[:1024]
+	}
+	if g := s.goAway; g != nil && last > g.LastStreamID {
+		last = g.LastStreamID // it cannot go up
+	}
+	s.goAway = GoAwayError{LastStreamID: last, Code: ErrCode(getUint32(p[4:])), DebugData: string(debug)}
+	// The streams over the last one have not been looked at.
+	gone := Vec[uint32]{}
+	for sid := range s.streams {
+		if s.client == (sid&1 == 1) && sid > last {
+			gone.push(sid)
+		}
+	}
+	for _, sid := range gone {
+		if st := &s.streams[sid]; st != nil {
+			if st.reset {
+				continue
+			}
+			st.reset = true
+			st.err = Box(StreamError{StreamID: sid, Code: ErrCodeRefusedStream, Remote: true, Unprocessed: true})
+			st.dropSend()
+		}
+		s.event(EventReset, sid)
+		s.closed(sid, true)
+	}
+	s.event(EventGoAway, 0)
+}
+
+func (s *Session) onWindowUpdate(id uint32, p []const byte) {
+	if len(p) != 4 {
+		s.fail(ErrCodeFrameSize, "WINDOW_UPDATE of the wrong size")
+		return
+	}
+	n := int64(getUint32(p) & maxStream)
+	if id == 0 {
+		if n == 0 {
+			s.fail(ErrCodeProtocol, "WINDOW_UPDATE of 0")
+			return
+		}
+		s.sendWindow += n
+		if s.sendWindow > maxWindow {
+			s.fail(ErrCodeFlowControl, "WINDOW_UPDATE makes the window too large")
+		}
+		return
+	}
+	if s.idle(id) {
+		s.fail(ErrCodeProtocol, "WINDOW_UPDATE on an idle stream")
+		return
+	}
+	bad := ErrCodeNo
+	ready := false
+	{
+		st := &s.streams[id]
+		if st == nil || st.reset {
+			return
+		}
+		st.sendWindow += n
+		if n == 0 {
+			bad = ErrCodeProtocol
+		} else if st.sendWindow > maxWindow {
+			bad = ErrCodeFlowControl
+		}
+		ready = !st.queued && st.sendable()
+	}
+	if bad != ErrCodeNo {
+		s.streamError(id, bad)
+	} else if ready {
+		s.enqueue(id)
+	}
+}
+
+// ---- Header blocks ----------------------------------------------------------------
+
+const (
+	pseudoMethod = 1 << iota
+	pseudoScheme
+	pseudoAuthority
+	pseudoPath
+	pseudoStatus
+)
+
+// headList collects the fields of a header block and checks each.
+type headList struct {
+	h       *Head
+	left    int64
+	client  bool // the client is reading: a response
+	regular bool // a field that is not a pseudo-header field has been seen
+	pseudo  int
+	bad     bool
+	host    bool
+}
+
+func (l *headList) add(f hpack.HeaderField) {
+	if l.bad || l.h.TooLarge {
+		return
+	}
+	l.left -= int64(f.Size())
+	if l.left < 0 {
+		l.h.TooLarge = true
+		return
+	}
+	if !ValidFieldValue(f.Value) {
+		l.bad = true
+		return
+	}
+	if !f.IsPseudo() {
+		l.regular = true
+		if !validFieldName(f.Name) {
+			l.bad = true
+			return
+		}
+		switch f.Name {
+		case "connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade":
+			l.bad = true // of HTTP/1.1 connections (RFC 9113, 8.2.2)
+			return
+		case "te":
+			if f.Value != "trailers" {
+				l.bad = true
+				return
+			}
+		case "content-length":
+			n, err := strconv.ParseUint(f.Value, 10, 63)
+			if err != nil || l.h.ContentLength >= 0 && l.h.ContentLength != int64(n) {
+				l.bad = true
+				return
+			}
+			l.h.ContentLength = int64(n)
+		}
+		l.h.Fields.push(f)
+		return
+	}
+	bit := 0
+	switch f.Name {
+	case ":method":
+		bit = pseudoMethod
+		l.h.Method = f.Value
+	case ":scheme":
+		bit = pseudoScheme
+		l.h.Scheme = f.Value
+	case ":authority":
+		bit = pseudoAuthority
+		l.h.Authority = f.Value
+	case ":path":
+		bit = pseudoPath
+		l.h.Path = f.Value
+	case ":status":
+		bit = pseudoStatus
+		l.h.Status = parseStatus(f.Value)
+	}
+	if bit == 0 || l.pseudo&bit != 0 || l.regular || (bit == pseudoStatus) != l.client {
+		l.bad = true
+		return
+	}
+	l.pseudo |= bit
+}
+
+func parseStatus(s string) int {
+	if len(s) != 3 {
+		return 0
+	}
+	n := 0
+	for i := 0; i < 3; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0
+		}
+		n = n*10 + int(s[i]-'0')
+	}
+	return n
+}
+
+// validHead reports whether a block has the pseudo-header fields it needs
+// (RFC 9113, 8.3).
+func validHead(h *const Head, pseudo int, client bool) bool {
+	if h.Trailer {
+		return pseudo == 0
+	}
+	if h.TooLarge {
+		return true // what is missing may be in the part that was left out
+	}
+	if client {
+		// "HTTP/2 does not support the 101 (Switching Protocols)".
+		return h.Status >= 100 && h.Status != 101
+	}
+	if h.Method == "CONNECT" {
+		return pseudo == pseudoMethod|pseudoAuthority && h.Authority != ""
+	}
+	const need = pseudoMethod | pseudoScheme | pseudoPath
+	if pseudo&need != need || h.Method == "" {
+		return false
+	}
+	if h.Scheme != "http" && h.Scheme != "https" {
+		return h.Path != ""
+	}
+	return h.Path != "" && (h.Path[0] == '/' || h.Path == "*" && h.Method == "OPTIONS")
+}
+
+// validFieldName reports whether s is a token without upper case letters.
+func validFieldName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c == '-' || c >= '0' && c <= '9' {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '.', '^', '_', '`', '|', '~':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// ValidFieldName reports whether s can be the name of a field in HTTP/2: a
+// token without upper case letters.
+func ValidFieldName(s string) bool { return validFieldName(s) }
+
+// ValidFieldValue reports whether s can be the value of a field: it has no
+// control characters but tabs.
+func ValidFieldValue(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < ' ' && c != '\t' || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// ---- Streams ----------------------------------------------------------------------
+
+func (s *Session) addStream(id uint32) {
+	s.streams[id] = Box(stream{
+		id:         id,
+		counted:    true,
+		declared:   -1,
+		recvWindow: int64(s.cfg.StreamWindow),
+		sendWindow: s.peerWindow,
+	})
+}
+
+func (st *stream) dropSend() {
+	st.send = Vec[byte]{}
+	st.sendOff = 0
+	st.endAfter = false
+	st.trailer = nil
+}
+
+// streamError resets a stream because of what the peer sent on it.
+func (s *Session) streamError(id uint32, code ErrCode) {
+	s.control++
+	s.resetStream(id, code)
+	if code != ErrCodeRefusedStream {
+		// The peer can make these happen as cheaply as its own resets.
+		s.countReset()
+	}
+}
+
+func (s *Session) resetStream(id uint32, code ErrCode) {
+	putRST(&s.out, id, code)
+	if len(s.resets) < recentResets {
+		s.resets.push(id)
+	} else {
+		s.resets[s.resetAt] = id
+		s.resetAt = (s.resetAt + 1) % recentResets
+	}
+	{
+		st := &s.streams[id]
+		if st == nil || st.reset {
+			return
+		}
+		st.reset = true
+		st.err = Box(StreamError{StreamID: id, Code: code})
+		st.dropSend()
+	}
+	s.event(EventReset, id)
+	s.closed(id, true)
+}
+
+func (s *Session) recvEnded(id uint32) {
+	both := false
+	if st := &s.streams[id]; st != nil {
+		st.recvEnd = true
+		both = st.sendEnd
+	}
+	if both {
+		s.closed(id, false)
+	}
+}
+
+// closed handles that the stream is over for the protocol. It stays until its
+// user releases it.
+func (s *Session) closed(id uint32, reset bool) {
+	remove := false
+	was := false
+	if st := &s.streams[id]; st != nil {
+		remove = st.released
+		was = st.counted
+		if reset && !s.client && !remove && was {
+			// A server's handler may be at work on it: it counts until it is
+			// released, though not against what the client may open.
+			s.lingering++
+		}
+		st.counted = false
+	}
+	if was {
+		s.open--
+		if s.client {
+			s.event(EventStreams, 0)
+		}
+	}
+	if remove {
+		_ = s.streams.Take(id)
+	}
+}
+
+// Release says that the user is done with the stream. If it is not over it
+// is reset: with NO_ERROR if this end has sent all it had to say (a server
+// that answered without reading the whole request), else with CANCEL.
+func (s *Session) Release(id uint32) {
+	over := false
+	lingered := false
+	code := ErrCodeCancel
+	{
+		st := &s.streams[id]
+		if st == nil || st.released {
+			return
+		}
+		st.released = true
+		st.recv = Vec[byte]{}
+		st.recvOff = 0
+		st.heads = Vec[Head]{}
+		over = st.reset || st.recvEnd && st.sendEnd
+		lingered = st.reset && !s.client
+		if !over && (st.sendEnd || st.endAfter) {
+			if st.recvEnd {
+				return // what is buffered is still sent
+			}
+			if st.sendEnd {
+				code = ErrCodeNo
+			} else {
+				return // Take does the rest
+			}
+		}
+	}
+	if !over {
+		if s.err == nil {
+			s.resetStream(id, code)
+			return
+		}
+	}
+	if lingered && s.lingering > 0 {
+		s.lingering--
+	}
+	_ = s.streams.Take(id)
+}
+
+// Reset ends the stream with a RST_STREAM frame, if it is not over. It has to
+// be released yet.
+func (s *Session) Reset(id uint32, code ErrCode) {
+	{
+		st := &s.streams[id]
+		if st == nil || st.reset || st.recvEnd && st.sendEnd {
+			return
+		}
+	}
+	s.resetStream(id, code)
+}
+
+// StreamErr returns what ended the stream early, or nil. If the peer has sent
+// all of its side before, that can still be read.
+func (s *const Session) StreamErr(id uint32) error {
+	if st := &s.streams[id]; st != nil {
+		if st.err != nil {
+			return st.err
+		}
+		if s.err != nil && !(st.recvEnd && st.sendEnd) {
+			return s.err
+		}
+		return nil
+	}
+	if s.err != nil {
+		return s.err
+	}
+	return errNoStream
+}
+
+var errNoStream = errors.New("http2: no such stream")
+
+// TakeHead returns the next header block that has arrived on the stream, nil
+// if there is none.
+func (s *Session) TakeHead(id uint32) ?Head {
+	st := &s.streams[id]
+	if st == nil || len(st.heads) == 0 {
+		return nil
+	}
+	return st.heads.Remove(0)
+}
+
+// Read copies out data that has arrived on the stream: the count, and whether
+// what was read is the end of the peer's side (a trailer may be there to
+// take).
+func (s *Session) Read(id uint32, p []byte) (int, bool) {
+	st := &s.streams[id]
+	if st == nil {
+		return 0, false
+	}
+	n := copy(p, st.recv[st.recvOff:])
+	st.recvOff += n
+	if st.recvOff == len(st.recv) {
+		st.recv.Clear()
+		st.recvOff = 0
+	} else if st.recvOff >= 64<<10 && 2*st.recvOff >= len(st.recv) {
+		rest := len(st.recv) - st.recvOff
+		for i := 0; i < rest; i++ {
+			st.recv[i] = st.recv[st.recvOff+i]
+		}
+		st.recv.Truncate(rest)
+		st.recvOff = 0
+	}
+	giveBack(st, &s.out, n, int64(s.cfg.StreamWindow))
+	return n, st.recvEnd && len(st.recv) == 0
+}
+
+// TakeData returns all the data that has arrived on the stream, without
+// copying it, and whether it is the last.
+func (s *Session) TakeData(id uint32) (Vec[byte], bool) {
+	st := &s.streams[id]
+	if st == nil {
+		return Vec[byte]{}, false
+	}
+	out := mem.Take(&st.recv)
+	if st.recvOff > 0 {
+		rest := Vec[byte]{}
+		rest = append(rest, out[st.recvOff:]...)
+		out = move rest
+		st.recvOff = 0
+	}
+	giveBack(st, &s.out, len(out), int64(s.cfg.StreamWindow))
+	return move out, st.recvEnd
+}
+
+// giveBack tells the peer that n bytes have been read, not at every read.
+func giveBack(st *stream, out *Vec[byte], n int, window int64) {
+	st.unacked += int64(n)
+	if st.recvEnd || st.reset || st.unacked < window/4 {
+		return
+	}
+	putWindowUpdate(out, st.id, st.unacked)
+	st.recvWindow += st.unacked
+	st.unacked = 0
+}
+
+// Readable is how much data can be read from the stream now, and whether it
+// is the last.
+func (s *const Session) Readable(id uint32) (int, bool) {
+	if st := &s.streams[id]; st != nil {
+		return len(st.recv) - st.recvOff, st.recvEnd
+	}
+	return 0, false
+}
+
+// ---- Output -----------------------------------------------------------------------
+
+var (
+	// ErrNoStreams is returned by [Session.Open] when the server allows no
+	// more streams at this time: an EventStreams tells of a change.
+	ErrNoStreams = errors.New("http2: too many concurrent streams")
+
+	// ErrGoingAway is returned when the connection takes no new streams.
+	ErrGoingAway = errors.New("http2: the connection takes no new streams")
+
+	// ErrHeaderTooLarge is returned for a header over the size the peer has
+	// said it takes.
+	ErrHeaderTooLarge = errors.New("http2: header list larger than the peer's limit")
+
+	// ErrSendClosed is returned for sending on a stream whose end was sent.
+	ErrSendClosed = errors.New("http2: send after the end of the stream")
+)
+
+// CanOpen returns nil if Open can be called now, or else ErrNoStreams or
+// what it would return.
+func (s *const Session) CanOpen() error {
+	if s.err != nil {
+		return s.err
+	}
+	if s.goAway != nil || s.goAwaySent || s.draining || s.nextID > maxStream {
+		return ErrGoingAway
+	}
+	if s.open >= int(s.peerMaxStreams) {
+		return ErrNoStreams
+	}
+	return nil
+}
+
+// OpenStreams is how many streams are open.
+func (s *const Session) OpenStreams() int { return s.open }
+
+// Room is how many more streams the server allows now.
+func (s *const Session) Room() int {
+	if s.CanOpen() != nil {
+		return 0
+	}
+	return int(s.peerMaxStreams) - s.open
+}
+
+// Open opens a stream with the header of a request: the pseudo-header fields
+// come first, and all names are in lower case. With end, the request has no
+// body.
+func (s *Session) Open(fields []const hpack.HeaderField, end bool) (uint32, error) {
+	if !s.client {
+		return 0, errors.New("http2: Open on a server's end")
+	}
+	if err := s.CanOpen(); err != nil {
+		return 0, err
+	}
+	if err := s.checkSize(fields); err != nil {
+		return 0, err
+	}
+	id := s.nextID
+	s.nextID += 2
+	s.addStream(id)
+	s.open++
+	if st := &s.streams[id]; st != nil {
+		st.headSent = true
+		for i := range fields {
+			if fields[i].Name == ":method" && fields[i].Value == "HEAD" {
+				st.noBody = true
+			}
+		}
+	}
+	s.writeHead(id, fields, end)
+	return id, nil
+}
+
+func (s *const Session) checkSize(fields []const hpack.HeaderField) error {
+	size := uint64(0)
+	for i := range fields {
+		size += uint64(fields[i].Size())
+	}
+	if size > uint64(s.peerMaxHeader) {
+		return ErrHeaderTooLarge
+	}
+	return nil
+}
+
+func (s *Session) writeHead(id uint32, fields []const hpack.HeaderField, end bool) {
+	s.scratch.Clear()
+	for i := range fields {
+		s.enc.Append(&s.scratch, fields[i].Name, fields[i].Value, fields[i].Sensitive)
+	}
+	putHeaders(&s.out, id, s.scratch[:], end, s.peerMaxFrame)
+	if !end {
+		return
+	}
+	both := false
+	if st := &s.streams[id]; st != nil {
+		st.sendEnd = true
+		both = st.recvEnd
+	}
+	if both {
+		s.closed(id, false)
+	}
+}
+
+// sendState returns why nothing can be sent on the stream, or nil.
+func (s *const Session) sendState(id uint32) error {
+	if err := s.StreamErr(id); err != nil {
+		return err
+	}
+	if st := &s.streams[id]; st != nil {
+		if st.sendEnd || st.endAfter {
+			return ErrSendClosed
+		}
+	}
+	return nil
+}
+
+// SendHead sends the header of a response (":status" first), which may be an
+// informational one. With end, it has no body.
+func (s *Session) SendHead(id uint32, fields []const hpack.HeaderField, end bool) error {
+	if err := s.sendState(id); err != nil {
+		return err
+	}
+	if err := s.checkSize(fields); err != nil {
+		return err
+	}
+	if st := &s.streams[id]; st != nil {
+		if st.pending() > 0 {
+			return errors.New("http2: a header after data: use SendTrailer")
+		}
+		st.headSent = true
+	}
+	s.writeHead(id, fields, end)
+	return nil
+}
+
+// Send buffers data for the stream; Take gives it as the windows of the peer
+// allow. With end, it is the last. See Unsent.
+func (s *Session) Send(id uint32, p []const byte, end bool) error {
+	if err := s.sendState(id); err != nil {
+		return err
+	}
+	if st := &s.streams[id]; st != nil {
+		st.send = append(st.send, p...)
+	}
+	s.sent(id, end)
+	return nil
+}
+
+// SendVec is Send that takes the data over, without copying it if nothing
+// else is buffered.
+func (s *Session) SendVec(id uint32, move p Vec[byte], end bool) error {
+	if err := s.sendState(id); err != nil {
+		return err
+	}
+	if st := &s.streams[id]; st != nil {
+		if st.pending() == 0 && len(p) > 1024 {
+			st.send = move p
+			st.sendOff = 0
+		} else {
+			st.send = append(st.send, p[:]...)
+		}
+	}
+	s.sent(id, end)
+	return nil
+}
+
+func (s *Session) sent(id uint32, end bool) {
+	ready := false
+	if st := &s.streams[id]; st != nil {
+		st.endAfter = end
+		if st.pending() > LowWater {
+			st.above = true
+		}
+		ready = !st.queued && st.sendable()
+	}
+	if ready {
+		s.enqueue(id)
+	}
+}
+
+// SendTrailer ends the stream with fields after the data.
+func (s *Session) SendTrailer(id uint32, move fields Vec[hpack.HeaderField]) error {
+	if err := s.sendState(id); err != nil {
+		return err
+	}
+	if err := s.checkSize(fields[:]); err != nil {
+		return err
+	}
+	if st := &s.streams[id]; st != nil {
+		st.trailer = move fields
+	}
+	s.sent(id, true)
+	return nil
+}
+
+// Unsent is how much of the stream's data waits to be taken. A user that has
+// more to send waits until it is little: it is memory.
+func (s *const Session) Unsent(id uint32) int {
+	if st := &s.streams[id]; st != nil {
+		return st.pending()
+	}
+	return 0
+}
+
+func (s *Session) enqueue(id uint32) {
+	if st := &s.streams[id]; st != nil {
+		if !st.queued {
+			st.queued = true
+			s.ready.push(id)
+		}
+	}
+}
+
+// fill makes frames of what the streams have to send, one of each in turn.
+func (s *Session) fill() {
+	for len(s.out) < outTarget && s.readyOff < len(s.ready) {
+		id := s.ready[s.readyOff]
+		over := false
+		writable := false
+		again := false
+		wrote := true
+		var trailer ?Vec[hpack.HeaderField] = nil
+		{
+			st := &s.streams[id]
+			if st != nil && st.sendable() {
+				n := st.pending()
+				if n > 0 {
+					n = min(n, minMaxFrameSize)
+					if int64(n) > st.sendWindow {
+						n = int(st.sendWindow)
+					}
+					if int64(n) > s.sendWindow {
+						n = int(s.sendWindow)
+					}
+				}
+				if n == 0 && st.pending() > 0 {
+					wrote = false // the connection's window is used up
+				} else {
+					last := st.endAfter && n == st.pending()
+					if n > 0 || st.trailer == nil {
+						flags := uint8(0)
+						if last && st.trailer == nil {
+							flags = flagEndStream
+						}
+						putFrameHeader(&s.out, n, frameData, flags, id)
+						s.out = append(s.out, st.send[st.sendOff:st.sendOff+n]...)
+					}
+					st.sendOff += n
+					st.sendWindow -= int64(n)
+					s.sendWindow -= int64(n)
+					if st.sendOff == len(st.send) {
+						st.send.Clear()
+						st.sendOff = 0
+					}
+					if st.above && st.pending() <= LowWater {
+						st.above = false
+						writable = true
+					}
+					if last {
+						trailer = mem.Take(&st.trailer)
+						if trailer == nil {
+							st.sendEnd = true
+							over = st.recvEnd
+						}
+					}
+					again = !last && st.sendable()
+				}
+			}
+		}
+		if !wrote {
+			break
+		}
+		s.readyOff++
+		if s.readyOff == len(s.ready) {
+			s.ready.Clear()
+			s.readyOff = 0
+		}
+		if st := &s.streams[id]; st != nil {
+			st.queued = false
+		}
+		if again {
+			s.enqueue(id)
+		}
+		if t := move trailer; t != nil {
+			s.writeHead(id, t[:], true)
+		}
+		if writable {
+			s.event(EventWritable, id)
+		}
+		if over {
+			s.closed(id, false)
+		}
+		s.endReleased(id)
+	}
+	if s.readyOff > 1024 {
+		rest := Vec[uint32]{}
+		rest = append(rest, s.ready[s.readyOff:]...)
+		s.ready = move rest
+		s.readyOff = 0
+	}
+}
+
+// endReleased ends a stream that its user has released before the last of its
+// data was sent, now that it is.
+func (s *Session) endReleased(id uint32) {
+	cancel := false
+	if st := &s.streams[id]; st != nil {
+		cancel = st.released && st.sendEnd && !st.recvEnd && !st.reset
+	}
+	if cancel {
+		s.resetStream(id, ErrCodeNo)
+	}
+}
+
+// Take puts what is to be sent now into buf, in place of what was there; empty
+// if there is nothing. Ask again when that has been sent, not before: what a
+// slow peer leaves waiting is meant to stay in the streams' buffers.
+func (s *Session) Take(buf *Vec[byte]) {
+	if s.err == nil {
+		s.fill()
+	}
+	buf.Clear()
+	mem.Swap(&s.out, buf)
+	s.control = 0
+}
+
+// Pending reports whether Take would give something.
+func (s *const Session) Pending() bool {
+	return len(s.out) > 0 || s.err == nil && s.readyOff < len(s.ready) && s.sendWindow > 0
+}
+
+// ---- The connection ---------------------------------------------------------------
+
+// Ping asks the peer for a sign of life: an EventPong follows.
+func (s *Session) Ping(data [8]byte) {
+	if s.err == nil {
+		putPing(&s.out, false, data)
+	}
+}
+
+// Shutdown makes a server's end take no more streams, once those that may be
+// under way have arrived: the client is told, and told again which stream was
+// the last after it has answered a PING. The open streams go on.
+func (s *Session) Shutdown() {
+	if s.draining || s.goAwaySent || s.err != nil {
+		return
+	}
+	s.draining = true
+	if s.client {
+		return
+	}
+	putGoAway(&s.out, maxStream, ErrCodeNo, "")
+	s.drainPing = [8]byte{'g', 'o', 'c', 'd', 'r', 'a', 'i', 'n'}
+	putPing(&s.out, false, s.drainPing)
+}
+
+func (s *Session) finishDrain() {
+	if s.goAwaySent || s.err != nil {
+		return
+	}
+	s.goAwaySent = true
+	putGoAway(&s.out, s.lastPeer, ErrCodeNo, "")
+	s.event(EventStreams, 0)
+}
+
+// GoAway tells the peer that the connection ends, with an error code; streams
+// under way are cut off. Feed and Open fail from now on.
+func (s *Session) GoAway(code ErrCode, reason string) { s.fail(code, reason) }
+
+// Drained reports whether, after Shutdown or the peer's GOAWAY, no stream is
+// left: the connection can be closed.
+func (s *const Session) Drained() bool {
+	if s.err != nil {
+		return true
+	}
+	if len(s.streams) > 0 {
+		return false
+	}
+	if s.client {
+		return s.draining || s.goAway != nil
+	}
+	return s.goAwaySent || s.goAway != nil
+}
+
+// PeerGoAway returns the GOAWAY frame that the peer has sent, or nil.
+func (s *const Session) PeerGoAway() ?GoAwayError { return s.goAway }

@@ -1,0 +1,520 @@
+// Package hpack implements HPACK, a compression format for
+// efficiently representing HTTP header fields in the context of HTTP/2.
+//
+// See http://tools.ietf.org/html/rfc7541
+//
+// (goc: after golang.org/x/net/http2/hpack (BSD license), with other
+// signatures: an [Encoder] appends to a Vec, and a [Decoder] is given whole
+// header blocks and a callback.)
+package hpack
+
+import (
+	"errors"
+	"fmt"
+)
+
+// DefaultTableSize is the size of the dynamic tables until a peer asks for
+// another one (SETTINGS_HEADER_TABLE_SIZE).
+const DefaultTableSize = 4096
+
+// A HeaderField is a name-value pair. Both the name and value are
+// treated as opaque sequences of octets.
+type HeaderField struct {
+	Name, Value string
+
+	// Sensitive means that this header field should never be
+	// indexed.
+	Sensitive bool
+}
+
+// IsPseudo reports whether the header field is an http2 pseudo header.
+// That is, it reports whether it starts with a colon.
+// It is not otherwise guaranteed to be a valid pseudo header field,
+// though.
+func (hf *const HeaderField) IsPseudo() bool {
+	return len(hf.Name) != 0 && hf.Name[0] == ':'
+}
+
+func (hf HeaderField) String() string {
+	suffix := ""
+	if hf.Sensitive {
+		suffix = " (sensitive)"
+	}
+	return fmt.Sprintf("header field %q = %q%s", hf.Name, hf.Value, suffix)
+}
+
+// Size returns the size of an entry per RFC 7541 section 4.1.
+func (hf *const HeaderField) Size() uint32 { return entrySize(hf.Name, hf.Value) }
+
+func entrySize(name, value string) uint32 {
+	// "The size of the dynamic table is the sum of the size of its
+	// entries. The size of an entry is the sum of its name's
+	// length in octets (as defined in Section 5.2), its value's
+	// length in octets (see Section 5.2), plus 32."
+	return uint32(len(name) + len(value) + 32)
+}
+
+// A DecodingError is something the spec defines as a decoding error.
+type DecodingError struct {
+	Err error
+}
+
+func (de DecodingError) Error() string { return "decoding error: " + de.Err.Error() }
+
+func (de DecodingError) Unwrap() error { return de.Err }
+
+func decodingError(msg string) error { return Box(DecodingError{errors.New(msg)}) }
+
+// An InvalidIndexError is returned when an encoder references a table
+// entry before the static table or after the end of the dynamic table.
+type InvalidIndexError int
+
+func (e InvalidIndexError) Error() string {
+	return fmt.Sprintf("invalid indexed representation index %d", int(e))
+}
+
+// ErrStringLength is returned by [Decoder.Decode] when the max string length
+// (as configured by [Decoder.SetMaxStringLength]) would be violated.
+var ErrStringLength = errors.New("hpack: string too long")
+
+func hashString(s string) uint32 {
+	h := uint32(2166136261)
+	for i := 0; i < len(s); i++ {
+		h = (h ^ uint32(s[i])) * 16777619
+	}
+	return h
+}
+
+// staticName returns the first index of name in the static table, 0 if it
+// is not there.
+func staticName(name string, hash uint32) int {
+	for k := hash & 127; ; k = (k + 1) & 127 {
+		i := int(staticSlots[k])
+		if i == 0 || staticTable[i-1].Name == name {
+			return i
+		}
+	}
+}
+
+// ---- The dynamic table ------------------------------------------------------------
+
+// dynamicTable holds its entries in a ring, the oldest at head.
+type dynamicTable struct {
+	ents    Vec[HeaderField]
+	hashes  Vec[uint32] // of the names, when hashed (an Encoder's)
+	head    int
+	n       int
+	size    uint32
+	maxSize uint32
+}
+
+func (dt *dynamicTable) setMaxSize(v uint32) {
+	dt.maxSize = v
+	dt.evict(v)
+}
+
+// evict drops the oldest entries until the size is at most limit.
+func (dt *dynamicTable) evict(limit uint32) {
+	for dt.size > limit && dt.n > 0 {
+		dt.size -= dt.ents[dt.head].Size()
+		dt.ents[dt.head] = HeaderField{}
+		dt.head = (dt.head + 1) & (len(dt.ents) - 1)
+		dt.n--
+	}
+}
+
+func (dt *dynamicTable) add(name, value string, hash uint32) {
+	size := entrySize(name, value)
+	if size > dt.maxSize {
+		// "It is not an error to attempt to add an entry that is larger than
+		// the maximum size; an attempt to add an entry larger than the entire
+		// table causes the table to be emptied of all existing entries, and
+		// results in an empty table."
+		dt.evict(0)
+		return
+	}
+	dt.evict(dt.maxSize - size)
+	if dt.n == len(dt.ents) {
+		grown := make(Vec[HeaderField], max(16, 2*dt.n))
+		hashes := make(Vec[uint32], len(grown))
+		for i := 0; i < dt.n; i++ {
+			k := (dt.head + i) & (len(dt.ents) - 1)
+			grown[i] = dt.ents[k]
+			hashes[i] = dt.hashes[k]
+		}
+		dt.ents = move grown
+		dt.hashes = move hashes
+		dt.head = 0
+	}
+	k := (dt.head + dt.n) & (len(dt.ents) - 1)
+	dt.ents[k] = HeaderField{Name: name, Value: value}
+	dt.hashes[k] = hash
+	dt.n++
+	dt.size += size
+}
+
+// slot is where the entry with dynamic index i (1: the newest) is.
+func (dt *const dynamicTable) slot(i int) int {
+	return (dt.head + dt.n - i) & (len(dt.ents) - 1)
+}
+
+// search returns the dynamic index of an entry with the name and the value,
+// or else of one with the name; 0 if there is none.
+func (dt *const dynamicTable) search(name, value string, hash uint32) (int, bool) {
+	byName := 0
+	for i := 1; i <= dt.n; i++ {
+		k := dt.slot(i)
+		if dt.hashes[k] != hash {
+			continue
+		}
+		e := &dt.ents[k]
+		if e.Name != name {
+			continue
+		}
+		if e.Value == value {
+			return i, true
+		}
+		if byName == 0 {
+			byName = i
+		}
+	}
+	return byName, false
+}
+
+// ---- Encoding ---------------------------------------------------------------------
+
+// An Encoder encodes the header fields of one direction of a connection.
+type Encoder struct {
+	table dynamicTable
+	// minSize is the minimum table size set by
+	// SetMaxDynamicTableSize after the previous Header Table Size
+	// Update.
+	minSize uint32
+	limit   uint32
+	update  bool // "Header Table Size Update" is due
+}
+
+// NewEncoder returns an Encoder whose dynamic table has the default size of
+// 4096 bytes.
+func NewEncoder() Encoder {
+	e := Encoder{minSize: ^uint32(0), limit: DefaultTableSize}
+	e.table.maxSize = DefaultTableSize
+	return e
+}
+
+// AppendField appends f, encoded, to dst. It may first append the dynamic
+// table size update(s) that a call of [Encoder.SetMaxDynamicTableSize] asked
+// for, so what the first call after that gives must begin a header block.
+func (e *Encoder) AppendField(dst *Vec[byte], f HeaderField) {
+	e.Append(dst, f.Name, f.Value, f.Sensitive)
+}
+
+// Append is [Encoder.AppendField] with the parts of the field.
+func (e *Encoder) Append(dst *Vec[byte], name, value string, sensitive bool) {
+	if e.update {
+		e.update = false
+		if e.minSize < e.table.maxSize {
+			appendVarInt(dst, 0x20, 5, uint64(e.minSize))
+		}
+		e.minSize = ^uint32(0)
+		appendVarInt(dst, 0x20, 5, uint64(e.table.maxSize))
+	}
+	hash := hashString(name)
+	idx := staticName(name, hash)
+	if idx > 0 && !sensitive {
+		for i := idx; i <= len(staticTable) && staticTable[i-1].Name == name; i++ {
+			if staticTable[i-1].Value == value && (value != "" || i == idx) {
+				appendVarInt(dst, 0x80, 7, uint64(i))
+				return
+			}
+		}
+	}
+	if d, both := e.table.search(name, value, hash); d > 0 {
+		if both && !sensitive {
+			appendVarInt(dst, 0x80, 7, uint64(len(staticTable)+d))
+			return
+		}
+		if idx == 0 {
+			idx = len(staticTable) + d
+		}
+	}
+	kind, bits := byte(0), uint8(4) // without indexing
+	if sensitive {
+		kind = 0x10 // never indexed
+	} else if entrySize(name, value) <= e.table.maxSize {
+		kind, bits = 0x40, 6
+		e.table.add(name, value, hash)
+	}
+	if idx > 0 {
+		appendVarInt(dst, kind, bits, uint64(idx))
+	} else {
+		dst.push(kind)
+		appendString(dst, name)
+	}
+	appendString(dst, value)
+}
+
+// SetMaxDynamicTableSize changes the dynamic header table size to v.
+// The actual size is bounded by the value passed to
+// [Encoder.SetMaxDynamicTableSizeLimit].
+func (e *Encoder) SetMaxDynamicTableSize(v uint32) {
+	if v > e.limit {
+		v = e.limit
+	}
+	if v < e.minSize {
+		e.minSize = v
+	}
+	e.update = true
+	e.table.setMaxSize(v)
+}
+
+// MaxDynamicTableSize returns the current dynamic header table size.
+func (e *const Encoder) MaxDynamicTableSize() uint32 { return e.table.maxSize }
+
+// SetMaxDynamicTableSizeLimit changes the maximum value that can be
+// specified in SetMaxDynamicTableSize to v. By default, it is set to
+// 4096, which is the same size of the default dynamic header table
+// size described in HPACK specification. If the current maximum
+// dynamic header table size is strictly greater than v, "Header Table
+// Size Update" will be done in the next AppendField call and the maximum
+// dynamic header table size is truncated to v.
+func (e *Encoder) SetMaxDynamicTableSizeLimit(v uint32) {
+	e.limit = v
+	if e.table.maxSize > v {
+		e.update = true
+		e.table.setMaxSize(v)
+	}
+}
+
+// appendVarInt appends i, as encoded in variable integer form with an n bit
+// prefix, the rest of whose byte is flags.
+//
+// See https://httpwg.org/specs/rfc7541.html#integer.representation
+func appendVarInt(dst *Vec[byte], flags byte, n uint8, i uint64) {
+	k := uint64(1)<<n - 1
+	if i < k {
+		dst.push(flags | byte(i))
+		return
+	}
+	dst.push(flags | byte(k))
+	i -= k
+	for i >= 128 {
+		dst.push(byte(0x80 | (i & 0x7f)))
+		i >>= 7
+	}
+	dst.push(byte(i))
+}
+
+// appendString appends s as a string literal, in Huffman code if that is
+// shorter.
+func appendString(dst *Vec[byte], s string) {
+	n := HuffmanEncodeLength(s)
+	if n < len(s) {
+		appendVarInt(dst, 0x80, 7, uint64(n))
+		AppendHuffmanString(dst, s)
+		return
+	}
+	appendVarInt(dst, 0, 7, uint64(len(s)))
+	*dst = append(*dst, s...)
+}
+
+// ---- Decoding ---------------------------------------------------------------------
+
+// A Decoder is the decoding context for incremental processing of
+// header blocks.
+type Decoder struct {
+	table        dynamicTable
+	allowed      uint32 // the size updates may go up to this, inclusive
+	maxStringLen int    // 0 means unlimited
+	scratch      Vec[byte]
+}
+
+// NewDecoder returns a new decoder with the provided maximum dynamic
+// table size.
+func NewDecoder(maxDynamicTableSize uint32) Decoder {
+	d := Decoder{allowed: maxDynamicTableSize}
+	d.table.maxSize = maxDynamicTableSize
+	return d
+}
+
+// SetMaxStringLength sets the maximum size of a HeaderField name or
+// value string. If a string exceeds this length (even after any
+// decompression), Decode will return ErrStringLength.
+// A value of 0 means unlimited and is the default from NewDecoder.
+func (d *Decoder) SetMaxStringLength(n int) { d.maxStringLen = n }
+
+// SetMaxDynamicTableSize sets the size of the dynamic table and the upper
+// bound that the encoded stream (via dynamic table size updates) may set it
+// to.
+func (d *Decoder) SetMaxDynamicTableSize(v uint32) {
+	d.allowed = v
+	d.table.setMaxSize(v)
+}
+
+// SetAllowedMaxDynamicTableSize sets the upper bound that the encoded
+// stream (via dynamic table size updates) may set the maximum size
+// to.
+func (d *Decoder) SetAllowedMaxDynamicTableSize(v uint32) { d.allowed = v }
+
+// DecodeFull decodes an entire block.
+func (d *Decoder) DecodeFull(block []const byte) (Vec[HeaderField], error) {
+	out := Vec[HeaderField]{}
+	if err := d.Decode(block, func(f HeaderField) { out.push(f) }); err != nil {
+		return _, err
+	}
+	return move out, nil
+}
+
+// Decode decodes a whole header block, calling emit for each valid field, in
+// the order of the block. After an error the Decoder is out of step with its
+// encoder: the connection has to end.
+func (d *Decoder) Decode(block []const byte, emit func(f HeaderField)) error {
+	r := reader{b: block}
+	first := true // no field has been seen
+	for r.i < len(block) {
+		b := block[r.i]
+		switch {
+		case b&0x80 != 0:
+			// Indexed representation: 6.1.
+			idx, err := r.varInt(7)
+			if err != nil {
+				return err
+			}
+			f := HeaderField{}
+			if !d.at(idx, &f) {
+				return Box(DecodingError{Box(InvalidIndexError(int(idx)))})
+			}
+			emit(f)
+		case b&0xe0 == 0x20:
+			// Dynamic table size update: 6.3. RFC 7541, sec 4.2: This dynamic
+			// table size update MUST occur at the beginning of the first header
+			// block following the change to the dynamic table size.
+			if !first {
+				return decodingError("dynamic table size update MUST occur at the beginning of a header block")
+			}
+			size, err := r.varInt(5)
+			if err != nil {
+				return err
+			}
+			if size > uint64(d.allowed) {
+				return decodingError("dynamic table size update too large")
+			}
+			d.table.setMaxSize(uint32(size))
+			continue
+		default:
+			// Literal: with incremental indexing (6.2.1), without indexing
+			// (6.2.2), or never indexed (6.2.3).
+			indexed := b&0xc0 == 0x40
+			bits := uint8(4)
+			if indexed {
+				bits = 6
+			}
+			idx, err := r.varInt(bits)
+			if err != nil {
+				return err
+			}
+			f := HeaderField{}
+			if idx > 0 {
+				if !d.at(idx, &f) {
+					return Box(DecodingError{Box(InvalidIndexError(int(idx)))})
+				}
+			} else {
+				f.Name, err = d.readString(&r)
+				if err != nil {
+					return err
+				}
+			}
+			f.Value, err = d.readString(&r)
+			if err != nil {
+				return err
+			}
+			if indexed {
+				d.table.add(f.Name, f.Value, 0)
+			}
+			f.Sensitive = b&0xf0 == 0x10
+			emit(f)
+		}
+		first = false
+	}
+	return nil
+}
+
+func (d *const Decoder) at(i uint64, f *HeaderField) bool {
+	if i == 0 {
+		return false
+	}
+	if i <= uint64(len(staticTable)) {
+		*f = staticTable[int(i)-1]
+		return true
+	}
+	i -= uint64(len(staticTable))
+	if i > uint64(d.table.n) {
+		return false
+	}
+	*f = d.table.ents[d.table.slot(int(i))]
+	return true
+}
+
+func (d *Decoder) readString(r *reader) (string, error) {
+	if r.i >= len(r.b) {
+		return "", errTruncated
+	}
+	huff := r.b[r.i]&0x80 != 0
+	n, err := r.varInt(7)
+	if err != nil {
+		return "", err
+	}
+	if n > uint64(len(r.b)-r.i) {
+		return "", errTruncated
+	}
+	if d.maxStringLen != 0 && !huff && n > uint64(d.maxStringLen) {
+		return "", ErrStringLength
+	}
+	raw := r.b[r.i : r.i+int(n)]
+	r.i += int(n)
+	if !huff {
+		return string(raw), nil
+	}
+	d.scratch.Clear()
+	if err := AppendHuffmanDecoded(&d.scratch, raw, d.maxStringLen); err != nil {
+		return "", err
+	}
+	return string(d.scratch[:]), nil
+}
+
+var (
+	errTruncated error = Box(DecodingError{errors.New("truncated headers")})
+	errVarInt    error = Box(DecodingError{errors.New("varint integer overflow")})
+)
+
+type reader struct {
+	b []const byte
+	i int
+}
+
+// varInt reads an unsigned variable length integer off the
+// beginning of the input. n is the parameter as described in
+// https://httpwg.org/specs/rfc7541.html#rfc.section.5.1.
+func (r *reader) varInt(n uint8) (uint64, error) {
+	if r.i >= len(r.b) {
+		return 0, errTruncated
+	}
+	k := uint64(1)<<n - 1
+	v := uint64(r.b[r.i]) & k
+	r.i++
+	if v < k {
+		return v, nil
+	}
+	for m := uint(0); m < 63; m += 7 {
+		if r.i >= len(r.b) {
+			return 0, errTruncated
+		}
+		b := r.b[r.i]
+		r.i++
+		v += uint64(b&127) << m
+		if b&128 == 0 {
+			return v, nil
+		}
+	}
+	return 0, errVarInt
+}

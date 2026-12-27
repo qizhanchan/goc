@@ -1,0 +1,871 @@
+package http2
+
+import (
+	"errors"
+	"exec"
+	"future"
+	"io"
+	"mem"
+	"net/http2/hpack"
+	"shared"
+	"time"
+)
+
+// Timeouts are the times a [Conn] keeps to. Zero is no limit.
+type Timeouts struct {
+	// PingEvery is how long the peer may be silent before it is asked for a
+	// sign of life, and PingTimeout how long it has to give one (default 15
+	// seconds): otherwise the connection ends with [ErrPingTimeout].
+	PingEvery   time.Duration
+	PingTimeout time.Duration
+
+	// Write is how long the peer may take none of what waits to be sent.
+	Write time.Duration
+
+	// Idle is how long the connection may be without a stream before it is
+	// shut down.
+	Idle time.Duration
+}
+
+var (
+	// ErrPingTimeout is the end of a connection whose peer gave no sign of
+	// life (Timeouts.PingEvery).
+	ErrPingTimeout = errors.New("http2: the peer does not answer")
+
+	// ErrWriteTimeout is the end of a connection whose peer did not take
+	// what was sent (Timeouts.Write).
+	ErrWriteTimeout = errors.New("http2: timeout writing to the peer")
+
+	// ErrConnClosed is the end of a connection that this end has closed.
+	ErrConnClosed = errors.New("http2: the connection was closed")
+)
+
+// waitKind is what a task can wait for on a connection.
+type waitKind uint8
+
+const (
+	waitHead    waitKind = iota // a stream's next header block
+	waitData                    // data to read
+	waitRoom                    // less data waiting to be sent
+	waitSent                    // no data waiting to be sent
+	waitReset                   // the stream's end by an error
+	waitAccept                  // a new stream
+	waitOpen                    // a stream that may be opened
+	waitOutput                  // the driver: something to send
+	waitDrained                 // no stream left, after a shutdown
+	waitEnd                     // the driver has stopped
+)
+
+type streamWaits struct {
+	read  ?future.Waker
+	write ?future.Waker
+	reset ?future.Waker
+}
+
+type connWaiter struct {
+	kind waitKind
+	w    future.Waker
+}
+
+type connState struct {
+	s       Session
+	out     Vec[byte] // given by the session, from outOff on not yet sent
+	outOff  int
+	streams map[uint32]streamWaits
+	waiters map[int]connWaiter // tasks that wait for the connection
+	nextTok int
+
+	accepted uint32 // the last stream put into news
+	news     Vec[uint32]
+	newsOff  int
+
+	times     Timeouts
+	driving   bool
+	ended     bool
+	lastRead  time.Time
+	lastWrite time.Time // when something was last sent, or nothing had to be
+	idleSince time.Time
+	pinged    bool
+}
+
+func (st *const connState) unsent() bool { return st.outOff < len(st.out) || st.s.Pending() }
+
+// is reports whether what kind says is so now.
+func (st *const connState) is(kind waitKind, id uint32) bool {
+	switch kind {
+	case waitHead:
+		if st.s.StreamErr(id) != nil {
+			return true
+		}
+		if x := &st.s.streams[id]; x != nil {
+			return len(x.heads) > 0 || x.recvEnd
+		}
+	case waitData:
+		n, end := st.s.Readable(id)
+		return n > 0 || end || st.s.StreamErr(id) != nil
+	case waitRoom:
+		return st.s.Unsent(id) <= LowWater || st.s.StreamErr(id) != nil
+	case waitSent:
+		return st.s.Unsent(id) == 0 || st.s.StreamErr(id) != nil
+	case waitReset:
+		return st.s.StreamErr(id) != nil
+	case waitAccept:
+		return st.newsOff < len(st.news) || st.s.Err() != nil || st.s.Drained()
+	case waitOpen:
+		return st.s.CanOpen() != ErrNoStreams
+	case waitOutput:
+		return st.unsent() || st.s.Err() != nil || st.s.Drained()
+	case waitDrained:
+		return st.s.Drained()
+	case waitEnd:
+		return st.ended
+	}
+	return true
+}
+
+// A Conn is one end of an HTTP/2 connection on an executor (package exec): a
+// [Session] and the tasks that wait for it. It is a handle; copies are the
+// same connection. It does nothing by itself: a task has to run
+// [Conn.Drive] with the connection under it all the while.
+//
+//	conn := http2.NewServerConn(http2.Config{}, http2.Timeouts{})
+//	_, _ = await future.Join(async func() error {
+//		return await conn.Drive(&wire)
+//	}, async func() bool {
+//		for {
+//			st, head, err := await conn.Accept()
+//			…
+//		}
+//	})
+type Conn struct {
+	h shared.Var[connState]
+}
+
+// NewClientConn returns the client's end of a connection.
+func NewClientConn(cfg Config, times Timeouts) Conn { return newConn(NewClient(cfg), times) }
+
+// NewServerConn returns the server's end of a connection.
+func NewServerConn(cfg Config, times Timeouts) Conn { return newConn(NewServer(cfg), times) }
+
+func newConn(move s Session, times Timeouts) Conn {
+	now := time.Now()
+	if times.PingTimeout <= 0 {
+		times.PingTimeout = 15 * time.Second
+	}
+	return Conn{h: shared.NewVar(connState{s: move s, times: times, lastRead: now, lastWrite: now, idleSince: now})}
+}
+
+// with runs f on the state, and wakes the tasks for which it has changed.
+func (c *const Conn) with(f func(st *connState)) {
+	ws := Vec[future.Waker]{}
+	c.h.With(func(st *connState) {
+		wasEnd := st.s.Err() != nil
+		f(st)
+		for {
+			ev := st.s.Next()
+			if ev == nil {
+				break
+			}
+			st.dispatch(ev, &ws)
+		}
+		if st.s.Err() != nil && !wasEnd {
+			all := mem.Take(&st.streams)
+			for _, x := range all {
+				if w := x.read; w != nil {
+					ws.push(w)
+				}
+				if w := x.write; w != nil {
+					ws.push(w)
+				}
+				if w := x.reset; w != nil {
+					ws.push(w)
+				}
+			}
+		}
+		if len(st.waiters) > 0 {
+			st.wakeConn(&ws)
+		}
+	})
+	for i := range ws {
+		ws[i].Wake()
+	}
+}
+
+func wake(slot *?future.Waker, ws *Vec[future.Waker]) {
+	if w := mem.Take(slot); w != nil {
+		ws.push(w)
+	}
+}
+
+func (st *connState) dispatch(ev Event, ws *Vec[future.Waker]) {
+	if ev.Stream == 0 {
+		return // the waiters are looked at in any case
+	}
+	if ev.Kind == EventHead && !st.s.client && ev.Stream > st.accepted {
+		st.accepted = ev.Stream
+		if st.newsOff == len(st.news) {
+			st.news.Clear()
+			st.newsOff = 0
+		}
+		st.news.push(ev.Stream)
+	}
+	x := &st.streams[ev.Stream]
+	if x == nil {
+		return
+	}
+	switch ev.Kind {
+	case EventHead, EventData:
+		wake(&x.read, ws)
+	case EventWritable:
+		wake(&x.write, ws)
+	case EventReset:
+		wake(&x.read, ws)
+		wake(&x.write, ws)
+		wake(&x.reset, ws)
+	default:
+	}
+}
+
+// wakeConn wakes the tasks that wait for the connection and need no more.
+func (st *connState) wakeConn(ws *Vec[future.Waker]) {
+	done := Vec[int]{}
+	for tok, x := range st.waiters {
+		if st.is(x.kind, 0) {
+			ws.push(x.w)
+			done.push(tok)
+		}
+	}
+	for _, tok := range done {
+		delete(st.waiters, tok)
+	}
+}
+
+// waitLeaf waits until what kind says is so.
+type waitLeaf struct {
+	c    Conn
+	id   uint32
+	kind waitKind
+	tok  int // in waiters, for a kind about the connection
+}
+
+drop (l *waitLeaf) {
+	if l.tok == 0 {
+		return
+	}
+	tok := l.tok
+	l.c.h.With(func(st *connState) { delete(st.waiters, tok) })
+}
+
+func (l *waitLeaf) Poll(cx *future.Context) future.Poll[bool] {
+	ok := false
+	kind, id, tok := l.kind, l.id, l.tok
+	l.c.h.With(func(st *connState) {
+		if st.is(kind, id) {
+			ok = true
+			return
+		}
+		if kind >= waitAccept {
+			if tok == 0 {
+				st.nextTok++
+				tok = st.nextTok
+			}
+			st.waiters[tok] = connWaiter{kind: kind, w: cx.Waker()}
+			return
+		}
+		ws := st.streams[id]
+		switch kind {
+		case waitHead, waitData:
+			ws.read = cx.Waker()
+		case waitReset:
+			ws.reset = cx.Waker()
+		default:
+			ws.write = cx.Waker()
+		}
+		st.streams[id] = ws
+	})
+	l.tok = tok
+	if ok {
+		return future.Ready[bool](true)
+	}
+	return future.Pending[bool]()
+}
+
+func (c *const Conn) until(kind waitKind, id uint32) waitLeaf {
+	return waitLeaf{c: *c, id: id, kind: kind}
+}
+
+// ---- Driving ----------------------------------------------------------------------
+
+// driving marks that Drive runs.
+type driving struct{ c Conn }
+
+drop (d *driving) { d.c.h.With(func(st *connState) { st.driving = false }) }
+
+// Driven reports whether a task is running [Conn.Drive]. A task that was
+// canceled can be replaced by another: what is under way goes on.
+func (c *const Conn) Driven() bool {
+	yes := false
+	c.h.WithRO(func(st *const connState) { yes = st.driving })
+	return yes
+}
+
+const (
+	smallRead = 4 << 10
+	bigRead   = 64 << 10
+
+	// turn is how many reads in a row a connection may make before the
+	// others of the executor get theirs.
+	turn = 16
+
+	// goodbyeTimeout is how long the peer has to read a GOAWAY frame that
+	// tells it of an error, before the connection is closed on it.
+	goodbyeTimeout = 500 * time.Millisecond
+)
+
+// Drive reads and writes the connection over t until it ends, and returns why:
+// nil after a Shutdown, or the peer's, with no stream left, and when the peer
+// has closed an idle connection. The caller closes t then. If the call is
+// given up, for example by dropping its task, another can go on.
+async func (c *const Conn) Drive[T Transport](t *const T) error {
+	twice := false
+	c.h.With(func(st *connState) {
+		twice = st.driving
+		st.driving = true
+	})
+	if twice {
+		panic("http2: Drive while another task drives the connection")
+	}
+	d := driving{c: *c}
+	_ = &d
+	var rt ?exec.Rt = await exec.Current()
+	_ = await future.Race3[bool](async func() bool {
+		await c.readLoop(t, rt)
+		return true
+	}, async func() bool {
+		await c.writeLoop(t)
+		return true
+	}, async func() bool {
+		await c.watch(rt)
+		return true
+	})
+	var err error
+	told := false
+	c.with(func(st *connState) {
+		err = st.s.Err()
+		told = errors.As[ConnError](err) != nil
+		if err == nil {
+			st.s.Close(ErrConnClosed)
+		}
+	})
+	if told {
+		await c.goodbye(t, rt)
+	}
+	c.with(func(st *connState) { st.ended = true })
+	return err
+}
+
+// readLoop reads until the connection ends.
+async func (c *const Conn) readLoop[T Transport](t *const T, rt ?exec.Rt) {
+	buf := make(Vec[byte], smallRead)
+	for n := 1; ; n++ {
+		if n%turn == 0 {
+			if r := rt; r != nil {
+				await r.Sleep(0)
+			}
+		}
+		m, ok, err := t.TryRead(buf[:])
+		if !ok {
+			if len(buf) > smallRead {
+				buf = make(Vec[byte], smallRead) // an idle connection keeps little
+			}
+			m, err = await t.Read(buf[:])
+		}
+		if err != nil || m == 0 {
+			c.with(func(st *connState) {
+				if err == nil && st.s.Buffered() == 0 && len(st.s.streams) == 0 {
+					st.s.Close(io.EOF)
+				} else if err == nil {
+					st.s.Close(io.ErrUnexpectedEOF)
+				} else {
+					st.s.Close(err)
+				}
+			})
+			return
+		}
+		failed := false
+		c.with(func(st *connState) {
+			failed = st.s.Feed(buf[:m]) != nil
+			st.lastRead = time.Now()
+			st.pinged = false
+		})
+		if failed {
+			return
+		}
+		if m == len(buf) && m < bigRead {
+			buf = make(Vec[byte], bigRead)
+		}
+	}
+}
+
+// writeSome sends what the transport takes now: false when there is nothing
+// (more) to send, true with wait set when the transport is full.
+func (c *const Conn) writeSome[T Transport](t *const T) (more bool, wait bool, err error) {
+	c.with(func(st *connState) {
+		for {
+			if st.outOff == len(st.out) {
+				st.outOff = 0
+				st.s.Take(&st.out)
+				if len(st.out) == 0 {
+					st.lastWrite = time.Now()
+					return
+				}
+			}
+			n, werr := t.TryWrite(st.out[st.outOff:])
+			if werr != nil {
+				err = werr
+				st.s.Close(werr)
+				return
+			}
+			st.outOff += n
+			more = true
+			if st.outOff < len(st.out) {
+				wait = n == 0
+				if !wait {
+					continue
+				}
+			} else {
+				st.lastWrite = time.Now()
+			}
+			return
+		}
+	})
+	return more, wait, err
+}
+
+// writeLoop sends until the connection has ended and nothing is left to send.
+async func (c *const Conn) writeLoop[T Transport](t *const T) {
+	for {
+		more, wait, err := c.writeSome(t)
+		if err == nil {
+			if wait {
+				err = await t.WaitWritable()
+			} else if !more {
+				err = await t.Flush()
+			}
+		}
+		if err != nil {
+			c.with(func(st *connState) { st.s.Close(err) })
+			return
+		}
+		if more {
+			continue
+		}
+		over := false
+		c.h.WithRO(func(st *const connState) {
+			over = !st.unsent() && (st.s.Err() != nil || st.s.Drained())
+		})
+		if over {
+			return
+		}
+		_ = await c.until(waitOutput, 0)
+	}
+}
+
+// goodbye sees that the peer gets to read why the connection ends: closing it
+// with unread bytes would reset it, and the peer could lose the GOAWAY frame.
+async func (c *const Conn) goodbye[T Transport](t *const T, rt0 ?exec.Rt) {
+	var rt exec.Rt
+	if r := rt0; r != nil {
+		rt = r
+	} else {
+		return
+	}
+	_ = await future.Race[bool](async func() bool {
+		await c.writeLoop(t)
+		_ = await t.CloseWrite()
+		buf := make(Vec[byte], smallRead)
+		for {
+			n, err := await t.Read(buf[:])
+			if err != nil || n == 0 {
+				return true
+			}
+		}
+	}, async func() bool {
+		await rt.Sleep(goodbyeTimeout)
+		return false
+	})
+}
+
+// watch keeps to the timeouts.
+async func (c *const Conn) watch(rt0 ?exec.Rt) {
+	var rt exec.Rt
+	if r := rt0; r != nil {
+		rt = r
+	} else {
+		await forever()
+		return
+	}
+	for {
+		var next time.Duration // until the next time to look; 0: never
+		over := false
+		c.with(func(st *connState) {
+			now := time.Now()
+			t := st.times
+			sooner := func(d time.Duration) {
+				if next == 0 || d < next {
+					next = max(d, time.Millisecond)
+				}
+			}
+			if st.s.OpenStreams() > 0 || len(st.s.streams) > 0 {
+				st.idleSince = now
+			}
+			if t.Idle > 0 {
+				if left := t.Idle - now.Sub(st.idleSince); left > 0 {
+					sooner(left)
+				} else {
+					st.s.Shutdown()
+					// A client that does not answer is not waited for.
+					if left := t.Idle + time.Second - now.Sub(st.idleSince); left > 0 {
+						sooner(left)
+					} else {
+						over = true
+					}
+				}
+			}
+			if t.Write > 0 {
+				if st.outOff == len(st.out) {
+					st.lastWrite = now
+				}
+				if left := t.Write - now.Sub(st.lastWrite); left > 0 {
+					sooner(left)
+				} else {
+					st.s.Close(ErrWriteTimeout)
+					over = true
+				}
+			}
+			if t.PingEvery > 0 {
+				quiet := now.Sub(st.lastRead)
+				if quiet < t.PingEvery {
+					sooner(t.PingEvery - quiet)
+				} else if quiet < t.PingEvery+t.PingTimeout {
+					if !st.pinged {
+						st.pinged = true
+						st.s.Ping([8]byte{'g', 'o', 'c', 'a', 'l', 'i', 'v', 'e'})
+					}
+					sooner(t.PingEvery + t.PingTimeout - quiet)
+				} else {
+					st.s.Close(ErrPingTimeout)
+					over = true
+				}
+			}
+		})
+		if over {
+			return
+		}
+		if next == 0 {
+			await forever()
+		}
+		await rt.Sleep(next)
+	}
+}
+
+type never struct{}
+
+func (n *never) Poll(cx *future.Context) future.Poll[bool] { return future.Pending[bool]() }
+
+func forever() never { return never{} }
+
+// ---- The connection ---------------------------------------------------------------
+
+// Err returns what ended the connection, or nil.
+func (c *const Conn) Err() error {
+	var err error
+	c.h.WithRO(func(st *const connState) { err = st.s.Err() })
+	return err
+}
+
+// CanOpen is [Session.CanOpen].
+func (c *const Conn) CanOpen() error {
+	var err error
+	c.h.WithRO(func(st *const connState) { err = st.s.CanOpen() })
+	return err
+}
+
+// OpenStreams is how many streams are open.
+func (c *const Conn) OpenStreams() int {
+	n := 0
+	c.h.WithRO(func(st *const connState) { n = st.s.OpenStreams() })
+	return n
+}
+
+// Room is how many more streams the server allows now.
+func (c *const Conn) Room() int {
+	n := 0
+	c.h.WithRO(func(st *const connState) { n = st.s.Room() })
+	return n
+}
+
+// IdleSince returns when the connection last had a stream, or false if it has
+// one.
+func (c *const Conn) IdleSince() (time.Time, bool) {
+	var at time.Time
+	idle := false
+	c.h.WithRO(func(st *const connState) {
+		idle = len(st.s.streams) == 0
+		at = st.idleSince
+	})
+	return at, idle
+}
+
+// Shutdown ends the connection gracefully: no stream is opened or accepted any
+// more, and Drive returns when those that are open are over.
+func (c *const Conn) Shutdown() { c.with(func(st *connState) { st.s.Shutdown() }) }
+
+// GoAway ends the connection, telling the peer why.
+func (c *const Conn) GoAway(code ErrCode, reason string) {
+	c.with(func(st *connState) { st.s.GoAway(code, reason) })
+}
+
+// Close ends the connection at once, without a word to the peer. The streams
+// give err, or ErrConnClosed if that is nil.
+func (c *const Conn) Close(err error) {
+	c.with(func(st *connState) {
+		if err != nil {
+			st.s.Close(err)
+		} else {
+			st.s.Close(ErrConnClosed)
+		}
+	})
+}
+
+// Ended waits until Drive has returned.
+async func (c *const Conn) Ended() { _ = await c.until(waitEnd, 0) }
+
+// Accept waits for the next request, and returns its stream and header. The
+// error is that of the connection, or io.EOF if it takes no more streams.
+async func (c *const Conn) Accept() (Stream, Head, error) {
+	for {
+		_ = await c.until(waitAccept, 0)
+		id := uint32(0)
+		var head ?Head = nil
+		gone := false
+		var err error
+		c.h.With(func(st *connState) {
+			if st.newsOff == len(st.news) {
+				err = st.s.Err()
+				if err == nil {
+					err = io.EOF
+				}
+				return
+			}
+			id = st.news[st.newsOff]
+			st.newsOff++
+			gone = st.s.StreamErr(id) != nil
+			head = st.s.TakeHead(id)
+		})
+		if err != nil {
+			return _, _, err
+		}
+		st := Stream{c: *c, id: id}
+		if gone || head == nil {
+			continue // reset before anybody saw it
+		}
+		return move st, move head, nil
+	}
+}
+
+// Open sends the header of a request (see [Session.Open]), waiting until the
+// server allows another stream.
+async func (c *const Conn) Open(fields []const hpack.HeaderField, end bool) (Stream, error) {
+	for {
+		id := uint32(0)
+		var err error
+		c.with(func(st *connState) { id, err = st.s.Open(fields, end) })
+		if err == ErrNoStreams {
+			_ = await c.until(waitOpen, 0)
+			continue
+		}
+		if err != nil {
+			return _, err
+		}
+		return Stream{c: *c, id: id}, nil
+	}
+}
+
+// ---- Streams ----------------------------------------------------------------------
+
+// A Stream is one request and its response. One task may receive on it
+// (Head, Read) while another sends. Dropping it ends it: if it is not over,
+// the peer is told that the rest is not wanted.
+type Stream struct {
+	c  Conn
+	id uint32
+}
+
+drop (s *Stream) {
+	id := s.id
+	s.c.with(func(st *connState) {
+		st.s.Release(id)
+		delete(st.streams, id)
+	})
+}
+
+// ID returns the stream's number.
+func (s *const Stream) ID() uint32 { return s.id }
+
+// Conn returns the stream's connection.
+func (s *const Stream) Conn() Conn { return s.c }
+
+// Head waits for the next header block. A client gets the response's, after
+// informational ones (status 1xx) if the server sends any. The error is io.EOF
+// if there is none to come.
+async func (s *const Stream) Head() (Head, error) {
+	_ = await s.c.until(waitHead, s.id)
+	if h := s.Trailer(); h != nil {
+		return move h, nil
+	}
+	return _, s.errOr(io.EOF)
+}
+
+// Trailer returns the header block that followed the body: ask after Read has
+// returned io.EOF. It is nil if there was none.
+func (s *const Stream) Trailer() ?Head {
+	var h ?Head = nil
+	id := s.id
+	s.c.h.With(func(st *connState) { h = st.s.TakeHead(id) })
+	return h
+}
+
+// Err returns what ended the stream early, or nil.
+func (s *const Stream) Err() error {
+	var err error
+	id := s.id
+	s.c.h.WithRO(func(st *const connState) { err = st.s.StreamErr(id) })
+	return err
+}
+
+func (s *const Stream) errOr(other error) error {
+	if err := s.Err(); err != nil {
+		return err
+	}
+	return other
+}
+
+// Read waits for data and reads it into p: the count, or 0 and io.EOF at the
+// end.
+async func (s *const Stream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	id := s.id
+	_ = await s.c.until(waitData, id)
+	n := 0
+	end := false
+	s.c.with(func(st *connState) { n, end = st.s.Read(id, p) })
+	if n > 0 {
+		return n, nil
+	}
+	if end {
+		return 0, io.EOF
+	}
+	return 0, s.errOr(io.ErrUnexpectedEOF)
+}
+
+// ReadVec waits for data and returns all there is, without copying it. At the
+// end it returns io.EOF.
+async func (s *const Stream) ReadVec() (Vec[byte], error) {
+	id := s.id
+	_ = await s.c.until(waitData, id)
+	data := Vec[byte]{}
+	end := false
+	s.c.with(func(st *connState) { data, end = st.s.TakeData(id) })
+	if len(data) > 0 {
+		return move data, nil
+	}
+	if end {
+		return _, io.EOF
+	}
+	return _, s.errOr(io.ErrUnexpectedEOF)
+}
+
+// SendHead sends the header of a response: see [Session.SendHead].
+func (s *const Stream) SendHead(fields []const hpack.HeaderField, end bool) error {
+	var err error
+	id := s.id
+	s.c.with(func(st *connState) { err = st.s.SendHead(id, fields, end) })
+	return err
+}
+
+// Send buffers data without waiting: see [Session.Send].
+func (s *const Stream) Send(p []const byte, end bool) error {
+	var err error
+	id := s.id
+	s.c.with(func(st *connState) { err = st.s.Send(id, p, end) })
+	return err
+}
+
+// Write sends p, waiting first until little of what was sent before is left
+// here: [LowWater]. It may return before p is on its way.
+async func (s *const Stream) Write(p []const byte) error {
+	_ = await s.c.until(waitRoom, s.id)
+	return s.Send(p, false)
+}
+
+// WriteVec is Write that takes the data over, which saves a copy.
+async func (s *const Stream) WriteVec(move p Vec[byte]) error {
+	_ = await s.c.until(waitRoom, s.id)
+	var err error
+	id := s.id
+	var slot ?Vec[byte] = move p
+	s.c.with(func(st *connState) {
+		if x := mem.Take(&slot); x != nil {
+			err = st.s.SendVec(id, move x, false)
+		}
+	})
+	return err
+}
+
+// CloseWrite ends this side of the stream.
+func (s *const Stream) CloseWrite() error { return s.Send([]const byte{}, true) }
+
+// SendTrailer ends this side of the stream with a trailer.
+func (s *const Stream) SendTrailer(move fields Vec[hpack.HeaderField]) error {
+	var err error
+	id := s.id
+	var slot ?Vec[hpack.HeaderField] = move fields
+	s.c.with(func(st *connState) {
+		if x := mem.Take(&slot); x != nil {
+			err = st.s.SendTrailer(id, move x)
+		}
+	})
+	return err
+}
+
+// Flush waits until nothing of what was sent is left here: the windows of the
+// peer have let it all through.
+async func (s *const Stream) Flush() error {
+	_ = await s.c.until(waitSent, s.id)
+	return s.Err()
+}
+
+// Unsent is how much of what was sent waits here.
+func (s *const Stream) Unsent() int {
+	n := 0
+	id := s.id
+	s.c.h.WithRO(func(st *const connState) { n = st.s.Unsent(id) })
+	return n
+}
+
+// Reset ends the stream with an error code.
+func (s *const Stream) Reset(code ErrCode) {
+	id := s.id
+	s.c.with(func(st *connState) { st.s.Reset(id, code) })
+}
+
+// Broken waits until the stream has ended with an error, of the peer, this end
+// or the connection, and returns it. It is to be raced against work that the
+// peer may give up on.
+async func (s *const Stream) Broken() error {
+	_ = await s.c.until(waitReset, s.id)
+	return s.Err()
+}

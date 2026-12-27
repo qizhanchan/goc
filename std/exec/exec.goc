@@ -66,6 +66,7 @@ type state struct {
 	head    int
 	queued  Vec[bool]
 	spawned Vec[future.Task[struct{}]]
+	behind  Vec[future.Task[struct{}]] // spawned with SpawnBackground
 	running bool
 	off     ?offHandle // made by the first Offload
 	num     int        // this executor's number, for reports (Spec34.8.1)
@@ -103,6 +104,7 @@ func (rt *const Rt) Close() {
 		s.fds.Clear()
 		s.tokWait.Clear()
 		s.spawned.Clear()
+		s.behind.Clear()
 		s.off = nil
 	})
 }
@@ -115,6 +117,19 @@ func (rt *const Rt) Spawn(move t future.Task[struct{}]) {
 	rt.s.With(func(s *state) {
 		if x := mem.Take(&slot); x != nil {
 			s.spawned = append(s.spawned, move x)
+		}
+	})
+}
+
+// SpawnBackground adds a task that serves others and does not keep Run or Block
+// from returning, such as the one that reads a pooled connection: when no
+// other task is left, Run cancels it where it waits. The next Run or Block
+// does not take it up again; who needs it starts another.
+func (rt *const Rt) SpawnBackground(move t future.Task[struct{}]) {
+	var slot ?future.Task[struct{}] = move t
+	rt.s.With(func(s *state) {
+		if x := mem.Take(&slot); x != nil {
+			s.behind = append(s.behind, move x)
 		}
 	})
 }
@@ -272,11 +287,15 @@ func (rt *const Rt) next() int {
 	return id
 }
 
-func (rt *const Rt) takeSpawned() Vec[future.Task[struct{}]] {
+func (rt *const Rt) takeSpawned(behind bool) Vec[future.Task[struct{}]] {
 	out := Vec[future.Task[struct{}]]{}
 	rt.s.With(func(s *state) {
-		for len(s.spawned) > 0 {
-			if t := s.spawned.Pop(); t != nil {
+		from := &s.spawned
+		if behind {
+			from = &s.behind
+		}
+		for len(*from) > 0 {
+			if t := from.Pop(); t != nil {
 				out = append(out, move t)
 			}
 		}
@@ -344,29 +363,36 @@ func (rt *const Rt) run() error {
 	frames := Vec[future.Frame[struct{}]]{}
 	cxs := Vec[future.Context]{}
 	free := Vec[int]{}
-	live := 0
+	live := 0             // the tasks that Run waits for
+	served := Vec[bool]{} // whether it waits for the task
 	evs := Vec[eventloop.Event]{}
 	wake := Vec[future.Waker]{}
 	for {
-		news := rt.takeSpawned()
-		for len(news) > 0 {
-			t := news.Pop()
-			if t == nil {
-				break
+		for _, behind := range [2]bool{false, true} {
+			news := rt.takeSpawned(behind)
+			for len(news) > 0 {
+				t := news.Pop()
+				if t == nil {
+					break
+				}
+				id := len(frames)
+				if len(free) > 0 {
+					id = free[len(free)-1]
+					free.Truncate(len(free) - 1)
+					frames[id] = (move t).Start()
+					cxs[id] = future.NewContextOn(rt.wakerFor(id), self)
+					served[id] = !behind
+				} else {
+					frames = append(frames, (move t).Start())
+					cxs = append(cxs, future.NewContextOn(rt.wakerFor(id), self))
+					served = append(served, !behind)
+					rt.s.With(func(s *state) { s.queued = append(s.queued, false) })
+				}
+				if !behind {
+					live++
+				}
+				rt.enqueue(id)
 			}
-			id := len(frames)
-			if len(free) > 0 {
-				id = free[len(free)-1]
-				free.Truncate(len(free) - 1)
-				frames[id] = (move t).Start()
-				cxs[id] = future.NewContextOn(rt.wakerFor(id), self)
-			} else {
-				frames = append(frames, (move t).Start())
-				cxs = append(cxs, future.NewContextOn(rt.wakerFor(id), self))
-				rt.s.With(func(s *state) { s.queued = append(s.queued, false) })
-			}
-			live++
-			rt.enqueue(id)
 		}
 		for {
 			id := rt.next()
@@ -381,13 +407,15 @@ func (rt *const Rt) run() error {
 			frames[id].Leave()
 			switch p {
 			case Ready:
-				live--
+				if served[id] {
+					live--
+				}
 				free = append(free, id)
 			case Pending:
 			}
 		}
 		more := false
-		rt.s.With(func(s *state) { more = len(s.spawned) > 0 || len(s.ready) > 0 })
+		rt.s.With(func(s *state) { more = len(s.spawned) > 0 || live > 0 && len(s.ready) > 0 })
 		if more {
 			continue
 		}
