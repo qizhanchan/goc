@@ -473,6 +473,13 @@ app dep example.com/acme/future 'future.F()'
 printf 'module example.org/dep\n\ngoc %s\n\nrequire example.com/acme/future v1.0.0\n' "$rel" >goc.mod
 no "a dependency needs a newer goc" "module example.com/acme/future needs goc $newer or later" "$GOC" build -o "$T/a.out" .
 has "$T/out" "to update: "
+# So does a goc.work, and alone.
+mkdir -p "$T/ws" && cd "$T/ws" || exit 1
+printf 'goc %s\n\nuse ./absent\n' "$newer" >goc.work
+printf 'module example.org/ws\n' >goc.mod; printf 'package main\n\nfunc main() {}\n' >main.goc
+no "a goc.work needs a newer goc" "goc.work:1: this goc.work needs goc $newer or later" "$GOC" build -o "$T/a.out" .
+is "a goc.work needs a newer goc: lines" "$(wc -l <"$T/out" | tr -d ' ')" 2
+cd "$T/app/dep" || exit 1
 # The editor says it too.
 "$root"/scripts/guard.sh python3 -I "$root/tests/lsp/nofetch.py" "$GOC" "$PWD" >"$T/lsp.out" 2>&1
 has "$T/lsp.out" "module example.com/acme/future needs goc $newer or later"
