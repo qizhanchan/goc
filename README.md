@@ -7,6 +7,20 @@ Source files use the `.goc` extension. The name comes from Go and C: inheriting 
 
 The `goc` compiler is written in goc itself (`compiler/`), generating native code, WebAssembly, and assembly via LLVM 22; `import Cpp` directly imports C/C++ headers through libclang.
 
+## Project Status
+
+goc is at **v0.1, a proof of concept**: the compiler builds itself and the standard library is in daily use, but the language and its APIs may still change between releases.
+
+To find out whether the language is complete enough for real work, we build real applications with it, each in a field that asks something different of a language:
+
+| Field | Project | What it puts to the test | Source |
+|---|---|---|---|
+| Graphical interfaces | **goc-ui** | A GUI toolkit with two levels: a low-level drawing and widget API, and a high-level one based on HTML and CSS. Its concept project, **goc-browser**, is a web browser that opens everyday sites such as GitHub and YouTube; Chrome is the yardstick for its performance, and some pages already load with less CPU and memory than in Chrome | Coming soon |
+| Office | **goc-office** | Documents, spreadsheets and presentations with real-time collaboration: general-purpose, everyday desktop software | Coming soon |
+| Gateways | **goc-gateway** | An API gateway: how far performance goes in a classic network service. It uses less CPU per request than nginx and HAProxy in most of our benchmarks | Coming soon |
+| LLM inference | **goc-infer** | A flexible inference engine for large language models on Apple and NVIDIA GPUs, with an OpenAI-compatible server | [qizhanchan/goc-infer](https://github.com/qizhanchan/goc-infer) |
+| Coding | **goc-code** | A desktop IDE: professional assistance for writing code, with completion, navigation, refactoring, debugging and Git | Coming soon |
+
 ## Origin and Acknowledgements
 
 goc was originally built on top of the [Carbon Language](https://github.com/carbon-language/carbon-lang) toolchain:

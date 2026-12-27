@@ -7,6 +7,20 @@ goc（全称 goc-lang）是一门 Go 语法风格的系统语言：Go 的开发�
 
 编译器 `goc` 用 goc 自己写成（`compiler/`），经 LLVM 22 生成本机代码、WebAssembly 和汇编；`import Cpp` 通过 libclang 直接导入 C/C++ 头文件。
 
+## 项目状态
+
+goc 目前处于 **v0.1，概念验证阶段**：编译器已经自举，标准库也在日常使用，但语言和 API 在版本之间仍可能调整。
+
+一门语言是否完备，要靠真实的应用来检验。我们在几个对语言要求各不相同的领域里，用 goc 构建了这些项目：
+
+| 领域 | 项目 | 验证什么 | 源码 |
+|---|---|---|---|
+| 图形界面 | **goc-ui** | GUI 工具库，提供两层接口：底层的绘制与控件 API，以及基于 HTML/CSS 的高层 API。其概念项目 **goc-browser** 是一个浏览器，能打开 GitHub、YouTube 等日常网站；性能以 Chrome 为标杆，部分页面加载时的 CPU 和内存占用已低于 Chrome | Coming soon |
+| 办公 | **goc-office** | 文字、表格、演示，支持多人实时协作：验证日常桌面软件所需的通用性 | Coming soon |
+| 网关 | **goc-gateway** | API 网关：验证经典网络服务能达到的极致性能。在我们的多数基准测试中，单个请求的 CPU 开销低于 nginx 和 HAProxy | Coming soon |
+| 大模型推理 | **goc-infer** | 灵活的大语言模型推理引擎，支持 Apple 与 NVIDIA GPU，自带兼容 OpenAI 的服务 | [qizhanchan/goc-infer](https://github.com/qizhanchan/goc-infer) |
+| 代码编程 | **goc-code** | 桌面 IDE：验证专业编码场景的辅助能力，包括补全、跳转、重构、调试和 Git | Coming soon |
+
 ## 来历与致谢
 
 goc 最初是在 [Carbon Language](https://github.com/carbon-language/carbon-lang) 项目的工具链上构建的：
