@@ -18,6 +18,7 @@ goc 目前处于 **v0.1，概念验证阶段**：编译器已经自举，标准�
 | 图形界面 | **goc-ui** | GUI 工具库，提供两层接口：底层的绘制与控件 API，以及基于 HTML/CSS 的高层 API。其概念项目 **goc-browser** 是一个浏览器，能打开 GitHub、YouTube 等日常网站。按我们自己的评估，它在静态页面呈现和 UI 完备性上已达到桌面版 Chrome 的 90% 以上，滚动和视频播放仍在优化。目前只支持桌面端（现为 macOS），而 Chrome 的生态还包括移动端 | Coming soon |
 | 办公 | **goc-office** | 文字、表格、演示，支持多人实时协作：验证日常桌面软件所需的通用性 | Coming soon |
 | 网关 | **goc-gateway** | API 网关：验证经典网络服务能达到的极致性能。在我们的多数基准测试中，单个请求的 CPU 开销低于 nginx 和 HAProxy | Coming soon |
+| 消息队列 | **goc-queue** | 分布式消息队列，功能参照 Google Cloud Pub/Sub，面向海量小租户的平台：每个租户有独立的队列，投递在租户间公平调度，数据经 raft 多副本复制 | [qizhanchan/goc-queue](https://github.com/qizhanchan/goc-queue) |
 | 大模型推理 | **goc-infer** | 灵活的大语言模型推理引擎，支持 Apple 与 NVIDIA GPU，自带兼容 OpenAI 的服务 | [qizhanchan/goc-infer](https://github.com/qizhanchan/goc-infer) |
 | 代码编程 | **goc-code** | 桌面 IDE：验证专业编码场景的辅助能力，包括补全、跳转、重构、调试和 Git | Coming soon |
 
