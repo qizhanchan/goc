@@ -57,6 +57,8 @@ goc 最初是在 [Carbon Language](https://github.com/carbon-language/carbon-lan
 macOS 15 以上、Apple 芯片，用 [Homebrew](https://brew.sh/zh-cn/) 安装：
 
 ```bash
+brew trust --formula qizhanchan/tap/goc   # 新版 Homebrew 只加载已信任的公式
+brew tap qizhanchan/tap
 brew install qizhanchan/tap/goc
 goc version
 ```

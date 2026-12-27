@@ -57,6 +57,8 @@ We are grateful to the Carbon project; goc could not have started without its to
 macOS 15 or newer on Apple silicon, with [Homebrew](https://brew.sh):
 
 ```bash
+brew trust --formula qizhanchan/tap/goc   # recent versions of Homebrew load only what you trust
+brew tap qizhanchan/tap
 brew install qizhanchan/tap/goc
 goc version
 ```
