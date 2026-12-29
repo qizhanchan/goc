@@ -19,13 +19,14 @@
 | **.env** | `joho/godotenv` | `encoding/dotenv` | ✅ | `Parse`/`Unmarshal`/`Load`/`Overload`/`Marshal`/`Write`，字节扫描器无正则依赖 |
 | **INI** | `gopkg.in/ini.v1` | `encoding/ini` | ✅ | 显式 `File`/`Section`/`Key`，无反射/全局状态，可选查找返回 `?*const` |
 | **配置管理** | `knadh/koanf` / `spf13/viper` | `config` | ✅ | 显式 `Config` 实例（无全局单例），内置 JSON/YAML/TOML/DotEnv/INI/Env/File/Struct Provider，编译期 `Unmarshal[T]`（`config` tag，回退 `json`/`yaml`/`toml`） |
+| **字符编码** | `golang.org/x/text/encoding` | `text/charset` | ✅ | 一个包含 x/text 的全部编码（GBK、GB18030、Big5、Shift JIS、EUC-JP、ISO-2022-JP、EUC-KR、UTF-16、单字节码表）和 `htmlindex`（`Get`/`Name`），输出逐字节一致；`Decode(label, data)` 遇到损坏的文本会报错。暂无 `Reader`/`Writer` |
 | **UUID** | `google/uuid` | `uuid` | ✅ | 覆盖 `stdcov` 13/13（v4/v7/v3/v5、`Parse`/`Validate`/`Marshal*`），无全局 RNG/节点状态 |
 | **高精度小数** | `shopspring/decimal` | `math/decimal` | ✅ | 基于 `math/big` 的不可变值语义；`DivWithPrecision` 替代可变全局 `DivisionPrecision`，`?Decimal` 替代 `NullDecimal` |
 | **Snappy 压缩** | `golang/snappy` | `compress/snappy` | ✅ | arm64 `@asm` decode + 纯 goc 回退（`wasm32-wasip1` 通过）；64 KiB 编码 ~1.50 GB/s、解码 **~5.1–7.0 GB/s**（快于 Go arm64 asm ~1.6×） |
 | **LZ4 压缩** | `pierrec/lz4/v4` | `compress/lz4` | ✅ | arm64 `@asm` decode + 纯 goc 回退（零 C 依赖）；含 Block/HC/XXH32/Frame/流式 `Writer`/`Reader` 与可复用 `Compressor`；解压 **~4.6–6.3 GB/s**、压缩 ~750 MB/s（快于 Go `pierrec` 与 C `liblz4`） |
 | **Zstd 压缩** | `klauspost/compress/zstd` | `compress/zstd` | ✅ | RFC 8878，所有平台同一套纯 goc 代码（零 C 依赖；51 份 golden 帧、`zstd -t`、WASM、与 libzstd 双向互读的模糊测试全过）。各级别对应 `libzstd` 1/3/7/11，体积和速度都接近，见基准表 |
 | **HTTP 路由 / Web 框架** | `gin-gonic/gin` / `go-chi/chi` | `net/http/router` | ✅ | Radix 路由、嵌套路由组、中间件、`Context`、自动 `JSON`/`YAML`/`TOML` 绑定与 `validator` 校验（支持 `binding` 和 `validate` tag）；`Handler()` 返回 `Box[http.HandlerFunc]` 挂载 `http.ServeMux` |
-| **HTTP 客户端** | `go-resty/resty` | `net/http/client` | ✅ | 显式 `Client`、流式 `Request` builder、指数退避重试+`context` 取消、钩子、泛型 `GetJSON`/`PostJSON`/`SetJSONBody`/`SetYAMLBody`（替代 `SetResult(any)`） |
+| **HTTP 客户端** | `go-resty/resty` | `net/http/client` | ✅ | 显式 `Client`、流式 `Request` builder、指数退避重试+`context` 取消、钩子、泛型 `GetJSON`/`PostJSON`/`SetJSONBody`/`SetYAMLBody`（替代 `SetResult(any)`）；`DecodeJSON` 只接受 UTF-8（否则报错，不再替换为 U+FFFD），其他编码用 `SetCharsetDecoder(charset.Decode)` |
 | **WebSocket** | `coder/websocket` / `gorilla/websocket` | `net/http/websocket` | ✅ | RFC 6455 + `context` 取消；因 `std/net/http` 异步服务器暂不支持 `http.Hijacker`，服务端用 `AcceptConn(rwc, req, opts)` 接管原始连接，`Accept` 返回 `ErrHijackUnsupported` |
 | **JSON-RPC 2.0** | `creachadair/jrpc2` / 自研（MCP/ACP/LSP） | `net/jsonrpc2` | ✅ | 与 JSON-RPC 1.0 的 `net/rpc/jsonrpc` 独立；双向对等 `Conn`、NDJSON `LineStream` + `Content-Length` `HeaderStream`、Batch、泛型 `Call[P,R]`/`Notify[P]` |
 | **RESP2 / RESP3 协议** | `redis/go-redis` 协议层 | `net/resp` | ✅ | 零 I/O 纯 goc 编解码（全部 RESP2/3 类型、迭代防深嵌套、流式 `Decode`），供客户端/服务端/代理复用 |

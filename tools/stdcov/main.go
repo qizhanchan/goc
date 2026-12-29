@@ -5,7 +5,8 @@
 // The denominator is every exported API in $GOROOT/api/go1*.txt, less the
 // packages that belong to Go's own implementation: syscall, unsafe,
 // runtime/..., go/... (the Go toolchain), debug/... (binary formats),
-// plugin, reflect (goc reflects at compile time) and testing/... helpers.
+// plugin, reflect (goc reflects at compile time) and testing/... helpers; and
+// encoding/json/v2, of which goc's encoding/json has what it needs.
 // An API is one function, method, type, struct field, interface method,
 // constant or variable, named as Go names it.
 //
@@ -52,7 +53,7 @@ import (
 	"strings"
 )
 
-var excluded = regexp.MustCompile(`^(syscall|unsafe|runtime|plugin|reflect)(/|$)|^(go|debug|testing)/`)
+var excluded = regexp.MustCompile(`^(syscall|unsafe|runtime|plugin|reflect)(/|$)|^(go|debug|testing)/|^encoding/json/v2$`)
 
 type api struct {
 	pkg, kind, name string // kind: func method type field imethod const var

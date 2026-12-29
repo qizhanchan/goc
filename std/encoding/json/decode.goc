@@ -4,10 +4,20 @@ import (
 	"encoding"
 	"encoding/base64"
 	"encoding/json/jsontext"
+	"errors"
 	"mem"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
+
+// notBoolError is for a string that was to hold a bool: Go gives the string
+// then, but only the number for one that was to hold a number.
+type notBoolError struct{}
+
+func (notBoolError) Error() string { return "invalid syntax" }
+
+var errNotString = errors.New("JSON value must be string type")
 
 // decodeState carries the unmarshal options read from the decoder and the
 // first semantic error seen (v1 keeps decoding after one).
@@ -38,7 +48,11 @@ func newDecodeState(dec *const jsontext.Decoder) decodeState {
 // legacy mode decoding continues (it returns nil); otherwise the error is
 // returned.
 func (st *decodeState) semantic(dec *jsontext.Decoder, kind jsontext.Kind, value string, goType string, err error) error {
-	var e error = Box(semanticError{action: "unmarshal", offset: dec.InputOffset(), ptr: dec.StackPointer(), kind: kind, value: value, goType: goType, err: err})
+	return st.semanticAt(dec, dec.InputOffset(), kind, value, goType, err)
+}
+
+func (st *decodeState) semanticAt(dec *jsontext.Decoder, offset int64, kind jsontext.Kind, value string, goType string, err error) error {
+	var e error = Box(semanticError{action: "unmarshal", offset: offset, ptr: dec.StackPointer(), kind: kind, value: value, goType: goType, err: err})
 	if st.legacy {
 		if st.firstErr == nil {
 			st.firstErr = e
@@ -48,6 +62,18 @@ func (st *decodeState) semantic(dec *jsontext.Decoder, kind jsontext.Kind, value
 	return e
 }
 
+// hook takes the error of a type's own UnmarshalJSON or UnmarshalText, for a
+// value that is read: as with semantic, decoding goes on.
+func (st *decodeState) hook(err error) error {
+	if err != nil && st.legacy {
+		if st.firstErr == nil {
+			st.firstErr = err
+		}
+		return nil
+	}
+	return err
+}
+
 // mismatch skips the next value and reports that its kind cannot be
 // unmarshaled into T.
 func mismatch[T any](dec *jsontext.Decoder, st *decodeState) error {
@@ -55,11 +81,21 @@ func mismatch[T any](dec *jsontext.Decoder, st *decodeState) error {
 }
 
 func mismatchNamed(dec *jsontext.Decoder, st *decodeState, name string) error {
+	return mismatchWith(dec, st, name, nil)
+}
+
+func mismatchWith(dec *jsontext.Decoder, st *decodeState, name string, err error) error {
 	k := dec.PeekKind()
-	if err := dec.SkipValue(); err != nil {
-		return err
+	raw, _, rerr := dec.ReadRawValue()
+	if rerr != nil {
+		return rerr
 	}
-	return st.semantic(dec, k, "", name, nil)
+	// Go stops within an array or object: after its first byte.
+	after := 0
+	if k == '[' || k == '{' {
+		after = len(raw) - 1
+	}
+	return st.semanticAt(dec, dec.InputOffset()-int64(after), k, "", name, err)
 }
 
 // decodeValue unmarshals the next JSON value into *dst. quoted reports a
@@ -91,12 +127,18 @@ func decodeValue[T any](dec *jsontext.Decoder, dst *T, st *decodeState, quoted b
 	} else if meta.Kind[T]() != kindOpt && meta.Kind[T]() != kindPtr && meta.Kind[T]() != kindBox && meta.Implements[T, Unmarshaler]() {
 		// Go calls UnmarshalJSON for null too (a ?T field is set to nil
 		// before it gets here).
+		const if meta.TypeName[T]() == "time.Time" {
+			// Go reads times itself: another kind is a mismatch like any.
+			if k := dec.PeekKind(); k != '"' && k != 'n' && k != 0 {
+				return mismatch[T](dec, st)
+			}
+		}
 		raw, _, err := dec.ReadRawValue()
 		if err != nil {
 			return err
 		}
 		var u *Unmarshaler = dst
-		return u.UnmarshalJSON(raw)
+		return st.hook(u.UnmarshalJSON(raw))
 	} else if meta.Kind[T]() != kindOpt && meta.Kind[T]() != kindPtr && meta.Kind[T]() != kindBox && meta.Implements[T, encoding.TextUnmarshaler]() {
 		return decodeText(dec, dst, st)
 	} else {
@@ -112,6 +154,9 @@ func decodeValue[T any](dec *jsontext.Decoder, dst *T, st *decodeState, quoted b
 		case meta.String:
 			return decodeString(dec, dst, st, quoted)
 		case kindVec:
+			if k := dec.PeekKind(); k == '{' || k == '0' || k == 't' || k == 'f' {
+				return mismatch[T](dec, st)
+			}
 			// As its underlying type, when T is a defined one.
 			v := plainVec(mem.Take(dst))
 			err := decodeVecOf(dec, &v, st)
@@ -120,6 +165,14 @@ func decodeValue[T any](dec *jsontext.Decoder, dst *T, st *decodeState, quoted b
 		case kindArray:
 			return decodeArray(dec, dst, st)
 		case kindMap:
+			switch dec.PeekKind() {
+			case 'n':
+				mem.Take(dst)
+				return dec.SkipValue()
+			case '{', 0:
+			default:
+				return mismatch[T](dec, st)
+			}
 			m := plainMap(mem.Take(dst))
 			err := decodeMapOf(dec, &m, st)
 			*dst = T(move m)
@@ -157,8 +210,12 @@ func decodeText[T any](dec *jsontext.Decoder, dst *T, st *decodeState) error {
 	if k == 'n' {
 		return dec.SkipValue()
 	}
+	if k == 0 {
+		_, err := dec.ReadToken()
+		return err
+	}
 	if k != '"' {
-		return mismatch[T](dec, st)
+		return mismatchWith(dec, st, typeName[T](), errNotString)
 	}
 	_, s, err := readScalar(dec)
 	if err != nil {
@@ -166,7 +223,7 @@ func decodeText[T any](dec *jsontext.Decoder, dst *T, st *decodeState) error {
 	}
 	const if meta.Implements[T, encoding.TextUnmarshaler]() {
 		var u *encoding.TextUnmarshaler = dst
-		return u.UnmarshalText([]const byte(s))
+		return st.hook(u.UnmarshalText([]const byte(s)))
 	} else {
 		return nil
 	}
@@ -244,7 +301,7 @@ func decodeBoolSlow[T any](dec *jsontext.Decoder, dst *T, st *decodeState, quote
 			}
 		case "null":
 		default:
-			return st.semantic(dec, '"', strconv.Quote(s), typeName[T](), nil)
+			return st.semantic(dec, '"', strconv.Quote(s), typeName[T](), Box(notBoolError{}))
 		}
 		return nil
 	}
@@ -274,7 +331,7 @@ func numberText[T any](dec *jsontext.Decoder, st *decodeState, quoted bool) (str
 		}
 		return "", k, false, nil
 	}
-	if k == '0' {
+	if k == '0' && !quoted {
 		_, s, err := readScalar(dec)
 		return s, k, err == nil, err
 	}
@@ -300,9 +357,11 @@ func numErrValue(k jsontext.Kind, s string) string {
 
 func decodeInt[T any](dec *jsontext.Decoder, dst *T, st *decodeState, quoted bool) error {
 	const if meta.Kind[T]() == meta.Int {
-		if v, ok := dec.TakeInt(intBits[T]()); ok {
-			*dst = T(v)
-			return nil
+		if !quoted {
+			if v, ok := dec.TakeInt(intBits[T]()); ok {
+				*dst = T(v)
+				return nil
+			}
 		}
 	}
 	return decodeIntSlow(dec, dst, st, quoted)
@@ -333,9 +392,11 @@ func decodeIntSlow[T any](dec *jsontext.Decoder, dst *T, st *decodeState, quoted
 
 func decodeUint[T any](dec *jsontext.Decoder, dst *T, st *decodeState, quoted bool) error {
 	const if meta.Kind[T]() == meta.Uint {
-		if v, ok := dec.TakeUint(intBits[T]()); ok {
-			*dst = T(v)
-			return nil
+		if !quoted {
+			if v, ok := dec.TakeUint(intBits[T]()); ok {
+				*dst = T(v)
+				return nil
+			}
 		}
 	}
 	return decodeUintSlow(dec, dst, st, quoted)
@@ -367,9 +428,11 @@ func decodeFloat[T any](dec *jsontext.Decoder, dst *T, st *decodeState, quoted b
 		bits = 32
 	}
 	const if meta.Kind[T]() == meta.Float {
-		if v, ok := dec.TakeFloat(bits); ok {
-			*dst = T(v)
-			return nil
+		if !quoted {
+			if v, ok := dec.TakeFloat(bits); ok {
+				*dst = T(v)
+				return nil
+			}
 		}
 	}
 	return decodeFloatSlow(dec, dst, st, quoted)
@@ -464,8 +527,8 @@ func decodeStringSlow[T any](dec *jsontext.Decoder, dst *T, st *decodeState, quo
 		}
 		inner := jsontext.Internal.NewBufferedDecoder([]const byte(s))
 		ik, is, ierr := readScalar(&inner)
-		if ierr != nil || ik != '"' || inner.CheckEOF() != nil {
-			return st.semantic(dec, '"', strconv.Quote(s), typeName[T](), nil)
+		if ierr != nil || ik != '"' || s[0] != '"' || inner.InputOffset() != int64(len(s)) {
+			return st.semantic(dec, '"', "", typeName[T](), notQuoted(s, int(inner.InputOffset()), ierr))
 		}
 		const if meta.Kind[T]() == meta.String {
 			*dst = T(is)
@@ -476,6 +539,23 @@ func decodeStringSlow[T any](dec *jsontext.Decoder, dst *T, st *decodeState, quo
 		*dst = T(s)
 	}
 	return nil
+}
+
+// notQuoted is the error for s, which was to be a JSON string itself and no
+// more; reading it gave err and ended at end.
+func notQuoted(s string, end int, err error) error {
+	if s == "" {
+		return Box(SyntaxError{msg: "unexpected end of JSON input"})
+	}
+	if s[0] != '"' {
+		r, _ := utf8.DecodeRuneInString(s)
+		return Box(SyntaxError{msg: "invalid character " + strconv.QuoteRune(r) + " looking for beginning of object key string"})
+	}
+	if err != nil {
+		return transformSyntacticError(err)
+	}
+	r, _ := utf8.DecodeRuneInString(s[end:])
+	return Box(SyntaxError{msg: "invalid character " + strconv.QuoteRune(r) + " after string value"})
 }
 
 func decodeNumber(dec *jsontext.Decoder, dst *Number, st *decodeState) error {
@@ -687,30 +767,37 @@ func decodeArrayElems[E Zero](dec *jsontext.Decoder, dst []E, st *decodeState) e
 	return nil
 }
 
-func decodeKey[K Owned](dec *jsontext.Decoder, name string, st *decodeState) (K, bool) {
+// decodeKey makes a map key of a member's name: with UnmarshalText if K has it,
+// whose errors end the decoding. false: name is not a K.
+func decodeKey[K Owned](dec *jsontext.Decoder, name string, st *decodeState) (K, bool, error) {
 	var k K
+	const if meta.Implements[K, encoding.TextUnmarshaler]() {
+		var u *encoding.TextUnmarshaler = &k
+		err := u.UnmarshalText([]const byte(name))
+		return k, err == nil, err
+	}
 	const switch meta.Kind[K]() {
 	case meta.String:
 		k = K(name)
-		return k, true
+		return k, true, nil
 	case meta.Int:
 		v, err := strconv.ParseInt(name, 10, intBits[K]())
 		if err != nil {
 			st.semantic(dec, '"', strconv.Quote(name), typeName[K](), strconv.ErrSyntax)
-			return k, false
+			return k, false, nil
 		}
 		k = K(v)
-		return k, true
+		return k, true, nil
 	case meta.Uint:
 		v, err := strconv.ParseUint(name, 10, intBits[K]())
 		if err != nil {
 			st.semantic(dec, '"', strconv.Quote(name), typeName[K](), strconv.ErrSyntax)
-			return k, false
+			return k, false, nil
 		}
 		k = K(v)
-		return k, true
+		return k, true, nil
 	default:
-		return k, false
+		return k, false, nil
 	}
 }
 
@@ -750,7 +837,16 @@ func decodeMap[K comparable & Copy & Owned, V Zero](dec *jsontext.Decoder, dst *
 		if !more {
 			break
 		}
-		key, kok := decodeKey[K](dec, name, st)
+		key, kok, kerr := decodeKey[K](dec, name, st)
+		if kerr != nil {
+			if herr := st.hook(kerr); herr != nil {
+				return herr
+			}
+			if serr := dec.SkipValue(); serr != nil {
+				return serr
+			}
+			continue
+		}
 		if !kok {
 			if err4 := dec.SkipValue(); err4 != nil {
 				return err4
@@ -796,7 +892,16 @@ func decodeBoxMap[K comparable & Copy & Owned, E Zero](dec *jsontext.Decoder, ds
 		if !more {
 			break
 		}
-		key, kok := decodeKey[K](dec, name, st)
+		key, kok, kerr := decodeKey[K](dec, name, st)
+		if kerr != nil {
+			if herr := st.hook(kerr); herr != nil {
+				return herr
+			}
+			if serr := dec.SkipValue(); serr != nil {
+				return serr
+			}
+			continue
+		}
 		if !kok {
 			if err4 := dec.SkipValue(); err4 != nil {
 				return err4
@@ -810,6 +915,17 @@ func decodeBoxMap[K comparable & Copy & Owned, E Zero](dec *jsontext.Decoder, ds
 		(*dst)[key] = Box(move x)
 	}
 	return nil
+}
+
+// nullQuoted reports whether the next value is "null", which is null for a ?T
+// with the `string` option.
+func nullQuoted(dec *const jsontext.Decoder) bool {
+	rest := dec.UnreadBuffer()
+	i := 0
+	for i < len(rest) && (rest[i] == ' ' || rest[i] == ':' || rest[i] == '\n' || rest[i] == '\r' || rest[i] == '\t') {
+		i++
+	}
+	return i+6 <= len(rest) && string(rest[i:i+6]) == `"null"`
 }
 
 // decodeOptOf: ?E for E with a zero value, or ?Box[T] (a fresh Box of T's
@@ -828,7 +944,7 @@ func decodeOptOf[E any](dec *jsontext.Decoder, dst *?E, st *decodeState, quoted 
 }
 
 func decodeOptBox[E Zero](dec *jsontext.Decoder, dst *?Box[E], st *decodeState, quoted bool) error {
-	if dec.PeekKind() == 'n' {
+	if dec.PeekKind() == 'n' || quoted && nullQuoted(dec) {
 		*dst = nil
 		return dec.SkipValue()
 	}
@@ -844,7 +960,7 @@ func decodeOptBox[E Zero](dec *jsontext.Decoder, dst *?Box[E], st *decodeState, 
 }
 
 func decodeOpt[E Zero](dec *jsontext.Decoder, dst *?E, st *decodeState, quoted bool) error {
-	if dec.PeekKind() == 'n' {
+	if dec.PeekKind() == 'n' || quoted && nullQuoted(dec) {
 		*dst = nil
 		return dec.SkipValue()
 	}
@@ -1005,7 +1121,7 @@ func decodeMember[T any](dec *jsontext.Decoder, dst *T, st *decodeState, name st
 	}
 	if !matched {
 		if st.reject {
-			var e error = Box(semanticError{action: "unmarshal", offset: dec.InputOffset() - nameLen, ptr: dec.StackPointer(), kind: '"', goType: typeName[T](), err: errUnknownName})
+			var e error = Box(semanticError{action: "unmarshal", offset: dec.InputOffset() - nameLen, ptr: dec.StackPointer(), kind: '"', goType: typeName[T](), err: ErrUnknownName})
 			if !st.legacy {
 				return e
 			}
@@ -1125,6 +1241,7 @@ func decodeTree(dec *jsontext.Decoder, dst *Value, st *decodeState) error {
 		}
 		f, perr := strconv.ParseFloat(s, 64)
 		if perr != nil {
+			*dst = Value.Number(0)
 			return st.semantic(dec, '0', s, "float64", strconv.ErrRange)
 		}
 		*dst = Value.Number(f)

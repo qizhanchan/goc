@@ -80,7 +80,7 @@ Go 常用的 `sort.Slice(x, func(i, j int) bool { return x[i] < x[j] })` 在同�
 
 ### 4.2 Go 标准库 API 覆盖率
 
-goc 对 Go 标准库目标范围内 140 个包的 API 实现与测试覆盖率，由 `tools/stdcov` 按词法 token 解析并持续更新，完整逐包数据见 [../STDCOV.md](../STDCOV.md)。统计排除注释、字符串字面量、空白赋值 `_ = x` 以及仅 panic 或返回未实现错误的桩函数。
+goc 对 Go 标准库目标范围内 139 个包的 API 实现与测试覆盖率，由 `tools/stdcov` 按词法 token 解析并持续更新，完整逐包数据见 [../STDCOV.md](../STDCOV.md)。统计排除注释、字符串字面量、空白赋值 `_ = x` 以及仅 panic 或返回未实现错误的桩函数。
 
 ## 5. 文档索引
 

@@ -80,7 +80,7 @@ To hide internal standard library dependencies (such as `internal/poll`, the low
 
 ### 4.2 Go Standard Library API Coverage
 
-goc's API implementation and test coverage across the 140 target Go standard library packages are parsed at the lexical token level and continuously updated by `tools/stdcov`. Full per-package data is available in [../STDCOV.md](../STDCOV.md). Statistics exclude comments, string literals, blank assignments `_ = x`, and stub functions that only panic or return unimplemented errors.
+goc's API implementation and test coverage across the 139 target Go standard library packages are parsed at the lexical token level and continuously updated by `tools/stdcov`. Full per-package data is available in [../STDCOV.md](../STDCOV.md). Statistics exclude comments, string literals, blank assignments `_ = x`, and stub functions that only panic or return unimplemented errors.
 
 ## 5. Document Index
 

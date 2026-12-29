@@ -1,0 +1,548 @@
+// Ported from golang.org/x/text/encoding (encoding.go, internal/internal.go)
+// and golang.org/x/text/transform (the Bytes / Append driver), v0.41.0.
+//
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package charset converts text between UTF-8 and the legacy character
+// encodings of golang.org/x/text/encoding: every charmap (ISO-8859-x,
+// Windows-125x, KOI8, Macintosh, IBM code pages, X-User-Defined), GBK,
+// GB18030, HZ-GB2312, Big5, EUC-JP, ISO-2022-JP, Shift JIS, EUC-KR, UTF-16
+// and UTF-8, plus the WHATWG label index (htmlindex). Decode converts a whole
+// text whose charset is known by its label. Decoders and encoders are
+// transformers with x/text's exact Transform semantics (ErrShortDst,
+// ErrShortSrc, replacement characters, RepertoireError), byte for byte.
+//
+// Differences from x/text:
+//   - The encodings are in one package, and Encoding is a small comparable
+//     value, not an interface: there is no implementing your own.
+//   - Decoder and Encoder are values with methods; there is no Reader,
+//     Writer or transform.Chain.
+//   - No ianaindex, MIB identifiers, UTF8Validator or
+//     htmlindex.LanguageDefault.
+//
+// testdata/gen (Go) writes the tables (tables_*.goc) and testdata/golden.txt,
+// what x/text itself gives for the inputs of golden_test.goc.
+package charset
+
+import (
+	"errors"
+	"strconv"
+	"unicode/utf8"
+)
+
+// ErrShortDst means that the destination buffer was too short to receive
+// all of the transformed bytes (transform.ErrShortDst).
+var ErrShortDst = errors.New("transform: short destination buffer")
+
+// ErrShortSrc means that the source buffer has insufficient data to
+// complete the transformation (transform.ErrShortSrc).
+var ErrShortSrc = errors.New("transform: short source buffer")
+
+// ErrMissingBOM means that decoding UTF-16 input with a byte order mark
+// policy of ExpectBOM did not find a starting byte order mark.
+var ErrMissingBOM = errors.New("encoding: missing byte order mark")
+
+// ASCIISub is the ASCII substitute character, as recommended by
+// https://unicode.org/reports/tr36/#Text_Comparison
+const ASCIISub = '\x1a'
+
+// RepertoireError indicates a rune is not in the repertoire of a destination
+// encoding. It is associated with an encoding-specific suggested replacement
+// byte (x/text's internal.RepertoireError). Recover it with
+// errors.As[RepertoireError](err).
+type RepertoireError struct {
+	replacement byte
+}
+
+func (r *const RepertoireError) Error() string {
+	return "encoding: rune not supported by encoding."
+}
+
+// Replacement returns the replacement byte associated with this error.
+func (r *const RepertoireError) Replacement() byte { return r.replacement }
+
+// ErrASCIIReplacement is the RepertoireError of every multi-byte encoder
+// (replacement byte ASCIISub).
+var ErrASCIIReplacement error = Box(RepertoireError{replacement: ASCIISub})
+
+var errRepertoire3F error = Box(RepertoireError{replacement: '?'})
+
+func repertoireError(b byte) error {
+	if b == ASCIISub {
+		return ErrASCIIReplacement
+	}
+	if b == '?' {
+		return errRepertoire3F
+	}
+	return Box(RepertoireError{replacement: b})
+}
+
+type kind uint8
+
+const (
+	kindNop kind = iota
+	kindReplacement
+	kindUTF8
+	kindUTF8BOM
+	kindUTF16
+	kindCharmap
+	kindGBK
+	kindGB18030
+	kindHZGB2312
+	kindBig5
+	kindEUCJP
+	kindISO2022JP
+	kindShiftJIS
+	kindEUCKR
+)
+
+// Encoding is a character set encoding that can be transformed to and from
+// UTF-8. It is a small comparable value; the predeclared variables below are
+// all there is (plus UTF16(...)).
+type Encoding struct {
+	kind  kind
+	cm    int    // charmap index (kindCharmap)
+	alias string // name override (the ISO-8859-6/8 E and I variants)
+	le    bool   // UTF-16: little endian
+	bom   BOMPolicy
+}
+
+// String returns x/text's name for the encoding ("GBK", "ISO 8859-1",
+// "UTF-16LE (Ignore BOM)", ...). Nop and Replacement, which have no name in
+// x/text, are "Nop" and "Replacement".
+func (e Encoding) String() string {
+	switch e.kind {
+	case kindNop:
+		return "Nop"
+	case kindReplacement:
+		return "Replacement"
+	case kindUTF8:
+		return "UTF-8"
+	case kindUTF8BOM:
+		return "UTF-8-BOM"
+	case kindUTF16:
+		end, b := "B", ""
+		if e.le {
+			end = "L"
+		}
+		switch e.bom {
+		case ExpectBOM:
+			b = "Expect"
+		case UseBOM:
+			b = "Use"
+		case IgnoreBOM:
+			b = "Ignore"
+		}
+		return "UTF-16" + end + "E (" + b + " BOM)"
+	case kindCharmap:
+		if e.alias != "" {
+			return e.alias
+		}
+		return cmNames[e.cm]
+	case kindGBK:
+		return "GBK"
+	case kindGB18030:
+		return "GB18030"
+	case kindHZGB2312:
+		return "HZ-GB2312"
+	case kindBig5:
+		return "Big5"
+	case kindEUCJP:
+		return "EUC-JP"
+	case kindISO2022JP:
+		return "ISO-2022-JP"
+	case kindShiftJIS:
+		return "Shift JIS"
+	}
+	return "EUC-KR"
+}
+
+// IsCharmap reports whether e is a single-byte encoding (DecodeByte and
+// EncodeRune apply).
+func (e Encoding) IsCharmap() bool { return e.kind == kindCharmap }
+
+// Nop is the null encoding: decoding and encoding copy their input.
+var Nop = Encoding{kind: kindNop}
+
+// Replacement is the replacement encoding. Decoding from it emits a single
+// U+FFFD for any non-empty input; encoding to it is UTF-8 with ill-formed
+// bytes replaced by U+FFFD.
+var Replacement = Encoding{kind: kindReplacement}
+
+// UTF8 is the UTF-8 encoding: decoding replaces invalid UTF-8 with U+FFFD
+// (WHATWG semantics), encoding replaces ill-formed bytes with U+FFFD.
+var UTF8 = Encoding{kind: kindUTF8}
+
+// UTF8BOM is UTF-8 with a byte order mark: the decoder skips a leading BOM,
+// the encoder writes one.
+var UTF8BOM = Encoding{kind: kindUTF8BOM}
+
+// UTF16BE and UTF16LE are UTF16(BigEndian, IgnoreBOM) and
+// UTF16(LittleEndian, IgnoreBOM) (the WHATWG utf-16be / utf-16le).
+var UTF16BE = Encoding{kind: kindUTF16, bom: IgnoreBOM}
+var UTF16LE = Encoding{kind: kindUTF16, le: true, bom: IgnoreBOM}
+
+// GBK is the GBK encoding (WHATWG: also gb2312), GB18030 the GB18030
+// encoding, HZGB2312 the HZ-GB2312 encoding.
+var GBK = Encoding{kind: kindGBK}
+var GB18030 = Encoding{kind: kindGB18030}
+var HZGB2312 = Encoding{kind: kindHZGB2312}
+
+// Big5 is the Big5 encoding (WHATWG, including HKSCS).
+var Big5 = Encoding{kind: kindBig5}
+
+// EUCJP, ISO2022JP and ShiftJIS are the Japanese encodings.
+var EUCJP = Encoding{kind: kindEUCJP}
+var ISO2022JP = Encoding{kind: kindISO2022JP}
+var ShiftJIS = Encoding{kind: kindShiftJIS}
+
+// EUCKR is the EUC-KR encoding (WHATWG: windows-949).
+var EUCKR = Encoding{kind: kindEUCKR}
+
+// Decoder converts bytes in an encoding to UTF-8. The zero value is not
+// usable; get one from Encoding.NewDecoder. A Decoder holds the state of a
+// stateful encoding (HZ-GB2312, ISO-2022-JP, UTF-16 BOM handling).
+type Decoder struct {
+	enc   Encoding
+	state int       // HZ / ISO-2022-JP shift state; UTF-8-BOM: 1 once the BOM is checked
+	le    bool      // UTF-16: current endianness
+	bom   BOMPolicy // UTF-16: current BOM policy
+}
+
+// Encoder converts UTF-8 to bytes in an encoding.
+type Encoder struct {
+	enc     Encoding
+	state   int       // HZ / ISO-2022-JP shift state; UTF-8-BOM: 1 once the BOM is written
+	bom     BOMPolicy // UTF-16: current BOM policy
+	handler uint8     // 0, handlerReplace or handlerHTML
+}
+
+const (
+	handlerReplace = 1
+	handlerHTML    = 2
+)
+
+// NewDecoder returns a Decoder for e, in its initial state.
+func (e Encoding) NewDecoder() Decoder {
+	return Decoder{enc: e, le: e.le, bom: e.bom}
+}
+
+// NewEncoder returns an Encoder for e, in its initial state.
+func (e Encoding) NewEncoder() Encoder {
+	return Encoder{enc: e, bom: e.bom}
+}
+
+// Reset returns the decoder to its initial state.
+func (d *Decoder) Reset() {
+	d.state = 0
+	d.le = d.enc.le
+	d.bom = d.enc.bom
+}
+
+// Reset returns the encoder to its initial state.
+func (e *Encoder) Reset() {
+	e.state = 0
+	e.bom = e.enc.bom
+}
+
+// Transform writes to dst the decoded bytes of src, returning the number of
+// bytes written to dst and consumed from src, as x/text's
+// Transformer.Transform: ErrShortDst when dst is too small for the next
+// rune, ErrShortSrc when src ends inside a sequence and atEOF is false.
+// Invalid input decodes to U+FFFD.
+func (d *Decoder) Transform(dst []byte, src []const byte, atEOF bool) (int, int, error) {
+	switch d.enc.kind {
+	case kindNop:
+		return nopTransform(dst, src)
+	case kindReplacement:
+		return replacementDecode(dst, src, atEOF)
+	case kindUTF8:
+		return utf8Decode(dst, src, atEOF)
+	case kindUTF8BOM:
+		return utf8bomDecode(&d.state, dst, src, atEOF)
+	case kindUTF16:
+		return utf16Decode(d, dst, src, atEOF)
+	case kindCharmap:
+		return charmapDecode(d.enc.cm, dst, src)
+	case kindGBK:
+		return gbkDecode(false, dst, src, atEOF)
+	case kindGB18030:
+		return gbkDecode(true, dst, src, atEOF)
+	case kindHZGB2312:
+		return hzDecode(&d.state, dst, src, atEOF)
+	case kindBig5:
+		return big5Decode(dst, src, atEOF)
+	case kindEUCJP:
+		return eucjpDecode(dst, src, atEOF)
+	case kindISO2022JP:
+		return iso2022jpDecode(&d.state, dst, src, atEOF)
+	case kindShiftJIS:
+		return sjisDecode(dst, src, atEOF)
+	}
+	return euckrDecode(dst, src, atEOF)
+}
+
+// Transform writes to dst the encoded bytes of the UTF-8 in src. A rune the
+// encoding cannot represent stops the transform with a RepertoireError
+// (unless the encoder came from ReplaceUnsupported / HTMLEscapeUnsupported);
+// invalid UTF-8 is treated as U+FFFD.
+func (e *Encoder) Transform(dst []byte, src []const byte, atEOF bool) (int, int, error) {
+	nDst, nSrc, err := e.transform(dst, src, atEOF)
+	if e.handler == 0 {
+		return nDst, nSrc, err
+	}
+	// encoding.errorHandler.
+	for err != nil {
+		rerr := errors.As[RepertoireError](err)
+		if rerr == nil {
+			return nDst, nSrc, err
+		}
+		r, sz := utf8.DecodeRune(src[nSrc:])
+		n, ok := 0, false
+		if e.handler == handlerHTML {
+			n, ok = errorToHTML(dst[nDst:], r)
+		} else {
+			n, ok = errorToReplacement(dst[nDst:], rerr.Replacement())
+		}
+		if !ok {
+			return nDst, nSrc, ErrShortDst
+		}
+		err = nil
+		nDst += n
+		nSrc += sz
+		if nSrc < len(src) {
+			dn, sn, err2 := e.transform(dst[nDst:], src[nSrc:], atEOF)
+			nDst += dn
+			nSrc += sn
+			err = err2
+		}
+	}
+	return nDst, nSrc, err
+}
+
+func (e *Encoder) transform(dst []byte, src []const byte, atEOF bool) (int, int, error) {
+	switch e.enc.kind {
+	case kindNop:
+		return nopTransform(dst, src)
+	case kindReplacement:
+		return replacementEncode(dst, src, atEOF)
+	case kindUTF8:
+		return replaceIllFormed(dst, src, atEOF)
+	case kindUTF8BOM:
+		return utf8bomEncode(&e.state, dst, src, atEOF)
+	case kindUTF16:
+		return utf16Encode(e, dst, src, atEOF)
+	case kindCharmap:
+		return charmapEncode(e.enc.cm, dst, src, atEOF)
+	case kindGBK:
+		return gbkEncode(false, dst, src, atEOF)
+	case kindGB18030:
+		return gbkEncode(true, dst, src, atEOF)
+	case kindHZGB2312:
+		return hzEncode(&e.state, dst, src, atEOF)
+	case kindBig5:
+		return big5Encode(dst, src, atEOF)
+	case kindEUCJP:
+		return eucjpEncode(dst, src, atEOF)
+	case kindISO2022JP:
+		return iso2022jpEncode(&e.state, dst, src, atEOF)
+	case kindShiftJIS:
+		return sjisEncode(dst, src, atEOF)
+	}
+	return euckrEncode(dst, src, atEOF)
+}
+
+// ReplaceUnsupported returns an encoder that encodes runes the encoding
+// cannot represent as the encoding's replacement byte (ASCIISub, or '?'
+// for the EBCDIC code pages) instead of failing.
+func ReplaceUnsupported(e Encoder) Encoder {
+	e.handler = handlerReplace
+	return e
+}
+
+// HTMLEscapeUnsupported returns an encoder that encodes runes the encoding
+// cannot represent as HTML numeric character references ("&#1234;").
+func HTMLEscapeUnsupported(e Encoder) Encoder {
+	e.handler = handlerHTML
+	return e
+}
+
+func errorToHTML(dst []byte, r rune) (int, bool) {
+	b := strconv.FormatUint(uint64(r), 10)
+	n := len(b) + len("&#;")
+	if n >= len(dst) {
+		return 0, false
+	}
+	dst[0] = '&'
+	dst[1] = '#'
+	dst[copy(dst[2:], b)+2] = ';'
+	return n, true
+}
+
+func errorToReplacement(dst []byte, b byte) (int, bool) {
+	if len(dst) == 0 {
+		return 0, false
+	}
+	dst[0] = b
+	return 1, true
+}
+
+// Bytes decodes src (transform.Bytes): the whole input with atEOF, the
+// output grown as needed. On error it returns the error and no bytes, as
+// encoding.Decoder.Bytes.
+func (d *Decoder) Bytes(src []const byte) (Vec[byte], error) {
+	out, _, err := d.Append(Vec[byte]{}, src)
+	if err != nil {
+		return _, err
+	}
+	return move out, nil
+}
+
+// String is Bytes for strings.
+func (d *Decoder) String(s string) (string, error) {
+	out, err := d.Bytes([]const byte(s))
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// Append resets the decoder and appends the decoding of src to dst
+// (transform.Append): it returns the extended dst, the number of bytes of
+// src consumed and the first error, with the output so far.
+func (d *Decoder) Append(move dst Vec[byte], src []const byte) (Vec[byte], int, error) {
+	d.Reset()
+	return doAppend(move dst, src, func(o []byte, i []const byte, atEOF bool) (int, int, error) {
+		return d.Transform(o, i, atEOF)
+	})
+}
+
+// Bytes encodes src; on error (a rune the encoding cannot represent, unless
+// a handler is set) it returns the error and no bytes, as
+// encoding.Encoder.Bytes.
+func (e *Encoder) Bytes(src []const byte) (Vec[byte], error) {
+	out, _, err := e.Append(Vec[byte]{}, src)
+	if err != nil {
+		return _, err
+	}
+	return move out, nil
+}
+
+// String is Bytes for strings.
+func (e *Encoder) String(s string) (string, error) {
+	out, err := e.Bytes([]const byte(s))
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// Append resets the encoder and appends the encoding of src to dst
+// (transform.Append), returning the output so far on error.
+func (e *Encoder) Append(move dst Vec[byte], src []const byte) (Vec[byte], int, error) {
+	e.Reset()
+	return doAppend(move dst, src, func(o []byte, i []const byte, atEOF bool) (int, int, error) {
+		return e.Transform(o, i, atEOF)
+	})
+}
+
+// doAppend is transform.Append / doAppend: the destination starts with
+// len(src) bytes of room past dst and grows by x/text's grow rule only when
+// a call makes no progress, so a transformer sees the same buffer sizes as
+// under x/text.
+func doAppend(move dst Vec[byte], src []const byte, t func(dst []byte, src []const byte, atEOF bool) (int, int, error)) (Vec[byte], int, error) {
+	pDst := len(dst)
+	room := len(src)
+	if room < 0 {
+		room = 0
+	}
+	// transform.Append: if the room left is less than len(src), grow once
+	// (to len(dst)+len(src)); transform.Bytes starts from make(len(src)).
+	dst = resize(move dst, pDst+room)
+	pSrc := 0
+	for {
+		nDst, nSrc, err := t(dst[pDst:], src[pSrc:], true)
+		pDst += nDst
+		pSrc += nSrc
+		if err != ErrShortDst {
+			dst.Truncate(pDst)
+			return move dst, pSrc, err
+		}
+		if nDst == 0 {
+			n := growLen(len(dst))
+			dst = resize(move dst, n)
+		}
+	}
+}
+
+// growLen is transform.grow's new length for a buffer of length m.
+func growLen(m int) int {
+	if m <= 32 {
+		return 64
+	}
+	if m <= 256 {
+		return m * 2
+	}
+	return m + m>>1
+}
+
+func resize(move v Vec[byte], n int) Vec[byte] {
+	for len(v) < n {
+		v = append(v, 0)
+	}
+	return move v
+}
+
+// nopTransform is transform.Nop.
+func nopTransform(dst []byte, src []const byte) (int, int, error) {
+	n := copy(dst, src)
+	if n < len(src) {
+		return n, n, ErrShortDst
+	}
+	return n, n, nil
+}
+
+// replacementDecode is encoding.Replacement's decoder.
+func replacementDecode(dst []byte, src []const byte, atEOF bool) (int, int, error) {
+	if len(dst) < 3 {
+		return 0, 0, ErrShortDst
+	}
+	nDst := 0
+	if atEOF {
+		dst[0] = 0xef
+		dst[1] = 0xbf
+		dst[2] = 0xbd
+		nDst = 3
+	}
+	return nDst, len(src), nil
+}
+
+// replacementEncode is encoding.Replacement's encoder.
+func replacementEncode(dst []byte, src []const byte, atEOF bool) (int, int, error) {
+	nDst, nSrc := 0, 0
+	var err error
+	r, size := rune(0), 0
+	for ; nSrc < len(src); nSrc += size {
+		r = rune(src[nSrc])
+		if r < utf8.RuneSelf {
+			size = 1
+		} else {
+			r, size = utf8.DecodeRune(src[nSrc:])
+			if size == 1 {
+				if !atEOF && !utf8.FullRune(src[nSrc:]) {
+					err = ErrShortSrc
+					break
+				}
+				r = '\ufffd'
+			}
+		}
+		if nDst+utf8.RuneLen(r) > len(dst) {
+			err = ErrShortDst
+			break
+		}
+		nDst += utf8.EncodeRune(dst[nDst:], r)
+	}
+	return nDst, nSrc, err
+}

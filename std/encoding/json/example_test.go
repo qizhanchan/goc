@@ -3,8 +3,8 @@ package json_test
 import (
 	"bytes"
 	"encoding/json"
-	jsonv2 "encoding/json/v2"
 	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 var _ = bytes.MinRead
@@ -426,7 +427,7 @@ func ExampleValid() {
 
 func ExampleHTMLEscape() {
 	var out bytes.Buffer
-	json.HTMLEscape(&out, []byte(`{"Name":"<b>HTML content</b> & more` + "\u2028" + `"}`))
+	json.HTMLEscape(&out, []byte(`{"Name":"<b>HTML content</b> & more`+"\u2028"+`"}`))
 	out.WriteTo(os.Stdout)
 	fmt.Println()
 	// Output:
@@ -611,8 +612,8 @@ func ExampleMarshal_errors() {
 
 type Legacy struct {
 	A    [3]byte
-	N    int    `json:",omitempty"`
-	S    int    `json:",string"`
+	N    int `json:",omitempty"`
+	S    int `json:",string"`
 	Grid [3]int
 }
 
@@ -675,4 +676,101 @@ func BenchmarkUnmarshal(b *testing.B) {
 		json.Unmarshal(data, &animals)
 		benchSink += len(animals)
 	}
+}
+
+// compatKey is a map key with a text form.
+type compatKey struct{ A, B int }
+
+func (k compatKey) MarshalText() ([]byte, error) {
+	if k.A < 0 {
+		return []byte(""), errors.New("no key")
+	}
+	return []byte(fmt.Sprintf("%d-%d", k.A, k.B)), nil
+}
+
+func (k *compatKey) UnmarshalText(b []byte) error {
+	if len(b) != 3 {
+		return errors.New("bad key")
+	}
+	k.A, k.B = int(b[0]-'0'), int(b[2]-'0')
+	return nil
+}
+
+// compatBad does not decode.
+type compatBad struct{ X int }
+
+func (b *compatBad) UnmarshalJSON([]byte) error { return errors.New("bad json") }
+
+type compatDoc struct {
+	Bad  compatBad         `json:"bad"`
+	Name string            `json:"name"`
+	N    int               `json:"n"`
+	Q    int               `json:"q,string"`
+	QF   float64           `json:"qf,string"`
+	QB   bool              `json:"qb,string"`
+	QS   string            `json:"qs,string"`
+	M    map[string]int    `json:"m"`
+	K    map[compatKey]int `json:"k"`
+	Ar   [3]int            `json:"ar"`
+	L    []int             `json:"l"`
+	T    time.Time         `json:"t"`
+}
+
+// What the defaults are, in corners where a decoder can choose: the same as
+// Go's encoding/json (example_test.go has the same example).
+func Example_defaults() {
+	for _, in := range []string{
+		// A syntax error stores nothing, wherever it is.
+		`{"name":"new","n":5,}`, `{"name":"new","n":5} x`, `{"name":"new"`, `{"name":"new","n":01}`,
+		// Other errors: the first is reported, the rest is decoded.
+		`{"name":1,"n":5}`, `{"bad":1,"n":5}`, `{"t":"x","n":5}`, `{"t":5,"n":5}`, `{"k":{"zzzz":1,"1-2":3},"n":5}`,
+		// null clears a map, and leaves a number and a string.
+		`{"name":null,"n":null,"m":null}`, `{"m":{"new":2}}`,
+		// The string option takes strings only.
+		`{"q":"12"}`, `{"q":12}`, `{"q":"x"}`, `{"qf":1.5}`, `{"qb":"x"}`, `{"qs":"\"a\""}`, `{"qs":" \"a\""}`, `{"qs":"\"a\" "}`, `{"qs":""}`,
+		// Arrays of another length, names twice or in another case, not UTF-8.
+		`{"ar":[1]}`, `{"ar":[1,2,3,4]}`, `{"n":1,"n":2}`, `{"NAME":"case"}`, "{\"name\":\"\xff\"}", `{"name":"\ud800"}`,
+		`{"l":{}}`, `{"m":[1]}`,
+	} {
+		d := compatDoc{Name: "old", N: 7, M: map[string]int{"old": 1}}
+		err := json.Unmarshal([]byte(in), &d)
+		fmt.Printf("%q %d %d %v %v %q %d %d %v|%v\n", d.Name, d.N, d.Q, d.QF, d.QB, d.QS, len(d.M), len(d.K), d.Ar, err)
+	}
+	var fresh compatDoc
+	err := json.Unmarshal([]byte(`{"name":"new","n":5,}`), &fresh)
+	fmt.Printf("%q %d %v\n", fresh.Name, fresh.N, err)
+	k := map[compatKey]int{compatKey{A: 3}: 1, compatKey{B: 1}: 2}
+	b, err := json.Marshal(k)
+	fmt.Println(string(b), err)
+	// Output:
+	// "old" 7 0 0 false "" 1 0 [0 0 0]|invalid character '}' looking for beginning of object key string
+	// "old" 7 0 0 false "" 1 0 [0 0 0]|invalid character 'x' after top-level value
+	// "old" 7 0 0 false "" 1 0 [0 0 0]|unexpected end of JSON input
+	// "old" 7 0 0 false "" 1 0 [0 0 0]|invalid character '1' after object key:value pair
+	// "old" 5 0 0 false "" 1 0 [0 0 0]|json: cannot unmarshal number into Go struct field compatDoc.name of type string
+	// "old" 5 0 0 false "" 1 0 [0 0 0]|bad json
+	// "old" 5 0 0 false "" 1 0 [0 0 0]|parsing time "x" as "2006-01-02T15:04:05Z07:00": cannot parse "x" as "2006"
+	// "old" 5 0 0 false "" 1 0 [0 0 0]|json: cannot unmarshal number into Go struct field compatDoc.t of type time.Time
+	// "old" 5 0 0 false "" 1 1 [0 0 0]|bad key
+	// "old" 7 0 0 false "" 0 0 [0 0 0]|<nil>
+	// "old" 7 0 0 false "" 2 0 [0 0 0]|<nil>
+	// "old" 7 12 0 false "" 1 0 [0 0 0]|<nil>
+	// "old" 7 0 0 false "" 1 0 [0 0 0]|json: cannot unmarshal number into Go struct field compatDoc.q of type int
+	// "old" 7 0 0 false "" 1 0 [0 0 0]|json: cannot unmarshal number x into Go struct field compatDoc.q of type int
+	// "old" 7 0 0 false "" 1 0 [0 0 0]|json: cannot unmarshal number into Go struct field compatDoc.qf of type float64
+	// "old" 7 0 0 false "" 1 0 [0 0 0]|json: cannot unmarshal string "x" into Go struct field compatDoc.qb of type bool: invalid syntax
+	// "old" 7 0 0 false "a" 1 0 [0 0 0]|<nil>
+	// "old" 7 0 0 false "" 1 0 [0 0 0]|json: cannot unmarshal string into Go struct field compatDoc.qs of type string: invalid character ' ' looking for beginning of object key string
+	// "old" 7 0 0 false "" 1 0 [0 0 0]|json: cannot unmarshal string into Go struct field compatDoc.qs of type string: invalid character ' ' after string value
+	// "old" 7 0 0 false "" 1 0 [0 0 0]|json: cannot unmarshal string into Go struct field compatDoc.qs of type string: unexpected end of JSON input
+	// "old" 7 0 0 false "" 1 0 [1 0 0]|<nil>
+	// "old" 7 0 0 false "" 1 0 [1 2 3]|<nil>
+	// "old" 2 0 0 false "" 1 0 [0 0 0]|<nil>
+	// "case" 7 0 0 false "" 1 0 [0 0 0]|<nil>
+	// "�" 7 0 0 false "" 1 0 [0 0 0]|<nil>
+	// "�" 7 0 0 false "" 1 0 [0 0 0]|<nil>
+	// "old" 7 0 0 false "" 1 0 [0 0 0]|json: cannot unmarshal object into Go struct field compatDoc.l of type []int
+	// "old" 7 0 0 false "" 1 0 [0 0 0]|json: cannot unmarshal array into Go struct field compatDoc.m of type map[string]int
+	// "" 0 invalid character '}' looking for beginning of object key string
+	// {"0-1":2,"3-0":1} <nil>
 }
