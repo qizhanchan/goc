@@ -426,7 +426,13 @@ PoolJob* pool_wait_job(PoolWorker* w) {
 #else
   ::clock_gettime(CLOCK_MONOTONIC, &ts);
 #endif
-  ts.tv_sec += static_cast<time_t>(kPoolIdleNs / 1000000000);
+  // Until the worker is idle (rt_internal.h, alloc_idle), then until it ends.
+  struct timespec end = ts;
+  end.tv_sec += static_cast<time_t>(kPoolIdleNs / 1000000000);
+  int64_t ns = ts.tv_nsec + goc_rt::kIdleNs;
+  ts.tv_sec += static_cast<time_t>(ns / 1000000000);
+  ts.tv_nsec = static_cast<long>(ns % 1000000000);
+  bool idle = false;
   ::pthread_mutex_lock(&w->mu);
   // Dekker with pool_submit: it stores job then loads sleeping, w stores
   // sleeping then loads job (all seq_cst), so one of them sees the other.
@@ -435,9 +441,11 @@ PoolJob* pool_wait_job(PoolWorker* w) {
   for (;;) {
     j = w->job.exchange(nullptr, std::memory_order_seq_cst);
     if (j != nullptr) break;
-    if (::pthread_cond_timedwait(&w->cv, &w->mu, &ts) == ETIMEDOUT) {
+    if (::pthread_cond_timedwait(&w->cv, &w->mu, idle ? &end : &ts) == ETIMEDOUT) {
       j = w->job.exchange(nullptr, std::memory_order_seq_cst);
-      break;
+      if (j != nullptr || idle) break;
+      idle = true;
+      goc_rt::alloc_idle();
     }
   }
   w->sleeping.store(false, std::memory_order_relaxed);
@@ -549,34 +557,9 @@ int64_t goc_os_num_cpu(void) {
   return n < 1 ? 1 : static_cast<int64_t>(n);
 }
 
-bool goc_futex_wait(const int32_t* addr, int32_t expected, int64_t timeout_ns) {
-#if defined(__wasi__)
-  // The only thread: nothing else can change *addr or wake the wait.
-  if (__atomic_load_n(addr, __ATOMIC_SEQ_CST) != expected) return true;
-  if (timeout_ns < 0) {
-    panic_msg("all threads are asleep - deadlock! (a wasm32 program has one thread, docs/spec 33 2.5)");
-  }
-  struct timespec ts;
-  ts.tv_sec = static_cast<time_t>(timeout_ns / 1000000000);
-  ts.tv_nsec = static_cast<long>(timeout_ns % 1000000000);
-  while (::nanosleep(&ts, &ts) < 0 && errno == EINTR) {
-  }
-  return false;
-#endif
-  // The block profile (Spec34.9.3) times the wait, at the waiter's stack.
-  bool tr = goc_rt::exectrace_on();
-  int64_t t0 = goc_rt::prof_block_on() || tr ? mono_now_ns() : 0;
-  struct BlockTimer {
-    int64_t t0;
-    bool tr;
-    ~BlockTimer() {
-      if (t0 == 0) return;
-      int64_t t1 = mono_now_ns();
-      if (goc_rt::prof_block_on()) goc_rt::prof_block_record(t1 - t0);
-      if (tr) goc_rt::exectrace_event(5, t0, t1, 0, 0, nullptr, nullptr);
-    }
-  } block_timer{t0, tr};
-  WaitBucket& b = *wait_bucket(addr);
+#if !defined(__wasi__)
+// Waits on b while *addr is expected; false after timeout_ns (< 0: none).
+static bool bucket_wait(WaitBucket& b, const int32_t* addr, int32_t expected, int64_t timeout_ns) {
   ::pthread_mutex_lock(&b.mu);
   bool woken = true;
   if (__atomic_load_n(addr, __ATOMIC_SEQ_CST) == expected) {
@@ -600,6 +583,46 @@ bool goc_futex_wait(const int32_t* addr, int32_t expected, int64_t timeout_ns) {
   }
   ::pthread_mutex_unlock(&b.mu);
   return woken;
+}
+#endif
+
+bool goc_futex_wait(const int32_t* addr, int32_t expected, int64_t timeout_ns) {
+#if defined(__wasi__)
+  // The only thread: nothing else can change *addr or wake the wait.
+  if (__atomic_load_n(addr, __ATOMIC_SEQ_CST) != expected) return true;
+  if (timeout_ns < 0) {
+    panic_msg("all threads are asleep - deadlock! (a wasm32 program has one thread, docs/spec 33 2.5)");
+  }
+  struct timespec ts;
+  ts.tv_sec = static_cast<time_t>(timeout_ns / 1000000000);
+  ts.tv_nsec = static_cast<long>(timeout_ns % 1000000000);
+  while (::nanosleep(&ts, &ts) < 0 && errno == EINTR) {
+  }
+  return false;
+#else
+  // The block profile (Spec34.9.3) times the wait, at the waiter's stack.
+  bool tr = goc_rt::exectrace_on();
+  int64_t t0 = goc_rt::prof_block_on() || tr ? mono_now_ns() : 0;
+  struct BlockTimer {
+    int64_t t0;
+    bool tr;
+    ~BlockTimer() {
+      if (t0 == 0) return;
+      int64_t t1 = mono_now_ns();
+      if (goc_rt::prof_block_on()) goc_rt::prof_block_record(t1 - t0);
+      if (tr) goc_rt::exectrace_event(5, t0, t1, 0, 0, nullptr, nullptr);
+    }
+  } block_timer{t0, tr};
+  WaitBucket& b = *wait_bucket(addr);
+  // A long wait starts with a short one, after which the thread is idle.
+  int64_t busy_ns = goc_rt::alloc_idle_in(mono_now_ns());
+  if (busy_ns >= 0 && (timeout_ns < 0 || timeout_ns > busy_ns)) {
+    if (busy_ns > 0 && bucket_wait(b, addr, expected, busy_ns)) return true;
+    goc_rt::alloc_idle();
+    if (timeout_ns > 0) timeout_ns -= busy_ns;
+  }
+  return bucket_wait(b, addr, expected, timeout_ns);
+#endif
 }
 
 void goc_futex_wake(const int32_t* addr) {

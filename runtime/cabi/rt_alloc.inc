@@ -26,9 +26,13 @@
 //   - A heap outlives its thread: at exit it gives up its empty pages and
 //     goes to a pool with the others (frees from other threads keep arriving
 //     on its lists), and the next new thread takes it over.
+//   - A thread keeps a page for every size class it has used, most of them
+//     empty once its work is done. One that goes to sleep gives them back to
+//     the system itself (idle, from goc_futex_wait and the thread pool), so
+//     that what a program holds follows its live objects and not its number
+//     of threads; only its owner may touch a heap.
 //   - release() gives back what is only kept to be quick: the calling
 //     thread's empty pages, those of exited threads, and the kRetain bytes.
-//     Only its owner may touch a heap, so other threads' pages stay.
 //
 // AddressSanitizer builds check the objects malloc returns, so they keep
 // malloc (ThreadSanitizer builds use this allocator: it checks its atomics
@@ -140,6 +144,7 @@ inline void* alloc_slow(Heap*, int) { return nullptr; }
 inline void free_slow(Heap*, Page*) {}
 inline void free_remote(Page*, void*) {}
 inline size_t release(Heap*) { return 0; }
+inline void idle(Heap*) {}
 
 #else
 
@@ -339,24 +344,53 @@ inline void free_remote(Page* pg, void* b) {
                                                   std::memory_order_relaxed));
 }
 
-// Takes back what other threads freed and retires h's empty pages, the
-// current ones too (page_returned leaves those). By h's owner.
-inline void heap_trim(Heap* h) {
+// Gives n free pages, which are on no list, back to the system.
+inline void release_all(uintptr_t* pages, size_t n) {
+  if (n == 0) return;
+  // Neighbours in one call; outside the lock, as no one else has them.
+  std::sort(pages, pages + n);
+  for (size_t i = 0; i < n;) {
+    size_t j = i + 1;
+    while (j < n && pages[j] == pages[j - 1] + kPage) j++;
+    release_pages(pages[i], (j - i) * kPage);
+    i = j;
+  }
+  Global& g = global();
+  std::lock_guard<std::mutex> lk(g.mu);
+  g.released.insert(g.released.end(), pages, pages + n);
+}
+
+// Takes back what other threads freed and takes h's empty current pages off
+// it (page_returned retires the others). By h's owner. Returns how many are
+// in pages, which has room for kClasses.
+inline size_t heap_trim(Heap* h, uintptr_t* pages) {
   drain_remote(h);
+  size_t n = 0;
   for (int c = 0; c < kClasses; c++) {
     Page* pg = h->cur[c];
     if (pg != &g_empty_page && pg->used == 0) {
       h->cur[c] = &g_empty_page;
-      page_retire(pg);
+      pg->state = kPageFree;
+      pg->heap.store(nullptr, std::memory_order_relaxed);
+      pages[n++] = reinterpret_cast<uintptr_t>(pg);
     }
   }
+  return n;
+}
+
+// h's thread sleeps.
+inline void idle(Heap* h) {
+  uintptr_t pages[kClasses];
+  release_all(pages, heap_trim(h, pages));
 }
 
 // Gives back to the system the empty pages of h (the calling thread's heap,
 // or null) and of the heaps of exited threads, and every free page kept
 // resident. Returns the bytes given back.
 inline size_t release(Heap* h) {
-  if (h) heap_trim(h);
+  std::vector<uintptr_t> pages;
+  uintptr_t empty[kClasses];
+  if (h) pages.insert(pages.end(), empty, empty + heap_trim(h, empty));
   Global& g = global();
   // The pooled heaps are this thread's while they are off the list; a thread
   // that starts meanwhile makes a heap of its own.
@@ -368,29 +402,19 @@ inline size_t release(Heap* h) {
   }
   Heap* last = nullptr;
   for (Heap* p = pooled; p; p = p->pool_next) {
-    heap_trim(p);
+    pages.insert(pages.end(), empty, empty + heap_trim(p, empty));
     last = p;
   }
-  std::vector<uintptr_t> pages;
   {
     std::lock_guard<std::mutex> lk(g.mu);
     if (last) {
       last->pool_next = g.heaps;
       g.heaps = pooled;
     }
-    pages.swap(g.resident);
+    pages.insert(pages.end(), g.resident.begin(), g.resident.end());
+    g.resident.clear();
   }
-  if (pages.empty()) return 0;
-  // Neighbours in one call; outside the lock, as no one else has them.
-  std::sort(pages.begin(), pages.end());
-  for (size_t i = 0; i < pages.size();) {
-    size_t j = i + 1;
-    while (j < pages.size() && pages[j] == pages[j - 1] + kPage) j++;
-    release_pages(pages[i], (j - i) * kPage);
-    i = j;
-  }
-  std::lock_guard<std::mutex> lk(g.mu);
-  g.released.insert(g.released.end(), pages.begin(), pages.end());
+  release_all(pages.data(), pages.size());
   return pages.size() * kPage;
 }
 
@@ -419,8 +443,14 @@ inline Heap* heap_acquire() {
 // next thread; the empty ones are any thread's.
 inline void heap_release(Heap* h) {
   if (!h) return;
-  heap_trim(h);
+  uintptr_t pages[kClasses];
+  size_t n = heap_trim(h, pages), keep = 0;
   Global& g = global();
+  {
+    std::lock_guard<std::mutex> lk(g.mu);
+    while (keep < n && (g.resident.size() + 1) * kPage <= kRetain) g.resident.push_back(pages[keep++]);
+  }
+  release_all(pages + keep, n - keep);
   std::lock_guard<std::mutex> lk(g.mu);
   h->pool_next = g.heaps;
   g.heaps = h;

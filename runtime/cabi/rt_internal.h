@@ -101,6 +101,17 @@ void alloc_count_slow(AllocTls& t);
 // file check an initialization guard, which goc_alloc's file must not pay).
 void alloc_watch_thread_exit();
 void alloc_thread_exit();
+// This thread, asleep for kIdleNs, gives its empty pages back to the system
+// (rt_alloc.inc). A second, so that a thread between two jobs keeps them:
+// with 100 ms, a database asked something every 150 ms spent 3 to 6% more
+// instructions on it.
+void alloc_idle();
+// How long this thread, about to sleep, has to before it is idle; -1 when it
+// has given its pages back already. Counted from when it last allocated or
+// freed: a wake-up meant for another wait (they share buckets), or one to look
+// at a clock, does not start it anew.
+int64_t alloc_idle_in(int64_t now);
+constexpr int64_t kIdleNs = 1000 * 1000 * 1000;
 // Restarts this thread's countdown (the rate changed).
 void alloc_restart_countdown();
 // A thread the runtime runs goc code on (registered for the per-thread

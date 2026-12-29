@@ -138,6 +138,34 @@ void alloc_list_thread(AllocTls& t) {
   t.heap = small::heap_acquire();
 }
 
+namespace {
+struct IdleTls {
+  int64_t ops;    // allocs + frees when it was last seen to sleep
+  int64_t since;  // when that was
+  bool given;     // its pages went back since
+};
+thread_local IdleTls tls_idle;
+}  // namespace
+
+int64_t alloc_idle_in(int64_t now) {
+  AllocTls& t = tls_alloc;
+  if (t.heap == nullptr) return -1;
+  IdleTls& i = tls_idle;
+  int64_t ops = ld(t.allocs) + ld(t.frees);
+  if (ops != i.ops || i.since == 0) {
+    i = IdleTls{ops, now, false};
+    return kIdleNs;
+  }
+  if (i.given) return -1;
+  int64_t left = i.since + kIdleNs - now;
+  return left > 0 ? left : 0;
+}
+
+void alloc_idle() {
+  tls_idle.given = true;
+  if (small::Heap* h = tls_alloc.heap) small::idle(h);
+}
+
 void alloc_set_countdown(AllocTls& t, int64_t next) {
   if (t.state == kAllocNew) alloc_list_thread(t);
   // Under the readers' mutex: bytes, span and left change together, so a

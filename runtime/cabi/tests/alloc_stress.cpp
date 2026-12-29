@@ -16,6 +16,8 @@
 //   release  threads give their memory back while others allocate and free;
 //            then what is given back once everything is freed, by this
 //            thread and by exited ones whose objects it frees
+//   idle     threads that sleep: their empty pages are the system's, objects
+//            others hold or free meanwhile are untouched, and they go on
 //   live     the live count is back to where it started
 #include "goc_rt.h"
 
@@ -29,8 +31,17 @@
 #include <thread>
 #include <vector>
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 extern "C" int64_t goc_alloc_stats_live(void);
 extern "C" int64_t goc_release_memory(void);
+
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define ALLOC_IS_MALLOC 1
+#endif
+#endif
 
 namespace {
 
@@ -306,11 +317,6 @@ void test_release() {
   for (void* p : mine) goc_free(p);
   for (void* p : gone) goc_free(p);
   int64_t got = goc_release_memory(), again = goc_release_memory();
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define ALLOC_IS_MALLOC 1
-#endif
-#endif
 #if defined(ALLOC_IS_MALLOC)
   int64_t want = 0;
 #else
@@ -324,6 +330,91 @@ void test_release() {
   std::printf("alloc_stress release: %s\n", failures ? "FAILED" : "ok");
 }
 
+// Whether the system page of a is in memory.
+bool resident(uintptr_t a) {
+  uintptr_t os = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+#if defined(__APPLE__)
+  char v = 0;
+#else
+  unsigned char v = 0;
+#endif
+  return ::mincore(reinterpret_cast<void*>(a & ~(os - 1)), 1, &v) == 0 && (v & 1) != 0;
+}
+
+void test_idle() {
+  constexpr int kThreads = 16, kRounds = 2;
+  static int32_t word;
+  word = 0;
+  std::atomic<int> asleep{0};
+  std::vector<Obj> kept[kThreads];
+  std::vector<uintptr_t> empty[kThreads];
+  std::vector<std::thread> ts;
+  for (int t = 0; t < kThreads; t++) {
+    ts.emplace_back([&, t] {
+      uint64_t s = static_cast<uint64_t>(t + 1) * 0x9e3779b97f4a7c15ULL;
+      for (int r = 0; r < kRounds; r++) {
+        // One size whose objects all go, another of which others get some.
+        std::vector<void*> gone;
+        for (int i = 0; i < 100; i++) gone.push_back(goc_alloc(3000, 8));
+        empty[t].clear();
+        for (void* p : gone) {
+          std::memset(p, 7, 3000);
+          empty[t].push_back(reinterpret_cast<uintptr_t>(p));
+        }
+        for (int i = 0; i < 200; i++) {
+          Obj o;
+          o.n = 100;
+          o.tag = rng_next(s);
+          o.p = static_cast<uint8_t*>(goc_alloc(o.n, 8));
+          fill(o);
+          if (i % 4 == 0) {
+            kept[t].push_back(o);
+          } else {
+            drop(o);
+          }
+        }
+        for (void* p : gone) goc_free(p);
+        asleep++;
+        while (__atomic_load_n(&word, __ATOMIC_SEQ_CST) == r) goc_futex_wait(&word, r, -1);
+      }
+    });
+  }
+  for (int r = 0; r < kRounds; r++) {
+    while (asleep < kThreads * (r + 1)) std::this_thread::yield();
+    // Freed while their threads give pages back, or sleep.
+    for (int k = 0; k < 25; k++) {
+      for (auto& v : kept) {
+        drop(v.back());
+        v.pop_back();
+      }
+      ::usleep(44000);
+    }
+    ::usleep(200000);
+#if !defined(ALLOC_IS_MALLOC)
+    int in = 0, all = 0;
+    for (auto& v : empty) {
+      for (uintptr_t a : v) {
+        in += resident(a);
+        all++;
+      }
+    }
+    // The heap profiler's samples lie elsewhere, and full pages went to the
+    // pool, 32 MB of which stay; a thread's current page is one of five here.
+    if (in == all) {
+      std::fprintf(stderr, "alloc_stress idle: %d of %d objects' memory still resident\n", in, all);
+      failures++;
+    }
+#endif
+    __atomic_store_n(&word, r + 1, __ATOMIC_SEQ_CST);
+    goc_futex_wake(&word);
+  }
+  for (auto& t : ts) t.join();
+  for (auto& v : kept) {
+    for (const Obj& o : v) drop(o);
+  }
+  std::printf("alloc_stress idle: %s\n", failures ? "FAILED" : "ok");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -334,6 +425,7 @@ int main(int argc, char** argv) {
   if (!only || !std::strcmp(only, "churn")) test_churn();
   if (!only || !std::strcmp(only, "realloc")) test_realloc();
   if (!only || !std::strcmp(only, "release")) test_release();
+  if (!only || !std::strcmp(only, "idle")) test_idle();
   int64_t live1 = goc_alloc_stats_live();
   if (live1 != live0) {
     std::fprintf(stderr, "alloc_stress live: %lld before, %lld after\n", (long long)live0, (long long)live1);

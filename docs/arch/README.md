@@ -14,9 +14,10 @@ disagree the spec wins. The standard library's own engineering notes are in
 | [04-runtime.md](04-runtime.md) | The runtime: value layouts, the C-ABI runtime library, threads, `async`, diagnostics, bare metal and WebAssembly |
 | [05-c-cpp-interop.md](05-c-cpp-interop.md) | `import Cpp`: how C and C++ headers become goc declarations, and where the safety line is drawn |
 | [06-verification.md](06-verification.md) | How the toolchain is checked: self-host fixed point, regression suites, sanitizers, comparisons with Go and C |
+| [07-allocator.md](07-allocator.md) | The small-object allocator: what it promises, how idle threads give memory back, what was measured and what was dropped |
 
 Read 01 and 02 first. Readers new to LLVM should start with section 1 of 02,
-which the other pages build on. 03–06 are reference material for working on
+which the other pages build on. 03–07 are reference material for working on
 the toolchain.
 
 A note on names. The language was called *golike* for its first day and
