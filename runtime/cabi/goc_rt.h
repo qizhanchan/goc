@@ -443,6 +443,7 @@ void goc_alloc_stats_reset(void);
 int64_t goc_alloc_stats_count(void);
 int64_t goc_alloc_stats_bytes(void);
 int64_t goc_alloc_stats_live(void);
+int64_t goc_release_memory(void);
 void* goc_closure_new(goc_int size, goc_int align, void (*drop)(void* env));
 void goc_closure_retain(void* env);
 void goc_closure_release(void* env);

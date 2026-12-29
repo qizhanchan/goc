@@ -13,6 +13,9 @@
 //   churn    short-lived threads allocate and exit; the main thread frees
 //            their objects later, and new threads take their heaps over
 //   realloc  grow and shrink through size classes, content kept
+//   release  threads give their memory back while others allocate and free;
+//            then what is given back once everything is freed, by this
+//            thread and by exited ones whose objects it frees
 //   live     the live count is back to where it started
 #include "goc_rt.h"
 
@@ -27,6 +30,7 @@
 #include <vector>
 
 extern "C" int64_t goc_alloc_stats_live(void);
+extern "C" int64_t goc_release_memory(void);
 
 namespace {
 
@@ -248,6 +252,78 @@ void test_realloc() {
   std::printf("alloc_stress realloc: %s\n", failures ? "FAILED" : "ok");
 }
 
+void test_release() {
+  // The objects of each thread are freed by the next, so pages empty on
+  // their owner, on its release and after its exit.
+  constexpr int kThreads = 4;
+  std::mutex mu[kThreads];
+  std::vector<Obj> box[kThreads];
+  std::vector<std::thread> ts;
+  int n = iters(1000) * 20;
+  for (int t = 0; t < kThreads; t++) {
+    ts.emplace_back([&, t] {
+      uint64_t s = static_cast<uint64_t>(t + 1) * 0x9e3779b97f4a7c15ULL;
+      std::vector<Obj> local;
+      for (int i = 0; i < n; i++) {
+        Obj o = make(s, (static_cast<uint64_t>(t) << 40) | static_cast<uint64_t>(i));
+        if (i % 2 == 0) {
+          std::lock_guard<std::mutex> lk(mu[t]);
+          box[t].push_back(o);
+        } else {
+          local.push_back(o);
+        }
+        if (i % 500 == 499) {
+          std::vector<Obj> got;
+          {
+            std::lock_guard<std::mutex> lk(mu[(t + 1) % kThreads]);
+            got.swap(box[(t + 1) % kThreads]);
+          }
+          for (const Obj& g : got) drop(g);
+          for (const Obj& l : local) drop(l);
+          local.clear();
+          goc_release_memory();
+        }
+      }
+      for (const Obj& l : local) drop(l);
+    });
+  }
+  for (auto& t : ts) t.join();
+  for (auto& b : box) {
+    for (const Obj& o : b) drop(o);
+  }
+  goc_release_memory();
+
+  // 16 MB from this thread and 16 MB from one that has exited: under what is
+  // kept, so nothing goes back before it is asked for.
+  constexpr int kCount = 16384;
+  constexpr int64_t kSize = 1024;
+  std::vector<void*> mine, gone;
+  std::thread([&] {
+    for (int i = 0; i < kCount; i++) gone.push_back(goc_alloc(kSize, 8));
+  }).join();
+  for (int i = 0; i < kCount; i++) mine.push_back(goc_alloc(kSize, 8));
+  int64_t early = goc_release_memory();
+  for (void* p : mine) goc_free(p);
+  for (void* p : gone) goc_free(p);
+  int64_t got = goc_release_memory(), again = goc_release_memory();
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define ALLOC_IS_MALLOC 1
+#endif
+#endif
+#if defined(ALLOC_IS_MALLOC)
+  int64_t want = 0;
+#else
+  int64_t want = 2 * kCount * kSize;
+#endif
+  if (early > (4 << 20) || got < want || again != 0) {
+    std::fprintf(stderr, "alloc_stress release: %lld, %lld, %lld bytes given back, want about 0, at least %lld, 0\n",
+                 (long long)early, (long long)got, (long long)again, (long long)want);
+    failures++;
+  }
+  std::printf("alloc_stress release: %s\n", failures ? "FAILED" : "ok");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -257,6 +333,7 @@ int main(int argc, char** argv) {
   if (!only || !std::strcmp(only, "remote")) test_remote();
   if (!only || !std::strcmp(only, "churn")) test_churn();
   if (!only || !std::strcmp(only, "realloc")) test_realloc();
+  if (!only || !std::strcmp(only, "release")) test_release();
   int64_t live1 = goc_alloc_stats_live();
   if (live1 != live0) {
     std::fprintf(stderr, "alloc_stress live: %lld before, %lld after\n", (long long)live0, (long long)live1);

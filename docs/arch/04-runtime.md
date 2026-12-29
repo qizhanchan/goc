@@ -56,6 +56,11 @@ sizes, alignments and function pointers that the compiler passes in.
 - **Heap sampling is always on**, as in Go: about one allocation per sampling
   interval of bytes records its stack. That makes `goc` heap profiles
   available in production without a special build.
+- **Freed small objects stay with the process**, up to 32 MB of empty pages, so
+  that the next ones are quick. `runtime.ReleaseMemory()` gives those back to
+  the system: the calling thread's, those of exited threads, and the shared
+  ones. Each running thread has to do it for itself. A page of 64 KB with one
+  live object in it stays (`runtime/cabi/rt_alloc.inc`).
 
 - **Reads do not count references where they need not.** An operand or argument
   is read in place, and a substring borrows the buffer of the string it is cut

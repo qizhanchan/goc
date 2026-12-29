@@ -2736,6 +2736,11 @@ int64_t goc_alloc_stats_bytes(void) {
   return goc_rt::alloc_sums_locked(r).bytes - r.base_bytes;
 }
 
+// runtime.ReleaseMemory: small::release (rt_alloc.inc) for this thread.
+int64_t goc_release_memory(void) {
+  return static_cast<int64_t>(goc_rt::small::release(goc_rt::tls_alloc.heap));
+}
+
 // Allocations not yet freed: a leak raises it, a double free lowers it.
 int64_t goc_alloc_stats_live(void) {
   auto& r = goc_rt::alloc_registry();
