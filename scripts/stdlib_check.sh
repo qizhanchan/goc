@@ -40,8 +40,9 @@ SANITIZE=${SANITIZE:-}
 # to compile; then the cpu column is not comparable with Go's.
 if [ -n "${BENCH:-}" ]; then GOC_O=${STDLIB_O:-2}; else GOC_O=${STDLIB_O:-${CHECK_O:-0}}; fi
 STDLIB_GO=${STDLIB_GO:-1}
-# Packages whose tests take minutes at -O0 (thousands of signatures): -O2.
-SLOW_AT_O0=" crypto/x509 "
+# Packages whose tests take too long at -O0 (thousands of signatures; 95
+# million conversions): -O2.
+SLOW_AT_O0=" crypto/x509 text/charset "
 # Packages whose `// Output:` is what Go prints on arm64 only. goc's
 # std/math follows Go's arm64 code (the FMAs its compiler fuses there, and
 # exp_arm64.s: std/math/arch.goc), goc never fuses on its own (Spec4.1.5)
