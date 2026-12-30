@@ -211,6 +211,25 @@ for the last percent: calls between files are then optimized without limits.
 `scripts/buildcache_check.sh` checks that builds with and without the cache
 give the same bytes.
 
+### Memory
+
+A large program (goc-ui's browser: 10 million expression nodes, most of them
+bodies of generic instances, and 470 MB of IR) needs about 4.5 GB at the end
+of code generation and under 3 GB while LLVM runs. What keeps it there:
+
+- `ExprNode` is 128 bytes: a `Span` is five `int32`, and what few nodes have
+  is behind `more`. A field added to it costs 80 MB in that build.
+- What an expression was resolved to is in a packed table (`restable.goc`),
+  found through the node's number, not in a map.
+- The module's text is kept in pieces and joined once the front end's memory
+  is free (`releaseFrontEnd`); the checker is empty after `GenerateLLVMIR`.
+- A partition's text is made by the thread that compiles it (`Plan::text`).
+  All of them together, with the bodies brought along, are larger than the
+  program.
+
+`GOC_BUILD_TIMES=1` prints the phases; to see the memory of each, sample the
+process's footprint next to it.
+
 ## 7. Linking and targets
 
 `link.goc` and `target.goc` choose the linker by target:

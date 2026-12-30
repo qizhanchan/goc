@@ -579,26 +579,26 @@ std::string hex_digest(llvm::BLAKE3& h) {
 
 // The key of a partition's object: its text, the options, this bridge, and
 // the wrapper bitcode the text names.
-std::string partition_key(const goc_part::Partition& p, int32_t opt_level, const std::string& triple) {
+std::string partition_key(const std::string& text, int32_t opt_level, const std::string& triple) {
   llvm::BLAKE3 h;
   h.update(llvm::StringRef("goc partition 1 " GOC_BRIDGE_DIGEST " " LLVM_VERSION_STRING "\n"));
   h.update(llvm::StringRef(triple + " O" + std::to_string(opt_level) + "\n"));
   static const char kTag[] = "; goc-link-bitcode: ";
-  llvm::StringRef rest = p.text;
+  llvm::StringRef rest = text;
   while (rest.starts_with(kTag)) {
     llvm::StringRef line;
     std::tie(line, rest) = rest.split('\n');
     if (auto buf = llvm::MemoryBuffer::getFile(line.drop_front(sizeof(kTag) - 1))) h.update((*buf)->getBuffer());
   }
-  h.update(p.text);
+  h.update(text);
   return hex_digest(h);
 }
 
-std::string compile_partition(const goc_part::Partition& p, int32_t opt_level, const std::string& triple_str,
+std::string compile_partition(const std::string& text, int32_t opt_level, const std::string& triple_str,
                               llvm::SmallVector<char, 0>* obj, std::string* table) {
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic diag;
-  std::unique_ptr<llvm::Module> mod = llvm::parseAssemblyString(p.text, diag, ctx);
+  std::unique_ptr<llvm::Module> mod = llvm::parseAssemblyString(text, diag, ctx);
   if (!mod) {
     std::string msg;
     llvm::raw_string_ostream os(msg);
@@ -611,7 +611,7 @@ std::string compile_partition(const goc_part::Partition& p, int32_t opt_level, c
   llvm::Triple triple(triple_str);
   mod->setTargetTriple(triple);
   mod->setDataLayout(tm->createDataLayout());
-  link_wrapper_bitcode(*mod, p.text.c_str(), /*only_stateless=*/true);
+  link_wrapper_bitcode(*mod, text.c_str(), /*only_stateless=*/true);
   apply_frame_pointer_policy(*mod, triple);
   {
     std::string msg;
@@ -687,19 +687,20 @@ std::vector<std::pair<std::string, std::string>> text_display_files(llvm::String
 std::string compile_partitioned(llvm::StringRef ir, int32_t opt_level, const std::string& triple_str,
                                 const char* out_path, const char* pcln_path, PhaseTimer& timer, bool* handled) {
   *handled = false;
-  std::vector<goc_part::Partition> parts;
+  goc_part::Plan plan;
+  std::vector<goc_part::Partition>& parts = plan.parts;
   // -O 3 optimizes the program as one.
   // GOC_PARTITIONS=1 splits even a small program: how the tests reach this.
   const char* env = std::getenv("GOC_PARTITIONS");
   const goc_part::Mode mode = env && std::strcmp(env, "1") == 0 ? goc_part::Mode::kSplit
                               : opt_level >= 3                   ? goc_part::Mode::kWhole
                                                                  : goc_part::Mode::kAuto;
-  if (!goc_part::split(ir, mode, &parts)) return "";
+  if (!goc_part::split(ir, mode, &plan)) return "";
   *handled = true;
   timer.mark("split");
   if (const char* dir = std::getenv("GOC_PARTITION_DUMP")) {
     for (size_t i = 0; i < parts.size(); ++i) {
-      write_file(std::string(dir) + "/" + std::to_string(i) + ".ll", "; " + parts[i].name + "\n" + parts[i].text);
+      write_file(std::string(dir) + "/" + std::to_string(i) + ".ll", "; " + parts[i].name + "\n" + plan.text(i));
     }
   }
   BuildCache cache;
@@ -709,16 +710,17 @@ std::string compile_partitioned(llvm::StringRef ir, int32_t opt_level, const std
   for (size_t i = 0; i < n; ++i) order[i] = i;
   // The largest first, so that none is left running alone at the end.
   std::stable_sort(order.begin(), order.end(),
-                   [&](size_t a, size_t b) { return parts[a].text.size() > parts[b].text.size(); });
+                   [&](size_t a, size_t b) { return parts[a].size > parts[b].size; });
   std::atomic<unsigned> hits{0};
   const bool verbose = std::getenv("GOC_LLVM_TIMES") != nullptr;
   {
     llvm::DefaultThreadPool pool(llvm::hardware_concurrency());
     for (size_t i : order) {
       pool.async([&, i] {
+        const std::string text = plan.text(i);
         std::string key;
         if (cache.on()) {
-          key = partition_key(parts[i], opt_level, triple_str);
+          key = partition_key(text, opt_level, triple_str);
           objs[i] = cache.path(key, ".o");
           auto table = cache.get(cache.path(key, ".pcln"));
           if (table && cache.get(objs[i])) {
@@ -729,7 +731,7 @@ std::string compile_partitioned(llvm::StringRef ir, int32_t opt_level, const std
         }
         auto t0 = std::chrono::steady_clock::now();
         llvm::SmallVector<char, 0> obj;
-        errs[i] = compile_partition(parts[i], opt_level, triple_str, &obj, &tables[i]);
+        errs[i] = compile_partition(text, opt_level, triple_str, &obj, &tables[i]);
         if (!errs[i].empty()) return;
         llvm::StringRef data(obj.data(), obj.size());
         // The table last: with it, the pair is complete.
@@ -740,7 +742,7 @@ std::string compile_partitioned(llvm::StringRef ir, int32_t opt_level, const std
         if (verbose) {
           double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
           std::string line;
-          llvm::raw_string_ostream(line) << llvm::format("goc llvm:   %6.2f s %7zu KB  ", s, parts[i].text.size() >> 10)
+          llvm::raw_string_ostream(line) << llvm::format("goc llvm:   %6.2f s %7zu KB  ", s, text.size() >> 10)
                                          << parts[i].name << "\n";
           std::fputs(line.c_str(), stderr);
         }

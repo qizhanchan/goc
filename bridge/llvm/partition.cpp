@@ -28,6 +28,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -999,34 +1000,37 @@ struct Split {
 
 }  // namespace
 
-bool split(StringRef ir, Mode mode, std::vector<Partition>* out) {
-  llvm::DefaultThreadPool pool(llvm::hardware_concurrency());
-  Split s;
-  if (!s.cut(ir)) return false;
-  s.show_paths();
-  s.scan_all(pool);
-  s.rename();
-  s.reach();
-  size_t size = 0;
-  for (uint32_t i = 0; i < s.ents.size(); ++i) {
-    if (s.live[i] && s.ents[i].kind == kFunc) size += s.ents[i].text.size();
+bool split(StringRef ir, Mode mode, Plan* out) {
+  auto made = std::make_shared<Split>();
+  Split& s = *made;
+  std::vector<size_t> ids;  // the groups that hold something
+  {
+    llvm::DefaultThreadPool pool(llvm::hardware_concurrency());
+    if (!s.cut(ir)) return false;
+    s.show_paths();
+    s.scan_all(pool);
+    s.rename();
+    s.reach();
+    size_t size = 0;
+    for (uint32_t i = 0; i < s.ents.size(); ++i) {
+      if (s.live[i] && s.ents[i].kind == kFunc) size += s.ents[i].text.size();
+    }
+    const bool whole = mode == Mode::kWhole || (mode == Mode::kAuto && size < (1 << 20));
+    s.assign(whole);
+    s.choose_imports(pool);
   }
-  const bool whole = mode == Mode::kWhole || (mode == Mode::kAuto && size < (1 << 20));
-  s.assign(whole);
-  s.choose_imports(pool);
-  std::vector<Partition> parts(s.groups.size());
-  for (size_t g = 0; g < parts.size(); ++g) {
+  for (size_t g = 0; g < s.groups.size(); ++g) {
     if (s.own[g].empty()) continue;
-    pool.async([&, g] {
-      parts[g].name = s.groups[g];
-      parts[g].text = s.emit(g);
-    });
+    Partition p;
+    p.name = s.groups[g];
+    for (const auto* list : {&s.own[g], &s.imported[g]}) {
+      for (uint32_t i : *list) p.size += s.ents[i].text.size();
+    }
+    out->parts.push_back(std::move(p));
+    ids.push_back(g);
   }
-  pool.wait();
-  for (Partition& p : parts) {
-    if (!p.text.empty()) out->push_back(std::move(p));
-  }
-  return !out->empty();
+  out->text = [made, ids](size_t i) { return made->emit(ids[i]); };
+  return !ids.empty();
 }
 
 }  // namespace goc_part
