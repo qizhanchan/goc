@@ -85,6 +85,7 @@ scripts/check.sh            # 开发中用：核心检查当场跑完，其余�
 ```bash
 bin/goc run main.goc                      # 编译并运行，参数是文件或包目录
 bin/goc build -o hello main.goc           # 生成二进制；-O 0..3、-debug、-sanitize address、-emit-ir
+bin/goc build ./...                       # 检查下面所有的包（不生成二进制），也可以列出多个路径
 bin/goc test -v std/strings               # 跑 *_test.goc 里的 TestX，-run 过滤
 bin/goc bench std/strings                 # 跑基准
 bin/goc fmt ./...                         # 格式化（-l 只列出）

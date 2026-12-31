@@ -26,8 +26,9 @@ Each item joined by `&` is an interface name or a predeclared constraint name. `
 ### 2.1 Where Type Parameters May Appear
 
 - Package-level functions, methods, and named types (structs, enums, interfaces, and other type definitions).
+- Package-level type aliases: `type U[X Owned] = a.T[X]`. As in Go 1.24, `U[int]` is `a.T[int]` itself, not a type of its own: it has that type's methods, in any package, and type arguments are inferred through it. A method cannot be declared for the alias, the alias cannot be one of its own type parameters (`type I[X any] = X`), and a type argument must meet the constraint the alias states.
 - In addition to the receiver type's type parameters, a method may have type parameters of its own (see 2.10).
-- Cannot have type parameters: function literals, type aliases, and local type declarations inside function bodies.
+- Cannot have type parameters: function literals and local type declarations inside function bodies.
 
 ### 2.2 The Three Components of a Constraint
 
@@ -201,7 +202,7 @@ See the section for Spec24 in [Spec35](35-rationale.md).
 
 Forbidden in v0.1, can be relaxed later without breaking existing code:
 
-- Generic type aliases, local generic types, and function literals with type parameters
+- Local generic types and function literals with type parameters
 - Type argument inference for generic types
 - Default type arguments and value/numeric type parameters (`[N int]`)
 - Safe mechanisms for manually declaring property constraints on user types

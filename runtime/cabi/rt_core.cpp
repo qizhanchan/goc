@@ -624,7 +624,10 @@ void goc_vec_grow(GocVec* v, goc_int elem_size, goc_int elem_align,
   }
   if (v->cap >= min_cap) return;
   int64_t esz = elem_size > 0 ? elem_size : 1;
-  int64_t new_cap = v->cap == 0 ? 4 : v->cap;
+  // Twice the room each time. The first time, 4 elements, but no more than
+  // 128 bytes for elements not asked for: many a list keeps one or two.
+  int64_t new_cap = v->cap;
+  if (new_cap == 0) new_cap = esz <= 32 ? 4 : 128 / esz;
   if (v->cap != 0 && __builtin_mul_overflow(v->cap, int64_t{2}, &new_cap)) {
     new_cap = min_cap;
   }
@@ -1484,6 +1487,26 @@ const void* goc_err_as(GocError e, int64_t type_id) {
       // next; `wrapped` is the first %w here, so look there first.
       if (const void* p = goc_err_as(h->wrapped, type_id)) return p;
       return goc_err_as(h->also, type_id);
+    }
+    e = h->wrapped;
+  }
+  return nullptr;
+}
+
+const void* goc_err_as_iface(GocError e, const void* (*find)(int64_t type_id),
+                             const void** vtable) {
+  *vtable = nullptr;
+  while (e != 0) {
+    if ((e & 1) != 0) break;
+    auto* h = reinterpret_cast<GocHeapError*>(e);
+    if (const void* vt = find(h->type_id)) {
+      *vtable = vt;
+      return h->payload != nullptr ? h->payload : static_cast<const void*>(h);
+    }
+    if (h->also != 0) {
+      // The order goc_err_as searches in.
+      if (const void* p = goc_err_as_iface(h->wrapped, find, vtable)) return p;
+      return goc_err_as_iface(h->also, find, vtable);
     }
     e = h->wrapped;
   }

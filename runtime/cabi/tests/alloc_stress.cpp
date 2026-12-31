@@ -18,6 +18,8 @@
 //            thread and by exited ones whose objects it frees
 //   idle     threads that sleep: their empty pages are the system's, objects
 //            others hold or free meanwhile are untouched, and they go on
+//   holes    memory given back out of pages that hold live objects: those are
+//            untouched, the rest is the system's, and it is handed out again
 //   live     the live count is back to where it started
 #include "goc_rt.h"
 
@@ -28,6 +30,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -415,6 +418,100 @@ void test_idle() {
   std::printf("alloc_stress idle: %s\n", failures ? "FAILED" : "ok");
 }
 
+// How many bytes of the system pages that objects lie on are resident.
+size_t resident_bytes(const std::vector<uintptr_t>& objs, size_t size) {
+  const uintptr_t span = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+  std::set<uintptr_t> pages;
+  for (uintptr_t a : objs) {
+    pages.insert(a / span);
+    pages.insert((a + size - 1) / span);
+  }
+  size_t n = 0;
+  for (uintptr_t p : pages) n += resident(p * span) ? span : 0;
+  return n;
+}
+
+void test_holes() {
+  uint64_t s = 77;
+  // Few live objects of every size: most of their pages' memory goes back.
+  for (int64_t size : {16, 48, 208, 1024, 1792, 4096}) {
+    std::vector<Obj> live;
+    std::vector<uintptr_t> all;
+    std::vector<Obj> objs;
+    for (int64_t i = 0; i < (int64_t{8} << 20) / size; i++) {
+      Obj o{static_cast<uint8_t*>(goc_alloc(size, 8)), size, rng_next(s)};
+      fill(o);
+      // Objects lie at 128 + i * size of a 64 KB page. What does not is no
+      // page's: every so often the profiler's countdown runs out, and that
+      // object comes from the sampled range or from malloc.
+      uintptr_t at = reinterpret_cast<uintptr_t>(o.p) & 0xffff;
+      if (at >= 128 && (at - 128) % static_cast<uintptr_t>(size) == 0) all.push_back(reinterpret_cast<uintptr_t>(o.p));
+      objs.push_back(o);
+    }
+#if !defined(ALLOC_IS_MALLOC)
+    if (all.size() < objs.size() / 10 * 9) {
+      std::fprintf(stderr, "alloc_stress holes: size %lld: %zu of %zu objects on pages\n", (long long)size, all.size(),
+                   objs.size());
+      failures++;
+    }
+#endif
+    size_t before = resident_bytes(all, static_cast<size_t>(size));
+    // One in each 256 KB or so: a page in four has one.
+    for (size_t i = 0; i < objs.size(); i++) {
+      if (i % static_cast<size_t>((256 << 10) / size) == 7) {
+        live.push_back(objs[i]);
+      } else {
+        drop(objs[i]);
+      }
+    }
+    goc_release_memory();
+    size_t after = resident_bytes(all, static_cast<size_t>(size));
+#if !defined(ALLOC_IS_MALLOC)
+    // At most the header's span and the object's (two, if it lies across).
+    size_t most = live.size() * 3 * static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    if (after > most) {
+      std::fprintf(stderr, "alloc_stress holes: size %lld: %zu bytes resident, then %zu; want at most %zu\n",
+                   (long long)size, before, after, most);
+      failures++;
+    }
+#endif
+    (void)before;
+    (void)after;
+    for (const Obj& o : live) drop(o);
+  }
+  // Pages in every state: allocate, free at random, give back, go on.
+  std::vector<Obj> live;
+  for (int r = 0, n = iters(1000) / 5 + 20; r < n; r++) {
+    size_t want = rng_next(s) % 6000;
+    while (live.size() < want) {
+      Obj o{nullptr, r % 3 ? pick_size(s) : int64_t{16} << (rng_next(s) % 9), rng_next(s)};
+      o.p = static_cast<uint8_t*>(goc_alloc(o.n, 8));
+      fill(o);
+      live.push_back(o);
+    }
+    size_t keep = rng_next(s) % 4 ? rng_next(s) % (live.size() + 1) : live.size() / 50;
+    while (live.size() > keep) {
+      size_t i = rng_next(s) % live.size();
+      drop(live[i]);
+      live[i] = live.back();
+      live.pop_back();
+    }
+    if (rng_next(s) % 8 == 0 && !live.empty()) {
+      // Freed by another thread, before or after the memory goes back.
+      std::vector<Obj> some(live.end() - static_cast<std::ptrdiff_t>(live.size() / 2), live.end());
+      live.resize(live.size() - some.size());
+      std::thread t([&] {
+        for (const Obj& o : some) drop(o);
+      });
+      if (rng_next(s) % 2) goc_release_memory();
+      t.join();
+    }
+    goc_release_memory();
+  }
+  for (const Obj& o : live) drop(o);
+  std::printf("alloc_stress holes: %s\n", failures ? "FAILED" : "ok");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -426,6 +523,7 @@ int main(int argc, char** argv) {
   if (!only || !std::strcmp(only, "realloc")) test_realloc();
   if (!only || !std::strcmp(only, "release")) test_release();
   if (!only || !std::strcmp(only, "idle")) test_idle();
+  if (!only || !std::strcmp(only, "holes")) test_holes();
   int64_t live1 = goc_alloc_stats_live();
   if (live1 != live0) {
     std::fprintf(stderr, "alloc_stress live: %lld before, %lld after\n", (long long)live0, (long long)live1);

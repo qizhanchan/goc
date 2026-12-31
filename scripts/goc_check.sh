@@ -1292,6 +1292,19 @@ grep -q '__F:' "$out/gtool/lib.s" 2>/dev/null || tool_ok=0
 grep -q 'b ran' "$out/gtool/multi.out" || tool_ok=0
 (cd "$out/gtool/m" && guarded "$GOC" test ./...) >"$out/gtool/dots.out" 2>&1 && tool_ok=0
 grep -q 'ok.*\./a' "$out/gtool/dots.out" && grep -q 'FAIL.*\./b' "$out/gtool/dots.out" || tool_ok=0
+# goc build dir/...: every package but tests, testdata and other modules; what
+# one reports makes it fail. Several paths; no output file.
+mkdir -p "$out/gtool/m/testdata" "$out/gtool/m/other" "$out/gtool/m/lib/deep"
+printf 'package bad\n\nvar X string = 1\n' | tee "$out/gtool/m/testdata/x.goc" > "$out/gtool/m/other/x.goc"
+printf 'module example.com/other\n' > "$out/gtool/m/other/goc.mod"
+printf 'package deep\n\nfunc G() int { return 2 }\n' > "$out/gtool/m/lib/deep/d.goc"
+(cd "$out/gtool/m" && guarded "$GOC" build ./... && guarded "$GOC" build -check ./... && guarded "$GOC" build ./lib ./lib/deep) >"$out/gtool/build.out" 2>&1 || tool_ok=0
+grep -q 'checked ok: 2 packages' "$out/gtool/build.out" || tool_ok=0
+(cd "$out/gtool/m" && guarded "$GOC" build -o x ./...) >/dev/null 2>&1 && tool_ok=0
+printf 'package deep\n\nfunc G() int { return "" }\n' > "$out/gtool/m/lib/deep/d.goc"
+(cd "$out/gtool/m" && guarded "$GOC" build ./lib ./lib/deep) >/dev/null 2>&1 && tool_ok=0
+(cd "$out/gtool/m" && guarded "$GOC" build -check ./...) >"$out/gtool/build.out" 2>&1 && tool_ok=0
+grep -q 'd.goc:3:' "$out/gtool/build.out" || tool_ok=0
 if [ $tool_ok = 1 ]; then
   echo "goc vet/build/test on packages: ok"
 else

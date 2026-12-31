@@ -28,7 +28,7 @@ takes back when it runs out of room.
 |---|---|---|
 | Free pages, for any thread | 32 MB a process | beyond the limit, at once; the rest by `ReleaseMemory` |
 | A running thread's current pages | one for each class it has used | when it has slept for a second, or exits |
-| A page with a live object in it | none | when its last object goes |
+| A page with a live object in it | none | when its last object goes; before that, the system pages in it that hold none, when its thread sleeps or by `ReleaseMemory` |
 
 ## Threads that sleep
 
@@ -39,8 +39,8 @@ with 200 threads, nearly all asleep in a thread pool, held 60 to 110 MB that way
 `goc_futex_wait` is where nearly every wait in goc ends up: queues, wait groups,
 sleeps. A thread that has been in it for a second, and has neither allocated nor
 freed anything meanwhile, is idle: it takes back what others freed into its
-pages, returns its empty pages to the system and sleeps on. The workers of the
-thread pool do the same.
+pages, returns its empty pages to the system, and of the others the parts that
+hold nothing, and sleeps on. The workers of the thread pool do the same.
 
 - **No other thread touches its heap**, so there is nothing new to synchronise.
 - **The second counts from the last allocation or free**, not from the start of
@@ -54,6 +54,34 @@ thread pool do the same.
 - **One that sleeps longer pays once per sleep**: another wake-up, and the page
   faults when it goes on. The same database asked something every 1.2 s: 4 to 8%
   more, 3 to 5 million instructions a query.
+
+## Pages with few live objects
+
+One live object keeps its page of 64 KB. What the page has besides goes back to
+the system by system pages (16 KB on Apple silicon, 4 KB on Linux): those that
+hold no live object, and not the first, where the page's header is.
+
+- **Only where a thread sleeps, and in `ReleaseMemory`** (`page_punch`). It walks
+  the page's free list, which allocating and freeing must not pay for: they are
+  the same instructions as before.
+- **The objects of a hole leave the free list**, whose links lie in the free
+  objects themselves. They come back a system page at a time when the rest of the
+  page is used up, on the slow path (`page_fill`), before another page is taken.
+- **A page that has not changed since is not looked at again.**
+
+200 MB allocated in sizes of 16 to 3,600 bytes, most freed again, in runs of 1 to
+64 objects; then `ReleaseMemory`:
+
+| Kept | Live | Footprint before | With the empty pages back | With the holes too |
+|---|---|---|---|---|
+| 20% | 40 MB | 228 MB | 226 MB | **203 MB** |
+| 10% | 20 MB | 229 MB | 212 MB | **172 MB** |
+| 5% | 10 MB | 219 MB | 186 MB | **138 MB** |
+| 2% | 4 MB | 174 MB | 141 MB | **92 MB** |
+
+It takes about 10 ms for those 200 MB (1 ms before), and 0.4 ms or less when
+called again. With 16 KB system pages and four of them to a page, what is left is
+mostly pages in which every quarter has something.
 
 ## Measured
 
@@ -91,9 +119,10 @@ taken with every thread stopped.
   both, small pages held in common made the result worse, not better.
 - **Another thread trimming those that sleep.** It needs a handshake with a thread
   that may wake at any moment, and a program that asks for it.
-- **Preferring full pages, and giving back the unused parts of partly used ones.**
-  A page's main thread holds 9 to 18 MB more than it uses in total, so there is
-  little to win for work on the allocation path.
+- **Preferring full pages when allocating.** A browser page's main thread holds 9
+  to 18 MB more than it uses in total, so there is little to win for work on the
+  allocation path. (The unused parts of partly used pages do go back, off that
+  path: above.)
 
 ## Left to do
 

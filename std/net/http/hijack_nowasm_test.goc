@@ -1,0 +1,261 @@
+//goc:build !wasm
+
+package http_test
+
+import (
+	"errors"
+	"exec"
+	"fmt"
+	"future"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"sync"
+	"testing"
+	"thread"
+	"time"
+)
+
+const upgradeReq = "GET /up HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"
+
+const upgradeResp = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"
+
+// talk sends each part when what the one before it asked for has come, and
+// returns all that was read until the end of the stream.
+async func talk(rt exec.Rt, u string, parts []const string, want []const int) string {
+	addr, _ := netip.ParseAddrPort(strings.TrimPrefix(u, "http://"))
+	c, err := await rt.Dial(addr)
+	if err != nil {
+		return err.Error()
+	}
+	got := Vec[byte]{}
+	buf := make(Vec[byte], 4096)
+	for i := 0; i < len(parts); i++ {
+		if err := await c.WriteAll([]const byte(parts[i])); err != nil {
+			return "write: " + err.Error()
+		}
+		for len(got) < want[i] {
+			n, err := await c.Read(buf[:])
+			if err != nil || n == 0 {
+				return string(got[:]) + "<early end>"
+			}
+			got = append(got, buf[:n]...)
+		}
+	}
+	_ = c.CloseWrite()
+	for {
+		n, err := await c.Read(buf[:])
+		if err != nil || n == 0 {
+			return string(got[:])
+		}
+		got = append(got, buf[:n]...)
+	}
+}
+
+type hijackLog struct {
+	states Vec[string]
+	notes  Vec[string]
+}
+
+// echo answers the upgrade and sends back what it reads, until the end.
+async func echo(h *const http.HijackedConn) {
+	if _, err := await h.Write([]const byte(upgradeResp)); err != nil {
+		return
+	}
+	buf := make(Vec[byte], 7)
+	for {
+		n, err := await h.Read(buf[:])
+		if err != nil {
+			if err != io.EOF {
+				_, _ = await h.Write([]const byte(err.Error()))
+			}
+			return
+		}
+		if _, err := await h.Write(buf[:n]); err != nil {
+			return
+		}
+	}
+}
+
+async func take(w *http.ResponseWriter) (http.HijackedConn, error) {
+	rc := http.NewResponseController(w)
+	return await rc.Hijack()
+}
+
+func hijackServer(seen sync.Mutex[hijackLog]) httptest.Server {
+	ts := httptest.NewUnstartedServer(Box(move async func(w *http.ResponseWriter, r *http.Request) {
+		note := func(s string) { seen.With(func(l *hijackLog) { l.notes.push(s) }) }
+		switch r.URL.Path {
+		case "/up", "/late", "/bg", "/thread":
+		case "/written":
+			w.Header().Set("Content-Length", "5")
+			io.WriteString(w, "hello")
+		default:
+			io.WriteString(w, "plain")
+			return
+		}
+		if r.URL.Path == "/late" {
+			if rt := await exec.Current(); rt != nil {
+				await rt.Sleep(150 * time.Millisecond) // most of the WriteTimeout
+			}
+		}
+		h, err := await take(w)
+		if err != nil {
+			note(err.Error())
+			return
+		}
+		_, werr := w.Write([]const byte("x"))
+		note(fmt.Sprint(errors.Is(werr, http.ErrHijacked)))
+		if _, err := await take(w); err != http.ErrHijacked {
+			note("second Hijack worked")
+		}
+		rc := http.NewResponseController(w)
+		ferr := await rc.Flush()
+		note(fmt.Sprint(errors.Is(ferr, http.ErrHijacked)))
+		switch r.URL.Path {
+		case "/written":
+			_, _ = await h.Write([]const byte("+raw"))
+		case "/bg":
+			if rt := await exec.Current(); rt != nil {
+				rt.SpawnBackground(future.New(echoTask(move h)))
+			}
+		case "/thread":
+			_, _ = await h.Write([]const byte(upgradeResp))
+			c, early, err := h.Detach()
+			if err != nil {
+				note(err.Error())
+				return
+			}
+			if _, _, err := h.Detach(); err == nil {
+				note("second Detach worked")
+			}
+			t := thread.SpawnWith(move c, func(move c net.Conn) {
+				buf := make(Vec[byte], 100)
+				for {
+					n, err := c.Read(buf[:])
+					if err != nil {
+						return
+					}
+					c.Write(buf[:n])
+				}
+			})
+			note("early " + string(early[:]))
+			t.Detach()
+		default:
+			await echo(&h)
+		}
+	}))
+	ts.Config.ConnState = Box(move func(c *const exec.Conn, s http.ConnState) {
+		seen.With(func(l *hijackLog) { l.states.push(s.String()) })
+	})
+	return ts
+}
+
+async func echoTask(move h http.HijackedConn) { await echo(&h) }
+
+func check(t *testing.T, what, got, want string) {
+	if got != want {
+		t.Errorf("%s: %q, want %q", what, got, want)
+	}
+}
+
+func TestHijack(t *testing.T) {
+	seen := sync.NewMutex(hijackLog{})
+	ts := hijackServer(seen)
+	ts.Config.WriteTimeout = 200 * time.Millisecond
+	ts.Start()
+	defer ts.Close()
+	run(async func(rt exec.Rt) {
+		await with(rt, &ts, async func() {
+			nUp := len(upgradeResp)
+			for _, path := range []const string{"/up", "/late", "/bg"} {
+				req := strings.Replace(upgradeReq, "/up", path, 1)
+				// Bytes right behind the request; then more than one read takes.
+				got := await talk(rt, ts.URL, []const string{req + "early", "0123456789"}, []const int{nUp + 5, nUp + 15})
+				check(t, path, got, upgradeResp+"early0123456789")
+			}
+			// After a request on the same connection.
+			plain := "GET / HTTP/1.1\r\nHost: h\r\n\r\n"
+			got := await talk(rt, ts.URL, []const string{plain, upgradeReq, "abc"}, []const int{60, 60 + nUp, 63 + nUp})
+			if !strings.HasPrefix(got, "HTTP/1.1 200 OK\r\n") || !strings.HasSuffix(got, "plain"+upgradeResp+"abc") {
+				t.Errorf("second request: %q", got)
+			}
+			// What was written before goes first; the server adds nothing.
+			got = await talk(rt, ts.URL, []const string{"GET /written HTTP/1.1\r\nHost: h\r\n\r\n"}, []const int{10})
+			if !strings.HasSuffix(got, "\r\n\r\nhello+raw") {
+				t.Errorf("written: %q", got)
+			}
+			got = await talk(rt, ts.URL, []const string{strings.Replace(upgradeReq, "/up", "/thread", 1), "on a thread"}, []const int{nUp, nUp + 11})
+			check(t, "/thread", got, upgradeResp+"on a thread")
+			// No deadline of the server's applies any more.
+			addr, _ := netip.ParseAddrPort(strings.TrimPrefix(ts.URL, "http://"))
+			c, err := await rt.Dial(addr)
+			if err != nil {
+				t.Errorf("dial: %v", err)
+				return
+			}
+			_ = await c.WriteAll([]const byte(upgradeReq))
+			await rt.Sleep(600 * time.Millisecond)
+			_ = await c.WriteAll([]const byte("late"))
+			buf := make(Vec[byte], 4096)
+			all := ""
+			for len(all) < nUp+4 {
+				n, err := await c.Read(buf[:])
+				if err != nil || n == 0 {
+					break
+				}
+				all += string(buf[:n])
+			}
+			check(t, "after the deadline", all, upgradeResp+"late")
+		})
+	})
+	seen.With(func(l *hijackLog) {
+		for _, s := range l.notes {
+			if s != "true" && s != "early " {
+				t.Errorf("handler: %s", s)
+			}
+		}
+		n := 0
+		for _, s := range l.states {
+			if s == "hijacked" {
+				n++
+			}
+		}
+		if n != 7 {
+			t.Errorf("%d hijacked connections, want 7", n)
+		}
+	})
+}
+
+// A server of TLS connections gives them too, but only to its executor.
+func TestHijackTLS(t *testing.T) {
+	ts := httptest.NewTLSServer(Box(async func(w *http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		h, err := await rc.Hijack()
+		if err != nil {
+			return
+		}
+		if _, _, err := h.Detach(); !errors.Is(err, http.ErrNotSupported) {
+			return
+		}
+		_, _ = await h.Write([]const byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+	}))
+	defer ts.Close()
+	run(async func(rt exec.Rt) {
+		await with(rt, &ts, async func() {
+			c := http.NewTransportClient(rt, trusting(&ts))
+			req := get(ts.URL)
+			resp, err := await c.Do(&req)
+			if err != nil {
+				t.Errorf("Do: %v", err)
+				return
+			}
+			if s := textOf(&resp); s != "ok" {
+				t.Errorf("got %q", s)
+			}
+		})
+	})
+}

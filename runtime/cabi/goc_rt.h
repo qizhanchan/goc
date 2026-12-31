@@ -189,6 +189,10 @@ void goc_err_message(GocError e, GocString* out);
 GocError goc_err_unwrap(GocError e);
 bool goc_err_is(GocError e, GocError target);
 const void* goc_err_as(GocError e, int64_t type_id);
+// The same for an interface: find gives a type's method table for it, or null
+// if the type does not implement it. *vtable is the one of the error found.
+const void* goc_err_as_iface(GocError e, const void* (*find)(int64_t type_id),
+                             const void** vtable);
 void goc_err_add_also(GocError e, GocError w);
 GocError goc_err_also(GocError e);
 

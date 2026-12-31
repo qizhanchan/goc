@@ -85,6 +85,7 @@ When the compiler source starts using syntax the seed cannot compile, run `scrip
 ```bash
 bin/goc run main.goc                      # Compile and run (file or package directory)
 bin/goc build -o hello main.goc           # Build binary; -O 0..3, -debug, -sanitize address, -emit-ir
+bin/goc build ./...                       # Check every package below (no binaries); also several paths
 bin/goc test -v std/strings               # Run TestX in *_test.goc, filter with -run
 bin/goc bench std/strings                 # Run benchmarks
 bin/goc fmt ./...                         # Format (-l to list only)

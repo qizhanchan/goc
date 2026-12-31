@@ -31,8 +31,13 @@
 //     the system itself (idle, from goc_futex_wait and the thread pool), so
 //     that what a program holds follows its live objects and not its number
 //     of threads; only its owner may touch a heap.
+//   - What sleeps gives back more than empty pages: of a page with a few
+//     live objects, the system pages (spans) that hold none of them
+//     (page_punch). Their objects leave the free list, and come back, a span
+//     at a time, when the rest of the page is used up (page_fill).
 //   - release() gives back what is only kept to be quick: the calling
-//     thread's empty pages, those of exited threads, and the kRetain bytes.
+//     thread's empty pages and spans, those of exited threads, and the
+//     kRetain bytes.
 //
 // AddressSanitizer builds check the objects malloc returns, so they keep
 // malloc (ThreadSanitizer builds use this allocator: it checks its atomics
@@ -94,8 +99,13 @@ struct Page {
   Page* next;                       // owner: avail list, or the global pool
   uint8_t cls;
   uint8_t state;
+  uint16_t holes;                   // owner: bit s: span s was given back (page_punch)
+  uint32_t seen_used;               // owner: used, free and bump when page_punch
+  void* seen_free;                  //   last looked at the page
+  char* seen_bump;
 };
 static_assert(sizeof(Page) <= kHeader, "page header");
+static_assert(kPage / 4096 <= 16, "a bit of holes for each span");
 
 struct Heap {
   Page* cur[kClasses];
@@ -107,7 +117,7 @@ struct Heap {
 // A page with no room: the fast paths fall through to the slow ones.
 // Never written (bump == end, free null).
 alignas(64) inline Page g_empty_page{nullptr, nullptr, nullptr, 0, 0, {nullptr}, {nullptr},
-                                     {nullptr}, nullptr, nullptr, 0, kPageFull};
+                                     {nullptr}, nullptr, nullptr, 0, kPageFull, 0, 0, nullptr, nullptr};
 
 struct Global {
   std::mutex mu;
@@ -219,6 +229,10 @@ inline Page* page_new(Heap* h, int c) {
   pg->prev = pg->next = nullptr;
   pg->cls = static_cast<uint8_t>(c);
   pg->state = kPageCur;
+  pg->holes = 0;
+  pg->seen_used = 0;
+  pg->seen_free = nullptr;
+  pg->seen_bump = nullptr;
   pg->heap.store(h, std::memory_order_release);
   return pg;
 }
@@ -292,11 +306,131 @@ inline void drain_remote(Heap* h) {
   }
 }
 
+// The size of a system page, which is what can be given back.
+inline uintptr_t span_size() {
+  static const uintptr_t n = [] {
+    long v = ::sysconf(_SC_PAGESIZE);
+    return v >= 4096 ? static_cast<uintptr_t>(v) : uintptr_t{4096};
+  }();
+  return n;
+}
+
+// Gives back the spans of pg that hold no live object, and returns how many
+// bytes that is. By pg's owner, on a slow path: it walks the free list.
+//
+// Free objects are of three kinds: on the free list, not handed out yet (from
+// bump on), and in a hole (they touch a span given back, so their links
+// cannot be kept in them). No object touches two holes with a live span
+// between them: none is larger than a span.
+inline size_t page_punch(Page* pg) {
+  if (pg->used == pg->seen_used && pg->free == pg->seen_free && pg->bump == pg->seen_bump) return 0;
+  const uintptr_t span = span_size();
+  const uintptr_t a = reinterpret_cast<uintptr_t>(pg);
+  const uintptr_t base = a + kHeader;
+  const size_t sz = pg->size;
+  size_t n = (reinterpret_cast<uintptr_t>(pg->bump) - base) / sz;  // handed out once
+  size_t given = 0;
+  if (span < kPage && kPage - pg->used * sz >= span) {
+    uint64_t avail[(kPage - kHeader) / 16 / 64 + 1] = {};
+    auto is_free = [&](size_t i) { return (avail[i / 64] >> (i % 64) & 1) != 0; };
+    auto set_free = [&](size_t i) { avail[i / 64] |= uint64_t{1} << (i % 64); };
+    // The spans object i touches, as bits.
+    auto spans = [&](size_t i) {
+      unsigned lo = static_cast<unsigned>((kHeader + i * sz) / span);
+      unsigned hi = static_cast<unsigned>((kHeader + i * sz + sz - 1) / span);
+      return (1u << lo) | (1u << hi);
+    };
+    for (void* b = pg->free; b; b = *static_cast<void**>(b)) {
+      set_free((reinterpret_cast<uintptr_t>(b) - base) / sz);
+    }
+    if (pg->holes) {
+      for (size_t i = 0; i < n; i++) {
+        if (spans(i) & pg->holes) set_free(i);
+      }
+    }
+    // Free objects at the end count as not handed out.
+    while (n > 0 && is_free(n - 1)) n--;
+    unsigned live = 1;  // the header's span
+    for (size_t i = 0; i < n; i++) {
+      if (!is_free(i)) live |= spans(i);
+    }
+    const unsigned last = static_cast<unsigned>((kHeader + n * sz - 1) / span);
+    const unsigned holes = ~live & ((2u << last) - 1);
+    // The free list anew, in the order of the addresses.
+    void* list = nullptr;
+    for (size_t i = n; i-- > 0;) {
+      if (is_free(i) && (spans(i) & holes) == 0) {
+        void* b = reinterpret_cast<void*>(base + i * sz);
+        *static_cast<void**>(b) = list;
+        list = b;
+      }
+    }
+    pg->free = list;
+    pg->bump = reinterpret_cast<char*>(base + n * sz);
+    unsigned give = holes & ~unsigned{pg->holes};
+    pg->holes = static_cast<uint16_t>(holes);
+    for (unsigned s = 0; give >> s;) {
+      if ((give >> s & 1) == 0) {
+        s++;
+        continue;
+      }
+      unsigned e = s + 1;
+      while (give >> e & 1) e++;
+      release_pages(a + s * span, (e - s) * span);
+      given += (e - s) * span;
+      s = e;
+    }
+    // What was not handed out lies after the last live object.
+    if (uintptr_t tail = a + (last + 1) * span; tail < a + kPage) {
+      release_pages(tail, a + kPage - tail);
+      given += a + kPage - tail;
+    }
+  }
+  pg->seen_used = pg->used;
+  pg->seen_free = pg->free;
+  pg->seen_bump = pg->bump;
+  return given;
+}
+
+// Puts the objects of a hole of pg back on its (empty) free list; false if
+// there is no hole. An object that reaches into the next span is that
+// span's while it is a hole too.
+inline bool page_fill(Page* pg) {
+  const uintptr_t span = span_size();
+  while (pg->holes != 0 && pg->free == nullptr) {
+    const unsigned s = static_cast<unsigned>(__builtin_ctz(pg->holes));
+    pg->holes = static_cast<uint16_t>(pg->holes & (pg->holes - 1));
+    const size_t sz = pg->size;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(pg) + kHeader;
+    const uintptr_t from = reinterpret_cast<uintptr_t>(pg) + s * span, to = from + span;
+    const uintptr_t end = reinterpret_cast<uintptr_t>(pg->bump);
+    const bool next = (pg->holes >> (s + 1) & 1) != 0;
+    void** tail = &pg->free;
+    for (uintptr_t b = base + (from - base) / sz * sz; b < to && b < end; b += sz) {
+      if (next && b + sz > to) break;
+      *tail = reinterpret_cast<void*>(b);
+      tail = reinterpret_cast<void**>(b);
+    }
+    *tail = nullptr;
+  }
+  return pg->free != nullptr;
+}
+
+// page_punch for every page of h that has room.
+inline size_t heap_punch(Heap* h) {
+  size_t given = 0;
+  for (int c = 0; c < kClasses; c++) {
+    if (h->cur[c] != &g_empty_page) given += page_punch(h->cur[c]);
+    for (Page* pg = h->avail[c]; pg; pg = pg->next) given += page_punch(pg);
+  }
+  return given;
+}
+
 // h's current page for class c has no room.
 inline void* alloc_slow(Heap* h, int c) {
   drain_remote(h);
   Page* pg = h->cur[c];
-  if (pg->free == nullptr && pg->bump == pg->end) {
+  if (pg->free == nullptr && pg->bump == pg->end && !page_fill(pg)) {
     if (pg != &g_empty_page) pg->state = kPageFull;
     Page* next = h->avail[c];
     if (next) {
@@ -311,6 +445,7 @@ inline void* alloc_slow(Heap* h, int c) {
     next->state = kPageCur;
     h->cur[c] = next;
     pg = next;
+    if (pg->free == nullptr && pg->bump == pg->end) page_fill(pg);
   }
   void* b = pg->free;
   if (b) {
@@ -382,15 +517,20 @@ inline size_t heap_trim(Heap* h, uintptr_t* pages) {
 inline void idle(Heap* h) {
   uintptr_t pages[kClasses];
   release_all(pages, heap_trim(h, pages));
+  heap_punch(h);
 }
 
 // Gives back to the system the empty pages of h (the calling thread's heap,
-// or null) and of the heaps of exited threads, and every free page kept
-// resident. Returns the bytes given back.
+// or null) and of the heaps of exited threads, the spans of their other pages
+// that hold nothing, and every free page kept resident. Returns the bytes given back.
 inline size_t release(Heap* h) {
   std::vector<uintptr_t> pages;
   uintptr_t empty[kClasses];
-  if (h) pages.insert(pages.end(), empty, empty + heap_trim(h, empty));
+  size_t given = 0;
+  if (h) {
+    pages.insert(pages.end(), empty, empty + heap_trim(h, empty));
+    given += heap_punch(h);
+  }
   Global& g = global();
   // The pooled heaps are this thread's while they are off the list; a thread
   // that starts meanwhile makes a heap of its own.
@@ -403,6 +543,7 @@ inline size_t release(Heap* h) {
   Heap* last = nullptr;
   for (Heap* p = pooled; p; p = p->pool_next) {
     pages.insert(pages.end(), empty, empty + heap_trim(p, empty));
+    given += heap_punch(p);
     last = p;
   }
   {
@@ -415,7 +556,7 @@ inline size_t release(Heap* h) {
     g.resident.clear();
   }
   release_all(pages.data(), pages.size());
-  return pages.size() * kPage;
+  return pages.size() * kPage + given;
 }
 
 // A heap for a new thread: an exited thread's, else a new one. nullptr when

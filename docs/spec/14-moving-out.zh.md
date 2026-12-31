@@ -211,5 +211,4 @@ v0.1 禁止、以后放开不破坏已有代码：
 
 ## 4. 实现差距
 
-- **对可拷贝的值参数写 `move`**（1.1）：`s string` 是值参数时，`t := move s` 被拒绝（"cannot move out of `s`, which is borrowed"）；1.1 的表只排除了只能移动的类型的值参数。写 `t := s`。`tests/goc/open/value_param_move.goc`。
 - **经过 `Box` 的字段路径**（`b` 是可以移出的 `Box[S]` 时的 `move b.f`，1.1）：1.1 的表不允许，编译器却接受，`return` 内外都一样，按从 `*b` 部分移出处理。不会因此产生不安全的行为。

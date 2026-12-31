@@ -211,5 +211,4 @@ Fixed at release: the move-out rules and meaning of `move` in 1.1 (including "`x
 
 ## 4. Implementation Gaps
 
-- **`move` on a copyable value parameter** (1.1): `t := move s` with `s string` a value parameter is refused ("cannot move out of `s`, which is borrowed"); the table in 1.1 excludes only value parameters of move-only types. Write `t := s`. `tests/goc/open/value_param_move.goc`.
 - **A field path through a `Box`** (`move b.f` with `b` a movable `Box[S]`, 1.1): the table in 1.1 excludes it, but the compiler accepts it, inside a `return` and elsewhere, and treats it as a partial move out of `*b`. Nothing unsafe follows from it.

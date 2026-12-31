@@ -1,0 +1,138 @@
+package http
+
+import (
+	"cell"
+	"errors"
+	"exec"
+	"io"
+	"mem"
+	"net"
+	"net/netip"
+	"os"
+)
+
+// A HijackedConn is a server connection that its handler took over with
+// [ResponseController.Hijack] (goc only: Go gives a net.Conn and a
+// bufio.ReadWriter). It belongs to the executor the server serves on: its
+// methods are async, and one task may read it while another writes.
+//
+// Dropping it closes the connection.
+type HijackedConn struct {
+	c     wireConn
+	early cell.Var[Vec[byte]] // what the client sent after its request
+}
+
+// Read reads into p: the count, or 0 and io.EOF at the end of the stream.
+// What the client sent right after its request comes first.
+async func (h *const HijackedConn) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n := 0
+	h.early.With(func(b *Vec[byte]) {
+		n = copy(p, b[:])
+		if n == len(b) {
+			*b = Vec[byte]{}
+		} else if n > 0 {
+			rest := Vec[byte]{}
+			rest = append(rest, b[n:]...)
+			*b = move rest
+		}
+	})
+	if n > 0 {
+		return n, nil
+	}
+	n, err := await h.c.Read(p)
+	if err == nil && n == 0 {
+		err = io.EOF
+	}
+	return n, err
+}
+
+// Write writes all of p.
+async func (h *const HijackedConn) Write(p []const byte) (int, error) {
+	if err := await h.c.WriteAll(p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// CloseWrite tells the client that nothing more will come; it can still be
+// read.
+async func (h *const HijackedConn) CloseWrite() error { return await h.c.CloseWrite() }
+
+// Close closes the connection.
+func (h *HijackedConn) Close() error {
+	if h.c.c == nil && h.c.t == nil {
+		return net.ErrClosed
+	}
+	h.c = wireConn{}
+	return nil
+}
+
+// LocalAddr and RemoteAddr return the two ends' addresses.
+func (h *const HijackedConn) LocalAddr() netip.AddrPort  { return h.c.LocalAddr() }
+func (h *const HijackedConn) RemoteAddr() netip.AddrPort { return h.c.RemoteAddr() }
+
+// Detach takes the connection off the executor, for code that blocks: a
+// net.Conn, to be used on a thread of its own (a blocking call in a handler
+// stops the server's event loop), and what the client sent after its request
+// and has not been read. h is closed afterwards.
+//
+// A TLS connection stays on its executor: the error wraps [ErrNotSupported],
+// and h can still be used.
+func (h *HijackedConn) Detach() (net.Conn, Vec[byte], error) {
+	if h.c.t != nil {
+		return _, _, errNotSupported()
+	}
+	c := mem.Take(&h.c.c)
+	if c == nil {
+		return _, _, net.ErrClosed
+	}
+	f := os.NewFile(uintptr(c.Release()), "tcp") // closed when it is dropped
+	conn, err := net.FileConn(&f)
+	if err != nil {
+		return _, _, err
+	}
+	early := Vec[byte]{}
+	h.early.With(func(b *Vec[byte]) { early = mem.Take(b) })
+	return conn, early, nil
+}
+
+// hijack takes the connection of w's request from the server. Output of the
+// handler until now is sent first.
+async func (w *response) hijack() (HijackedConn, error) {
+	if w.hijacked {
+		return _, ErrHijacked
+	}
+	if w.conn.IsNil() {
+		return _, errNotSupported() // Server.BeforeBody: the body is not read yet
+	}
+	if w.wroteHeader {
+		if err := w.FlushError(); err != nil {
+			return _, err
+		}
+		if err := await w.drain(); err != nil {
+			return _, err
+		}
+	}
+	// SAFETY: the connCtx and its wireConn are serveConnTask's, which waits
+	// for this handler. Nothing else uses them meanwhile: the response does
+	// not, once it is hijacked, and serveConnTask ends without touching them.
+	cs := unsafe(w.conn.Raw())
+	s := w.srv
+	fd := cs.fd
+	// No deadline of the server's ends it from here on, nor do Close and
+	// Shutdown.
+	s.with(func(st *serverState) { delete(st.conns, fd) })
+	s.setState(w.c.tcp(), StateHijacked)
+	w.hijacked = true
+	w.werr = ErrHijacked
+	early := Vec[byte]{}
+	early = append(early, cs.buf[cs.off:]...)
+	cs.buf = Vec[byte]{}
+	cs.off = 0
+	cs.hijacked = true
+	c := mem.Take(unsafe(cs.own.Raw()))
+	return HijackedConn{c: move c, early: cell.NewVar(move early)}, nil
+}
