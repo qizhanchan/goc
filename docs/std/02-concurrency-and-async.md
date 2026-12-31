@@ -174,5 +174,5 @@ For high-concurrency network and database services, goc's primary model is **one
 
 ### 5.5 Drivers and Clients in Practice: `mysql` and `redis`
 
-- **`std/database/mysql`**: Fully implements the `driver.Conn` constraint, supporting DSN parsing, `parseTime`, `driver.Value` binary protocol encoding/decoding, an LRU cache of up to 256 server-side prepared statements keyed by SQL, and the `AbortTx` immediate rollback mechanism described above.
+- **`std/database/mysql`**: Fully implements the `driver.Conn` constraint, supporting DSN parsing, TLS (`tls=true|skip-verify|preferred`), host names, timeouts, `parseTime`, `driver.Value` binary protocol encoding/decoding, an LRU cache of up to 256 server-side prepared statements keyed by SQL, and the `AbortTx` immediate rollback mechanism described above. A `Conn` from `Connect` also runs statements in the text protocol (`ExecText`, `QueryText`), reads the first result set of a `CALL`, and tells its connection ID (for `KILL QUERY`) and column types.
 - **`std/database/redis`**: Provides a per-core single-threaded connection pool, generic `Do`, and typed commands. Because `Spec27.3.5` forbids direct or indirect recursion in `async` functions (to prevent unbounded inline coroutine frames), arbitrarily nested array replies in the RESP protocol are parsed using an explicit stack and iterative loop instead of recursion.

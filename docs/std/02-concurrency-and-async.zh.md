@@ -174,5 +174,5 @@
 
 ### 5.5 驱动与客户端实践：`mysql` 与 `redis`
 
-- **`std/database/mysql`**：完整实现 `driver.Conn` 约束，支持 DSN 解析、`parseTime`、`driver.Value` 二进制协议编解码、按 SQL 缓存最多 256 条服务端预编译语句，以及上述 `AbortTx` 即时回滚机制。
+- **`std/database/mysql`**：完整实现 `driver.Conn` 约束，支持 DSN 解析、TLS（`tls=true|skip-verify|preferred`）、域名、超时、`parseTime`、`driver.Value` 二进制协议编解码、按 SQL 缓存最多 256 条服务端预编译语句，以及上述 `AbortTx` 即时回滚机制。用 `Connect` 得到的 `Conn` 还能走文本协议（`ExecText`、`QueryText`），能读 `CALL` 的第一个结果集，并给出连接 ID（供 `KILL QUERY` 用）和列类型。
 - **`std/database/redis`**：提供每核单线程连接池、通用 `Do` 与类型化命令。由于 `Spec27.3.5` 禁止 `async` 函数直接或间接递归（避免内联协程帧无限大），RESP 协议中任意深度的嵌套数组回复不使用递归解析，而是改用显式栈配合循环迭代完成解析。

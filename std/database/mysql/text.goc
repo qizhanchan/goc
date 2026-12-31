@@ -1,0 +1,271 @@
+package mysql
+
+// Statements in the text protocol (COM_QUERY), and what a result set's
+// columns are. Package sql does not use these: they are for programs that
+// run the statements a user types, on a Conn of their own (Connect).
+
+import (
+	"database/sql/driver"
+	"errors"
+)
+
+// ColumnType describes a column of a result set.
+type ColumnType struct {
+	Name string
+	// DatabaseType is the type's name as MySQL writes it, without a length:
+	// VARCHAR, TEXT, BIGINT, UNSIGNED INT, DECIMAL, BLOB, JSON.
+	DatabaseType string
+	// Binary says that the values are bytes and not text.
+	Binary bool
+}
+
+// ID is the connection's CONNECTION_ID(), which KILL QUERY takes on another
+// connection to stop the statement running on this one.
+func (c *const Conn) ID() uint32 { return c.id }
+
+// ServerVersion is the version the server gave, such as "9.1.0".
+func (c *const Conn) ServerVersion() string { return c.version }
+
+// Secure reports whether the connection uses TLS.
+func (c *const Conn) Secure() bool {
+	switch v := c.t.(type) {
+	case secure:
+		return true
+	default:
+		return false
+	}
+}
+
+// Broken reports whether the connection failed or was closed: every other
+// operation will return driver.ErrBadConn.
+func (c *const Conn) Broken() bool { return c.broken }
+
+// ColumnTypes describes the columns of the last Query or QueryText.
+func (c *const Conn) ColumnTypes() Vec[ColumnType] {
+	out := make(Vec[ColumnType], 0, len(c.cols))
+	for i := range c.cols {
+		d := &c.cols[i]
+		out.push(ColumnType{Name: d.name, DatabaseType: typeName(d), Binary: d.isBinary()})
+	}
+	return out
+}
+
+const (
+	flagUnsigned = 0x20
+	flagEnum     = 0x100
+	flagSet      = 0x800
+
+	charsetBinary = 63
+
+	statusMoreResults = 0x8
+)
+
+func (d *const colDef) isBinary() bool {
+	switch d.typ {
+	case 0x10, 0xff: // BIT, GEOMETRY
+		return true
+	case 0x0f, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe:
+		return d.charset == charsetBinary
+	}
+	return false
+}
+
+func typeName(d *const colDef) string {
+	bin := d.charset == charsetBinary
+	name := ""
+	switch d.typ {
+	case 0x01:
+		name = "TINYINT"
+	case 0x02:
+		name = "SMALLINT"
+	case 0x03:
+		name = "INT"
+	case 0x08:
+		name = "BIGINT"
+	case 0x09:
+		name = "MEDIUMINT"
+	case 0x00, 0xf6:
+		return "DECIMAL"
+	case 0x04:
+		return "FLOAT"
+	case 0x05:
+		return "DOUBLE"
+	case 0x06:
+		return "NULL"
+	case 0x07:
+		return "TIMESTAMP"
+	case 0x0a, 0x0e:
+		return "DATE"
+	case 0x0b:
+		return "TIME"
+	case 0x0c:
+		return "DATETIME"
+	case 0x0d:
+		return "YEAR"
+	case 0x10:
+		return "BIT"
+	case 0xf2:
+		return "VECTOR"
+	case 0xf5:
+		return "JSON"
+	case 0xf7:
+		return "ENUM"
+	case 0xf8:
+		return "SET"
+	case 0xf9:
+		return pick(bin, "TINYBLOB", "TINYTEXT")
+	case 0xfa:
+		return pick(bin, "MEDIUMBLOB", "MEDIUMTEXT")
+	case 0xfb:
+		return pick(bin, "LONGBLOB", "LONGTEXT")
+	case 0xfc:
+		return pick(bin, "BLOB", "TEXT")
+	case 0x0f, 0xfd:
+		return pick(bin, "VARBINARY", "VARCHAR")
+	case 0xfe:
+		if d.flags&flagEnum != 0 {
+			return "ENUM"
+		}
+		if d.flags&flagSet != 0 {
+			return "SET"
+		}
+		return pick(bin, "BINARY", "CHAR")
+	case 0xff:
+		return "GEOMETRY"
+	default:
+		return ""
+	}
+	if d.unsigned {
+		return "UNSIGNED " + name
+	}
+	return name
+}
+
+// sendText sends q and reads the start of the answer: the result set's
+// column count, or 0 for a statement without rows, whose OK is in c.pkt.
+async func (c *Conn) sendText(q string) (int, error) {
+	if err := await c.ready(); err != nil {
+		return 0, err
+	}
+	c.seq = 0
+	c.out.Clear()
+	c.out = append(c.out, 0x03)
+	c.out = append(c.out, []const byte(q)...)
+	if err := await c.writePacket(); err != nil {
+		return 0, c.fail(err)
+	}
+	return await c.resultHead()
+}
+
+// ExecText runs q, one statement, in the text protocol: exactly this text,
+// not prepared, so also the statements MySQL cannot prepare (USE, CREATE
+// PROCEDURE, LOCK TABLES). Rows it returns are read and dropped.
+//
+// q is the program's or the user's own statement. A value from elsewhere
+// does not belong in it: use Exec, which sends the arguments apart.
+async func (c *Conn) ExecText(q string) (driver.Result, error) {
+	nCols, err := await c.sendText(q)
+	if err != nil {
+		return _, err
+	}
+	return await c.execResult(nCols)
+}
+
+// QueryText is ExecText for a statement that returns rows, which Next reads.
+// Every value of them is BytesV, the text the server wrote, or NullV; its
+// column is in ColumnTypes. It returns the column names, none for a
+// statement without rows.
+async func (c *Conn) QueryText(q string) (Vec[string], error) {
+	nCols, err := await c.sendText(q)
+	if err != nil {
+		return _, err
+	}
+	names, err := await c.queryResult(nCols)
+	if err != nil {
+		return _, err
+	}
+	c.textRows = true
+	return names, nil
+}
+
+func decodeTextRow(p []const byte, dest []driver.Value) error {
+	pos := 0
+	for i := range dest {
+		if pos < len(p) && p[pos] == 0xfb {
+			pos++
+			dest[i] = driver.Value.NullV
+			continue
+		}
+		lo, hi, ok := lenencStr(p, &pos)
+		if !ok {
+			return errProto
+		}
+		dest[i] = driver.Value.BytesV(string(p[lo:hi]))
+	}
+	return nil
+}
+
+// eofStatus is the server status in an EOF packet.
+func eofStatus(p []const byte) int {
+	if len(p) < 5 {
+		return 0
+	}
+	return int(p[3]) | int(p[4])<<8
+}
+
+// okStatus is the server status in an OK packet.
+func okStatus(p []const byte) int {
+	pos := 1
+	_, ok1 := lenenc(p, &pos)
+	_, ok2 := lenenc(p, &pos)
+	if !ok1 || !ok2 || pos+2 > len(p) {
+		return 0
+	}
+	return int(p[pos]) | int(p[pos+1])<<8
+}
+
+// skipResults reads and drops the result sets after the first one (a CALL
+// answers with one per SELECT in the procedure and a last OK).
+async func (c *Conn) skipResults() error {
+	for c.more {
+		c.more = false
+		if err := await c.readPacket(); err != nil {
+			return c.fail(err)
+		}
+		p := c.pkt[:]
+		if len(p) == 0 {
+			return c.fail(errProto)
+		}
+		if p[0] == 0xff {
+			return nil
+		}
+		if p[0] == 0x00 {
+			c.more = okStatus(p)&statusMoreResults != 0
+			continue
+		}
+		// Columns up to an EOF, then rows up to another.
+		for k := 0; k < 2; {
+			if err := await c.readPacket(); err != nil {
+				return c.fail(err)
+			}
+			q := c.pkt[:]
+			if isEOF(q) {
+				k++
+				c.more = eofStatus(q)&statusMoreResults != 0
+			} else if len(q) > 0 && q[0] == 0xff {
+				c.more = false
+				break
+			}
+		}
+	}
+	return nil
+}
+
+var errSSL = errors.New("mysql: the server does not support TLS")
+
+func pick(first bool, a, b string) string {
+	if first {
+		return a
+	}
+	return b
+}

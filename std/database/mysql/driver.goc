@@ -18,7 +18,7 @@ import (
 // Close closes the connection. It does not wait for the server.
 func (c *Conn) Close() error {
 	if !c.closed {
-		c.c.Close()
+		c.t.close()
 		c.closed = true
 	}
 	c.broken = true
@@ -30,7 +30,7 @@ func (c *Conn) Close() error {
 func (c *Conn) fail(err error) error {
 	c.broken = true
 	if !c.closed {
-		c.c.Close()
+		c.t.close()
 		c.closed = true
 	}
 	return err
@@ -43,10 +43,16 @@ async func (c *Conn) ready() error {
 	if c.broken {
 		return driver.ErrBadConn
 	}
+	if !c.skipRows && !c.inRows && !c.more && c.rollbacks == 0 && c.n == 0 && !c.t.idle() {
+		// Closed by the server while nobody used it (wait_timeout, a
+		// restart). Nothing has been sent: the command can go elsewhere.
+		c.fail(driver.ErrBadConn)
+		return driver.ErrBadConn
+	}
 	if len(c.pendingOut) > 0 {
 		var out Vec[byte]
 		out, c.pendingOut = c.pendingOut, out
-		if err := await c.c.WriteAll(out[:]); err != nil {
+		if err := await c.writeAll(out[:]); err != nil {
 			return c.fail(err)
 		}
 	}
@@ -59,9 +65,15 @@ async func (c *Conn) ready() error {
 			p := c.pkt[:]
 			if isEOF(p) {
 				c.inRows = false
+				c.more = eofStatus(p)&statusMoreResults != 0
 			} else if len(p) > 0 && p[0] == 0xff {
 				c.inRows = false
 			}
+		}
+	}
+	if c.more && !c.inRows {
+		if err := await c.skipResults(); err != nil {
+			return err
 		}
 	}
 	if c.inRows {
@@ -286,6 +298,13 @@ async func (c *Conn) execute(h int64, args []const driver.Value) (int, error) {
 	if err := await c.writePacket(); err != nil {
 		return 0, c.fail(err)
 	}
+	return await c.resultHead()
+}
+
+// resultHead reads the start of a statement's answer: the result set's
+// column count, or 0 for a statement without rows, whose OK is in c.pkt.
+async func (c *Conn) resultHead() (int, error) {
+	c.textRows = false
 	if err := await c.readPacket(); err != nil {
 		return 0, c.fail(err)
 	}
@@ -297,6 +316,7 @@ async func (c *Conn) execute(h int64, args []const driver.Value) (int, error) {
 		return 0, serverError(p)
 	}
 	if p[0] == 0x00 {
+		c.more = okStatus(p)&statusMoreResults != 0
 		return 0, nil
 	}
 	pos := 0
@@ -333,7 +353,7 @@ async func (c *Conn) readColumns(nCols int) error {
 		}
 		typ := p[pos+6]
 		flags := int(p[pos+7]) | int(p[pos+8])<<8
-		c.cols.push(colDef{name: name, typ: typ, unsigned: flags&0x20 != 0, dec: p[pos+9]})
+		c.cols.push(colDef{name: name, typ: typ, unsigned: flags&flagUnsigned != 0, dec: p[pos+9], flags: flags, charset: int(p[pos]) | int(p[pos+1])<<8})
 	}
 	if err := await c.readPacket(); err != nil { // EOF after the columns
 		return c.fail(err)
@@ -349,6 +369,10 @@ async func (c *Conn) Exec(st driver.Stmt, args []const driver.Value) (driver.Res
 	if err != nil {
 		return _, err
 	}
+	return await c.execResult(nCols)
+}
+
+async func (c *Conn) execResult(nCols int) (driver.Result, error) {
 	if nCols != 0 {
 		if err := await c.readColumns(nCols); err != nil {
 			return _, err
@@ -375,6 +399,10 @@ async func (c *Conn) Query(st driver.Stmt, args []const driver.Value) (Vec[strin
 	if err != nil {
 		return _, err
 	}
+	return await c.queryResult(nCols)
+}
+
+async func (c *Conn) queryResult(nCols int) (Vec[string], error) {
 	names := Vec[string]{}
 	if nCols == 0 {
 		c.cols.Clear()
@@ -400,11 +428,18 @@ async func (c *Conn) Next(dest []driver.Value) error {
 	p := c.pkt[:]
 	if isEOF(p) {
 		c.inRows = false
+		c.more = eofStatus(p)&statusMoreResults != 0
 		return io.EOF
 	}
 	if len(p) > 0 && p[0] == 0xff {
 		c.inRows = false
 		return serverError(p)
+	}
+	if c.textRows {
+		if err := decodeTextRow(p, dest); err != nil {
+			return c.fail(err)
+		}
+		return nil
 	}
 	if err := decodeRow(p, c.cols[:], c.parseTime, dest); err != nil {
 		return c.fail(err)
@@ -468,7 +503,7 @@ func (c *Conn) AbortTx() error {
 	frame = append(frame, []const byte(q)...)
 	sent := 0
 	if len(c.pendingOut) == 0 {
-		n, err := c.c.TryWrite(frame[:])
+		n, err := c.t.tryWrite(frame[:])
 		if err != nil {
 			c.fail(err)
 			return nil
@@ -625,14 +660,18 @@ func decodeRow(p []const byte, cols []const colDef, parseTime bool, dest []drive
 
 // ParseDSN parses a data source name of the form
 //
-//	user[:password]@tcp(ip:port)/dbname[?parseTime=true]
+//	user[:password]@tcp(host[:port])/dbname[?param=value&…]
 //
-// (ip may be localhost). The password may be empty or missing.
+// The host is a name or an IP address (an IPv6 one in brackets), the port
+// 3306 when it is missing. The password may be empty or missing. The
+// parameters are parseTime (true or false), tls (true, skip-verify, preferred
+// or false; see Config.TLS), and timeout, readTimeout and writeTimeout
+// (durations such as 5s).
 func ParseDSN(dsn string) (Config, error) {
 	var cfg Config
 	at := strings.LastIndex(dsn, "@")
 	if at < 0 {
-		return _, errors.New("mysql: DSN without '@': user[:password]@tcp(ip:port)/dbname")
+		return _, errors.New("mysql: DSN without '@': user[:password]@tcp(host:port)/dbname")
 	}
 	cred := dsn[:at]
 	rest := dsn[at+1:]
@@ -643,21 +682,34 @@ func ParseDSN(dsn string) (Config, error) {
 		cfg.User = cred
 	}
 	if !strings.HasPrefix(rest, "tcp(") {
-		return _, errors.New("mysql: DSN: only tcp(ip:port) addresses are supported")
+		return _, errors.New("mysql: DSN: only tcp(host:port) addresses are supported")
 	}
 	end := strings.Index(rest, ")")
 	if end < 0 {
 		return _, errors.New("mysql: DSN: missing ')'")
 	}
 	hostport := rest[4:end]
-	if strings.HasPrefix(hostport, "localhost:") {
-		hostport = "127.0.0.1" + hostport[len("localhost"):]
+	host, port := hostport, "3306"
+	if i := strings.LastIndex(hostport, ":"); i >= 0 && !strings.HasSuffix(hostport, "]") {
+		host, port = hostport[:i], hostport[i+1:]
 	}
-	addr, err := netip.ParseAddrPort(hostport)
-	if err != nil {
-		return _, errors.New("mysql: DSN: bad address " + strconv.Quote(hostport) + ": " + err.Error())
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1:len(host)-1]
+	} else if strings.Contains(host, ":") {
+		return _, errors.New("mysql: DSN: bad address " + strconv.Quote(hostport) + ": write an IPv6 address in brackets")
 	}
-	cfg.Addr = addr
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 || host == "" {
+		return _, errors.New("mysql: DSN: bad address " + strconv.Quote(hostport))
+	}
+	cfg.Host = host
+	cfg.Port = uint16(n)
+	if host == "localhost" {
+		host = "127.0.0.1"
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		cfg.Addr = netip.AddrPortFrom(ip, cfg.Port)
+	}
 	rest = rest[end+1:]
 	if !strings.HasPrefix(rest, "/") {
 		return _, errors.New("mysql: DSN: missing '/dbname'")
@@ -671,6 +723,28 @@ func ParseDSN(dsn string) (Config, error) {
 			switch k {
 			case "parseTime":
 				cfg.ParseTime = v == "true" || v == "1"
+			case "tls":
+				switch v {
+				case "true", "skip-verify", "preferred":
+					cfg.TLS = v
+				case "false":
+					cfg.TLS = ""
+				default:
+					return _, errors.New("mysql: DSN: bad value for tls: " + strconv.Quote(v))
+				}
+			case "timeout", "readTimeout", "writeTimeout":
+				d, err := time.ParseDuration(v)
+				if err != nil || d < 0 {
+					return _, errors.New("mysql: DSN: bad value for " + k + ": " + strconv.Quote(v))
+				}
+				switch k {
+				case "timeout":
+					cfg.ConnectTimeout = d
+				case "readTimeout":
+					cfg.ReadTimeout = d
+				default:
+					cfg.WriteTimeout = d
+				}
 			default:
 				return _, errors.New("mysql: DSN: unknown parameter " + strconv.Quote(k))
 			}

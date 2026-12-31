@@ -14,6 +14,7 @@ import (
 	"errors"
 	"exec"
 	"future"
+	"io"
 	"os"
 	"shared"
 	"strconv"
@@ -458,4 +459,175 @@ async func hammer(db shared.Ptr[sql.DB[mysql.Conn]], table string, k int, left s
 		}
 	}
 	left.With(func(n *int) { *n-- })
+}
+
+// rowsOf reads the open result set.
+async func rowsOf(c *mysql.Conn, cols int) (Vec[string], error) {
+	out := Vec[string]{}
+	row := make(Vec[driver.Value], cols)
+	for {
+		if err := await c.Next(row[:]); err != nil {
+			if err == io.EOF {
+				return out, nil
+			}
+			return out, err
+		}
+		line := ""
+		for i, v := range row {
+			if i > 0 {
+				line += "|"
+			}
+			line += show(v)
+		}
+		out.push(line)
+	}
+}
+
+func TestLiveText(t *testing.T) {
+	live(t, async func(t *testing.T, ex exec.Rt, db shared.Ptr[sql.DB[mysql.Conn]], table string) {
+		cfg, _ := mysql.ParseDSN(os.Getenv("GOC_TEST_MYSQL"))
+		c, err := await mysql.Connect(&ex, &cfg)
+		if err != nil {
+			t.Errorf("Connect: %v", err)
+			return
+		}
+		if c.ID() == 0 || c.ServerVersion() == "" || c.Secure() {
+			t.Errorf("id %d, version %q, secure %v", c.ID(), c.ServerVersion(), c.Secure())
+		}
+		names, err := await c.QueryText("SELECT 1 AS a, NULL, 'é', CONNECTION_ID(), '" + strings.Repeat("x", 300) + "'")
+		if err != nil || len(names) != 5 || names[0] != "a" {
+			t.Errorf("SELECT: %q %v", names, err)
+			return
+		}
+		rows, err := await rowsOf(&c, 5)
+		if want := "s1|NULL|sé|s" + strconv.Itoa(int(c.ID())) + "|s" + strings.Repeat("x", 300); err != nil || len(rows) != 1 || rows[0] != want {
+			t.Errorf("text row: %q %v", rows, err)
+		}
+
+		// The types, as go-sql-driver names them.
+		_, err = await c.ExecText("CREATE TABLE " + table + " (a TINYINT UNSIGNED, b INT, c BIGINT UNSIGNED, d VARCHAR(9), e VARBINARY(9), f TEXT, g BLOB, h JSON, i ENUM('x'), j SET('x'), k CHAR(3), l BINARY(3), m DECIMAL(9,2), n DATETIME, o BIT(3), p YEAR, q DOUBLE)")
+		if err != nil {
+			t.Errorf("CREATE: %v", err)
+		}
+		_, err = await c.QueryText("SELECT * FROM " + table)
+		got := ""
+		for _, ct := range c.ColumnTypes() {
+			got += ct.DatabaseType
+			if ct.Binary {
+				got += "*"
+			}
+			got += ","
+		}
+		if want := "UNSIGNED TINYINT,INT,UNSIGNED BIGINT,VARCHAR,VARBINARY*,TEXT,BLOB*,JSON,ENUM,SET,CHAR,BINARY*,DECIMAL,DATETIME,BIT*,YEAR,DOUBLE,"; err != nil || got != want {
+			t.Errorf("types %s, want %s (%v)", got, want, err)
+		}
+		_, _ = await rowsOf(&c, 17)
+
+		// What cannot be prepared, affected rows, and errors with a state.
+		for _, q := range []string{"USE " + cfg.DB, "CREATE PROCEDURE " + table + "p() BEGIN SELECT 1; SELECT 2, 3; INSERT INTO " + table + " (b) VALUES (5); END"} {
+			if _, err := await c.ExecText(q); err != nil {
+				t.Errorf("%.40s: %v", q, err)
+			}
+		}
+		res, err := await c.ExecText("INSERT INTO " + table + " (b) VALUES (1), (2)")
+		if err != nil || res.RowsAffected != 2 {
+			t.Errorf("INSERT: %d %v", res.RowsAffected, err)
+		}
+		_, err = await c.ExecText("SELECT * FROM " + table + "none")
+		if e := errors.As[mysql.Error](err); e == nil || e.Code != 1146 || e.State != "42S02" {
+			t.Errorf("a missing table: %v", err)
+		}
+
+		// CALL answers with several result sets: the first is read, the
+		// others are skipped, in both protocols.
+		for k := 0; k < 2; k++ {
+			names, err := await c.QueryText("CALL " + table + "p()")
+			rows, err2 := await rowsOf(&c, len(names))
+			if err != nil || err2 != nil || len(rows) != 1 || rows[0] != "s1" {
+				t.Errorf("CALL: %q %v %v", rows, err, err2)
+			}
+			if _, err := await c.ExecText("CALL " + table + "p()"); err != nil {
+				t.Errorf("CALL without reading: %v", err)
+			}
+		}
+		if _, err := await db.Exec("CALL " + table + "p()"); err != nil {
+			t.Errorf("CALL, prepared: %v", err)
+		}
+		_, _ = await c.QueryText("SELECT COUNT(*) FROM " + table)
+		if rows, _ := await rowsOf(&c, 1); len(rows) != 1 || rows[0] != "s7" {
+			t.Errorf("after 5 CALLs: %q", rows)
+		}
+
+		// KILL QUERY stops the statement and keeps the connection.
+		start := time.Now()
+		id := strconv.Itoa(int(c.ID()))
+		err = await future.Race(async func() error {
+			_, err := await c.ExecText("SELECT COUNT(*) FROM information_schema.COLUMNS a, information_schema.COLUMNS b, information_schema.COLUMNS c")
+			return err
+		}, async func() error {
+			await ex.Sleep(200 * time.Millisecond)
+			await must(t, db, "KILL QUERY "+id)
+			await ex.Sleep(20 * time.Second)
+			return nil
+		})
+		if e := errors.As[mysql.Error](err); e == nil || e.Code != 1317 || time.Since(start) > 10*time.Second {
+			t.Errorf("KILL QUERY: %v after %v", err, time.Since(start))
+		}
+		if _, err := await c.ExecText("DO 1"); err != nil {
+			t.Errorf("after KILL QUERY: %v", err)
+		}
+
+		// One the server closes meanwhile fails before anything is sent.
+		await must(t, db, "KILL "+strconv.Itoa(int(c.ID())))
+		await ex.Sleep(100 * time.Millisecond)
+		if _, err := await c.ExecText("DO 1"); !errors.Is(err, driver.ErrBadConn) || !c.Broken() {
+			t.Errorf("after KILL: %v", err)
+		}
+
+		// A read that takes too long.
+		slow := cfg
+		slow.ReadTimeout = 300 * time.Millisecond
+		s, err := await mysql.Connect(&ex, &slow)
+		if err != nil {
+			t.Errorf("Connect: %v", err)
+			return
+		}
+		if _, err := await s.ExecText("SELECT SLEEP(5)"); !errors.Is(err, mysql.ErrTimeout) || !s.Broken() {
+			t.Errorf("ReadTimeout: %v", err)
+		}
+	})
+}
+
+func TestLiveTLS(t *testing.T) {
+	live(t, async func(t *testing.T, ex exec.Rt, db shared.Ptr[sql.DB[mysql.Conn]], table string) {
+		cfg, _ := mysql.ParseDSN(os.Getenv("GOC_TEST_MYSQL"))
+		for _, mode := range []string{"skip-verify", "preferred"} {
+			// Without the server's cache of passwords, logging in sends the
+			// password itself, inside TLS.
+			await must(t, db, "FLUSH PRIVILEGES")
+			cfg.TLS = mode
+			c, err := await mysql.Connect(&ex, &cfg)
+			if err != nil {
+				t.Errorf("%s: %v", mode, err)
+				continue
+			}
+			names, err := await c.QueryText("SHOW STATUS LIKE 'Ssl_cipher'")
+			rows, _ := await rowsOf(&c, len(names))
+			if err != nil || !c.Secure() || len(rows) != 1 || rows[0] == "sSsl_cipher|s" {
+				t.Errorf("%s: not over TLS: %q %v", mode, rows, err)
+			}
+			big := strings.Repeat("0123456789abcdef", 1<<20/16)
+			names, err = await c.QueryText("SELECT '" + big + "'")
+			rows, _ = await rowsOf(&c, len(names))
+			if err != nil || len(rows) != 1 || rows[0] != "s"+big {
+				t.Errorf("%s: 1 MB came back different: %v", mode, err)
+			}
+		}
+		// The test server signs its own certificate.
+		cfg.TLS = "true"
+		if c, err := await mysql.Connect(&ex, &cfg); err == nil {
+			t.Errorf("a certificate nobody signed is accepted")
+			_ = c.Close()
+		}
+	})
 }
