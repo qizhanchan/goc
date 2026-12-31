@@ -121,6 +121,7 @@
 ### 4.6 HTTPS 与 `crypto/tls`
 
 - **一套协议，两种连接**：`crypto/tls` 是一个不做 I/O 的引擎（记录进、记录出；握手是等待输入的 `async` 函数）。`tls.Conn` 把它架在 `net.Conn` 上供线程使用，`tls.AsyncConn` 架在 `exec.Conn` 上供异步函数使用。`AsyncConn` 可以一个任务读、另一个任务写。
+- **算法**按 NIST 的[过渡时间表](https://csrc.nist.gov/projects/crypto-transitions/timelines)排序：先是 ML-KEM 混合与 ML-DSA（ML-DSA-65 先于 -87、-44），再是 P-384、P-521，最后才是 X25519、P-256、Ed25519（Go 优先用它们）。小曲线仍然开着，因为公网证书大多还是 P-256；NIST 从 2028 年起禁用它们，只允许作为混合方案的一部分。TLS 1.2 服务端按自己的顺序选，不听客户端的。单独使用 `MLKEM768`、`MLKEM1024` 要写进 `Config.CurvePreferences`。没有拒收对端 P-256 或 RSA 证书的开关，需要时用 `VerifyConnection`。
 - **共享的配置**：Go 共享 `*tls.Config` 并约定不得修改；这里是 `sync.Ref[tls.Config]`，本来就改不了。要变体用 `tls.CloneConfig`，没有替换的回调沿用原配置的。
 - **证书验证**默认开启，按系统信任的根证书进行（`crypto/x509`；macOS 上用 Security 框架）。验证可能阻塞，所以 `AsyncConn` 把它放到辅助线程上。错误类型同 Go：带证书链的 `tls.CertificateVerificationError`，里面是 `x509.UnknownAuthorityError`、`x509.HostnameError` 或 `x509.CertificateInvalidError`（用 `errors.As` 取）。
 - **服务端**：`Server.ServeTLS` 与 `ListenAndServeTLS` 同 `Serve` 一样阻塞；异步形式是 `Server.ServeTLSOn(rt, ln, config)`。`Request.TLS` 与 `Response.TLS` 是连接的状态。
