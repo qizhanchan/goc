@@ -935,6 +935,23 @@ if guarded "$GOC" test -O "$O" -v tests/modules/csources/lib >"$out/csources_tes
 else
   echo "goc test tests/modules/csources/lib (C source, external test): FAILED"; grep -v warning "$out/csources_test.out" | head -10; status=1
 fi
+# A C file and a .S file without code: panics are still caught, and on macOS no
+# two unwind entries have the same address (which one is found is chance, so the
+# test alone may pass). See runtime/asm/goc_macho_text.h, TODO(lld-empty-text).
+et_ok=1
+guarded "$GOC" test -O "$O" tests/modules/emptytext >"$out/emptytext.out" 2>&1 || et_ok=0
+if [ $et_ok = 1 ] && [ "$(uname -s)" = Darwin ]; then
+  guarded "$GOC" test -O "$O" -run '^$' -o "$out/emptytext.test" tests/modules/emptytext >>"$out/emptytext.out" 2>&1 &&
+    xcrun llvm-objdump --unwind-info "$out/emptytext.test" >"$out/emptytext.unwind" 2>>"$out/emptytext.out" || et_ok=0
+  grep -q "function offset=.*encoding" "$out/emptytext.unwind" || et_ok=0
+  sed -n 's/.*\]: function offset=\(0x[0-9a-f]*\), encoding.*/two unwind entries at \1/p' "$out/emptytext.unwind" | uniq -d >>"$out/emptytext.out"
+  ! grep -q "^two unwind entries" "$out/emptytext.out" || et_ok=0
+fi
+if [ $et_ok = 1 ]; then
+  echo "goc test tests/modules/emptytext (C and .S files without code): ok"
+else
+  echo "goc test tests/modules/emptytext (C and .S files without code): FAILED"; grep -v warning "$out/emptytext.out" | head -10; status=1
+fi
 # goc test of a package with //go:embed: the test copy sits in a
 # .goc-test-* directory inside the package, patterns still name its files.
 if guarded "$GOC" test -O "$O" tests/modules/goembed >"$out/goembed_test.out" 2>&1 &&

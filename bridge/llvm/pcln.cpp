@@ -66,6 +66,7 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -625,6 +626,14 @@ std::string merge(llvm::Module& mod, llvm::TargetMachine* tm, const std::vector<
       pm, rty, true, llvm::GlobalValue::ExternalLinkage,
       llvm::ConstantStruct::get(rty, {gfuncs, gdata}), "goc_pcln");
   root->setVisibility(llvm::GlobalValue::HiddenVisibility);
+  // This object has only data, and the runtime's first function comes right
+  // after it: some code keeps ld64.lld from hiding that function's unwind info.
+  // See runtime/asm/goc_macho_text.h.
+  // TODO(lld-empty-text): remove when ld64.lld is fixed.
+  if (pm.getTargetTriple().isOSBinFormatMachO()) {
+    llvm::Function* text = llvm::Function::Create(fty, llvm::GlobalValue::InternalLinkage, "goc_pcln_text", pm);
+    llvm::ReturnInst::Create(ctx, llvm::BasicBlock::Create(ctx, "", text));
+  }
 
   std::error_code ec;
   llvm::raw_fd_ostream dest(out_path, ec, llvm::sys::fs::OF_None);
